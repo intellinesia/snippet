@@ -845,14 +845,13 @@ impl Store {
     }
 
     /// Mark one event read for every agent recipient, the first time only.
-    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<(), StoreError> {
+    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<usize, StoreError> {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE message_deliveries SET read_at = ?1
                  WHERE event_id = ?2 AND recipient_kind = 'agent' AND read_at IS NULL",
                 params![at, event_id],
-            )?;
-            Ok(())
+            )
         })
     }
 

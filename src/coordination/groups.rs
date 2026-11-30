@@ -50,8 +50,6 @@ pub struct GroupSummary {
     /// Events the human has not read yet.
     pub unread: i64,
     pub last_message: Option<GroupLastMessage>,
-    /// Agents woken for this thread whose reply is still in flight.
-    pub replying: Vec<String>,
 }
 
 /// The newest post in a group, for the list preview.
@@ -234,7 +232,6 @@ fn group_from_row(
             },
         )
         .optional()?;
-    let replying = replying_agents(conn, &id)?;
     Ok(GroupSummary {
         id,
         title: row.get(1)?,
@@ -244,41 +241,7 @@ fn group_from_row(
         last_event_at: row.get(4)?,
         unread: row.get(5)?,
         last_message,
-        replying,
     })
-}
-
-/// Agents woken for a group thread whose reply is still in flight: a wake was
-/// delivered for a post they have not answered since, and their inbox session
-/// is mid-turn. A member told to stay quiet goes idle and drops off the list;
-/// one paused on the user is waiting, not replying. Only the last 200 events
-/// are scanned, since a reply in flight answers a recent post.
-fn replying_agents(
-    conn: &rusqlite::Connection,
-    thread_id: &str,
-) -> Result<Vec<String>, rusqlite::Error> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT d.recipient_id
-         FROM message_deliveries d
-         JOIN board_events e ON e.event_id = d.event_id
-         JOIN sessions s ON s.id = CASE
-             WHEN d.recipient_id = 'lead' THEN 'lead'
-             ELSE 'inbox-' || d.recipient_id END
-         WHERE e.thread_id = ?1
-           AND d.recipient_kind IN ('group', 'group_deferred', 'group_peer', 'group_unanswered')
-           AND d.delivered_at IS NOT NULL
-           AND s.status = 'running'
-           AND e.sequence > (SELECT COALESCE(MAX(sequence), 0) - 200
-                             FROM board_events WHERE thread_id = ?1)
-           AND NOT EXISTS (
-               SELECT 1 FROM board_events r
-               WHERE r.thread_id = ?1 AND r.event_type = 'group_message'
-                 AND r.actor_kind = 'agent' AND r.actor_id = d.recipient_id
-                 AND r.sequence > e.sequence)
-         ORDER BY d.recipient_id",
-    )?;
-    let rows = stmt.query_map(params![thread_id], |row| row.get(0))?;
-    rows.collect()
 }
 
 const GROUP_COLUMNS: &str = "t.id, t.title,
@@ -396,41 +359,6 @@ impl Store {
             ))?;
             let rows = stmt.query_map([], |row| group_from_row(conn, row))?;
             rows.collect()
-        })
-    }
-
-    /// Agents woken for a room whose reply is still in flight. Groups answer
-    /// from their wake deliveries; a task room's wakes are not recorded per
-    /// agent, so this is the seated members whose work session is mid-turn.
-    pub fn room_replying(&self, thread_id: &str) -> Result<Vec<String>, StoreError> {
-        self.with_connection(|conn| {
-            let scope: Option<String> = conn
-                .query_row(
-                    "SELECT scope FROM board_threads WHERE id = ?1",
-                    params![thread_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match scope.as_deref() {
-                Some("group") => replying_agents(conn, thread_id),
-                Some("task") => {
-                    let mut stmt = conn.prepare(
-                        "SELECT ta.agent_id
-                         FROM task_agents ta
-                         JOIN tasks t ON t.id = ta.task_id
-                         JOIN sessions s ON s.id = ta.work_session_id
-                         WHERE t.thread_id = ?1
-                           AND ta.removed_at IS NULL
-                           AND ta.work_session_id IS NOT NULL
-                           AND ta.work_session_id != ''
-                           AND s.status = 'running'
-                         ORDER BY ta.agent_id",
-                    )?;
-                    let rows = stmt.query_map(params![thread_id], |row| row.get(0))?;
-                    rows.collect()
-                }
-                _ => Ok(Vec::new()),
-            }
         })
     }
 
@@ -1239,6 +1167,223 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Close a group wake that never reached its agent: the post was answered
+    /// first, the round was released, or the agent snoozed the group.
+    pub fn mark_group_wake_skipped(
+        &self,
+        event_id: &str,
+        recipient_kind: &str,
+        recipient_id: &str,
+        at: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE message_deliveries
+                 SET delivered_at = COALESCE(delivered_at, ?4), skipped_at = COALESCE(skipped_at, ?4)
+                 WHERE event_id = ?1 AND recipient_kind = ?2 AND recipient_id = ?3
+                   AND delivered_at IS NULL",
+                params![event_id, recipient_kind, recipient_id, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record that `agent_id`'s model consumed the group posts `event_ids`.
+    /// The first read wins; answers the `(event_id, thread_id)` pairs newly seen.
+    pub fn mark_group_seen(
+        &self,
+        agent_id: &str,
+        event_ids: &[String],
+        at: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        self.with_connection(|conn| {
+            let mut seen = Vec::new();
+            for event_id in event_ids {
+                let changed = conn.execute(
+                    "UPDATE message_deliveries SET read_at = ?3
+                     WHERE event_id = ?1 AND recipient_id = ?2
+                       AND read_at IS NULL AND skipped_at IS NULL
+                       AND (recipient_kind IN ('group', 'group_peer', 'group_deferred')
+                            OR (recipient_kind = 'group_unanswered' AND delivered_at IS NOT NULL))",
+                    params![event_id, agent_id, at],
+                )?;
+                if changed == 0 {
+                    continue;
+                }
+                let thread_id: String = conn.query_row(
+                    "SELECT thread_id FROM board_events WHERE event_id = ?1",
+                    params![event_id],
+                    |row| row.get(0),
+                )?;
+                seen.push((event_id.clone(), thread_id));
+            }
+            Ok(seen)
+        })
+    }
+
+    /// Per-recipient receipts for group posts, keyed by event id. Posts no one
+    /// was woken for are absent.
+    pub fn group_receipts(
+        &self,
+        event_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, GroupReceipts>, StoreError> {
+        let mut found: std::collections::HashMap<String, GroupReceipts> =
+            std::collections::HashMap::new();
+        if event_ids.is_empty() {
+            return Ok(found);
+        }
+        let rows = self.with_connection(|conn| {
+            let marks = vec!["?"; event_ids.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT d.event_id, d.recipient_kind, d.recipient_id, d.queued_at,
+                        d.delivered_at, d.read_at, d.skipped_at, e.actor_kind,
+                        (SELECT r.created_at FROM board_events r
+                          WHERE r.thread_id = e.thread_id AND r.event_type = 'group_message'
+                            AND r.actor_kind = 'agent' AND r.actor_id = d.recipient_id
+                            AND r.sequence > e.sequence
+                          ORDER BY r.sequence LIMIT 1)
+                 FROM message_deliveries d
+                 JOIN board_events e ON e.event_id = d.event_id
+                 WHERE d.event_id IN ({marks})
+                   AND d.recipient_kind IN ('group', 'group_peer', 'group_deferred',
+                                            'group_unanswered', 'human')
+                 ORDER BY d.event_id, d.recipient_id"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(event_ids.iter()), |row| {
+                Ok(ReceiptRow {
+                    event_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    queued_at: row.get(3)?,
+                    delivered_at: row.get(4)?,
+                    read_at: row.get(5)?,
+                    skipped: row.get::<_, Option<String>>(6)?.is_some(),
+                    author_kind: row.get(7)?,
+                    replied_at: row.get(8)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })?;
+        for row in rows {
+            let receipts = found.entry(row.event_id.clone()).or_default();
+            if row.kind == "human" {
+                if row.author_kind != "human" {
+                    receipts.human = Some(HumanReceipt {
+                        delivered_at: row.delivered_at,
+                        read_at: row.read_at,
+                    });
+                }
+                continue;
+            }
+            if row.kind == "group_unanswered" && (row.delivered_at.is_none() || row.skipped) {
+                continue;
+            }
+            let at = match receipts.agents.iter().position(|r| r.agent_id == row.agent_id) {
+                Some(at) => at,
+                None => {
+                    receipts.agents.push(GroupReceipt {
+                        agent_id: row.agent_id.clone(),
+                        state: GroupReceiptState::Skipped,
+                        queued_at: row.queued_at.clone(),
+                        delivered_at: None,
+                        seen_at: None,
+                        replied_at: row.replied_at.clone(),
+                        pending: false,
+                    });
+                    receipts.agents.len() - 1
+                }
+            };
+            let receipt = &mut receipts.agents[at];
+            receipt.queued_at = receipt.queued_at.clone().min(row.queued_at);
+            if !row.skipped {
+                receipt.delivered_at =
+                    earliest(receipt.delivered_at.take(), row.delivered_at.clone());
+                receipt.pending |= row.delivered_at.is_none();
+            }
+            receipt.seen_at = earliest(receipt.seen_at.take(), row.read_at);
+        }
+        for receipts in found.values_mut() {
+            for receipt in &mut receipts.agents {
+                receipt.state = if receipt.replied_at.is_some() {
+                    GroupReceiptState::Replied
+                } else if receipt.seen_at.is_some() {
+                    GroupReceiptState::Seen
+                } else if receipt.delivered_at.is_some() {
+                    GroupReceiptState::Delivered
+                } else if receipt.pending {
+                    GroupReceiptState::Queued
+                } else {
+                    GroupReceiptState::Skipped
+                };
+            }
+        }
+        found.retain(|_, r| !r.agents.is_empty() || r.human.is_some());
+        Ok(found)
+    }
+}
+
+fn earliest(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+struct ReceiptRow {
+    event_id: String,
+    kind: String,
+    agent_id: String,
+    queued_at: String,
+    delivered_at: Option<String>,
+    read_at: Option<String>,
+    skipped: bool,
+    author_kind: String,
+    replied_at: Option<String>,
+}
+
+/// Where a group post stands for one agent it was meant to reach.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupReceiptState {
+    /// Scheduled; not handed to the agent yet.
+    Queued,
+    /// In the agent's inbox; its model has not read it.
+    Delivered,
+    /// The agent's model consumed the post.
+    Seen,
+    /// The agent posted in the group after this post.
+    Replied,
+    /// The wake closed without reaching the agent: answered first or snoozed.
+    Skipped,
+}
+
+/// One agent's receipt for a group post.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroupReceipt {
+    pub agent_id: String,
+    pub state: GroupReceiptState,
+    pub queued_at: String,
+    pub delivered_at: Option<String>,
+    pub seen_at: Option<String>,
+    pub replied_at: Option<String>,
+    #[serde(skip)]
+    pending: bool,
+}
+
+/// The human's read state for a post an agent wrote.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HumanReceipt {
+    pub delivered_at: Option<String>,
+    pub read_at: Option<String>,
+}
+
+/// Every receipt for one group post.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct GroupReceipts {
+    pub agents: Vec<GroupReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human: Option<HumanReceipt>,
 }
 
 /// How long a round's lead has to engage before the round fails over.
@@ -1543,7 +1688,7 @@ impl Store {
                 return Ok(None);
             }
             tx.execute(
-                "UPDATE message_deliveries SET delivered_at = ?2
+                "UPDATE message_deliveries SET delivered_at = ?2, skipped_at = ?2
                  WHERE recipient_kind = 'group_unanswered' AND delivered_at IS NULL
                    AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?1)",
                 params![thread_id, now],
@@ -1986,6 +2131,64 @@ mod tests {
     }
 
     #[test]
+    fn receipts_follow_each_agent_from_queued_to_replied() {
+        let (db, id) = three_agent_group();
+        let post = db
+            .post_group_message(&id, ("human", "human"), "status?", &[], None, "k1", T0)
+            .unwrap();
+        let state = |db: &Store, event: &str| -> Vec<(String, GroupReceiptState)> {
+            let found = db.group_receipts(&[event.to_string()]).unwrap();
+            found[event]
+                .agents
+                .iter()
+                .map(|r| (r.agent_id.clone(), r.state))
+                .collect()
+        };
+        use GroupReceiptState::*;
+        assert_eq!(
+            state(&db, &post.event_id),
+            vec![("a".into(), Queued), ("b".into(), Queued), ("c".into(), Queued)]
+        );
+        let receipts = db.group_receipts(&[post.event_id.clone()]).unwrap();
+        assert!(receipts[&post.event_id].human.is_none());
+
+        db.mark_direct_delivered(&post.event_id, "group", "a", T1).unwrap();
+        let seen = db.mark_group_seen("a", &[post.event_id.clone()], T1).unwrap();
+        assert_eq!(seen, vec![(post.event_id.clone(), id.clone())]);
+        assert!(db.mark_group_seen("a", &[post.event_id.clone()], T2).unwrap().is_empty());
+        assert_eq!(
+            state(&db, &post.event_id),
+            vec![("a".into(), Seen), ("b".into(), Queued), ("c".into(), Queued)]
+        );
+
+        let reply = db
+            .post_group_message(&id, ("agent", "a"), "green", &[], Some(&post.event_id), "k2", T2)
+            .unwrap();
+        db.mark_group_wake_skipped(&post.event_id, "group_deferred", "b", T2).unwrap();
+        db.mark_direct_delivered(&post.event_id, "group_deferred", "c", T2).unwrap();
+        let receipts = db.group_receipts(&[post.event_id.clone()]).unwrap();
+        let a = &receipts[&post.event_id].agents[0];
+        assert_eq!(
+            (a.state, a.seen_at.as_deref(), a.replied_at.as_deref()),
+            (Replied, Some(T1), Some(T2))
+        );
+        assert_eq!(
+            state(&db, &post.event_id),
+            vec![("a".into(), Replied), ("b".into(), Skipped), ("c".into(), Delivered)]
+        );
+
+        let human = |db: &Store| {
+            db.group_receipts(&[reply.event_id.clone()]).unwrap()[&reply.event_id]
+                .human
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(human(&db).read_at, None);
+        db.mark_group_read(&id, reply.sequence, T2).unwrap();
+        assert_eq!(human(&db).read_at.as_deref(), Some(T2));
+    }
+
+    #[test]
     fn a_reply_claims_the_post_and_a_second_reply_is_refused() {
         let (db, id) = three_agent_group();
         let post = db
@@ -2177,107 +2380,6 @@ mod tests {
         assert_eq!(db.group_post_replies(&p2.event_id).unwrap().len(), 1);
     }
 
-    fn session(db: &Store, id: &str, status: &str) {
-        db.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO sessions (id, workspace_key, workspace, title, status, created_at, updated_at)
-                 VALUES (?1, 'k', '/tmp', ?1, ?2, ?3, ?3)",
-                rusqlite::params![id, status, T0],
-            )
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn replying_is_a_delivered_wake_with_no_answer_and_a_busy_session() {
-        let (db, id) = three_agent_group();
-        let post = db
-            .post_group_message(
-                &id,
-                ("human", "human"),
-                "@b status?",
-                &["b".into()],
-                None,
-                "k1",
-                T0,
-            )
-            .unwrap();
-        // Delivered, but b has no inbox session yet.
-        db.mark_direct_delivered(&post.event_id, "group", "b", T0)
-            .unwrap();
-        assert!(db.room_replying(&id).unwrap().is_empty());
-        // The deferred wakes for a and c are still pending: not replying.
-        session(&db, "inbox-b", "running");
-        assert_eq!(db.room_replying(&id).unwrap(), vec!["b".to_string()]);
-        assert_eq!(
-            db.get_group(&id).unwrap().unwrap().replying,
-            vec!["b".to_string()]
-        );
-        // b answers; its own later post closes the obligation.
-        db.post_group_message(
-            &id,
-            ("agent", "b"),
-            "all green",
-            &[],
-            Some(&post.event_id),
-            "k2",
-            T1,
-        )
-        .unwrap();
-        assert!(db.room_replying(&id).unwrap().is_empty());
-        // An idle session is not replying even with an unanswered wake.
-        let p2 = db
-            .post_group_message(
-                &id,
-                ("human", "human"),
-                "@c ping",
-                &["c".into()],
-                None,
-                "k3",
-                T2,
-            )
-            .unwrap();
-        db.mark_direct_delivered(&p2.event_id, "group", "c", T2)
-            .unwrap();
-        session(&db, "inbox-c", "idle");
-        assert!(db.room_replying(&id).unwrap().is_empty());
-        db.with_connection(|conn| {
-            conn.execute(
-                "UPDATE sessions SET status = 'running' WHERE id = 'inbox-c'",
-                [],
-            )
-        })
-        .unwrap();
-        assert_eq!(db.room_replying(&id).unwrap(), vec!["c".to_string()]);
-    }
-
-    #[test]
-    fn room_replying_on_a_task_room_is_the_busy_seated_members() {
-        let db = Store::open_in_memory().unwrap();
-        let mut task = crate::coordination::Task::filed_by_human(
-            "t1".into(),
-            "T".into(),
-            "Brief".into(),
-            "s1".into(),
-            0,
-            T0.into(),
-        );
-        task.status = crate::coordination::TaskStatus::InProgress;
-        db.create_task(&task).unwrap();
-        db.create_agent(&worker("w")).unwrap();
-        db.add_task_agent_full("t1", "w", "worker", Some("ws-1"), "", "active", T0)
-            .unwrap();
-        session(&db, "ws-1", "running");
-        assert_eq!(
-            db.room_replying(&task.thread_id).unwrap(),
-            vec!["w".to_string()]
-        );
-        db.with_connection(|conn| {
-            conn.execute("UPDATE sessions SET status = 'idle' WHERE id = 'ws-1'", [])
-        })
-        .unwrap();
-        assert!(db.room_replying(&task.thread_id).unwrap().is_empty());
-    }
 }
 
 #[cfg(test)]

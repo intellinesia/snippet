@@ -843,7 +843,7 @@ impl CodingHarness {
                         self.record_decision(state, "question", &outcome, answer, &by, &via);
                         state.pending_question = None;
                     }
-                    crate::coordination::direct_consumed(&text);
+                    crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                     state.messages.push(HarnessMessage::User {
                         content: steer_message(&text),
                     });

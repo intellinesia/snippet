@@ -300,6 +300,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              awaiting_reply TEXT,
              nagged_at TEXT,
              nag_count INTEGER NOT NULL DEFAULT 0,
+             -- A group wake closed without reaching the agent (moot or snoozed).
+             skipped_at TEXT,
              PRIMARY KEY (event_id, recipient)
          );
          CREATE INDEX IF NOT EXISTS message_deliveries_pending

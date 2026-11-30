@@ -3126,7 +3126,7 @@ impl CodingHarness {
                                 held_envelopes.push(text);
                                 continue;
                             }
-                            crate::coordination::direct_consumed(&text);
+                            crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             if state.pending_question.is_some() {
                                 let mid_turn = state.status == HarnessStatus::Running && process.is_some();
                                 state.status = HarnessStatus::WaitingForInput;
