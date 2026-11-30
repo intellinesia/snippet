@@ -50,6 +50,10 @@ pub struct GroupSummary {
     /// Events the human has not read yet.
     pub unread: i64,
     pub last_message: Option<GroupLastMessage>,
+    /// `active`, or `archived` once the human left: history stays readable
+    /// and nobody can post until the human rejoins.
+    pub status: &'static str,
+    pub archived_at: Option<String>,
 }
 
 /// The newest post in a group, for the list preview.
@@ -198,6 +202,7 @@ fn group_from_row(
     row: &rusqlite::Row<'_>,
 ) -> Result<GroupSummary, rusqlite::Error> {
     let id: String = row.get(0)?;
+    let archived_at: Option<String> = row.get(6)?;
     let members = conn
         .prepare(
             "SELECT actor_id, actor_kind FROM board_participants
@@ -241,6 +246,8 @@ fn group_from_row(
         last_event_at: row.get(4)?,
         unread: row.get(5)?,
         last_message,
+        status: if archived_at.is_some() { "archived" } else { "active" },
+        archived_at,
     })
 }
 
@@ -252,7 +259,25 @@ const GROUP_COLUMNS: &str = "t.id, t.title,
           JOIN board_events e2 ON e2.event_id = d.event_id
           WHERE e2.thread_id = t.id
             AND d.recipient_kind = 'human' AND d.recipient_id = 'human'
-            AND d.read_at IS NULL)";
+            AND d.read_at IS NULL),
+        (SELECT archived_at FROM group_meta m WHERE m.thread_id = t.id)";
+
+fn refuse_if_archived(conn: &rusqlite::Connection, thread_id: &str) -> Result<(), rusqlite::Error> {
+    let archived: Option<String> = conn
+        .query_row(
+            "SELECT archived_at FROM group_meta WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    match archived {
+        Some(_) => Err(invalid_input(
+            "this group is archived because the user left it; nothing can be posted until they rejoin".into(),
+        )),
+        None => Ok(()),
+    }
+}
 
 /// The lead a no-mention post goes to: the configured lead while it is still
 /// a member, else the agent the human last addressed, else the first agent.
@@ -444,6 +469,74 @@ impl Store {
         })
     }
 
+    /// The human leaves: the group is archived with its history kept. Pending
+    /// agent wakes, the open round and the group's open desk events are settled
+    /// and the human's unread is cleared, so nothing about it surfaces again.
+    /// Returns whether the group was active.
+    pub fn leave_group(&self, thread_id: &str, now: &str) -> Result<bool, StoreError> {
+        let now = ts(now)?;
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE group_meta SET archived_at = ?2
+                 WHERE thread_id = ?1 AND archived_at IS NULL",
+                params![thread_id, now],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM board_participants WHERE thread_id = ?1 AND actor_kind = 'human'",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "UPDATE message_deliveries SET delivered_at = ?2, skipped_at = ?2
+                 WHERE delivered_at IS NULL
+                   AND recipient_kind IN ('group', 'group_deferred', 'group_peer', 'group_unanswered')
+                   AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?1)",
+                params![thread_id, now],
+            )?;
+            tx.execute(
+                "UPDATE message_deliveries SET read_at = ?2
+                 WHERE recipient_kind = 'human' AND read_at IS NULL
+                   AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?1)",
+                params![thread_id, now],
+            )?;
+            tx.execute(
+                "UPDATE group_rounds SET status = 'closed'
+                 WHERE thread_id = ?1 AND status IN ('open', 'stalled')",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "UPDATE desk_inbox SET resolved_at = ?2, resolution = 'noop', updated_at = ?2
+                 WHERE kind = 'group' AND thread_id = ?1 AND resolved_at IS NULL",
+                params![thread_id, now],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// The human rejoins an archived group. Nothing skipped while it was
+    /// archived is replayed. Returns whether the group was archived.
+    pub fn rejoin_group(&self, thread_id: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE group_meta SET archived_at = NULL
+                 WHERE thread_id = ?1 AND archived_at IS NOT NULL",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
+                 VALUES (?1, 'human', 'human')",
+                params![thread_id],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+    }
+
     /// Delete a group with its posts and their pending wakes. Returns whether it existed.
     pub fn delete_group(&self, thread_id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
@@ -609,6 +702,7 @@ impl Store {
                     "`{thread_id}` is not a group thread"
                 )));
             }
+            refuse_if_archived(&tx, thread_id)?;
             let member: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM board_participants
@@ -943,6 +1037,7 @@ impl Store {
                     "`{thread_id}` is not a group thread"
                 )));
             }
+            refuse_if_archived(&conn, thread_id)?;
             let member: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM board_participants
@@ -2474,6 +2569,38 @@ mod round_tests {
         assert!(db.group_post_answered(&p1).unwrap(), "the owed-reply nudge for p1 is moot");
         assert!(db.group_post_answered(&p2).unwrap(), "the deferred wake for p2 is moot");
         assert!(!db.has_agent_reply_after(&g, p2.sequence + 1).unwrap());
+    }
+
+    #[test]
+    fn leaving_archives_the_group_and_settles_everything_pending() {
+        let (db, g) = group(&[("a", "a"), ("b", "b")], "a");
+        human(&db, &g, "anyone?", T0);
+        db.post_group_message(&g, ("agent", "b"), "unread for the human", &[], None, "kb", T0)
+            .unwrap();
+        assert!(!db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
+        assert!(db.open_group_round(&g).unwrap().is_some());
+
+        assert!(db.leave_group(&g, T1).unwrap());
+        assert!(!db.leave_group(&g, T1).unwrap(), "leaving twice is a no-op");
+        let left = db.get_group(&g).unwrap().unwrap();
+        assert_eq!(left.status, "archived");
+        assert_eq!(left.unread, 0);
+        assert!(!left.members.iter().any(|m| m.kind == "human"));
+        assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
+        assert!(db.open_group_round(&g).unwrap().is_none());
+        assert!(db.list_unacked_group_rounds().unwrap().is_empty());
+        for actor in [("agent", "a"), ("human", "human")] {
+            let refused = db.post_group_message(&g, actor, "still here?", &[], None, "kx", T2);
+            assert!(matches!(refused, Err(StoreError::InvalidInput(m)) if m.contains("archived")));
+        }
+
+        assert!(db.rejoin_group(&g).unwrap());
+        let back = db.get_group(&g).unwrap().unwrap();
+        assert_eq!(back.status, "active");
+        assert!(back.members.iter().any(|m| m.kind == "human"));
+        assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty(), "nothing replays on rejoin");
+        human(&db, &g, "back again", T2);
+        assert!(!db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
     }
 
     #[test]

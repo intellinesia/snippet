@@ -3070,6 +3070,7 @@ impl Tool for Chats {
                         "thread_id": group.id,
                         "kind": "group",
                         "title": group.title,
+                        "status": group.status,
                         "last_sequence": sequence,
                         "last_at": last_at,
                         "last": last,
