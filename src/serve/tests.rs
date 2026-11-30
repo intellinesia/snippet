@@ -1836,7 +1836,7 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
             )
         })
         .unwrap();
-    handoff::apply_pending_handoff(&d, "s-pend").await;
+    handoff::apply_pending_handoff(&d, "s-pend", None).await;
     assert!(
         d.store
             .get_session_row("s-pend")
@@ -1855,7 +1855,7 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
             )
         })
         .unwrap();
-    handoff::apply_pending_handoff(&d, "s-pend").await;
+    handoff::apply_pending_handoff(&d, "s-pend", None).await;
 
     let row = d.store.get_session_row("s-pend").unwrap().unwrap();
     assert_eq!(row.pending_handoff, None);

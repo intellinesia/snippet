@@ -27,7 +27,7 @@ impl Tool for HandOffSession {
                 "type": "object",
                 "properties": {
                     "to_agent": { "type": "string" },
-                    "note": { "type": "string" }
+                    "note": { "type": "string", "description": "Your handoff brief for the new owner: goal, current state with links, decisions, what is open, next step." }
                 },
                 "required": ["to_agent", "note"],
                 "additionalProperties": false
