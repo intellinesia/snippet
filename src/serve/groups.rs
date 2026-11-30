@@ -830,6 +830,7 @@ fn round_failover_reason(
     round: &crate::coordination::GroupRound,
     lead_limited: bool,
     lead_snoozed: bool,
+    picked_up: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<&'static str> {
     if lead_limited {
@@ -840,6 +841,10 @@ fn round_failover_reason(
     }
     let opened = chrono::DateTime::parse_from_rfc3339(&round.opened_at).ok()?;
     let waited = (now - opened.with_timezone(&chrono::Utc)).num_seconds();
+    if picked_up {
+        return (waited >= crate::coordination::groups::GROUP_UNANSWERED_SECONDS)
+            .then_some("did not answer within 10 min");
+    }
     (waited >= crate::coordination::GROUP_ROUND_ACK_SECONDS).then_some("did not pick it up within 90s")
 }
 
@@ -890,7 +895,11 @@ async fn check_round_failovers(d: &Shared) {
                 &now.to_rfc3339(),
             )
             .unwrap_or(false);
-        let Some(reason) = round_failover_reason(&round, limited, snoozed, now) else {
+        let picked_up = d
+            .store
+            .desk_picked_up_group(&round.lead_agent, &round.thread_id, &round.opened_at)
+            .unwrap_or(false);
+        let Some(reason) = round_failover_reason(&round, limited, snoozed, picked_up, now) else {
             continue;
         };
         let Some(group) = d.store.get_group(&round.thread_id).ok().flatten() else {
@@ -1086,11 +1095,12 @@ mod tests {
             status: "open".into(),
         };
         let fresh = round(now - chrono::Duration::seconds(10));
-        assert_eq!(super::round_failover_reason(&fresh, false, false, now), None);
-        assert_eq!(super::round_failover_reason(&fresh, true, false, now), Some("is rate-limited"));
-        assert_eq!(super::round_failover_reason(&fresh, false, true, now), Some("has snoozed this group"));
+        assert_eq!(super::round_failover_reason(&fresh, false, false, false, now), None);
+        assert_eq!(super::round_failover_reason(&fresh, true, false, false, now), Some("is rate-limited"));
+        assert_eq!(super::round_failover_reason(&fresh, false, true, false, now), Some("has snoozed this group"));
         let stale = round(now - chrono::Duration::seconds(91));
-        assert!(super::round_failover_reason(&stale, false, false, now).is_some());
+        assert!(super::round_failover_reason(&stale, false, false, false, now).is_some());
+        assert_eq!(super::round_failover_reason(&stale, false, false, true, now), None);
     }
 
 

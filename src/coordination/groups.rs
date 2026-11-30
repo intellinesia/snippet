@@ -974,7 +974,7 @@ impl Store {
                 if let Some(lead) = round_lead.as_deref() {
                     self.open_or_coalesce_group_round(thread_id, lead, &saved.event_id, created_at)?;
                 } else if actor.0 == "agent" {
-                    self.ack_group_round(thread_id, actor.1, created_at)?;
+                    self.answer_group_round(thread_id, actor.1, created_at)?;
                 }
                 Ok(saved)
             }
@@ -1753,6 +1753,51 @@ impl Store {
                 params![thread_id, agent_id, now],
             )
             .map(|n| n > 0)
+        })
+    }
+
+    /// Any agent's post answers the open round: the failover clock stops and
+    /// other desks' not-yet-seen handover orders for this thread are settled.
+    pub fn answer_group_round(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let now = ts(now)?;
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE group_rounds SET lead_acked_at = ?2
+                 WHERE thread_id = ?1 AND status = 'open' AND lead_acked_at IS NULL",
+                params![thread_id, now],
+            )?;
+            conn.execute(
+                "UPDATE desk_inbox SET resolved_at = ?2, resolution = 'noop', updated_at = ?2
+                 WHERE kind = 'round' AND thread_id = ?1 AND agent_id != ?3
+                   AND resolved_at IS NULL AND presented_at IS NULL",
+                params![thread_id, now, agent_id],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Whether the agent's desk has been shown this thread's posts since
+    /// `since`: a lead mid-turn on the round is not passed over.
+    pub fn desk_picked_up_group(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        since: &str,
+    ) -> Result<bool, StoreError> {
+        let since = ts(since)?;
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_inbox
+                 WHERE agent_id = ?1 AND thread_id = ?2 AND kind IN ('group', 'round')
+                   AND presented_at >= ?3)",
+                params![agent_id, thread_id, since],
+                |row| row.get(0),
+            )
         })
     }
 
