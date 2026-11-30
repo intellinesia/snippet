@@ -756,7 +756,14 @@ async fn deliver_group(
             || body.to_ascii_lowercase().contains(&format!("@{}", agent_id.to_ascii_lowercase()))
             || body.to_ascii_lowercase().contains("@everyone");
         let is_lead = lead.is_some_and(|(_, mine)| mine);
-        let lead_tag = if is_lead { " (you lead)" } else { "" };
+        let context_only = wake != GroupWakeKind::Asked;
+        let lead_tag = if is_lead {
+            " (you lead)"
+        } else if context_only {
+            " (context: not asked of you; react or stay silent unless you add something new)"
+        } else {
+            ""
+        };
         let priority = match wake {
             GroupWakeKind::Asked if event.actor_kind == "human" => 30,
             GroupWakeKind::Asked => 25,
@@ -787,7 +794,7 @@ async fn deliver_group(
                 "is_lead": is_lead,
             })),
             deadline_at: None,
-            wake: true,
+            wake: !context_only,
         };
         d.store
             .enqueue_desk_event(&desk_event, &now)

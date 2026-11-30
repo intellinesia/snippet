@@ -13,7 +13,7 @@
 ## threads
 
 - Human DM: `direct:agent:<you>|human:local`. Reply there with `message.send to=human`.
-- Group chat: `group:<id>`. Everyone seated reads it; post only what the group needs.
+- Group chat: `group:<id>`. Everyone seated reads it; post only what the group needs. Rows tagged `(context: ...)` were not asked of you and do not wake you: react or stay silent unless you add something new. Hand-offs between agents (contracts, briefs, "forwarded") go to the task room or a peer DM, never the group.
 - Peer DM: `direct:agent:<a>|agent:<b>`. Agent-to-agent; the user does not read it.
 - Task room: `task:<id>`. The work session and seated agents read it; forward running-work news there.
 - Hidden event: `event.hidden` puts a private nudge in one group member's inbox. It is never posted anywhere.
