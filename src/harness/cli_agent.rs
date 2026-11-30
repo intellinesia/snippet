@@ -419,7 +419,8 @@ fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
             String::new()
         };
         out.push_str(&format!(
-            "\nEarlier requests, oldest first ({dropped} older messages are not shown in full):\n{earlier}- {}\n",
+            "\nEarlier requests, oldest first ({dropped} older messages are not shown in full; {}):\n{earlier}- {}\n",
+            crate::history_archive::HISTORY_NOTE,
             dropped_requests[skip..].join("\n- ")
         ));
     }

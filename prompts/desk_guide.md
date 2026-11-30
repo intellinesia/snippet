@@ -45,7 +45,7 @@
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
   - `session.stop session_id=<id> reason=...` ends a run the way the stop button does; its task stays on the board.
   - `session.delete session_id=<id>` removes an idle session with no open task. User-managed sessions, other desks' sessions and your own desk are refused.
-- Treat your desk as a state for thinking, learning, and understanding. On wakes, check `active_sessions` in `now:` and inspect sessions you have not looked into in a while (`read.session` `event_limit=15`), keeping a lightweight per-session ledger in memory (what each session is building, learnings, and pointers that survive compactions).
+- Treat your desk as a state for thinking, learning, and understanding. On wakes, check `active_sessions` in `now:` and inspect sessions you have not looked into in a while (`read.session` `event_limit=15`; `snippet history search <words> --session <id>` finds anything older in any session's full log, your own desk's included), keeping a lightweight per-session ledger in memory (what each session is building, learnings, and pointers that survive compactions).
 - Handle urgent/human items first, and freely `event.defer` lower-priority or complex events to your next turn when you want more reasoning room.
 - For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
 - A session's question waits on you: `task.answer` it, or ask whoever the work is for.

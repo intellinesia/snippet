@@ -57,8 +57,10 @@ pub(super) fn handover(
         .attr_opt("branch", branch)
         .child(
             "note",
-            "This conversation continues from an earlier stretch. Its history is archived, not sent: \
-             bring back what you need with `snippet history search <words>` and `snippet history show --from <id> --to <id>` rather than guessing.",
+            format!(
+                "This conversation continues from an earlier stretch. Its history is not sent; bring back what you need rather than guessing: {}",
+                crate::history_archive::HISTORY_NOTE
+            ),
         )
         .child_with("requests", &[("order", "oldest first")], requests)
 
@@ -117,7 +119,7 @@ impl CodingHarness {
             .attr("archived_messages", older.len().to_string())
             .child(
                 "note",
-                "earlier messages are archived; `snippet history search <words>` and `snippet history show --from <id> --to <id>` read them.",
+                format!("Earlier messages are not in context. {}", crate::history_archive::HISTORY_NOTE),
             )
             .child("pointers", pointers.trim())
             .render();

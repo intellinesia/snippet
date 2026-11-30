@@ -180,7 +180,7 @@ enum AgentAction {
 
 #[derive(Debug, Subcommand)]
 enum HistoryAction {
-    /// Full-text search, best matches first.
+    /// Search the session's full log (messages first, newest first), then the compaction archive.
     Search {
         /// Words to look for.
         query: String,
@@ -191,16 +191,16 @@ enum HistoryAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Print archived messages in full, by id or as an id range.
+    /// Print messages in full, by id or as an id range: `e<n>` ids are log events, `#<n>` archived messages.
     Show {
-        /// Message ids from `snippet history search`.
-        ids: Vec<i64>,
+        /// Ids from `snippet history search` (`e123` or `#456`).
+        ids: Vec<String>,
         /// First id of a range.
         #[arg(long)]
-        from: Option<i64>,
+        from: Option<String>,
         /// Last id of a range.
         #[arg(long)]
-        to: Option<i64>,
+        to: Option<String>,
         /// Session to read (defaults to $SNIPPET_SESSION_ID).
         #[arg(long)]
         session: Option<String>,
@@ -268,11 +268,31 @@ fn vault_cli(action: VaultAction) -> Result<(), Box<dyn std::error::Error>> {
 /// schema migration — so `init` is deliberately just an open plus a report, not a
 /// separate creation path that could drift from what the daemon does at startup.
 fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> {
-    use snippet::history_archive::{recall_turn_range, recall_turns, render_turn, search_history};
+    use snippet::history_archive::{
+        recall_events, recall_turn_range, recall_turns, render_event, render_turn, search_events,
+        search_history,
+    };
+    enum Id {
+        Event(i64),
+        Archive(i64),
+    }
+    let parse = |raw: &str| -> Result<Id, String> {
+        let raw = raw.trim();
+        let bad = || format!("`{raw}` is not a history id (use e123 or #456)");
+        match raw.strip_prefix('e') {
+            Some(n) => n.parse().map(Id::Event).map_err(|_| bad()),
+            None => raw
+                .trim_start_matches('#')
+                .parse()
+                .map(Id::Archive)
+                .map_err(|_| bad()),
+        }
+    };
     let session = |explicit: Option<String>| {
         explicit
             .or_else(|| std::env::var("SNIPPET_SESSION_ID").ok())
             .filter(|s| !s.trim().is_empty())
+            .map(|s| snippet::conversations::canonical_session_id(s.trim()))
             .ok_or("no session: pass --session <id> (inside an agent shell $SNIPPET_SESSION_ID is set)")
     };
     let store = snippet::store::Store::open(snippet::store::default_db_path())?;
@@ -282,9 +302,21 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
             limit,
             session: explicit,
         } => {
-            let hits = search_history(&store, &session(explicit)?, &query, limit.clamp(1, 50))?;
-            if hits.is_empty() {
+            let session = session(explicit)?;
+            let limit = limit.clamp(1, 50);
+            let events = search_events(&store, &session, &query, limit)?;
+            for hit in &events {
+                let when = hit.created_at.get(..16).unwrap_or(&hit.created_at).replace('T', " ");
+                println!("e{}  {}  {when}", hit.ordinal, hit.kind);
+                println!("    {}", hit.text);
+            }
+            let hits = search_history(&store, &session, &query, limit - events.len().min(limit))
+                .unwrap_or_default();
+            if events.is_empty() && hits.is_empty() {
                 println!("no matches for {query:?}");
+            }
+            if !hits.is_empty() && !events.is_empty() {
+                println!("-- compaction archive --");
             }
             for hit in hits {
                 let who = hit.tool_name.as_deref().unwrap_or(&hit.role);
@@ -302,21 +334,50 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
             session: explicit,
         } => {
             let session = session(explicit)?;
-            let turns = match (from, to) {
-                (Some(from), Some(to)) => recall_turn_range(&store, &session, from, to, 50)?,
+            let mut printed = 0;
+            match (from, to) {
+                (Some(from), Some(to)) => match (parse(&from)?, parse(&to)?) {
+                    (Id::Event(a), Id::Event(b)) => {
+                        for hit in recall_events(&store, &session, a, b, 60)? {
+                            println!("{}", render_event(&hit));
+                            printed += 1;
+                        }
+                    }
+                    (Id::Archive(a), Id::Archive(b)) => {
+                        for turn in recall_turn_range(&store, &session, a, b, 50)? {
+                            println!("{}", render_turn(&turn));
+                            printed += 1;
+                        }
+                    }
+                    _ => return Err("a range needs two ids of the same kind (e.. or #..)".into()),
+                },
                 (Some(_), None) | (None, Some(_)) => {
                     return Err("pass both --from and --to for a range".into());
                 }
                 (None, None) if ids.is_empty() => {
                     return Err("pass message ids, or --from and --to".into());
                 }
-                (None, None) => recall_turns(&store, &session, &ids)?,
-            };
-            if turns.is_empty() {
-                println!("no archived messages with those ids in this session");
+                (None, None) => {
+                    for raw in &ids {
+                        match parse(raw)? {
+                            Id::Event(n) => {
+                                for hit in recall_events(&store, &session, n, n, 1)? {
+                                    println!("{}", render_event(&hit));
+                                    printed += 1;
+                                }
+                            }
+                            Id::Archive(n) => {
+                                for turn in recall_turns(&store, &session, &[n])? {
+                                    println!("{}", render_turn(&turn));
+                                    printed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            for turn in turns {
-                println!("{}", render_turn(&turn));
+            if printed == 0 {
+                println!("no messages with those ids in this session");
             }
         }
     }
