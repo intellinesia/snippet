@@ -375,14 +375,20 @@ impl Store {
         })
     }
 
-    /// Every group thread, most recently created first.
-    pub fn list_groups(&self) -> Result<Vec<GroupSummary>, StoreError> {
+    /// Group threads, most recently created first; archived ones (the human
+    /// left) only when `include_archived`.
+    pub fn list_groups(&self, include_archived: bool) -> Result<Vec<GroupSummary>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {GROUP_COLUMNS} FROM board_threads t
-                 WHERE t.scope = 'group' ORDER BY t.created_at DESC"
+                 WHERE t.scope = 'group'
+                   AND (?1 OR NOT EXISTS (
+                        SELECT 1 FROM group_meta m
+                         WHERE m.thread_id = t.id AND m.archived_at IS NOT NULL))
+                 ORDER BY t.created_at DESC"
             ))?;
-            let rows = stmt.query_map([], |row| group_from_row(conn, row))?;
+            let rows =
+                stmt.query_map(params![include_archived], |row| group_from_row(conn, row))?;
             rows.collect()
         })
     }
@@ -1989,7 +1995,7 @@ mod tests {
                 .any(|m| m.kind == "human" && m.id == "human")
         );
         assert!(db.is_group_member(&id, "agent", "a").unwrap());
-        assert_eq!(db.list_groups().unwrap().len(), 1);
+        assert_eq!(db.list_groups(false).unwrap().len(), 1);
         assert!(db.get_group("direct:x").unwrap().is_none());
     }
 
@@ -2018,7 +2024,7 @@ mod tests {
             before,
             "a reaction schedules no group wake"
         );
-        let last = db.list_groups().unwrap()[0].last_message.clone().unwrap();
+        let last = db.list_groups(false).unwrap()[0].last_message.clone().unwrap();
         assert_eq!(last.body, "shipped", "the preview skips reactions");
         let events = db.events_for_thread(&id, 0, 10).unwrap();
         assert_eq!(events.len(), 2, "the reaction is an event on the thread");
@@ -2055,12 +2061,12 @@ mod tests {
     #[test]
     fn list_groups_carries_the_newest_post() {
         let (db, id) = three_agent_group();
-        assert!(db.list_groups().unwrap()[0].last_message.is_none());
+        assert!(db.list_groups(false).unwrap()[0].last_message.is_none());
         db.post_group_message(&id, ("human", "human"), "first", &[], None, "k1", T0)
             .unwrap();
         db.post_group_message(&id, ("agent", "a"), "second", &[], None, "k2", T2)
             .unwrap();
-        let last = db.list_groups().unwrap()[0].last_message.clone().unwrap();
+        let last = db.list_groups(false).unwrap()[0].last_message.clone().unwrap();
         assert_eq!((last.from_id.as_str(), last.body.as_str()), ("a", "second"));
     }
 
@@ -2631,6 +2637,8 @@ mod round_tests {
         assert_eq!(left.status, "archived");
         assert_eq!(left.unread, 0);
         assert!(!left.members.iter().any(|m| m.kind == "human"));
+        assert!(db.list_groups(false).unwrap().is_empty(), "archived groups are hidden by default");
+        assert_eq!(db.list_groups(true).unwrap()[0].status, "archived");
         assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
         assert!(db.open_group_round(&g).unwrap().is_none());
         assert!(db.list_unacked_group_rounds().unwrap().is_empty());
@@ -2642,6 +2650,7 @@ mod round_tests {
         assert!(db.rejoin_group(&g).unwrap());
         let back = db.get_group(&g).unwrap().unwrap();
         assert_eq!(back.status, "active");
+        assert_eq!(db.list_groups(false).unwrap().len(), 1);
         assert!(back.members.iter().any(|m| m.kind == "human"));
         assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty(), "nothing replays on rejoin");
         human(&db, &g, "back again", T2);

@@ -84,10 +84,17 @@ fn known_agent(d: &Shared, id: &str) -> bool {
     id == crate::lead::SESSION_ID || d.store.get_agent(id).ok().flatten().is_some()
 }
 
-/// GET /groups — every group thread with the human's unread count and its
-/// `status` (`active` or `archived`).
-async fn list_groups(State(d): State<Shared>) -> Response {
-    match d.store.list_groups() {
+#[derive(Deserialize)]
+struct GroupListQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+/// GET /groups?include_archived= — the groups the human belongs to, with
+/// unread counts. Archived groups (the human left) are listed only with
+/// `include_archived=true`, each carrying `status` `archived`.
+async fn list_groups(State(d): State<Shared>, Query(q): Query<GroupListQuery>) -> Response {
+    match d.store.list_groups(q.include_archived) {
         Ok(groups) => Json(groups).into_response(),
         Err(error) => store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }

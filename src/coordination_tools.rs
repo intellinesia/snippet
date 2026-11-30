@@ -2300,7 +2300,7 @@ impl Tool for GroupThread {
             }
             "list" => {
                 let groups = db
-                    .list_groups()
+                    .list_groups(false)
                     .map_err(|e| ToolError::msg(format!("list groups: {e}")))?;
                 let groups: Vec<_> = if agent_id == crate::lead::SESSION_ID {
                     groups
@@ -3051,7 +3051,7 @@ impl Tool for Chats {
 
         if only.is_none() || only == Some("group") {
             for group in db
-                .list_groups()
+                .list_groups(false)
                 .map_err(|e| ToolError::msg(format!("list groups: {e}")))?
             {
                 if !lead
