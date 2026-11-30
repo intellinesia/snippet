@@ -338,7 +338,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              thread_id TEXT PRIMARY KEY REFERENCES board_threads(id) ON DELETE CASCADE,
              lead_agent TEXT,
              created_by TEXT NOT NULL,
-             created_at TEXT NOT NULL
+             created_at TEXT NOT NULL,
+             archived_at TEXT
          );
          CREATE TABLE IF NOT EXISTS group_replies (
              post_event_id TEXT NOT NULL,

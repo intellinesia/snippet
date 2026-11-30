@@ -84,7 +84,8 @@ fn known_agent(d: &Shared, id: &str) -> bool {
     id == crate::lead::SESSION_ID || d.store.get_agent(id).ok().flatten().is_some()
 }
 
-/// GET /groups — every group thread with the human's unread count.
+/// GET /groups — every group thread with the human's unread count and its
+/// `status` (`active` or `archived`).
 async fn list_groups(State(d): State<Shared>) -> Response {
     match d.store.list_groups() {
         Ok(groups) => Json(groups).into_response(),
@@ -218,24 +219,44 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
     });
 }
 
-/// PUT /groups/:id — rename, re-lead, add or remove members. Answers the
-/// updated group object.
+/// PUT /groups/:id — rename, re-lead, add or remove members. Removing
+/// `human` is leaving: the group is archived. Adding `human` rejoins it.
+/// Answers the updated group object.
 async fn update_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<GroupUpdateReq>,
 ) -> Response {
-    let Some(_) = d.store.get_group(&id).ok().flatten() else {
+    let Some(group) = d.store.get_group(&id).ok().flatten() else {
         return api_error(StatusCode::NOT_FOUND, "no such group");
     };
-    for member in req.add_members.iter().flatten() {
+    let is_human = |m: &String| m.trim() == "human";
+    let rejoin = req.add_members.iter().flatten().any(is_human);
+    let leave = req.remove_members.iter().flatten().any(is_human);
+    if rejoin && leave {
+        return api_error(StatusCode::BAD_REQUEST, "cannot both leave and rejoin");
+    }
+    let other_edits = req.title.is_some()
+        || req.lead.is_some()
+        || req.add_members.iter().flatten().any(|m| !is_human(m))
+        || req.remove_members.iter().flatten().any(|m| !is_human(m));
+    if group.archived_at.is_some() && !rejoin && other_edits {
+        return api_error(
+            StatusCode::CONFLICT,
+            "this group is archived; rejoin it (add_members: [\"human\"]) before editing",
+        );
+    }
+    if rejoin && let Err(error) = d.store.rejoin_group(&id) {
+        return store_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    for member in req.add_members.iter().flatten().filter(|m| !is_human(m)) {
         let member = member.trim();
         if !member.is_empty() && !known_agent(&d, member) {
             return api_error(StatusCode::BAD_REQUEST, format!("unknown agent `{member}`"));
         }
     }
     let mut added = Vec::new();
-    for member in req.add_members.iter().flatten() {
+    for member in req.add_members.iter().flatten().filter(|m| !is_human(m)) {
         let member = member.trim();
         if member.is_empty()
             || d.store
@@ -249,13 +270,10 @@ async fn update_group(
         }
         added.push(member.to_string());
     }
-    for member in req.remove_members.iter().flatten() {
+    for member in req.remove_members.iter().flatten().filter(|m| !is_human(m)) {
         let member = member.trim();
         if member.is_empty() {
             continue;
-        }
-        if member == "human" {
-            return api_error(StatusCode::BAD_REQUEST, "the human cannot leave a group");
         }
         if let Err(error) = d.store.remove_group_member(&id, member) {
             return store_error(StatusCode::CONFLICT, error);
@@ -274,6 +292,9 @@ async fn update_group(
         && let Err(error) = d.store.set_group_title(&id, title)
     {
         return store_error(StatusCode::CONFLICT, error);
+    }
+    if leave && let Err(error) = d.store.leave_group(&id, &chrono::Utc::now().to_rfc3339()) {
+        return store_error(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
     match d.store.get_group(&id) {
         Ok(Some(group)) => {
@@ -593,7 +614,13 @@ async fn deliver_group(
     let event = &pending.event;
     let agent_id = pending.recipient_id.as_str();
     let now = chrono::Utc::now().to_rfc3339();
-    if d.store.group_wake_snoozed(pending, &now).unwrap_or(false) {
+    if d.store.group_wake_snoozed(pending, &now).unwrap_or(false)
+        || d.store
+            .get_group(&event.thread_id)
+            .ok()
+            .flatten()
+            .is_none_or(|group| group.archived_at.is_some())
+    {
         return Ok(GroupWake::Skipped);
     }
     if pending.recipient_kind == "group_unanswered" {
@@ -1084,6 +1111,8 @@ mod tests {
             last_event_at: None,
             unread: 0,
             last_message: None,
+            status: "active",
+            archived_at: None,
         };
         let e = super::group_added_envelope(&group);
         assert!(e.starts_with("<group_added thread_id=\"group:1\" title=\"jh\" members=\"x-scout, snippet\" lead=\"snippet\">"));
