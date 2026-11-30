@@ -290,7 +290,8 @@ async fn update_group(
 }
 
 /// GET /groups/:id/events?after=<sequence>&limit= — one page of the group's
-/// posts, oldest first. Reading the page marks it read for the human.
+/// posts, oldest first, each woken-for post with its `receipts`. Reading the
+/// page marks it read for the human.
 async fn group_events(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -307,6 +308,27 @@ async fn group_events(
             let up_to = events.last().map(|e| e.sequence).unwrap_or(after);
             let now = chrono::Utc::now().to_rfc3339();
             let _ = d.store.mark_group_read(&id, up_to, &now);
+            let ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
+            let mut receipts = match d.store.group_receipts(&ids) {
+                Ok(receipts) => receipts,
+                Err(error) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("group receipts: {error}"),
+                    );
+                }
+            };
+            let events: Vec<serde_json::Value> = events
+                .into_iter()
+                .map(|event| {
+                    let found = receipts.remove(&event.event_id);
+                    let mut value = serde_json::to_value(event).unwrap_or_default();
+                    if let (Some(map), Some(found)) = (value.as_object_mut(), found) {
+                        map.insert("receipts".into(), serde_json::json!(found));
+                    }
+                    value
+                })
+                .collect();
             Json(events).into_response()
         }
         Err(error) => api_error(
@@ -966,8 +988,26 @@ pub async fn group_dispatch_loop(d: Shared) {
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_group(&d, &message).await {
                         Ok(GroupWake::Postponed) => {}
-                        Ok(GroupWake::Delivered | GroupWake::Skipped) => {
+                        Ok(GroupWake::Delivered) => {
                             let _ = d.store.mark_direct_delivered(
+                                &message.event.event_id,
+                                &message.recipient_kind,
+                                &message.recipient_id,
+                                &at,
+                            );
+                            crate::session::emit_device_event(serde_json::json!({
+                                "kind": "coordination_event",
+                                "event": {
+                                    "event_type": "group_message.delivered",
+                                    "event_id": message.event.event_id,
+                                    "thread_id": message.event.thread_id,
+                                    "agent_id": message.recipient_id,
+                                    "at": at,
+                                },
+                            }));
+                        }
+                        Ok(GroupWake::Skipped) => {
+                            let _ = d.store.mark_group_wake_skipped(
                                 &message.event.event_id,
                                 &message.recipient_kind,
                                 &message.recipient_id,
@@ -1044,7 +1084,6 @@ mod tests {
             last_event_at: None,
             unread: 0,
             last_message: None,
-            replying: vec![],
         };
         let e = super::group_added_envelope(&group);
         assert!(e.starts_with("<group_added thread_id=\"group:1\" title=\"jh\" members=\"x-scout, snippet\" lead=\"snippet\">"));

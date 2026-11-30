@@ -282,7 +282,7 @@ impl CodingHarness {
                                 && is_held_envelope(&text);
                             had_user_msg |= !hold;
                             if !hold {
-                                crate::coordination::direct_consumed(&text);
+                                crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             }
                             if was_running {
                                 // Mid-run steer: the step continues; fold it in.
@@ -670,7 +670,7 @@ impl CodingHarness {
                                 self.record_outdated_approval(&mut state, &by, &via);
                                 lane_prompt_shown = false;
                             }
-                            crate::coordination::direct_consumed(&text);
+                            crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             self.accept_user_message_with_source(&mut state, &mut vars, text, source).await;
                             consecutive_errors = 0;
                             self.persist(&mut state, &lanes).await?;
