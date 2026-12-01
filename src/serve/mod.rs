@@ -67,6 +67,7 @@ mod github_routes;
 mod lifecycle;
 pub mod maintenance;
 mod memory_routes;
+mod references;
 mod unified;
 pub(crate) use maintenance::*;
 mod lead;
@@ -1365,6 +1366,7 @@ pub async fn run_serve(
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
         .merge(canvas_routes::router())
+        .merge(references::router())
         .merge(github_routes::router())
         .merge(lead::router())
         .route("/fs", get(browse_fs))

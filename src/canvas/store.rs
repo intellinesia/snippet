@@ -1303,6 +1303,10 @@ impl CanvasService {
         Ok(out)
     }
 
+    pub fn exists(&self, canvas_id: &str) -> bool {
+        is_safe_component(canvas_id) && self.root.join(canvas_id).is_dir()
+    }
+
     pub fn renderer(&self) -> &Arc<dyn FrameRenderer> {
         &self.renderer
     }
