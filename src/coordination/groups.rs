@@ -54,7 +54,25 @@ pub struct GroupSummary {
     /// and nobody can post until the human rejoins.
     pub status: &'static str,
     pub archived_at: Option<String>,
+    /// Each agent member's declared scope in this group, by agent id.
+    pub roles: Vec<GroupRole>,
 }
+
+/// One agent's one-line scope in a group: what it owns and answers there.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroupRole {
+    pub agent_id: String,
+    pub scope: String,
+    pub set_by: String,
+    pub updated_at: String,
+}
+
+/// Longest scope line a member may declare.
+pub const GROUP_SCOPE_MAX_CHARS: usize = 160;
+
+/// How long an assigned round keeps unmentioned human follow-ups with its
+/// assignee.
+pub const GROUP_ASSIGNED_STICKY_SECONDS: i64 = 1800;
 
 /// The newest post in a group, for the list preview.
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +255,7 @@ fn group_from_row(
             },
         )
         .optional()?;
+    let roles = load_roles(conn, &id)?;
     Ok(GroupSummary {
         id,
         title: row.get(1)?,
@@ -248,7 +267,41 @@ fn group_from_row(
         last_message,
         status: if archived_at.is_some() { "archived" } else { "active" },
         archived_at,
+        roles,
     })
+}
+
+fn load_roles(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<GroupRole>, rusqlite::Error> {
+    conn.prepare(
+        "SELECT agent_id, scope, set_by, updated_at FROM group_roles
+         WHERE thread_id = ?1 ORDER BY agent_id",
+    )?
+    .query_map(params![thread_id], |r| {
+        Ok(GroupRole {
+            agent_id: r.get(0)?,
+            scope: r.get(1)?,
+            set_by: r.get(2)?,
+            updated_at: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// A scope as stored: trimmed, one line, at most [`GROUP_SCOPE_MAX_CHARS`];
+/// None clears it.
+pub fn normalize_group_scope(scope: Option<&str>) -> Result<Option<String>, StoreError> {
+    let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if scope.contains(['\n', '\r']) {
+        return Err(StoreError::InvalidInput("a scope is one line".into()));
+    }
+    if scope.chars().count() > GROUP_SCOPE_MAX_CHARS {
+        return Err(StoreError::InvalidInput(format!(
+            "a scope is at most {GROUP_SCOPE_MAX_CHARS} characters"
+        )));
+    }
+    Ok(Some(scope.to_string()))
 }
 
 const GROUP_COLUMNS: &str = "t.id, t.title,
@@ -317,6 +370,65 @@ fn resolve_lead(
         }
     }
     Ok(agents.first().cloned())
+}
+
+/// Who answers an unmentioned human post before the configured lead: the
+/// agent whose post it replies to, else the assignee of a recent assigned
+/// round. Returns the agent and, for an assigned round, who assigned it.
+fn sticky_responder(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    agents: &[String],
+    in_reply_to: Option<&str>,
+    now: &str,
+) -> Result<Option<(String, Option<String>)>, rusqlite::Error> {
+    let now_ts = super::desk_inbox::normalize_ts(now).unwrap_or_else(|_| now.to_string());
+    let available = |agent: &str| -> Result<bool, rusqlite::Error> {
+        if !agents.iter().any(|a| a == agent) {
+            return Ok(false);
+        }
+        let snoozed: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM group_snoozes
+             WHERE agent_id = ?1 AND thread_id = ?2
+               AND (until_at IS NULL OR until_at > ?3))",
+            params![agent, thread_id, now_ts],
+            |row| row.get(0),
+        )?;
+        Ok(!snoozed)
+    };
+    if let Some(post_id) = in_reply_to {
+        let author: Option<(String, String)> = conn
+            .query_row(
+                "SELECT actor_kind, actor_id FROM board_events
+                 WHERE event_id = ?1 AND thread_id = ?2",
+                params![post_id, thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((kind, id)) = author
+            && kind == "agent"
+            && available(&id)?
+        {
+            return Ok(Some((id, None)));
+        }
+    }
+    let Some(round) = open_round(conn, thread_id)? else {
+        return Ok(None);
+    };
+    let Some(by) = round.assigned_by.clone() else {
+        return Ok(None);
+    };
+    let recent = match (
+        chrono::DateTime::parse_from_rfc3339(&round.opened_at),
+        chrono::DateTime::parse_from_rfc3339(now),
+    ) {
+        (Ok(opened), Ok(at)) => (at - opened).num_seconds() <= GROUP_ASSIGNED_STICKY_SECONDS,
+        _ => false,
+    };
+    if recent && available(&round.lead_agent)? {
+        return Ok(Some((round.lead_agent, Some(by))));
+    }
+    Ok(None)
 }
 
 impl Store {
@@ -440,6 +552,74 @@ impl Store {
         }))
     }
 
+    /// Set or clear (`scope` None or blank) an agent member's scope. Who may
+    /// edit whose scope is the caller's check; this validates membership and
+    /// the one-line shape.
+    pub fn set_group_role(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        scope: Option<&str>,
+        set_by: &str,
+        now: &str,
+    ) -> Result<Option<GroupRole>, StoreError> {
+        let scope = normalize_group_scope(scope)?;
+        let now = ts(now)?;
+        group_store_result(self.with_connection(|conn| {
+            let member: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM board_participants
+                 WHERE thread_id = ?1 AND actor_kind = 'agent' AND actor_id = ?2)",
+                params![thread_id, agent_id],
+                |row| row.get(0),
+            )?;
+            if !member {
+                return Err(invalid_input(format!("`{agent_id}` is not an agent in this group")));
+            }
+            let Some(scope) = scope else {
+                conn.execute(
+                    "DELETE FROM group_roles WHERE thread_id = ?1 AND agent_id = ?2",
+                    params![thread_id, agent_id],
+                )?;
+                return Ok(None);
+            };
+            conn.execute(
+                "INSERT INTO group_roles (thread_id, agent_id, scope, set_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(thread_id, agent_id) DO UPDATE
+                 SET scope = excluded.scope, set_by = excluded.set_by, updated_at = excluded.updated_at",
+                params![thread_id, agent_id, scope, set_by, now],
+            )?;
+            Ok(Some(GroupRole {
+                agent_id: agent_id.to_string(),
+                scope,
+                set_by: set_by.to_string(),
+                updated_at: now,
+            }))
+        }))
+    }
+
+    /// One line naming each agent member, the group lead and declared scopes:
+    /// `acra (lead): harness backend; snippet: client UI`. None for a
+    /// non-group.
+    pub fn group_roster_line(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+        let Some(group) = self.get_group(thread_id)? else {
+            return Ok(None);
+        };
+        let parts: Vec<String> = group
+            .members
+            .iter()
+            .filter(|m| m.kind == "agent")
+            .map(|m| {
+                let lead = if group.lead.as_deref() == Some(m.id.as_str()) { " (lead)" } else { "" };
+                match group.roles.iter().find(|r| r.agent_id == m.id) {
+                    Some(role) => format!("{}{lead}: {}", m.id, role.scope),
+                    None => format!("{}{lead}", m.id),
+                }
+            })
+            .collect();
+        Ok(Some(parts.join("; ")))
+    }
+
     /// Add an agent to a group.
     pub fn add_group_member(&self, thread_id: &str, agent_id: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
@@ -469,6 +649,10 @@ impl Store {
             conn.execute(
                 "UPDATE group_meta SET lead_agent = NULL
                  WHERE thread_id = ?1 AND lead_agent = ?2",
+                params![thread_id, agent_id],
+            )?;
+            conn.execute(
+                "DELETE FROM group_roles WHERE thread_id = ?1 AND agent_id = ?2",
                 params![thread_id, agent_id],
             )?;
             Ok(())
@@ -864,7 +1048,16 @@ impl Store {
                 }
                 None => Vec::new(),
             };
-            let lead = resolve_lead(&tx, thread_id, &agents)?;
+            let configured = resolve_lead(&tx, thread_id, &agents)?;
+            let sticky = if poster_agent.is_none() && mentioned.is_empty() {
+                sticky_responder(&tx, thread_id, &agents, in_reply_to, created_at)?
+            } else {
+                None
+            };
+            let (lead, carried_by) = match sticky {
+                Some((agent, by)) => (Some(agent), by),
+                None => (configured, None),
+            };
             let immediate: Vec<String> = if !mentioned.is_empty() || poster_agent.is_some() {
                 mentioned
             } else {
@@ -880,8 +1073,10 @@ impl Store {
                 .collect();
             let round_lead = if actor.0 == "human" && wake_agents {
                 match lead.as_deref() {
-                    Some(lead) if immediate.iter().any(|a| a == lead) => Some(lead.to_string()),
-                    _ => immediate.first().cloned(),
+                    Some(lead) if immediate.iter().any(|a| a == lead) => {
+                        Some((lead.to_string(), carried_by.clone()))
+                    }
+                    _ => immediate.first().cloned().map(|a| (a, None)),
                 }
             } else {
                 None
@@ -977,8 +1172,14 @@ impl Store {
         };
         match self.append_event(&event) {
             Ok(saved) => {
-                if let Some(lead) = round_lead.as_deref() {
-                    self.open_or_coalesce_group_round(thread_id, lead, &saved.event_id, created_at)?;
+                if let Some((lead, assigned_by)) = round_lead.as_ref() {
+                    self.open_or_coalesce_group_round_by(
+                        thread_id,
+                        lead,
+                        assigned_by.as_deref(),
+                        &saved.event_id,
+                        created_at,
+                    )?;
                 } else if actor.0 == "agent" {
                     self.answer_group_round(thread_id, actor.1, created_at)?;
                 }
@@ -1504,6 +1705,9 @@ pub struct GroupRound {
     pub lead_decision: Option<String>,
     pub failover_count: i64,
     pub status: String,
+    /// Who handed this round to its lead with `event.release assign=`; a
+    /// stalled assigned round fails back to them first.
+    pub assigned_by: Option<String>,
 }
 
 /// A member's quiet period in one group; `until_at` None means until pinged.
@@ -1514,7 +1718,7 @@ pub struct GroupSnooze {
     pub created_at: String,
 }
 
-const ROUND_COLUMNS: &str = "round_id, thread_id, lead_agent, opened_at, latest_event_id, lead_acked_at, lead_decision, failover_count, status";
+const ROUND_COLUMNS: &str = "round_id, thread_id, lead_agent, opened_at, latest_event_id, lead_acked_at, lead_decision, failover_count, status, assigned_by";
 
 fn round_from_row(row: &rusqlite::Row<'_>) -> Result<GroupRound, rusqlite::Error> {
     Ok(GroupRound {
@@ -1527,6 +1731,7 @@ fn round_from_row(row: &rusqlite::Row<'_>) -> Result<GroupRound, rusqlite::Error
         lead_decision: row.get(6)?,
         failover_count: row.get(7)?,
         status: row.get(8)?,
+        assigned_by: row.get(9)?,
     })
 }
 
@@ -1684,6 +1889,20 @@ impl Store {
         event_id: &str,
         now: &str,
     ) -> Result<GroupRound, StoreError> {
+        self.open_or_coalesce_group_round_by(thread_id, lead_agent, None, event_id, now)
+    }
+
+    /// [`Self::open_or_coalesce_group_round`] for a round that carries an
+    /// assignment forward: a follow-up routed to an assignee keeps who
+    /// assigned it, so a stall still fails back to them.
+    pub fn open_or_coalesce_group_round_by(
+        &self,
+        thread_id: &str,
+        lead_agent: &str,
+        assigned_by: Option<&str>,
+        event_id: &str,
+        now: &str,
+    ) -> Result<GroupRound, StoreError> {
         let now = ts(now)?;
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1725,17 +1944,19 @@ impl Store {
                 lead_decision: None,
                 failover_count: 0,
                 status: "open".into(),
+                assigned_by: assigned_by.map(str::to_string),
             };
             tx.execute(
                 "INSERT INTO group_rounds
-                 (round_id, thread_id, lead_agent, opened_at, latest_event_id, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open')",
+                 (round_id, thread_id, lead_agent, opened_at, latest_event_id, status, assigned_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
                 params![
                     round.round_id,
                     round.thread_id,
                     round.lead_agent,
                     round.opened_at,
-                    round.latest_event_id
+                    round.latest_event_id,
+                    round.assigned_by
                 ],
             )?;
             tx.commit()?;
@@ -1850,6 +2071,159 @@ impl Store {
         })
     }
 
+    /// The round lead hands its open round to another agent member, fenced on
+    /// `by_agent` still leading it. The assignee gets the round's owed answer
+    /// (an asked desk event with `awaits_reply`, the owed-reply nudge, a fresh
+    /// failover clock); the assigner's open events for the thread settle as
+    /// `assigned` and it keeps one quiet note. None when `by_agent` does not
+    /// lead the open round. Availability (limits, snoozes) is the caller's check.
+    pub fn assign_group_round(
+        &self,
+        thread_id: &str,
+        by_agent: &str,
+        to_agent: &str,
+        note: Option<&str>,
+        now: &str,
+    ) -> Result<Option<GroupRound>, StoreError> {
+        if by_agent == to_agent {
+            return Err(StoreError::InvalidInput("you already lead this round".into()));
+        }
+        let now = ts(now)?;
+        let nudge_at = chrono::DateTime::parse_from_rfc3339(&now)
+            .map(|at| (at + chrono::Duration::seconds(GROUP_UNANSWERED_SECONDS)).to_rfc3339())
+            .unwrap_or_else(|_| now.clone());
+        let assigned = group_store_result(self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let member: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM board_participants
+                 WHERE thread_id = ?1 AND actor_kind = 'agent' AND actor_id = ?2)",
+                params![thread_id, to_agent],
+                |row| row.get(0),
+            )?;
+            if !member {
+                return Err(invalid_input(format!("`{to_agent}` is not an agent in this group")));
+            }
+            let Some(round) = open_round(&tx, thread_id)? else {
+                return Ok(None);
+            };
+            let changed = tx.execute(
+                "UPDATE group_rounds
+                 SET lead_agent = ?3, assigned_by = ?2, opened_at = ?4, lead_acked_at = NULL
+                 WHERE round_id = ?1 AND lead_agent = ?2 AND status = 'open'",
+                params![round.round_id, by_agent, to_agent, now],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            const THREAD_POSTS: &str = "event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?1)";
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO message_deliveries
+                     (event_id, recipient_kind, recipient_id, recipient, queued_at, retry_at)
+                     SELECT event_id, 'group_unanswered', ?3, ?4, queued_at, ?5
+                     FROM message_deliveries
+                     WHERE recipient_kind = 'group_unanswered' AND recipient_id = ?2
+                       AND delivered_at IS NULL AND {THREAD_POSTS}"
+                ),
+                params![
+                    thread_id,
+                    by_agent,
+                    to_agent,
+                    actor_ref("group_unanswered", to_agent),
+                    nudge_at
+                ],
+            )?;
+            tx.execute(
+                &format!(
+                    "UPDATE message_deliveries SET delivered_at = ?4, skipped_at = ?4
+                     WHERE delivered_at IS NULL AND {THREAD_POSTS}
+                       AND ((recipient_id = ?2 AND recipient_kind IN ('group', 'group_unanswered'))
+                         OR (recipient_id = ?3 AND recipient_kind IN ('group', 'group_deferred', 'group_peer')))"
+                ),
+                params![thread_id, by_agent, to_agent, now],
+            )?;
+            tx.execute(
+                "UPDATE desk_inbox SET resolved_at = ?3, resolution = 'assigned', updated_at = ?3
+                 WHERE agent_id = ?2 AND thread_id = ?1 AND kind IN ('group', 'round')
+                   AND resolved_at IS NULL",
+                params![thread_id, by_agent, now],
+            )?;
+            let assigned = tx.query_row(
+                &format!("SELECT {ROUND_COLUMNS} FROM group_rounds WHERE round_id = ?1"),
+                params![round.round_id],
+                round_from_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(assigned))
+        }))?;
+        let Some(round) = assigned else {
+            return Ok(None);
+        };
+        let title = self
+            .get_group(thread_id)?
+            .map(|g| g.title.chars().take(40).collect::<String>())
+            .unwrap_or_default();
+        let post = self.event_by_id(&round.latest_event_id)?;
+        let body = post
+            .as_ref()
+            .and_then(|p| p.payload.get("body").and_then(|b| b.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        let from = post
+            .as_ref()
+            .map(|p| if p.actor_kind == "human" { "human".to_string() } else { p.actor_id.clone() })
+            .unwrap_or_else(|| "human".into());
+        let mut payload = serde_json::json!({
+            "event_id": round.latest_event_id,
+            "group_id": thread_id,
+            "round_id": round.round_id,
+            "assigned_by": by_agent,
+            "is_lead": true,
+        });
+        if post.as_ref().is_some_and(|p| p.actor_kind == "human") {
+            payload["awaits_reply"] = serde_json::json!(true);
+        }
+        self.enqueue_desk_event(
+            &super::desk_inbox::NewDeskEvent {
+                agent_id: to_agent.to_string(),
+                kind: "group".into(),
+                thread_id: Some(thread_id.to_string()),
+                reply_thread: Some(thread_id.to_string()),
+                source_ref: Some(round.latest_event_id.clone()),
+                priority: 30,
+                is_mention: true,
+                summary: format!(
+                    "[{title}] {from} [msg:{}] (assigned to you by {by_agent}{}; you lead this round and post first): {body}",
+                    round.latest_event_id,
+                    note.map(|n| format!(": {n}")).unwrap_or_default()
+                ),
+                payload: Some(payload),
+                deadline_at: None,
+                wake: true,
+            },
+            &now,
+        )?;
+        self.enqueue_desk_event(
+            &super::desk_inbox::NewDeskEvent {
+                agent_id: by_agent.to_string(),
+                kind: "round".into(),
+                thread_id: Some(thread_id.to_string()),
+                reply_thread: Some(thread_id.to_string()),
+                priority: 0,
+                summary: format!(
+                    "You assigned the round in \"{title}\" to {to_agent}; it owes the first post. Stay silent unless it escalates or stalls back to you."
+                ),
+                payload: Some(serde_json::json!({
+                    "round_id": round.round_id,
+                    "assigned_to": to_agent,
+                })),
+                wake: false,
+                ..Default::default()
+            },
+            &now,
+        )?;
+        Ok(Some(round))
+    }
+
     /// Hand one round to `next_lead`, only while `expected_lead` still holds
     /// it unacknowledged. The group's configured lead is left alone.
     pub fn failover_group_round(
@@ -1863,7 +2237,8 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE group_rounds
-                 SET lead_agent = ?3, opened_at = ?4, failover_count = failover_count + 1
+                 SET lead_agent = ?3, opened_at = ?4, failover_count = failover_count + 1,
+                     assigned_by = CASE WHEN assigned_by = ?3 THEN NULL ELSE assigned_by END
                  WHERE round_id = ?1 AND lead_agent = ?2 AND status = 'open'
                    AND lead_acked_at IS NULL",
                 params![round_id, expected_lead, next_lead, now],
@@ -2763,5 +3138,203 @@ mod round_tests {
             db.desk_picked_up_group("a", &g, &round.opened_at).unwrap(),
             "the lead already working the round is not passed over"
         );
+    }
+
+    fn open_events(db: &Store, agent: &str) -> Vec<crate::coordination::desk_inbox::DeskEvent> {
+        db.list_open_desk_events(agent, 50).unwrap()
+    }
+
+    fn undelivered(db: &Store, event_id: &str) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = db
+            .list_pending_group_deliveries(100, "2999-01-01T00:00:00Z")
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.event.event_id == event_id)
+            .map(|p| (p.recipient_kind, p.recipient_id))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn agent_post(db: &Store, g: &str, who: &str, body: &str, reply_to: Option<&str>, at: &str) -> CoordinationEvent {
+        db.post_group_message(g, ("agent", who), body, &[], reply_to, &uuid::Uuid::new_v4().to_string(), at)
+            .unwrap()
+    }
+
+    fn lead_desk_row(db: &Store, g: &str, post: &CoordinationEvent) {
+        db.enqueue_desk_event(
+            &crate::coordination::desk_inbox::NewDeskEvent {
+                agent_id: "a".into(),
+                kind: "group".into(),
+                thread_id: Some(g.to_string()),
+                reply_thread: Some(g.to_string()),
+                source_ref: Some(post.event_id.clone()),
+                priority: 30,
+                summary: "client tab bug".into(),
+                payload: Some(serde_json::json!({"event_id": post.event_id, "awaits_reply": true})),
+                wake: true,
+                ..Default::default()
+            },
+            T1,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn assignment_moves_the_round_and_the_owed_reply_to_the_assignee() {
+        let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
+        let post = human(&db, &g, "the new tab button is broken", T0);
+        lead_desk_row(&db, &g, &post);
+
+        assert!(db.assign_group_round(&g, "b", "c", None, T1).unwrap().is_none(), "fenced on the round lead");
+        assert!(db.assign_group_round(&g, "a", "a", None, T1).is_err());
+        let err = db.assign_group_round(&g, "a", "zed", None, T1).unwrap_err().to_string();
+        assert!(err.contains("not an agent in this group"), "{err}");
+
+        let round = db.assign_group_round(&g, "a", "b", Some("client UI"), T1).unwrap().unwrap();
+        assert_eq!(round.lead_agent, "b");
+        assert_eq!(round.assigned_by.as_deref(), Some("a"));
+        assert!(round.lead_acked_at.is_none(), "the assignee gets a fresh failover clock");
+        assert!(db.assign_group_round(&g, "a", "c", None, T2).unwrap().is_none(), "a stale assignment loses");
+        assert_eq!(db.get_group(&g).unwrap().unwrap().lead.as_deref(), Some("a"), "the group lead is unchanged");
+
+        let a = open_events(&db, "a");
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].kind, "round");
+        assert!(!a[0].wake, "the assigner keeps only a quiet note");
+        assert!(a.iter().all(|e| e.payload.get("awaits_reply").is_none()), "the assigner owes nothing");
+
+        let b = open_events(&db, "b");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, "group");
+        assert!(b[0].wake && b[0].is_mention);
+        assert_eq!(b[0].payload["awaits_reply"], true);
+        assert!(b[0].summary.contains("assigned to you by a: client UI"), "{}", b[0].summary);
+
+        assert_eq!(
+            undelivered(&db, &post.event_id),
+            [
+                ("group_deferred".to_string(), "c".to_string()),
+                ("group_unanswered".to_string(), "b".to_string()),
+            ],
+            "the nudge moved to b, b's deferred wake and a's nudge are gone"
+        );
+        let nudge = pending_for(&db, &post.event_id, "group_unanswered", "b");
+        assert!(
+            db.list_pending_group_deliveries(100, "2026-01-01T00:09:59Z")
+                .unwrap()
+                .iter()
+                .all(|p| p.recipient_kind != "group_unanswered"),
+            "the moved nudge waits a full grace period from the assignment"
+        );
+        assert_eq!(nudge.recipient_id, "b");
+    }
+
+    #[test]
+    fn the_assignees_first_post_reaches_peers_as_context_and_later_ones_do_not() {
+        let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
+        human(&db, &g, "client tab bug", T0);
+        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+
+        let first = agent_post(&db, &g, "b", "on it: the tab strip hides the button", None, T2);
+        assert_eq!(
+            undelivered(&db, &first.event_id),
+            [("group_peer".to_string(), "a".to_string()), ("group_peer".to_string(), "c".to_string())],
+            "peers including the lead see it as context, nobody owes a reply"
+        );
+        assert!(db.open_group_round(&g).unwrap().unwrap().lead_acked_at.is_some());
+        let second = agent_post(&db, &g, "b", "fixed in the next build", None, "2026-01-01T00:00:03+00:00");
+        assert!(undelivered(&db, &second.event_id).is_empty(), "later posts wake only whom they name");
+    }
+
+    #[test]
+    fn follow_ups_stick_to_the_agent_replied_to_or_the_assignee() {
+        let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
+        human(&db, &g, "client tab bug", T0);
+        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        let answer = agent_post(&db, &g, "b", "fixed", None, T2);
+
+        let follow = human(&db, &g, "the new tab button showing is not relevant here", "2026-01-01T00:01:00+00:00");
+        assert_eq!(immediate(&db, &follow.event_id), ["b"], "an open assigned round keeps follow-ups");
+        let round = db.open_group_round(&g).unwrap().unwrap();
+        assert_eq!((round.lead_agent.as_str(), round.assigned_by.as_deref()), ("b", Some("a")));
+        assert_eq!(undelivered(&db, &follow.event_id).iter().filter(|(k, _)| k == "group_unanswered").count(), 1);
+        pending_for(&db, &follow.event_id, "group_unanswered", "b");
+
+        let named = db
+            .post_group_message(&g, ("human", "human"), "@a what about the daemon?", &[], None, "k-a", "2026-01-01T00:01:10+00:00")
+            .unwrap();
+        assert_eq!(immediate(&db, &named.event_id), ["a"], "an explicit mention overrides");
+
+        let c_post = agent_post(&db, &g, "c", "the API side is fine", None, "2026-01-01T00:01:20+00:00");
+        let reply = db
+            .post_group_message(&g, ("human", "human"), "why?", &[], Some(&c_post.event_id), "k-r", "2026-01-01T00:01:30+00:00")
+            .unwrap();
+        assert_eq!(immediate(&db, &reply.event_id), ["c"], "a reply goes to the agent it answers");
+        let reply_named = db
+            .post_group_message(&g, ("human", "human"), "b, check this", &["b".into()], Some(&c_post.event_id), "k-rb", "2026-01-01T00:01:40+00:00")
+            .unwrap();
+        assert_eq!(immediate(&db, &reply_named.event_id), ["b"], "a mention beats the replied-to author");
+
+        let human_post = human(&db, &g, "ok", "2026-01-01T00:01:50+00:00");
+        let to_human = db
+            .post_group_message(&g, ("human", "human"), "and this?", &[], Some(&human_post.event_id), "k-h", "2026-01-01T00:02:00+00:00")
+            .unwrap();
+        assert_eq!(immediate(&db, &to_human.event_id), ["a"], "a reply to a human post falls through");
+        let _ = answer;
+    }
+
+    #[test]
+    fn stale_or_snoozed_assignments_fall_back_to_the_configured_lead() {
+        let (db, g) = group(&[("a", "A"), ("b", "B")], "a");
+        human(&db, &g, "client tab bug", T0);
+        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        agent_post(&db, &g, "b", "fixed", None, T2);
+        let late = human(&db, &g, "new topic", "2026-01-01T00:31:00+00:00");
+        assert_eq!(immediate(&db, &late.event_id), ["a"], "an old assignment no longer sticks");
+        assert!(db.open_group_round(&g).unwrap().unwrap().assigned_by.is_none());
+
+        db.assign_group_round(&g, "a", "b", None, "2026-01-01T00:31:01+00:00").unwrap().unwrap();
+        agent_post(&db, &g, "b", "looking", None, "2026-01-01T00:31:02+00:00");
+        db.set_group_snooze("b", &g, None, "2026-01-01T00:31:03+00:00").unwrap();
+        let snoozed = human(&db, &g, "still broken", "2026-01-01T00:31:10+00:00");
+        assert_eq!(immediate(&db, &snoozed.event_id), ["a"], "a snoozed assignee is passed over");
+    }
+
+    #[test]
+    fn failing_back_to_the_assigner_clears_the_assignment() {
+        let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
+        human(&db, &g, "client tab bug", T0);
+        let round = db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        assert!(db.failover_group_round(&round.round_id, "b", "c", T2).unwrap());
+        assert_eq!(db.open_group_round(&g).unwrap().unwrap().assigned_by.as_deref(), Some("a"));
+        assert!(db.failover_group_round(&round.round_id, "c", "a", T2).unwrap());
+        let back = db.open_group_round(&g).unwrap().unwrap();
+        assert_eq!((back.lead_agent.as_str(), back.assigned_by), ("a", None));
+    }
+
+    #[test]
+    fn scopes_are_one_line_per_member_and_render_in_the_roster() {
+        let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
+        db.set_group_role(&g, "a", Some("  harness backend  "), "a", T0).unwrap();
+        db.set_group_role(&g, "b", Some("client UI"), "human", T0).unwrap();
+        assert!(db.set_group_role(&g, "b", Some("two\nlines"), "b", T0).is_err());
+        assert!(db.set_group_role(&g, "b", Some(&"x".repeat(GROUP_SCOPE_MAX_CHARS + 1)), "b", T0).is_err());
+        let err = db.set_group_role(&g, "zed", Some("x"), "human", T0).unwrap_err().to_string();
+        assert!(err.contains("not an agent in this group"), "{err}");
+
+        let summary = db.get_group(&g).unwrap().unwrap();
+        assert_eq!(summary.roles.len(), 2);
+        assert_eq!(summary.roles[0].scope, "harness backend");
+        assert_eq!(summary.roles[1].set_by, "human");
+        assert_eq!(
+            db.group_roster_line(&g).unwrap().unwrap(),
+            "a (lead): harness backend; b: client UI; c"
+        );
+
+        assert!(db.set_group_role(&g, "a", Some("  "), "a", T1).unwrap().is_none(), "blank clears");
+        db.remove_group_member(&g, "b").unwrap();
+        assert!(db.get_group(&g).unwrap().unwrap().roles.is_empty());
+        assert_eq!(db.group_roster_line(&g).unwrap().unwrap(), "a (lead); c");
     }
 }

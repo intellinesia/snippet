@@ -46,6 +46,9 @@ struct GroupUpdateReq {
     add_members: Option<Vec<String>>,
     #[serde(default)]
     remove_members: Option<Vec<String>>,
+    /// Scopes by agent id; null or blank clears one.
+    #[serde(default)]
+    roles: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +248,7 @@ async fn update_group(
     }
     let other_edits = req.title.is_some()
         || req.lead.is_some()
+        || req.roles.is_some()
         || req.add_members.iter().flatten().any(|m| !is_human(m))
         || req.remove_members.iter().flatten().any(|m| !is_human(m));
     if group.archived_at.is_some() && !rejoin && other_edits {
@@ -290,6 +294,15 @@ async fn update_group(
         && let Err(error) = d.store.set_group_lead(&id, lead)
     {
         return store_error(StatusCode::BAD_REQUEST, error);
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    for (agent, scope) in req.roles.iter().flatten() {
+        if let Err(error) = d
+            .store
+            .set_group_role(&id, agent.trim(), scope.as_deref(), "human", &now)
+        {
+            return store_error(StatusCode::BAD_REQUEST, error);
+        }
     }
     if let Some(title) = req
         .title
@@ -709,12 +722,19 @@ async fn deliver_group(
                 .iter()
                 .filter(|m| m.kind == "agent")
                 .map(|m| {
-                    let summary = crate::coordination::AgentHome::new(root.clone(), &m.id)
-                        .ok()
-                        .and_then(|home| home.read_identity().ok())
-                        .map(|text| crate::coordination_tools::identity_summary(&text))
-                        .unwrap_or_default();
-                    (member_label(&m.id, nicknames.get(&m.id).map(String::as_str)), summary)
+                    let summary = match group.roles.iter().find(|r| r.agent_id == m.id) {
+                        Some(role) => format!("scope: {}", role.scope),
+                        None => crate::coordination::AgentHome::new(root.clone(), &m.id)
+                            .ok()
+                            .and_then(|home| home.read_identity().ok())
+                            .map(|text| crate::coordination_tools::identity_summary(&text))
+                            .unwrap_or_default(),
+                    };
+                    let mut label = member_label(&m.id, nicknames.get(&m.id).map(String::as_str));
+                    if group.lead.as_deref() == Some(m.id.as_str()) {
+                        label.push_str(" [group lead]");
+                    }
+                    (label, summary)
                 })
                 .collect()
         })
@@ -734,7 +754,13 @@ async fn deliver_group(
         "group_peer" => GroupWakeKind::Peer,
         _ => GroupWakeKind::Optional,
     };
-    let lead = d.store.group_round_lead(&event.thread_id).ok().flatten();
+    let lead = d
+        .store
+        .open_group_round(&event.thread_id)
+        .ok()
+        .flatten()
+        .map(|round| round.lead_agent)
+        .or_else(|| d.store.group_round_lead(&event.thread_id).ok().flatten());
     let lead = lead.as_deref().map(|lead| (lead, lead == agent_id));
     if agent_id != crate::lead::SESSION_ID {
         let body = event
@@ -873,6 +899,22 @@ fn rotation_after(agents: &[String], lead: &str) -> Vec<String> {
         .collect()
 }
 
+/// Who may take a passed-over round, in order: whoever assigned it first,
+/// then the rotation. None once the rotation is spent on an unassigned round.
+fn failover_order(agents: &[String], round: &crate::coordination::GroupRound) -> Option<Vec<String>> {
+    let assigner = round
+        .assigned_by
+        .clone()
+        .filter(|by| by != &round.lead_agent && agents.contains(by));
+    if assigner.is_none() && round.failover_count >= agents.len() as i64 {
+        return None;
+    }
+    let rest = rotation_after(agents, &round.lead_agent)
+        .into_iter()
+        .filter(|a| Some(a) != assigner.as_ref());
+    Some(assigner.clone().into_iter().chain(rest).collect())
+}
+
 /// Per-round lead failover: a round whose lead is rate-limited, has snoozed
 /// the group, or has not engaged within
 /// [`crate::coordination::GROUP_ROUND_ACK_SECONDS`], passes to the next
@@ -927,8 +969,8 @@ async fn check_round_failovers(d: &Shared) {
             .collect();
         let now_s = now.to_rfc3339();
         let mut next = None;
-        if round.failover_count < agents.len() as i64 {
-            for candidate in rotation_after(&agents, &round.lead_agent) {
+        if let Some(order) = failover_order(&agents, &round) {
+            for candidate in order {
                 if candidate == crate::lead::SESSION_ID
                     || d.store
                         .is_group_snoozed(&candidate, &round.thread_id, &now_s)
@@ -1107,6 +1149,7 @@ mod tests {
             lead_decision: None,
             failover_count: 0,
             status: "open".into(),
+            assigned_by: None,
         };
         let fresh = round(now - chrono::Duration::seconds(10));
         assert_eq!(super::round_failover_reason(&fresh, false, false, false, now), None);
@@ -1115,6 +1158,30 @@ mod tests {
         let stale = round(now - chrono::Duration::seconds(91));
         assert!(super::round_failover_reason(&stale, false, false, false, now).is_some());
         assert_eq!(super::round_failover_reason(&stale, false, false, true, now), None);
+    }
+
+    #[test]
+    fn an_assigned_round_fails_back_to_its_assigner_first() {
+        let agents: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let mut round = crate::coordination::GroupRound {
+            round_id: "r".into(),
+            thread_id: "group:g".into(),
+            lead_agent: "b".into(),
+            opened_at: chrono::Utc::now().to_rfc3339(),
+            latest_event_id: "e".into(),
+            lead_acked_at: None,
+            lead_decision: None,
+            failover_count: 0,
+            status: "open".into(),
+            assigned_by: None,
+        };
+        assert_eq!(super::failover_order(&agents, &round).unwrap(), ["c", "d", "a"]);
+        round.assigned_by = Some("d".into());
+        assert_eq!(super::failover_order(&agents, &round).unwrap(), ["d", "c", "a"]);
+        round.failover_count = 4;
+        assert_eq!(super::failover_order(&agents, &round).unwrap()[0], "d", "the assigner is never spent");
+        round.assigned_by = None;
+        assert!(super::failover_order(&agents, &round).is_none());
     }
 
 
@@ -1144,6 +1211,7 @@ mod tests {
             last_message: None,
             status: "active",
             archived_at: None,
+            roles: Vec::new(),
         };
         let e = super::group_added_envelope(&group);
         assert!(e.starts_with("<group_added thread_id=\"group:1\" title=\"jh\" members=\"x-scout, snippet\" lead=\"snippet\">"));
