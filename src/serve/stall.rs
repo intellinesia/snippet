@@ -168,9 +168,8 @@ pub(super) fn not_started_sweep(
         if waited < after {
             continue;
         }
-        let brief = format!("<lead_task task_id=\"{}\"", task.id);
         if store
-            .session_mentions(&task.session_id, &task.created_at, &brief, false)
+            .session_mentions(&task.session_id, &task.created_at, &task.id, false)
             .unwrap_or(false)
         {
             if let Ok(mut seen) = SEEN_STARTED.lock() {
