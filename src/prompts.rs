@@ -355,7 +355,8 @@ mod seat_layer_tests {
                 "threads",
                 "drafting",
                 "orchestration",
-                "parallelism"
+                "parallelism",
+                "learning"
             ]
         );
         for topic in &named {
