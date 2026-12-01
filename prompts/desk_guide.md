@@ -37,11 +37,12 @@
 
 - Every request that needs work becomes a task: `task.start` in the session that already holds the context, `blocked_by` to order dependent ones.
 - Keep briefs self-contained: what, where, why, what done looks like, what is ruled out, plus the memory paths, skills and traps that apply.
-- Pick the model per task with `task.start profile=<name>`: a strong model for design, debugging and anything ambiguous; a fast, cheap one for mechanical edits, lookups and bulk chores. `list_profiles` lists them.
+- Pick the model per task with `task.start profile=<name>`: the strong profile (named in `now:`) for planning, design, debugging and anything ambiguous; a fast, cheap one for mechanical edits, lookups and bulk chores. `now:` also shows your own model: when the work outgrows it, plan on the strong one rather than guessing. `list_profiles` lists them.
+- Plan first (see Dispatching): `task.start session=<id> profile=<strong> read_only=true` drafts it; post the plan itself to the user with `choices='["Approve","Adjust","Drop"]'`; on approval `task.start session=<same id>` implements with the context it built. Adjust revises the plan; nothing runs until approved.
 - Pick the tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the session's next turn, and `inherit` clears it. Your own desk never switches mode.
 - Session lifecycle, for sessions your desk manages:
   - `session.create workspace=<folder> title=... profile=... tool_mode=...` opens an idle session (own worktree by default, `isolation=folder` to work in place) and returns its `link`; give it work with `task.start session=<id>`.
-  - `task.session session_id=<id> profile=<name>` moves it to another provider or model; it restarts and loses its prompt cache, so do it to rescue a rate-limited or struggling session, not on a whim.
+  - `task.session session_id=<id> profile=<name>` moves it to another provider or model; it restarts and loses its prompt cache, so do it to rescue a rate-limited or struggling session or escalate work that outgrew its model, not on a whim.
   - `task.session session_id=<id> allow_next_shell=true` grants one shell command (or unblocks one pending approval) when already authorized; never post prose asking the user to approve in a session (the daemon forwards the card after 2 minutes).
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
   - `session.stop session_id=<id> reason=...` ends a run the way the stop button does; its task stays on the board.

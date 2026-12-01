@@ -185,6 +185,13 @@ pub struct SnippetConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub delegate_setup: Option<String>,
+    /// Profile desks escalate to for planning and open, ambiguous work.
+    #[serde(
+        default,
+        alias = "strong_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strong_setup: Option<String>,
     /// Exa API key for the `web_search` / `web_read` tools. When set, web search is
     /// enabled; absent, the tools aren't offered to the model. Declared before the
     /// `model` table so it serializes as a top-level key (TOML requires scalars
@@ -323,6 +330,7 @@ impl Default for SnippetConfig {
             manual_approval: false,
             active_setup: None,
             delegate_setup: None,
+            strong_setup: None,
             setups: None,
             model: InferenceProfileConfig::default(),
             exa_api_key: None,

@@ -333,6 +333,34 @@ fn recent_active_sessions(db: &Store) -> Vec<String> {
         .collect()
 }
 
+fn model_line(db: &Store, agent_id: &str) -> Option<String> {
+    let config = std::fs::read_to_string(crate::config::default_config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::config::SnippetConfig>(&raw).ok())?;
+    let profile = db
+        .agent_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| config.active_setup.clone())?;
+    let model = config
+        .setups
+        .as_ref()
+        .and_then(|s| s.get(&profile))
+        .map(|p| p.model.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "default".into());
+    let strong = config
+        .strong_setup
+        .as_deref()
+        .filter(|s| config.setups.as_ref().is_some_and(|all| all.contains_key(*s)));
+    let tail = match strong {
+        Some(s) if s == profile => "; this is the strong profile".to_string(),
+        Some(s) => format!("; strong profile: {s}"),
+        None => "; strong profile: unset (list_profiles)".to_string(),
+    };
+    Some(format!("  model: {profile} ({model}){tail}"))
+}
+
 /// The desk's live state for its reminder: open events, their deadlines and
 /// the work sessions it is waiting on, capped so it fits every turn.
 pub fn desk_state_render(db: &Store, agent_id: &str) -> String {
@@ -369,6 +397,7 @@ pub fn desk_state_render_excluding(
         let hint = if used >= cap { " (at cap: slot.claim)" } else { "" };
         lines.push(format!("  slots: {used}/{cap}{hint}"));
     }
+    lines.extend(model_line(db, agent_id));
     if !snoozes.is_empty() {
         let mut parts: Vec<String> = snoozes
             .iter()
