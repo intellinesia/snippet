@@ -773,10 +773,20 @@ const DESK_MAX_WAIT_SECS: i64 = 30;
 const DESK_SWEEP_SECS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
 
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. Then do the work and post the real answer. No routing, queue or task mechanics, and never imply something is done before it is.";
+
+fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
+    event.resolved_at.is_none()
+        && event.payload.get("awaits_reply").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 /// One `<desk_events>` envelope for a batch, most pressing first.
 pub(crate) fn desk_events_envelope(events: &[crate::coordination::desk_inbox::DeskEvent]) -> String {
     let mut envelope = crate::envelope::Envelope::new("desk_events")
         .attr("count", events.len().to_string());
+    if events.iter().any(awaits_user_reply) {
+        envelope = envelope.child("note", USER_WAITING_NOTE);
+    }
     for e in events {
         let priority = e.priority.to_string();
         let mut attrs: Vec<(&str, &str)> = vec![
@@ -786,6 +796,9 @@ pub(crate) fn desk_events_envelope(events: &[crate::coordination::desk_inbox::De
         ];
         if e.is_mention {
             attrs.push(("mention", "yes"));
+        }
+        if awaits_user_reply(e) {
+            attrs.push(("user_waiting", "yes"));
         }
         if let Some(reply) = e.reply_thread.as_deref().or(e.thread_id.as_deref()) {
             attrs.push(("reply_thread", reply));
@@ -829,7 +842,8 @@ async fn present_desk_batches(d: &Shared, now: &str) {
             if !now_state.is_empty() {
                 envelope = format!("{now_state}\n{envelope}");
             }
-            deliver_by_urgency(d, &session, envelope, &json!({}), false).await;
+            let user_waiting = batch.events.iter().any(awaits_user_reply);
+            deliver_by_urgency(d, &session, envelope, &json!({}), user_waiting).await;
             Ok::<(), String>(())
         }
         .await;
@@ -1867,6 +1881,7 @@ fn enqueue_direct_for_desk(
         "session" => format!("session:{}", event.actor_id),
         _ => event.thread_id.clone(),
     };
+    let mut awaits_reply = false;
     let (kind, priority, summary) = if let Some(reaction) = event
         .payload
         .get("reaction")
@@ -1896,9 +1911,18 @@ fn enqueue_direct_for_desk(
         };
         (k, p, format!("{sender} [msg:{}]: {body}", event.event_id))
     } else {
-        let prio = if event.actor_kind == "human" { 30 } else { 15 };
+        awaits_reply = event.actor_kind == "human";
+        let prio = if awaits_reply { 30 } else { 15 };
         ("dm", prio, format!("{sender} [msg:{}]: {body}", event.event_id))
     };
+    let mut payload = serde_json::json!({
+        "event_id": event.event_id,
+        "from": format!("{}:{}", event.actor_kind, event.actor_id),
+        "thread_id": event.thread_id,
+    });
+    if awaits_reply {
+        payload["awaits_reply"] = serde_json::json!(true);
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
         agent_id: agent_id.to_string(),
@@ -1909,11 +1933,7 @@ fn enqueue_direct_for_desk(
         priority,
         is_mention: false,
         summary,
-        payload: Some(serde_json::json!({
-            "event_id": event.event_id,
-            "from": format!("{}:{}", event.actor_kind, event.actor_id),
-            "thread_id": event.thread_id,
-        })),
+        payload: Some(payload),
         deadline_at: None,
         wake: true,
     };
@@ -4278,6 +4298,37 @@ mod tests {
         assert!(attrs.contains(&("id".to_string(), e.id.clone())));
         assert!(attrs.contains(&("reply_thread".to_string(), "t1".to_string())));
         assert!(attrs.contains(&("mention".to_string(), "yes".to_string())));
+    }
+
+    #[test]
+    fn a_human_message_marks_the_user_waiting_until_settled_and_a_peer_or_reaction_does_not() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut peer = event(2, "b", "fyi", "agent:a");
+        peer.actor_kind = "agent".into();
+        peer.thread_id = "direct:agent:a|agent:b".into();
+        super::enqueue_direct_for_desk(&store, "a", &peer).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        let text = super::desk_events_envelope(&open);
+        assert!(!text.contains("user_waiting"), "{text}");
+
+        super::enqueue_direct_for_desk(&store, "a", &event(1, "human", "why so slow?", "agent:a")).unwrap();
+        let mut thumbs = event(3, "human", "", "agent:a");
+        thumbs.payload = json!({"reaction": "thumbs_up", "recipient": "agent:a"});
+        super::enqueue_direct_for_desk(&store, "a", &thumbs).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        let human = open
+            .iter()
+            .find(|e| e.thread_id.as_deref() == Some("direct:agent:a|human:local"))
+            .unwrap()
+            .clone();
+        let text = super::desk_events_envelope(&open);
+        assert!(text.contains("user_waiting: the user is waiting"), "{text}");
+        assert!(text.contains("never imply something is done"), "{text}");
+        assert_eq!(text.matches("user_waiting=\"yes\"").count(), 1, "{text}");
+
+        store.ack_desk_events("a", &[human.id.clone()], "2026-01-01T00:01:00Z").unwrap();
+        let settled = store.get_desk_event("a", &human.id).unwrap().unwrap();
+        assert!(!super::desk_events_envelope(&[settled]).contains("user_waiting"));
     }
 
     #[test]

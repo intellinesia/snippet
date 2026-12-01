@@ -2352,7 +2352,20 @@ impl Tool for StartTask {
         } else {
             "queued behind waiting_on; it starts by itself when they finish."
         };
+        let warning = (!waiting_on.is_empty()).then(|| {
+            let store = db(ctx).ok();
+            let behind = waiting_on
+                .iter()
+                .map(|id| match store.as_ref().and_then(|s| s.get_task(id).ok().flatten()) {
+                    Some(b) => format!("[{}](task:{}) ({})", b.title.trim(), b.id, b.status),
+                    None => format!("task {id}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("not started: it waits on {behind}. Chain only for a real dependency; otherwise cancel it and start it in its own session.")
+        });
         Ok(ToolResult::success(json!({
+            "warning": warning,
             "task_id": task_id,
             "session_id": session_id,
             "status": data["task"]["status"],
@@ -5024,6 +5037,12 @@ mod tests {
         let data = &res.value["data"];
         assert_eq!(data["status"], "blocked");
         assert_eq!(data["waiting_on"], json!(["blk-1"]));
+        assert!(
+            data["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("[first things first](task:blk-1)") && w.contains("own session")),
+            "{data}"
+        );
         let task_id = data["task_id"].as_str().unwrap().to_string();
         let task = db.get_task(&task_id).unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::Blocked);

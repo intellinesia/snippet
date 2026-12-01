@@ -785,6 +785,18 @@ async fn deliver_group(
         } else {
             format!("[{title}] {sender} [msg:{}]{lead_tag}: {body}", event.event_id)
         };
+        let mut payload = serde_json::json!({
+            "event_id": event.event_id,
+            "from": format!("{}:{}", event.actor_kind, event.actor_id),
+            "group_id": event.thread_id,
+            "is_lead": is_lead,
+        });
+        if wake == GroupWakeKind::Asked
+            && event.actor_kind == "human"
+            && event.payload.get("reaction").is_none_or(|r| r.is_null())
+        {
+            payload["awaits_reply"] = serde_json::json!(true);
+        }
         let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
             agent_id: agent_id.to_string(),
             kind: "group".to_string(),
@@ -794,12 +806,7 @@ async fn deliver_group(
             priority,
             is_mention: wake == GroupWakeKind::Asked && explicitly_mentioned,
             summary,
-            payload: Some(serde_json::json!({
-                "event_id": event.event_id,
-                "from": format!("{}:{}", event.actor_kind, event.actor_id),
-                "group_id": event.thread_id,
-                "is_lead": is_lead,
-            })),
+            payload: Some(payload),
             deadline_at: None,
             wake: !context_only,
         };

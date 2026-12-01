@@ -1788,7 +1788,8 @@ impl Store {
     }
 
     /// Whether the agent's desk has been shown this thread's posts since
-    /// `since`: a lead mid-turn on the round is not passed over.
+    /// `since`: a lead mid-turn on the round is not passed over, even while a
+    /// later post coalesced into its row waits to be presented again.
     pub fn desk_picked_up_group(
         &self,
         agent_id: &str,
@@ -1800,7 +1801,7 @@ impl Store {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM desk_inbox
                  WHERE agent_id = ?1 AND thread_id = ?2 AND kind IN ('group', 'round')
-                   AND presented_at >= ?3)",
+                   AND (presented_at >= ?3 OR delivered_at >= ?3))",
                 params![agent_id, thread_id, since],
                 |row| row.get(0),
             )
@@ -2735,5 +2736,32 @@ mod round_tests {
         let stalled = db.open_group_round(&g).unwrap().unwrap();
         assert!(db.stall_group_round(&stalled.round_id, "a").unwrap());
         assert!(!db.stall_group_round(&stalled.round_id, "a").unwrap(), "one notice per round");
+    }
+
+    #[test]
+    fn a_post_coalesced_into_a_presented_row_keeps_the_round_picked_up() {
+        let (db, g) = group(&[("a", "A"), ("b", "B")], "a");
+        human(&db, &g, "why is it slow?", T0);
+        let round = db.open_group_round(&g).unwrap().unwrap();
+        let row = |text: &str| crate::coordination::desk_inbox::NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "group".into(),
+            thread_id: Some(g.clone()),
+            reply_thread: Some(g.clone()),
+            summary: text.into(),
+            wake: true,
+            ..Default::default()
+        };
+        let first = db.enqueue_desk_event(&row("why is it slow?"), T0).unwrap();
+        assert!(!db.desk_picked_up_group("a", &g, &round.opened_at).unwrap());
+        db.mark_desk_events_presented(&[first.id.clone()], T1).unwrap();
+        human(&db, &g, "and the duplicates?", T2);
+        let merged = db.enqueue_desk_event(&row("and the duplicates?"), T2).unwrap();
+        assert_eq!(merged.id, first.id);
+        assert!(merged.presented_at.is_none(), "the new part still has to be presented");
+        assert!(
+            db.desk_picked_up_group("a", &g, &round.opened_at).unwrap(),
+            "the lead already working the round is not passed over"
+        );
     }
 }

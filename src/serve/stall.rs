@@ -120,6 +120,108 @@ pub(super) fn sweep(
 }
 
 
+const NOT_STARTED_FIRST_SECS: i64 = 120;
+const NOT_STARTED_AGAIN_SECS: i64 = 600;
+
+static SEEN_STARTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Accepted tasks whose brief never reached their session: tell the owner why at 2 and 10 min, re-deliver once to an idle session, never re-file.
+pub(super) fn not_started_sweep(
+    store: &Store,
+    now: DateTime<Utc>,
+    probe: impl Fn(&str) -> Option<SessionProbe>,
+) -> Vec<String> {
+    let mut flagged = Vec::new();
+    for task in store.list_tasks(None, None).unwrap_or_default() {
+        if !matches!(
+            task.status,
+            TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Blocked
+        ) || task.notifications.iter().any(|n| n.kind == "blocked")
+            || SEEN_STARTED.lock().is_ok_and(|seen| seen.contains(&task.id))
+        {
+            continue;
+        }
+        let accepted = store
+            .list_task_agents(&task.id)
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.status == "active" && m.removed_at.is_none());
+        if !accepted {
+            continue;
+        }
+        let told = task
+            .notifications
+            .iter()
+            .filter(|n| n.kind == "not_started")
+            .count();
+        let after = match told {
+            0 => NOT_STARTED_FIRST_SECS,
+            1 => NOT_STARTED_AGAIN_SECS,
+            _ => continue,
+        };
+        let accepted_at = store.task_accepted_at(&task);
+        let Ok(at) = DateTime::parse_from_rfc3339(&accepted_at) else {
+            continue;
+        };
+        let waited = (now - at.with_timezone(&Utc)).num_seconds();
+        if waited < after {
+            continue;
+        }
+        let brief = format!("<lead_task task_id=\"{}\"", task.id);
+        if store
+            .session_mentions(&task.session_id, &task.created_at, &brief, false)
+            .unwrap_or(false)
+        {
+            if let Ok(mut seen) = SEEN_STARTED.lock() {
+                seen.insert(task.id.clone());
+            }
+            continue;
+        }
+        let state = probe(&task.session_id)
+            .map(|p| p.status)
+            .unwrap_or_else(|| "missing".into());
+        let sub = store.board_sub_status(&task);
+        let session = format!("[session](session:{})", task.session_id);
+        let mut redeliver = false;
+        let why = if !sub.waiting_on.is_empty() {
+            let on = sub
+                .waiting_on
+                .iter()
+                .map(|id| match store.get_task(id).ok().flatten() {
+                    Some(b) => format!("[{}](task:{}) ({})", b.title.trim(), b.id, b.status),
+                    None => format!("task {id}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("it waits on {on} and starts only when that finishes; if it does not really depend on it, cancel this one and start it in its own session")
+        } else if sub.status_reason.as_deref() == Some("awaiting_paths") {
+            "another in-progress task holds its owned paths".to_string()
+        } else if task.status == TaskStatus::InProgress && state == "idle" && told == 0 {
+            redeliver = true;
+            format!("its brief never reached its {session}, which is idle; the daemon is delivering it again once")
+        } else {
+            format!("its brief has not reached its {session}, which is {state}")
+        };
+        let minutes = waited / 60;
+        let message = format!(
+            "not started {minutes} min after it was accepted: {why}. Check with read.session, then keep waiting (event.noop), move the work to a free session, or cancel it; do not file a duplicate while this one is open."
+        );
+        if store
+            .update_task_in(&task.id, &now.to_rfc3339(), |t| {
+                if redeliver && t.status == TaskStatus::InProgress {
+                    t.status = TaskStatus::Todo;
+                    t.reporting_session = None;
+                }
+                t.notify_once("not_started", &message);
+            })
+            .is_ok()
+        {
+            flagged.push(task.id);
+        }
+    }
+    flagged
+}
 
 /// User turns in a seat's session since the task's last progress that mean the
 /// user took the session back.
@@ -512,6 +614,119 @@ mod tests {
                 capabilities: vec![],
             })
             .unwrap();
+    }
+
+    fn accepted(store: &Store, id: &str, minutes_ago: i64, status: TaskStatus, seat: &str) -> String {
+        let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+        let mut task = Task::filed_by_human(
+            id.into(),
+            format!("T {id}"),
+            "d".into(),
+            format!("s-{id}"),
+            0,
+            at.clone(),
+        );
+        task.status = status;
+        store.create_task(&task).unwrap();
+        store
+            .add_task_agent_full(id, "w", "implementer", None, "", seat, &at)
+            .unwrap();
+        at
+    }
+
+    fn not_started_notes(store: &Store, id: &str) -> Vec<String> {
+        store
+            .get_task(id)
+            .unwrap()
+            .unwrap()
+            .notifications
+            .into_iter()
+            .filter(|n| n.kind == "not_started")
+            .map(|n| n.message)
+            .collect()
+    }
+
+    #[test]
+    fn an_accepted_task_that_never_got_its_brief_is_flagged_twice_then_left_alone() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        accepted(&store, "ns-fresh", 1, TaskStatus::Todo, "active");
+        accepted(&store, "ns-queued", 3, TaskStatus::Todo, "active");
+        accepted(&store, "ns-offered", 30, TaskStatus::Todo, "offered");
+        accepted(&store, "ns-started", 30, TaskStatus::InProgress, "active");
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.events.push(crate::harness::HarnessEvent::Steer {
+            text: "<lead_task task_id=\"ns-started\" title=\"T\">brief</lead_task>".into(),
+        });
+        store
+            .import_session("s-ns-started", "wk", &state, &Default::default())
+            .unwrap();
+
+        let now = Utc::now();
+        assert_eq!(not_started_sweep(&store, now, running), vec!["ns-queued".to_string()]);
+        let notes = not_started_notes(&store, "ns-queued");
+        assert!(notes[0].contains("not started 3 min") && notes[0].contains("which is running"), "{notes:?}");
+        assert!(notes[0].contains("do not file a duplicate"), "{notes:?}");
+        assert!(not_started_sweep(&store, now, running).is_empty(), "once per stage");
+
+        let later = now + chrono::Duration::minutes(10);
+        let mut second = not_started_sweep(&store, later, running);
+        second.sort();
+        assert_eq!(second, vec!["ns-fresh".to_string(), "ns-queued".to_string()]);
+        assert!(not_started_sweep(&store, later + chrono::Duration::hours(1), running)
+            .iter()
+            .all(|id| id != "ns-queued"));
+        assert_eq!(not_started_notes(&store, "ns-queued").len(), 2, "at most two notices");
+        assert!(not_started_notes(&store, "ns-started").is_empty());
+        assert!(not_started_notes(&store, "ns-offered").is_empty());
+        assert_eq!(store.list_tasks(None, None).unwrap().len(), 4, "nothing is re-filed");
+    }
+
+    #[test]
+    fn a_task_chained_behind_a_running_one_names_what_it_waits_on() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        let at = accepted(&store, "ns-busy", 0, TaskStatus::InProgress, "offered");
+        accepted(&store, "ns-after", 5, TaskStatus::Blocked, "active");
+        store
+            .link_tasks(&crate::coordination::TaskLink {
+                from_task_id: "ns-busy".into(),
+                to_task_id: "ns-after".into(),
+                kind: crate::coordination::TaskLinkKind::Blocks,
+                created_at: at,
+            })
+            .unwrap();
+        assert_eq!(not_started_sweep(&store, Utc::now(), running), vec!["ns-after".to_string()]);
+        let notes = not_started_notes(&store, "ns-after");
+        assert!(notes[0].contains("waits on [T ns-busy](task:ns-busy) (in_progress)"), "{notes:?}");
+        assert!(notes[0].contains("start it in its own session"), "{notes:?}");
+        assert_eq!(store.get_task("ns-after").unwrap().unwrap().status, TaskStatus::Blocked);
+    }
+
+    #[test]
+    fn an_idle_session_that_never_got_its_brief_is_redelivered_once() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        let at = accepted(&store, "ns-lost", 3, TaskStatus::Todo, "active");
+        store.claim_task_for_dispatch("ns-lost", &at).unwrap();
+        assert_eq!(store.get_task("ns-lost").unwrap().unwrap().status, TaskStatus::InProgress);
+
+        let now = Utc::now();
+        assert_eq!(not_started_sweep(&store, now, idle), vec!["ns-lost".to_string()]);
+        let task = store.get_task("ns-lost").unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Todo, "handed back to the dispatcher");
+        assert!(task.reporting_session.is_none());
+        assert!(not_started_notes(&store, "ns-lost")[0].contains("delivering it again once"));
+
+        store.claim_task_for_dispatch("ns-lost", &now.to_rfc3339()).unwrap();
+        let later = now + chrono::Duration::minutes(11);
+        assert_eq!(not_started_sweep(&store, later, idle), vec!["ns-lost".to_string()]);
+        assert_eq!(
+            store.get_task("ns-lost").unwrap().unwrap().status,
+            TaskStatus::InProgress,
+            "only the first notice re-delivers"
+        );
+        assert!(not_started_notes(&store, "ns-lost")[1].contains("which is idle"));
     }
 
     #[test]
