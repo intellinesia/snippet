@@ -302,35 +302,39 @@ impl Store {
         })
     }
 
-    /// Agents with a batch due now. A waking row with no deadline waits out the
-    /// debounce from its first message, or from its latest once it was already
-    /// delivered; a row with a deadline waits for it, so a deferred or self-set
+    /// Agents with a batch due now. A waking row with no deadline waits for
+    /// `quiet_secs` after its latest message, at most `max_wait_secs` after its
+    /// first; a row with a deadline waits for it, so a deferred or self-set
     /// event is pushed when it comes due and once per deadline. Non-waking rows
     /// never trigger a batch but ride along with one.
     pub fn due_desk_batches(
         &self,
         now: &str,
-        debounce_secs: i64,
+        quiet_secs: i64,
+        max_wait_secs: i64,
     ) -> Result<Vec<DeskBatch>, StoreError> {
         let now = normalize_ts(now)?;
-        let cutoff = chrono::DateTime::parse_from_rfc3339(&now)
-            .map(|t| {
-                (t.with_timezone(&chrono::Utc) - chrono::Duration::seconds(debounce_secs))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            })
-            .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let before = |secs: i64| {
+            chrono::DateTime::parse_from_rfc3339(&now)
+                .map(|t| {
+                    (t.with_timezone(&chrono::Utc) - chrono::Duration::seconds(secs))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+                .map_err(|e| StoreError::InvalidInput(e.to_string()))
+        };
+        let quiet = before(quiet_secs)?;
+        let cap = before(max_wait_secs)?;
         const PENDING: &str = "resolved_at IS NULL
              AND (presented_at IS NULL OR (deadline_at IS NOT NULL AND deadline_at <= ?1 AND presented_at < deadline_at))";
         self.with_connection(|conn| {
             let mut agents = conn.prepare(&format!(
                 "SELECT DISTINCT agent_id FROM desk_inbox WHERE {PENDING} AND wake = 1
-                 AND ((deadline_at IS NULL AND ((delivered_at IS NULL AND created_at <= ?2)
-                                                OR (delivered_at IS NOT NULL AND updated_at <= ?2)))
+                 AND ((deadline_at IS NULL AND (updated_at <= ?2 OR (delivered_at IS NULL AND created_at <= ?3)))
                       OR (deadline_at IS NOT NULL AND deadline_at <= ?1))
                  ORDER BY agent_id"
             ))?;
             let agents = agents
-                .query_map(params![now, cutoff], |r| r.get::<_, String>(0))?
+                .query_map(params![now, quiet, cap], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut rows = conn.prepare(&format!(
                 "SELECT {COLUMNS} FROM desk_inbox WHERE agent_id = ?2 AND {PENDING}
@@ -715,7 +719,7 @@ mod tests {
                 .is_err()
         );
 
-        let due = store.due_desk_batches("2026-11-26T10:01:00Z", 30).unwrap();
+        let due = store.due_desk_batches("2026-11-26T10:01:00Z", 30, 30).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].agent_id, "b");
         store
@@ -723,7 +727,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .due_desk_batches("2026-11-26T10:02:00Z", 30)
+                .due_desk_batches("2026-11-26T10:02:00Z", 30, 30)
                 .unwrap()
                 .is_empty()
         );
@@ -744,18 +748,18 @@ mod tests {
         assert!(deferred.presented_at.is_none() && deferred.resolved_at.is_none());
         assert!(
             store
-                .due_desk_batches("2026-11-26T10:30:00Z", 30)
+                .due_desk_batches("2026-11-26T10:30:00Z", 30, 30)
                 .unwrap()
                 .is_empty()
         );
-        let at_deadline = store.due_desk_batches("2026-11-26T11:00:00Z", 30).unwrap();
+        let at_deadline = store.due_desk_batches("2026-11-26T11:00:00Z", 30, 30).unwrap();
         assert_eq!(at_deadline.len(), 1);
         store
             .mark_desk_events_presented(&[other.id.clone()], "2026-11-26T11:00:05Z")
             .unwrap();
         assert!(
             store
-                .due_desk_batches("2026-11-26T11:30:00Z", 30)
+                .due_desk_batches("2026-11-26T11:30:00Z", 30, 30)
                 .unwrap()
                 .is_empty()
         );
@@ -782,12 +786,12 @@ mod tests {
         assert_eq!(reminder.priority, 3);
         assert!(
             store
-                .due_desk_batches("2026-11-26T11:59:00Z", 30)
+                .due_desk_batches("2026-11-26T11:59:00Z", 30, 30)
                 .unwrap()
                 .iter()
                 .all(|b| b.agent_id != "a")
         );
-        let due = store.due_desk_batches("2026-11-26T12:00:00Z", 30).unwrap();
+        let due = store.due_desk_batches("2026-11-26T12:00:00Z", 30, 30).unwrap();
         assert!(
             due.iter()
                 .any(|b| b.agent_id == "a" && b.events[0].id == reminder.id)
@@ -811,7 +815,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .due_desk_batches("2026-11-26T11:00:00Z", 30)
+                .due_desk_batches("2026-11-26T11:00:00Z", 30, 30)
                 .unwrap()
                 .is_empty()
         );
@@ -821,7 +825,7 @@ mod tests {
                 "2026-11-26T11:00:00Z",
             )
             .unwrap();
-        let due = store.due_desk_batches("2026-11-26T11:00:30Z", 30).unwrap();
+        let due = store.due_desk_batches("2026-11-26T11:00:30Z", 30, 30).unwrap();
         assert_eq!(due.len(), 1);
         let ids: Vec<&str> = due[0].events.iter().map(|e| e.id.as_str()).collect();
         assert!(
@@ -845,13 +849,13 @@ mod tests {
         assert_eq!(again.created_at, T0);
         assert!(
             store
-                .due_desk_batches("2026-11-26T10:05:10Z", 30)
+                .due_desk_batches("2026-11-26T10:05:10Z", 30, 30)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
-                .due_desk_batches("2026-11-26T10:05:30Z", 30)
+                .due_desk_batches("2026-11-26T10:05:30Z", 30, 30)
                 .unwrap()
                 .len(),
             1
@@ -859,24 +863,25 @@ mod tests {
     }
 
     #[test]
-    fn chat_rows_wait_out_the_debounce() {
+    fn chat_rows_wait_for_quiet_up_to_a_cap() {
         let store = Store::open_in_memory().unwrap();
+        let due = |at: &str| store.due_desk_batches(at, 10, 30).unwrap().len();
         store
             .enqueue_desk_event(&chat("a", "dm", "t1", "x", false), T0)
             .unwrap();
-        assert!(
+        assert_eq!(due("2026-11-26T10:00:09Z"), 0);
+        store
+            .enqueue_desk_event(&chat("a", "dm", "t1", "y", false), "2026-11-26T10:00:08Z")
+            .unwrap();
+        assert_eq!(due("2026-11-26T10:00:17Z"), 0, "a new message restarts the quiet wait");
+        assert_eq!(due("2026-11-26T10:00:18Z"), 1);
+        for at in ["2026-11-26T10:00:16Z", "2026-11-26T10:00:24Z"] {
             store
-                .due_desk_batches("2026-11-26T10:00:29Z", 30)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            store
-                .due_desk_batches("2026-11-26T10:00:30Z", 30)
-                .unwrap()
-                .len(),
-            1
-        );
+                .enqueue_desk_event(&chat("a", "dm", "t1", "z", false), at)
+                .unwrap();
+        }
+        assert_eq!(due("2026-11-26T10:00:29Z"), 0);
+        assert_eq!(due("2026-11-26T10:00:30Z"), 1, "a steady stream still lands by the cap");
     }
 
     #[test]
