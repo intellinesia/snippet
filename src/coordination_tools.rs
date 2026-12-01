@@ -3170,6 +3170,7 @@ pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventHidden);
     registry.insert(DeskEventRelease);
     registry.insert(GroupSnooze);
+    registry.insert(GroupRoleTool);
     registry.insert(DeskParallelismTool);
     registry.insert(SlotClaimTool);
     registry.insert(DeskGuideTool);
@@ -3523,12 +3524,13 @@ impl Tool for DeskEventRelease {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_event_release".into(),
-            description: "Release the group round you lead, with your decision. wake_agents are woken to engage; with a decision and nobody named, the other unsnoozed members are woken with it, else they get it as a quiet event. Stops the round's owed-reply nudge.".into(),
+            description: "Release the group round you lead, with your decision. wake_agents are woken to engage; with a decision and nobody named, the other unsnoozed members are woken with it, else they get it as a quiet event. Stops the round's owed-reply nudge. assign=<agent> instead hands the open round to that member: it owes the first visible post and the follow-ups, your owed reply is settled, and a stall comes back to you.".into(),
             input_schema: schema(
                 json!({
                     "thread_id": {"type": "string"},
                     "wake_agents": {"type": "string", "description": "agent members to wake, comma-separated (an array also works)"},
-                    "decision": {"type": "string", "description": "what you decided, passed to the members"}
+                    "decision": {"type": "string", "description": "what you decided, passed to the members (with assign: a one-line note to the assignee)"},
+                    "assign": {"type": "string", "description": "agent member to hand the round to; refused if it is rate-limited, snoozed or paused"}
                 }),
                 &["thread_id"],
             ),
@@ -3539,6 +3541,14 @@ impl Tool for DeskEventRelease {
         let caller = group_agent(ctx)?;
         let db = db(ctx)?;
         let group = member_group(&db, &args, &caller)?;
+        if let Some(to) = args
+            .get("assign")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return assign_round(&db, &group, &caller, to, &args);
+        }
         let wake: Vec<String> = parse_event_ids(args.get("wake_agents").unwrap_or(&Value::Null))
             .iter()
             .map(|raw| desk_member(&group, raw))
@@ -3621,6 +3631,127 @@ impl Tool for DeskEventRelease {
             "decision": round.lead_decision,
             "woken": woken,
             "told": told,
+        })))
+    }
+}
+
+/// Whether the agent's desk runs on a profile inside a usage-limit window.
+fn desk_limited(db: &Store, agent_id: &str) -> bool {
+    let profile = db
+        .agent_desk_profile(agent_id)
+        .ok()
+        .flatten()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            crate::session::state_path_for_id(&crate::session::inbox_session_id(agent_id))
+                .and_then(|path| crate::session::read_session_profile(&path))
+        });
+    profile.is_some_and(|p| crate::routing::limited_until(&p).is_some())
+}
+
+fn assign_round(
+    db: &Store,
+    group: &crate::coordination::GroupSummary,
+    caller: &str,
+    raw: &str,
+    args: &Value,
+) -> Result<ToolResult, ToolError> {
+    if args.get("wake_agents").is_some_and(|v| !v.is_null()) {
+        return Err(ToolError::msg("assign hands the round to one member; drop wake_agents"));
+    }
+    let to = desk_member(group, raw)?;
+    if to == caller {
+        return Err(ToolError::msg("you already lead this round"));
+    }
+    let now = now_rfc3339();
+    let unavailable = if db.is_group_snoozed(&to, &group.id, &now).unwrap_or(false) {
+        Some("has snoozed this group")
+    } else if db.get_agent(&to).ok().flatten().is_none_or(|a| {
+        matches!(
+            a.status,
+            crate::coordination::types::AgentStatus::Paused
+                | crate::coordination::types::AgentStatus::Disabled
+        )
+    }) {
+        Some("is paused or unavailable")
+    } else if desk_limited(db, &to) {
+        Some("is rate-limited")
+    } else {
+        None
+    };
+    if let Some(why) = unavailable {
+        return Err(ToolError::msg(format!("{to} {why}; answer this round yourself")));
+    }
+    let note = args
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(round) = db
+        .assign_group_round(&group.id, caller, &to, note, &now)
+        .map_err(|e| ToolError::msg(format!("assign round: {e}")))?
+    else {
+        let open = db.open_group_round(&group.id).ok().flatten();
+        return Err(ToolError::msg(match open {
+            Some(round) => format!("this round is led by {}; only its lead assigns it", round.lead_agent),
+            None => "there is no open round in this group to assign".to_string(),
+        }));
+    };
+    Ok(ToolResult::success(json!({
+        "round_id": round.round_id,
+        "assigned_to": round.lead_agent,
+        "assigned_by": round.assigned_by,
+    })))
+}
+
+pub struct GroupRoleTool;
+#[async_trait]
+impl Tool for GroupRoleTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "group_role".into(),
+            description: "Set or clear a one-line scope in a group: what a member owns and answers there, shown to every member on each wake. You set your own; the group lead and Lead may set anyone's. A blank or missing scope clears it.".into(),
+            input_schema: schema(
+                json!({
+                    "thread_id": {"type": "string"},
+                    "scope": {"type": "string", "description": "one line, e.g. 'client UI: desktop and mobile app'"},
+                    "agent": {"type": "string", "description": "member whose scope to set; defaults to you"}
+                }),
+                &["thread_id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let caller = group_agent(ctx)?;
+        let db = db(ctx)?;
+        let group = member_group(&db, &args, &caller)?;
+        let agent = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(bare_address)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(caller.as_str())
+            .to_string();
+        if agent != caller
+            && caller != crate::lead::SESSION_ID
+            && group.lead.as_deref() != Some(caller.as_str())
+        {
+            return Err(ToolError::msg(
+                "only the group lead or Lead sets another member's scope; set your own",
+            ));
+        }
+        let scope = args.get("scope").and_then(Value::as_str);
+        let role = db
+            .set_group_role(&group.id, &agent, scope, &caller, &now_rfc3339())
+            .map_err(|e| ToolError::msg(format!("group role: {e}")))?;
+        if let Ok(Some(group)) = db.get_group(&group.id) {
+            crate::session::emit_device_event(json!({"kind": "group_changed", "group": group}));
+        }
+        Ok(ToolResult::success(json!({
+            "thread_id": group.id,
+            "agent": agent,
+            "scope": role.map(|r| r.scope),
         })))
     }
 }
@@ -5821,6 +5952,95 @@ mod group_round_tool_tests {
         assert!(!c[0].wake, "with someone named, peers get the decision quietly");
         assert!(c[0].summary.contains("ship the API today"));
         assert!(db.open_group_round(&group).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn assign_hands_the_round_to_an_available_member_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        db.post_group_message(&group, ("human", "human"), "client tab bug", &[], None, "k1", "2026-01-01T00:01:00Z")
+            .unwrap();
+        let run = |who: &str, args: Value| {
+            let ctx = desk(dir.path(), who);
+            async move { DeskEventRelease.execute(&ctx, args).await }
+        };
+
+        let err = run("a", json!({"thread_id": group, "assign": "outsider"})).await.unwrap_err().to_string();
+        assert!(err.contains("not an agent member"), "{err}");
+        let err = run("a", json!({"thread_id": group, "assign": "a"})).await.unwrap_err().to_string();
+        assert!(err.contains("already lead"), "{err}");
+        let err = run("a", json!({"thread_id": group, "assign": "b", "wake_agents": "c"})).await.unwrap_err().to_string();
+        assert!(err.contains("drop wake_agents"), "{err}");
+        let err = run("b", json!({"thread_id": group, "assign": "c"})).await.unwrap_err().to_string();
+        assert!(err.contains("led by a"), "{err}");
+
+        db.set_group_snooze("b", &group, None, &now_rfc3339()).unwrap();
+        let err = run("a", json!({"thread_id": group, "assign": "b"})).await.unwrap_err().to_string();
+        assert!(err.contains("snoozed"), "{err}");
+        db.clear_group_snooze("b", &group).unwrap();
+
+        let profile = format!("limited-{}", uuid::Uuid::new_v4().simple());
+        db.set_agent_desk_profile("c", Some(&profile)).unwrap();
+        crate::routing::mark_limited(&profile, chrono::Utc::now().timestamp() + 600);
+        let err = run("a", json!({"thread_id": group, "assign": "c"})).await.unwrap_err().to_string();
+        assert!(err.contains("rate-limited"), "{err}");
+        assert_eq!(db.open_group_round(&group).unwrap().unwrap().lead_agent, "a", "a refused assignment leaves the round");
+
+        let out = run("a", json!({"thread_id": group, "assign": "b", "decision": "client UI"})).await.unwrap();
+        assert_eq!(out.value["data"]["assigned_to"], "b");
+        assert_eq!(out.value["data"]["assigned_by"], "a");
+        let round = db.open_group_round(&group).unwrap().unwrap();
+        assert_eq!((round.lead_agent.as_str(), round.status.as_str()), ("b", "open"), "assigning keeps the round open");
+        let b = db.list_open_desk_events("b", 10).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].payload["awaits_reply"], true);
+    }
+
+    #[tokio::test]
+    async fn members_set_their_own_scope_and_the_lead_sets_anyones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        GroupRoleTool
+            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "scope": "client UI"}))
+            .await
+            .unwrap();
+        let err = GroupRoleTool
+            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "agent": "c", "scope": "docs"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only the group lead"), "{err}");
+        GroupRoleTool
+            .execute(&desk(dir.path(), "a"), json!({"thread_id": group, "agent": "c", "scope": "docs"}))
+            .await
+            .unwrap();
+        let err = GroupRoleTool
+            .execute(&desk(dir.path(), "a"), json!({"thread_id": group, "agent": "outsider", "scope": "x"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an agent in this group"), "{err}");
+        assert!(
+            GroupRoleTool
+                .execute(&desk(dir.path(), "outsider"), json!({"thread_id": group, "scope": "x"}))
+                .await
+                .is_err()
+        );
+        let err = GroupRoleTool
+            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "scope": "a\nb"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("one line"), "{err}");
+        let roles = db.get_group(&group).unwrap().unwrap().roles;
+        let pairs: Vec<(&str, &str, &str)> =
+            roles.iter().map(|r| (r.agent_id.as_str(), r.scope.as_str(), r.set_by.as_str())).collect();
+        assert_eq!(pairs, [("b", "client UI", "b"), ("c", "docs", "a")]);
+        GroupRoleTool
+            .execute(&desk(dir.path(), "b"), json!({"thread_id": group}))
+            .await
+            .unwrap();
+        assert_eq!(db.get_group(&group).unwrap().unwrap().roles.len(), 1, "no scope clears yours");
     }
 
     #[tokio::test]

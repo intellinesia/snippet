@@ -447,7 +447,16 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              lead_acked_at TEXT,
              lead_decision TEXT,
              failover_count INTEGER NOT NULL DEFAULT 0,
-             status TEXT NOT NULL DEFAULT 'open'
+             status TEXT NOT NULL DEFAULT 'open',
+             assigned_by TEXT
+         );
+         CREATE TABLE IF NOT EXISTS group_roles (
+             thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
+             agent_id TEXT NOT NULL,
+             scope TEXT NOT NULL,
+             set_by TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (thread_id, agent_id)
          );
          CREATE INDEX IF NOT EXISTS group_rounds_thread_status
              ON group_rounds(thread_id, status);

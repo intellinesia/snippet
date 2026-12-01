@@ -44,7 +44,7 @@ pub use direct::{
 };
 pub use groups::{
     GROUP_ROUND_ACK_SECONDS, GroupMember, GroupReceipt, GroupReceiptState, GroupReceipts, GroupRound,
-    GroupSnooze, GroupSummary, HumanReceipt,
+    GroupRole, GroupSnooze, GroupSummary, HumanReceipt,
 };
 pub use identity::{AgentHome, IdentityError};
 pub use task_state::{Decision, PendingReport, StatePatch, TaskState, VerifyMethod, VerifyMode};

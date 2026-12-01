@@ -454,7 +454,7 @@ const EVENT: Surface = Surface {
         act(
             "release",
             "desk_event_release",
-            "release the group round you lead (thread_id, wake_agents, decision).",
+            "release the group round you lead (thread_id, wake_agents, decision), or hand it to the member who owns it (assign).",
         ),
     ],
 };
@@ -462,11 +462,18 @@ const EVENT: Surface = Surface {
 const GROUP: Surface = Surface {
     name: "group",
     intro: "Your standing in group threads.",
-    acts: &[act(
-        "snooze",
-        "group_snooze",
-        "hold optional wakes from a group (timed, until pinged, or off); mentions still reach you.",
-    )],
+    acts: &[
+        act(
+            "snooze",
+            "group_snooze",
+            "hold optional wakes from a group (timed, until pinged, or off); mentions still reach you.",
+        ),
+        act(
+            "role",
+            "group_role",
+            "set or clear your one-line scope in a group (thread_id, scope); the group lead may set agent=.",
+        ),
+    ],
 };
 
 const DESK: Surface = Surface {
