@@ -900,13 +900,13 @@ fn rotation_after(agents: &[String], lead: &str) -> Vec<String> {
 }
 
 /// Who may take a passed-over round, in order: whoever assigned it first,
-/// then the rotation. None once the rotation is spent on an unassigned round.
+/// then the rotation. None once the round has failed over once per member.
 fn failover_order(agents: &[String], round: &crate::coordination::GroupRound) -> Option<Vec<String>> {
     let assigner = round
         .assigned_by
         .clone()
         .filter(|by| by != &round.lead_agent && agents.contains(by));
-    if assigner.is_none() && round.failover_count >= agents.len() as i64 {
+    if round.failover_count >= agents.len() as i64 {
         return None;
     }
     let rest = rotation_after(agents, &round.lead_agent)
@@ -1179,9 +1179,7 @@ mod tests {
         round.assigned_by = Some("d".into());
         assert_eq!(super::failover_order(&agents, &round).unwrap(), ["d", "c", "a"]);
         round.failover_count = 4;
-        assert_eq!(super::failover_order(&agents, &round).unwrap()[0], "d", "the assigner is never spent");
-        round.assigned_by = None;
-        assert!(super::failover_order(&agents, &round).is_none());
+        assert!(super::failover_order(&agents, &round).is_none(), "an assigned round is capped like any other");
     }
 
 
