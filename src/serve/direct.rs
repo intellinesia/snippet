@@ -768,7 +768,8 @@ fn run_desk_fallbacks(
     }
 }
 
-const DESK_BATCH_DEBOUNCE_SECS: i64 = 30;
+const DESK_QUIET_SECS: i64 = 10;
+const DESK_MAX_WAIT_SECS: i64 = 30;
 const DESK_SWEEP_SECS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
 
@@ -803,7 +804,7 @@ pub(crate) fn desk_events_envelope(events: &[crate::coordination::desk_inbox::De
 }
 
 async fn present_desk_batches(d: &Shared, now: &str) {
-    let due = match d.store.due_desk_batches(now, DESK_BATCH_DEBOUNCE_SECS) {
+    let due = match d.store.due_desk_batches(now, DESK_QUIET_SECS, DESK_MAX_WAIT_SECS) {
         Ok(due) => due,
         Err(error) => {
             eprintln!("[desk events] due query failed: {error}");
@@ -3126,7 +3127,7 @@ mod tests {
         );
         assert!(
             desk_rx.try_recv().is_err(),
-            "desk DM is debounced in desk_inbox before the 30s window elapses"
+            "desk DM is debounced in desk_inbox until the thread goes quiet"
         );
         let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
         super::present_desk_batches(&d, &after).await;
