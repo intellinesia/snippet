@@ -472,8 +472,12 @@ pub fn desk_state_render_excluding(
                 .filter(|&secs| secs >= 24 * 3600)
                 .map(|secs| format!(" quiet={}d", secs / (24 * 3600)))
                 .unwrap_or_default();
+            let ctx = db
+                .context_used_pct(&s.session_id)
+                .map(|pct| format!(" ctx={pct}%"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  - session={} task={} reply={}{quiet}",
+                "  - session={} task={} reply={}{ctx}{quiet}",
                 s.session_id,
                 s.task_id,
                 s.reply_thread.as_deref().unwrap_or("-")
