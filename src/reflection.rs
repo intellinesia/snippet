@@ -132,7 +132,8 @@ pub fn reflect_envelope(home: &std::path::Path, lines: &[BoardLine]) -> String {
             "note",
             format!(
                 "Look back at this work (read.board, read.session for detail): what went wrong or slow, which harness features \
-                 you missed or misused, which follow-ups or wakes slipped or repeated. Keep what will make the next job go better, \
+                 you missed or misused, which follow-ups or wakes slipped or repeated, \
+                 whether you acted before you understood, skipped or forced a plan review, or ran work on the wrong model. Keep what will make the next job go better, \
                  not a summary of what was done: facts and lessons in your memory; a procedure worth repeating as a skill at {home}/skills/<name>/SKILL.md, \
                  which every agent can use at once; how you run recurring work in a playbook in your agent memory ({home}/memory/playbooks/<job>.md); and only when your role \
                  itself should change, {home}/identity.md (under 6 KB; the user is told and can revert). Commit what you change \

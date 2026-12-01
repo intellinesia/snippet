@@ -1802,7 +1802,7 @@ impl Tool for ClaimAndDispatchTask {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to claim"},
-                    "profile": {"type": "string", "description": "Optional inference profile name. Omit to preserve prompt cache affinity."},
+                    "profile": {"type": "string", "description": "Optional inference profile name, e.g. the strong one for work that outgrew the session's model. Omit to keep its prompt cache."},
                     "context": {"type": "string", "description": "What the worker should know from your memory, skills or past work that the brief does not say; added to its brief."}
                 }),
                 &["task_id"],

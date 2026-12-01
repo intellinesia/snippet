@@ -51,6 +51,9 @@ impl Tool for ListProfiles {
                 if config.active_setup.as_deref() == Some(name.as_str()) {
                     line.push_str(" | default");
                 }
+                if config.strong_setup.as_deref() == Some(name.as_str()) {
+                    line.push_str(" | strong");
+                }
                 line
             })
             .collect();
