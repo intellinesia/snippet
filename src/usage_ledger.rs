@@ -266,6 +266,23 @@ impl Store {
         })
     }
 
+    pub fn context_used_pct(&self, session_id: &str) -> Option<u64> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT (SELECT prompt_tokens FROM usage_ledger
+                         WHERE session_id = ?1 AND purpose = ?2 ORDER BY at DESC, id DESC LIMIT 1),
+                        (SELECT json_extract(state_json, '$.context_window') FROM sessions WHERE id = ?1)",
+                params![session_id, PURPOSE_TURN],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+        })
+        .ok()
+        .and_then(|(prompt, window)| match (prompt, window) {
+            (Some(p), Some(w)) if w > 0 => Some((p.max(0) as u64 * 100 / w as u64).min(100)),
+            _ => None,
+        })
+    }
+
     /// Whether the session went to sleep after its last turn. Its memory was saved then,
     /// so it resumes lean instead of being offered a cold resume.
     pub fn slept_since_turn(&self, session_id: &str) -> Result<bool, StoreError> {

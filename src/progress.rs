@@ -333,6 +333,34 @@ fn recent_active_sessions(db: &Store) -> Vec<String> {
         .collect()
 }
 
+fn model_line(db: &Store, agent_id: &str) -> Option<String> {
+    let config = std::fs::read_to_string(crate::config::default_config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::config::SnippetConfig>(&raw).ok())?;
+    let work = db
+        .agent_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| config.active_setup.clone());
+    let desk = db
+        .agent_desk_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| work.clone())?;
+    let model = config
+        .setups
+        .as_ref()
+        .and_then(|s| s.get(&desk))
+        .map(|p| p.model.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "default".into());
+    let tail = match work {
+        Some(w) if w != desk => format!("; work sessions: {w}"),
+        _ => String::new(),
+    };
+    Some(format!("  model: {desk} ({model}){tail}"))
+}
+
 /// The desk's live state for its reminder: open events, their deadlines and
 /// the work sessions it is waiting on, capped so it fits every turn.
 pub fn desk_state_render(db: &Store, agent_id: &str) -> String {
@@ -369,6 +397,7 @@ pub fn desk_state_render_excluding(
         let hint = if used >= cap { " (at cap: slot.claim)" } else { "" };
         lines.push(format!("  slots: {used}/{cap}{hint}"));
     }
+    lines.extend(model_line(db, agent_id));
     if !snoozes.is_empty() {
         let mut parts: Vec<String> = snoozes
             .iter()
@@ -443,8 +472,12 @@ pub fn desk_state_render_excluding(
                 .filter(|&secs| secs >= 24 * 3600)
                 .map(|secs| format!(" quiet={}d", secs / (24 * 3600)))
                 .unwrap_or_default();
+            let ctx = db
+                .context_used_pct(&s.session_id)
+                .map(|pct| format!(" ctx={pct}%"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  - session={} task={} reply={}{quiet}",
+                "  - session={} task={} reply={}{ctx}{quiet}",
                 s.session_id,
                 s.task_id,
                 s.reply_thread.as_deref().unwrap_or("-")

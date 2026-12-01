@@ -1802,7 +1802,7 @@ impl Tool for ClaimAndDispatchTask {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to claim"},
-                    "profile": {"type": "string", "description": "Optional inference profile name. Omit to preserve prompt cache affinity."},
+                    "profile": {"type": "string", "description": "Optional inference profile name, for work that outgrew the session's model. Omit to keep its prompt cache."},
                     "context": {"type": "string", "description": "What the worker should know from your memory, skills or past work that the brief does not say; added to its brief."}
                 }),
                 &["task_id"],
@@ -2300,7 +2300,7 @@ impl Tool for GroupThread {
             }
             "list" => {
                 let groups = db
-                    .list_groups()
+                    .list_groups(false)
                     .map_err(|e| ToolError::msg(format!("list groups: {e}")))?;
                 let groups: Vec<_> = if agent_id == crate::lead::SESSION_ID {
                     groups
@@ -2480,8 +2480,8 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child(
             "note",
             format!(
-                "a session you manage presented this. present.share with artifact_id `{}`, session `{session}` and to `human` shares it with the user as a card.",
-                artifact.id
+                "a session you manage presented this. To show it to the user, put {} on its own line in your message.send; it renders as a card.",
+                crate::artifacts::markdown_link(session, &artifact.title, &artifact.id, version)
             ),
         )
         .render();
@@ -3051,7 +3051,7 @@ impl Tool for Chats {
 
         if only.is_none() || only == Some("group") {
             for group in db
-                .list_groups()
+                .list_groups(false)
                 .map_err(|e| ToolError::msg(format!("list groups: {e}")))?
             {
                 if !lead

@@ -825,6 +825,21 @@ impl Store {
         })
     }
 
+    /// When the task's worker took it on: its latest claim event, or creation.
+    pub fn task_accepted_at(&self, task: &Task) -> String {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT MAX(created_at) FROM board_events
+                 WHERE thread_id = ?1 AND event_type = 'task.dispatched'",
+                params![task.thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.created_at.clone())
+    }
+
     /// Every task with an origin chat, any status — the set the origin mirror
     /// sweep scans for approvals, questions and outcomes to post.
     pub fn tasks_with_origin(&self) -> Result<Vec<Task>, StoreError> {
@@ -1014,7 +1029,7 @@ impl Store {
             task.notifications.retain(|n| {
                 !matches!(
                     n.kind.as_str(),
-                    "stalled" | "offer_stuck" | "offer_unclaimed"
+                    "stalled" | "offer_stuck" | "offer_unclaimed" | "not_started"
                 ) && !n.target.starts_with("offer:")
             });
         })?;

@@ -84,10 +84,17 @@ fn known_agent(d: &Shared, id: &str) -> bool {
     id == crate::lead::SESSION_ID || d.store.get_agent(id).ok().flatten().is_some()
 }
 
-/// GET /groups — every group thread with the human's unread count and its
-/// `status` (`active` or `archived`).
-async fn list_groups(State(d): State<Shared>) -> Response {
-    match d.store.list_groups() {
+#[derive(Deserialize)]
+struct GroupListQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+/// GET /groups?include_archived= — the groups the human belongs to, with
+/// unread counts. Archived groups (the human left) are listed only with
+/// `include_archived=true`, each carrying `status` `archived`.
+async fn list_groups(State(d): State<Shared>, Query(q): Query<GroupListQuery>) -> Response {
+    match d.store.list_groups(q.include_archived) {
         Ok(groups) => Json(groups).into_response(),
         Err(error) => store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -778,6 +785,18 @@ async fn deliver_group(
         } else {
             format!("[{title}] {sender} [msg:{}]{lead_tag}: {body}", event.event_id)
         };
+        let mut payload = serde_json::json!({
+            "event_id": event.event_id,
+            "from": format!("{}:{}", event.actor_kind, event.actor_id),
+            "group_id": event.thread_id,
+            "is_lead": is_lead,
+        });
+        if wake == GroupWakeKind::Asked
+            && event.actor_kind == "human"
+            && event.payload.get("reaction").is_none_or(|r| r.is_null())
+        {
+            payload["awaits_reply"] = serde_json::json!(true);
+        }
         let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
             agent_id: agent_id.to_string(),
             kind: "group".to_string(),
@@ -787,12 +806,7 @@ async fn deliver_group(
             priority,
             is_mention: wake == GroupWakeKind::Asked && explicitly_mentioned,
             summary,
-            payload: Some(serde_json::json!({
-                "event_id": event.event_id,
-                "from": format!("{}:{}", event.actor_kind, event.actor_id),
-                "group_id": event.thread_id,
-                "is_lead": is_lead,
-            })),
+            payload: Some(payload),
             deadline_at: None,
             wake: !context_only,
         };
