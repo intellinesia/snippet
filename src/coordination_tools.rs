@@ -3710,7 +3710,7 @@ impl Tool for GroupRoleTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "group_role".into(),
-            description: "Set or clear a one-line scope in a group: what a member owns and answers there, shown to every member on each wake. You set your own; the group lead and Lead may set anyone's. A blank or missing scope clears it.".into(),
+            description: "Set or clear a one-line scope in a group: what a member owns and answers there, shown to every member on each wake. An unaddressed human post whose words match only your scope comes to you first. You set your own; the group lead and Lead may set anyone's. A blank or missing scope clears it.".into(),
             input_schema: schema(
                 json!({
                     "thread_id": {"type": "string"},

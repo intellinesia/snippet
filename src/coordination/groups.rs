@@ -194,6 +194,100 @@ pub(crate) fn explicitly_mentions(
     })
 }
 
+const SCOPE_STOPWORDS: &[&str] = &[
+    "a", "about", "all", "also", "an", "and", "any", "are", "as", "at", "be", "but", "by", "can",
+    "do", "does", "for", "from", "get", "has", "have", "how", "i", "if", "in", "into", "is", "it",
+    "its", "just", "me", "my", "no", "not", "of", "on", "or", "our", "own", "please", "related",
+    "so", "some", "stuff", "that", "the", "their", "them", "then", "there", "these", "they",
+    "thing", "this", "those", "to", "too", "up", "us", "was", "we", "what", "when", "where",
+    "which", "who", "why", "will", "with", "work", "would", "you", "your",
+];
+
+fn scope_stem(word: &str) -> String {
+    let w = word.to_lowercase();
+    let n = w.chars().count();
+    if n > 4 && w.ends_with("ies") {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    if n > 4 && ["ches", "shes", "sses", "xes", "zes"].iter().any(|s| w.ends_with(s)) {
+        return w[..w.len() - 2].to_string();
+    }
+    if n > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") {
+        return w[..w.len() - 1].to_string();
+    }
+    w
+}
+
+fn scope_terms(text: &str) -> std::collections::HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !SCOPE_STOPWORDS.contains(&w.as_str()))
+        .map(|w| scope_stem(&w))
+        .filter(|w| !SCOPE_STOPWORDS.contains(&w.as_str()))
+        .collect()
+}
+
+/// The one member whose scope `body` matches by a term no other scope has;
+/// None when nothing matches or several members do.
+pub(crate) fn scope_owner(body: &str, scopes: &[(String, String)]) -> Option<String> {
+    let sets: Vec<(&str, std::collections::HashSet<String>)> = scopes
+        .iter()
+        .map(|(agent, scope)| (agent.as_str(), scope_terms(scope)))
+        .collect();
+    let words = scope_terms(body);
+    let mut owners = sets.iter().filter(|(agent, terms)| {
+        terms.iter().any(|t| {
+            words.contains(t) && !sets.iter().any(|(other, o)| other != agent && o.contains(t))
+        })
+    });
+    match (owners.next(), owners.next()) {
+        (Some((agent, _)), None) => Some(agent.to_string()),
+        _ => None,
+    }
+}
+
+fn group_wake_available(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    agents: &[String],
+    agent: &str,
+    now_ts: &str,
+) -> Result<bool, rusqlite::Error> {
+    if !agents.iter().any(|a| a == agent) {
+        return Ok(false);
+    }
+    let snoozed: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM group_snoozes
+         WHERE agent_id = ?1 AND thread_id = ?2
+           AND (until_at IS NULL OR until_at > ?3))",
+        params![agent, thread_id, now_ts],
+        |row| row.get(0),
+    )?;
+    Ok(!snoozed)
+}
+
+/// The member an unaddressed human post falls to by declared scope, if it is
+/// unambiguous and that member is awake in the group.
+fn scope_responder(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    agents: &[String],
+    body: &str,
+    now: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    let scopes: Vec<(String, String)> = load_roles(conn, thread_id)?
+        .into_iter()
+        .filter(|r| agents.contains(&r.agent_id))
+        .map(|r| (r.agent_id, r.scope))
+        .collect();
+    let Some(owner) = scope_owner(body, &scopes) else {
+        return Ok(None);
+    };
+    let now_ts = super::desk_inbox::normalize_ts(now).unwrap_or_else(|_| now.to_string());
+    Ok(group_wake_available(conn, thread_id, agents, &owner, &now_ts)?.then_some(owner))
+}
+
 fn load_nicknames(
     conn: &rusqlite::Connection,
 ) -> Result<std::collections::HashMap<String, String>, rusqlite::Error> {
@@ -383,19 +477,7 @@ fn sticky_responder(
     now: &str,
 ) -> Result<Option<(String, Option<String>)>, rusqlite::Error> {
     let now_ts = super::desk_inbox::normalize_ts(now).unwrap_or_else(|_| now.to_string());
-    let available = |agent: &str| -> Result<bool, rusqlite::Error> {
-        if !agents.iter().any(|a| a == agent) {
-            return Ok(false);
-        }
-        let snoozed: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM group_snoozes
-             WHERE agent_id = ?1 AND thread_id = ?2
-               AND (until_at IS NULL OR until_at > ?3))",
-            params![agent, thread_id, now_ts],
-            |row| row.get(0),
-        )?;
-        Ok(!snoozed)
-    };
+    let available = |agent: &str| group_wake_available(conn, thread_id, agents, agent, &now_ts);
     if let Some(post_id) = in_reply_to {
         let author: Option<(String, String)> = conn
             .query_row(
@@ -1054,9 +1136,15 @@ impl Store {
             } else {
                 None
             };
-            let (lead, carried_by) = match sticky {
-                Some((agent, by)) => (Some(agent), by),
-                None => (configured, None),
+            let scoped = if actor.0 == "human" && mentioned.is_empty() && sticky.is_none() {
+                scope_responder(&tx, thread_id, &agents, body, created_at)?
+            } else {
+                None
+            };
+            let (lead, carried_by) = match (sticky, scoped) {
+                (Some((agent, by)), _) => (Some(agent), by),
+                (None, Some(agent)) => (Some(agent), None),
+                (None, None) => (configured, None),
             };
             let immediate: Vec<String> = if !mentioned.is_empty() || poster_agent.is_some() {
                 mentioned
@@ -3336,5 +3424,99 @@ mod round_tests {
         db.remove_group_member(&g, "b").unwrap();
         assert!(db.get_group(&g).unwrap().unwrap().roles.is_empty());
         assert_eq!(db.group_roster_line(&g).unwrap().unwrap(), "a (lead); c");
+    }
+
+    fn scopes(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, s)| (a.to_string(), s.to_string())).collect()
+    }
+
+    #[test]
+    fn scope_owner_needs_one_member_with_a_unique_whole_term() {
+        let roles = scopes(&[
+            ("client", "Flutter client: desktop and mobile app, settings screen"),
+            ("harness", "harness backend: daemon routing, offers, wakes and compaction"),
+        ]);
+        let owner = |body: &str| scope_owner(body, &roles);
+        assert_eq!(owner("The MOBILE app crashes on launch").as_deref(), Some("client"));
+        assert_eq!(owner("why did the daemon drop that offer?").as_deref(), Some("harness"));
+        assert_eq!(owner("routes are wrong and the wake fired twice").as_deref(), Some("harness"), "plural to singular");
+        assert_eq!(owner("check the screens").as_deref(), Some("client"), "plural post, singular scope");
+        assert_eq!(owner("mobile routing is broken"), None, "two owners is a tie");
+        assert_eq!(owner("what is the weather like"), None);
+        assert_eq!(owner("the immobile daemons"), Some("harness".into()), "immobile is not mobile");
+        assert_eq!(owner("an applet misbehaves"), None, "no substring matches");
+        assert_eq!(owner("and the of with"), None, "stopwords never match");
+
+        let shared = scopes(&[("a", "desktop app shell"), ("b", "desktop installer")]);
+        assert_eq!(scope_owner("the desktop is slow", &shared), None, "a shared term identifies nobody");
+        assert_eq!(scope_owner("desktop installer fails", &shared).as_deref(), Some("b"));
+        assert_eq!(scope_stem("libraries"), "library");
+        assert_eq!(scope_stem("patches"), "patch");
+        assert_eq!(scope_stem("status"), "status");
+        assert_eq!(scope_stem("class"), "class");
+    }
+
+    fn scoped_group() -> (Store, String) {
+        let (db, g) = group(&[("acra", "Acra"), ("lead", "Lead Desk"), ("ui", "UI")], "lead");
+        db.set_group_role(&g, "acra", Some("harness backend: daemon, routing and wakes"), "human", T0).unwrap();
+        db.set_group_role(&g, "ui", Some("client: desktop and mobile app"), "human", T0).unwrap();
+        db.set_group_role(&g, "lead", Some("coordination and planning"), "human", T0).unwrap();
+        (db, g)
+    }
+
+    #[test]
+    fn an_unaddressed_post_goes_to_the_one_member_whose_scope_it_matches() {
+        let (db, g) = scoped_group();
+        let post = human(&db, &g, "The mobile app shows a blank tab", T1);
+        assert_eq!(immediate(&db, &post.event_id), ["ui"]);
+        let round = db.open_group_round(&g).unwrap().unwrap();
+        assert_eq!((round.lead_agent.as_str(), round.assigned_by.as_deref()), ("ui", None));
+        let mut rows = undelivered(&db, &post.event_id);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("group".to_string(), "ui".to_string()),
+                ("group_deferred".into(), "acra".into()),
+                ("group_deferred".into(), "lead".into()),
+                ("group_unanswered".into(), "ui".into()),
+            ]
+        );
+        agent_post(&db, &g, "ui", "on it", None, T2);
+
+        let harness = human(&db, &g, "the daemon wakes are late", "2026-01-01T00:01:00+00:00");
+        assert_eq!(immediate(&db, &harness.event_id), ["acra"]);
+        assert_eq!(db.open_group_round(&g).unwrap().unwrap().lead_agent, "acra");
+    }
+
+    #[test]
+    fn mentions_and_sticky_responders_beat_scope_and_ties_fall_back_to_the_lead() {
+        let (db, g) = scoped_group();
+        let named = db
+            .post_group_message(&g, ("human", "human"), "@acra the mobile app is blank", &[], None, "k1", T1)
+            .unwrap();
+        assert_eq!(immediate(&db, &named.event_id), ["acra"], "a mention beats scope");
+
+        let answer = agent_post(&db, &g, "acra", "looking", None, T2);
+        let reply = db
+            .post_group_message(&g, ("human", "human"), "is the mobile app fixed?", &[], Some(&answer.event_id), "k2", "2026-01-01T00:00:30+00:00")
+            .unwrap();
+        assert_eq!(immediate(&db, &reply.event_id), ["acra"], "a sticky responder beats scope");
+
+        let tie = human(&db, &g, "mobile routing is broken", "2026-01-01T00:01:00+00:00");
+        assert_eq!(immediate(&db, &tie.event_id), ["lead"], "a tie goes to the configured lead");
+        let none = human(&db, &g, "any news on the weather?", "2026-01-01T00:01:10+00:00");
+        assert_eq!(immediate(&db, &none.event_id), ["lead"], "no match goes to the configured lead");
+        let sub = human(&db, &g, "an applet misbehaves", "2026-01-01T00:01:20+00:00");
+        assert_eq!(immediate(&db, &sub.event_id), ["lead"], "a substring is no match");
+    }
+
+    #[test]
+    fn a_snoozed_scope_owner_is_passed_over_for_the_configured_lead() {
+        let (db, g) = scoped_group();
+        db.set_group_snooze("ui", &g, None, T0).unwrap();
+        let post = human(&db, &g, "the desktop app froze", T1);
+        assert_eq!(immediate(&db, &post.event_id), ["lead"]);
+        pending_for(&db, &post.event_id, "group_unanswered", "lead");
     }
 }
