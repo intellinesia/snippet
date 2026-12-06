@@ -225,7 +225,37 @@ impl CliSession {
         self.synced = 0;
         self.mark.clear();
         self.tokens = 0;
+        self.compactions = 0;
         self.save();
+    }
+}
+
+const ACP_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+#[derive(Debug)]
+enum AcpOpenError {
+    Unloadable(String),
+    Fatal(String),
+}
+
+impl From<String> for AcpOpenError {
+    fn from(e: String) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+fn recover_unloadable(
+    session: &mut CliSession,
+    recovered: &mut bool,
+    error: AcpOpenError,
+) -> Result<String, String> {
+    match error {
+        AcpOpenError::Unloadable(reason) if !*recovered => {
+            *recovered = true;
+            session.restart();
+            Ok(reason)
+        }
+        AcpOpenError::Unloadable(e) | AcpOpenError::Fatal(e) => Err(e),
     }
 }
 
@@ -798,6 +828,7 @@ struct CliProcess {
     account: Option<String>,
     acp_next_id: u64,
     acp_supports_images: bool,
+    reopened: Option<String>,
 }
 
 /// The CLI's own `/model` list, read from its `initialize` control response; no model call is made.
@@ -2156,6 +2187,27 @@ impl CodingHarness {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        Self::acp_rpc_within(
+            label,
+            stdin,
+            reader,
+            id,
+            method,
+            params,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn acp_rpc_within(
+        label: &str,
+        stdin: &mut ChildStdin,
+        reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         stdin
             .write_all(format!("{req}\n").as_bytes())
@@ -2180,8 +2232,7 @@ impl CodingHarness {
             }
             Err(format!("{label} exited during {method}"))
         };
-        let timeout_secs = if method == "session/load" { 90 } else { 20 };
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), wait)
+        tokio::time::timeout(timeout, wait)
             .await
             .map_err(|_| format!("{label} timed out during {method}"))?
     }
@@ -2194,7 +2245,8 @@ impl CodingHarness {
         stdin: &mut ChildStdin,
         reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         session: &mut CliSession,
-    ) -> Result<(u64, bool), String> {
+        load_timeout: std::time::Duration,
+    ) -> Result<(u64, bool), AcpOpenError> {
         let label = kind.label();
         let init = Self::acp_rpc(
             label,
@@ -2214,7 +2266,7 @@ impl CodingHarness {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("ACP initialize failed");
-            return Err(format!("{label}: {msg}"));
+            return Err(format!("{label}: {msg}").into());
         }
         let cwd = self.context.workspace_root().display().to_string();
         let mcp_name = match kind {
@@ -2229,33 +2281,26 @@ impl CodingHarness {
         }]);
         let mut next_id = 2u64;
         let session_reply = if let Some(existing) = session.id.clone().filter(|_| session.started) {
-            let loaded = Self::acp_rpc(
+            let loaded = Self::acp_rpc_within(
                 label,
                 stdin,
                 reader,
                 next_id,
                 "session/load",
                 json!({"sessionId": existing, "cwd": cwd, "mcpServers": mcp_servers}),
+                load_timeout,
             )
-            .await?;
+            .await
+            .map_err(AcpOpenError::Unloadable)?;
             next_id += 1;
-            if loaded.get("error").is_some() {
-                session.id = None;
-                session.started = false;
-                let created = Self::acp_rpc(
-                    label,
-                    stdin,
-                    reader,
-                    next_id,
-                    "session/new",
-                    json!({"cwd": cwd, "mcpServers": mcp_servers}),
-                )
-                .await?;
-                next_id += 1;
-                created
-            } else {
-                loaded
+            if let Some(err) = loaded.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("session/load failed");
+                return Err(AcpOpenError::Unloadable(format!("{label}: {msg}")));
             }
+            loaded
         } else {
             let created = Self::acp_rpc(
                 label,
@@ -2274,7 +2319,7 @@ impl CodingHarness {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("ACP session setup failed");
-            return Err(format!("{label}: {msg}"));
+            return Err(format!("{label}: {msg}").into());
         }
         if let Some(new_id) = session_reply
             .pointer("/result/sessionId")
@@ -2283,7 +2328,7 @@ impl CodingHarness {
             session.adopt(new_id);
         }
         let Some(sid) = session.id.clone() else {
-            return Err(format!("{label} did not return a sessionId"));
+            return Err(format!("{label} did not return a sessionId").into());
         };
         match kind {
             CliKind::Devin => {
@@ -2381,46 +2426,62 @@ impl CodingHarness {
         session: &mut CliSession,
     ) -> Result<CliProcess, String> {
         let kind = session.kind;
-        let prompt = self.cli_system_prompt(state, session);
-        let account = kind.pooled_provider().and_then(crate::accounts::active);
-        let mut cmd = match kind {
-            CliKind::ClaudeCode => {
-                self.claude_command(profile, &prompt, mcp_url, session, account.as_deref())?
-            }
-            CliKind::Antigravity => self.antigravity_command(profile, &prompt, mcp_url, session)?,
-            CliKind::Devin => {
-                self.devin_command(profile, &prompt, mcp_url, session, account.as_deref())?
-            }
-        };
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
         let label = kind.label();
-        let mut child = cmd.spawn().map_err(|e| format!("start {label}: {e}"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or(format!("{label} stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or(format!("{label} stdout unavailable"))?;
-        let stderr = child.stderr.take();
-        let mut reader = BufReader::new(stdout).lines();
-        let (acp_next_id, acp_supports_images) = if kind.is_acp() {
+        let mut reopened: Option<String> = None;
+        let mut recovered = false;
+        let (child, stdin, stderr, mut reader, account, acp_next_id, acp_supports_images) = loop {
+            let prompt = self.cli_system_prompt(state, session);
+            let account = kind.pooled_provider().and_then(crate::accounts::active);
+            let mut cmd = match kind {
+                CliKind::ClaudeCode => {
+                    self.claude_command(profile, &prompt, mcp_url, session, account.as_deref())?
+                }
+                CliKind::Antigravity => {
+                    self.antigravity_command(profile, &prompt, mcp_url, session)?
+                }
+                CliKind::Devin => {
+                    self.devin_command(profile, &prompt, mcp_url, session, account.as_deref())?
+                }
+            };
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().map_err(|e| format!("start {label}: {e}"))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or(format!("{label} stdin unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or(format!("{label} stdout unavailable"))?;
+            let stderr = child.stderr.take();
+            let mut reader = BufReader::new(stdout).lines();
+            if !kind.is_acp() {
+                break (child, stdin, stderr, reader, account, 10, true);
+            }
             match self
-                .handshake_acp(kind, profile, mcp_url, &mut stdin, &mut reader, session)
+                .handshake_acp(
+                    kind,
+                    profile,
+                    mcp_url,
+                    &mut stdin,
+                    &mut reader,
+                    session,
+                    ACP_LOAD_TIMEOUT,
+                )
                 .await
             {
-                Ok(pair) => pair,
+                Ok((next_id, images)) => {
+                    break (child, stdin, stderr, reader, account, next_id, images);
+                }
                 Err(e) => {
                     let _ = child.start_kill();
-                    return Err(e);
+                    drop(child);
+                    reopened = Some(recover_unloadable(session, &mut recovered, e)?);
                 }
             }
-        } else {
-            (10, true)
         };
         let err_task = tokio::spawn(async move {
             let mut tail = String::new();
@@ -2457,6 +2518,7 @@ impl CodingHarness {
             account,
             acp_next_id,
             acp_supports_images,
+            reopened,
         })
     }
 
@@ -2846,8 +2908,21 @@ impl CodingHarness {
                         )
                         .await
                     {
-                        Ok(p) => {
+                        Ok(mut p) => {
                             session.started = true;
+                            if let Some(reason) = p.reopened.take() {
+                                state.last_prompt_tokens = 0;
+                                need_snapshot = true;
+                                last_task_note.clear();
+                                last_vault_line.clear();
+                                state.events.push(HarnessEvent::SystemDecision {
+                                    step: "runtime_reseeded".to_string(),
+                                    reasoning: format!(
+                                        "{} could not reopen its saved conversation ({reason}), so it starts a fresh conversation from this session's history.",
+                                        kind.label()
+                                    ),
+                                });
+                            }
                             process = Some(p);
                         }
                         Err(error) => {
@@ -4900,6 +4975,153 @@ mod devin_acp_tests {
             ToolRegistry::new(),
             ToolContext::new(std::env::temp_dir()).expect("ctx"),
         )
+    }
+
+    const FAKE_ACP: &str = r#"log="$1"; mode="$2"
+[ "$mode" = dead ] && exit 1
+while IFS= read -r line; do
+  m=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  echo "$$ $m" >> "$log"
+  case "$m" in
+    session/load)
+      case "$mode" in
+        hang) ;;
+        exit) exit 0 ;;
+        error) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"load failed\"}}" ;;
+        *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+      esac ;;
+    session/new)
+      [ "$mode" = newexit ] && exit 0
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"fresh-1\"}}" ;;
+    *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+    fn acp_session(key: &str, existing: Option<&str>) -> CliSession {
+        CliSession {
+            kind: CliKind::Devin,
+            key: key.to_string(),
+            id: existing.map(str::to_string),
+            started: existing.is_some(),
+            synced: if existing.is_some() { 1919 } else { 0 },
+            tool_guide: String::new(),
+            forking: existing.is_some(),
+            mark: if existing.is_some() {
+                "abc".into()
+            } else {
+                String::new()
+            },
+            tokens: if existing.is_some() { 150_000 } else { 0 },
+            compactions: if existing.is_some() { 19 } else { 0 },
+        }
+    }
+
+    async fn fake_handshake(
+        dir: &std::path::Path,
+        mode: &str,
+        session: &mut CliSession,
+    ) -> (Result<(u64, bool), AcpOpenError>, Vec<String>) {
+        let script = dir.join("fake_acp.sh");
+        std::fs::write(&script, FAKE_ACP).unwrap();
+        let log = dir.join(format!("{mode}.log"));
+        let mut child = Command::new("sh")
+            .arg(&script)
+            .arg(&log)
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        let result = test_harness()
+            .handshake_acp(
+                CliKind::Devin,
+                &InferenceProfileConfig::default(),
+                "http://127.0.0.1:1/mcp",
+                &mut stdin,
+                &mut reader,
+                session,
+                std::time::Duration::from_millis(800),
+            )
+            .await;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let methods = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(_, m)| m.to_string()))
+            .collect();
+        (result, methods)
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_failure_is_unloadable_without_same_process_session_new() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for mode in ["hang", "exit", "error"] {
+            let mut session = acp_session(&format!("acp-load-{mode}"), Some("factual-answer"));
+            let (result, methods) = fake_handshake(dir.path(), mode, &mut session).await;
+            assert!(
+                matches!(result, Err(AcpOpenError::Unloadable(_))),
+                "{mode}: {result:?}"
+            );
+            assert_eq!(methods, ["initialize", "session/load"], "{mode}");
+            assert_eq!(session.id.as_deref(), Some("factual-answer"));
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_other_handshake_failures_stay_fatal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = acp_session("acp-dead", Some("factual-answer"));
+        let (result, _) = fake_handshake(dir.path(), "dead", &mut session).await;
+        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        let mut session = acp_session("acp-newexit", None);
+        let (result, methods) = fake_handshake(dir.path(), "newexit", &mut session).await;
+        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        assert_eq!(methods, ["initialize", "session/new"]);
+    }
+
+    #[tokio::test]
+    async fn acp_unloadable_session_recovers_once_with_full_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = acp_session("acp-recover", Some("factual-answer"));
+        let mut recovered = false;
+        let (result, _) = fake_handshake(dir.path(), "hang", &mut session).await;
+        let reason = recover_unloadable(&mut session, &mut recovered, result.unwrap_err()).unwrap();
+        assert!(reason.contains("timed out during session/load"), "{reason}");
+        assert!(session.id.is_none() && !session.started && !session.forking);
+        assert_eq!(
+            (
+                session.synced,
+                session.mark.as_str(),
+                session.tokens,
+                session.compactions
+            ),
+            (0, "", 0, 0)
+        );
+        let (result, methods) = fake_handshake(dir.path(), "ok", &mut session).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(methods, ["initialize", "session/new", "session/set_mode"]);
+        assert_eq!(session.id.as_deref(), Some("fresh-1"));
+        assert_eq!(session.synced, 0);
+
+        let again = recover_unloadable(
+            &mut session,
+            &mut recovered,
+            AcpOpenError::Unloadable("timed out".into()),
+        );
+        assert_eq!(again, Err("timed out".to_string()));
+        assert_eq!(session.id.as_deref(), Some("fresh-1"));
+        let mut fresh = false;
+        let fatal =
+            recover_unloadable(&mut session, &mut fresh, AcpOpenError::Fatal("boom".into()));
+        assert_eq!(fatal, Err("boom".to_string()));
+        assert!(!fresh && session.id.as_deref() == Some("fresh-1"));
     }
 
     #[test]
