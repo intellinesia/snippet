@@ -1199,54 +1199,6 @@ fn user_line_with_attachments(kind: CliKind, text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": content}})
 }
 
-/// Allow final desk wrap-up commands (ack/delegate/reply) past the hard turn cap
-/// so a desk never gets cut off mid-confirmation or mid-dispatch.
-fn is_desk_wrapup_command(tool_name: &str, args: &Value) -> bool {
-    if tool_name != "bash" {
-        return false;
-    }
-    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
-        return false;
-    };
-    const ALLOWED: &[&str] = &[
-        "message.send",
-        "message.group",
-        "message.task",
-        "event.ack",
-        "event.noop",
-        "event.defer",
-        "session.create",
-        "task.start",
-        "task.claim",
-        "task.decline",
-        "task.answer",
-        "task.cancel",
-        "task.update",
-        "present.share",
-        "slot.claim",
-    ];
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut saw_any = false;
-    for part in trimmed.split("&&") {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let Some(rest) = p.strip_prefix("snippet tool ") else {
-            return false;
-        };
-        let sub = rest.split_whitespace().next().unwrap_or("");
-        if !ALLOWED.contains(&sub) {
-            return false;
-        }
-        saw_any = true;
-    }
-    saw_any
-}
-
 fn error_result(code: &str, message: &str) -> Value {
     json!({"schema_version": 1, "status": "error", "error": {"code": code, "message": message}})
 }
@@ -2674,7 +2626,7 @@ impl CodingHarness {
         let mut last_heard = tokio::time::Instant::now();
         let mut stall_restarts = 0u8;
         let is_desk_inbox = crate::session::is_inbox_session_id(&session_key);
-        let mut desk_turn_rounds: u32 = 0;
+        let mut desk_cap = super::desk_cap::DeskCap::default();
 
         if state.status == HarnessStatus::Running
             && let Some(text) = state.messages.iter().rev().find_map(|m| match m {
@@ -2977,7 +2929,7 @@ impl CodingHarness {
                         );
                     }
                     last_heard = tokio::time::Instant::now();
-                    desk_turn_rounds = 0;
+                    desk_cap.reset();
                     let mut write_ok = true;
                     if kind.is_acp() {
                         let combined = std::mem::take(&mut outbox)
@@ -3660,29 +3612,22 @@ impl CodingHarness {
                 call = mcp_rx.recv() => {
                     let Some(mut call) = call else { continue };
                     last_heard = tokio::time::Instant::now();
-                    const DESK_TURN_SOFT_CAP: u32 = 20;
-                    const DESK_TURN_HARD_CAP: u32 = 25;
-                    const DESK_TURN_WRAPUP_CEILING: u32 = 28;
                     if is_desk_inbox && !call.inner {
-                        desk_turn_rounds = desk_turn_rounds.saturating_add(1);
-                        if desk_turn_rounds == DESK_TURN_SOFT_CAP {
-                            let warn = "<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining `snippet tool` calls together immediately and end your turn to free the desk.</system-reminder>".to_string();
-                            state.messages.push(HarnessMessage::User { content: warn.clone() });
-                            if kind.is_acp() && process.is_some() {
-                                if let Ok(mut queue) = steers.lock() {
-                                    queue.push(warn);
+                        match desk_cap.on_call(&call.name, &call.arguments) {
+                            super::desk_cap::CapStep::Run => {}
+                            super::desk_cap::CapStep::RunWithWarning => {
+                                let warn = super::desk_cap::SOFT_WARNING.to_string();
+                                state.messages.push(HarnessMessage::User { content: warn.clone() });
+                                if kind.is_acp() && process.is_some() {
+                                    if let Ok(mut queue) = steers.lock() {
+                                        queue.push(warn);
+                                    }
+                                } else {
+                                    outbox.push(warn);
                                 }
-                            } else {
-                                outbox.push(warn);
                             }
-                        } else if desk_turn_rounds > DESK_TURN_HARD_CAP {
-                            let whitelisted = desk_turn_rounds <= DESK_TURN_WRAPUP_CEILING
-                                && is_desk_wrapup_command(&call.name, &call.arguments);
-                            if !whitelisted {
-                                let _ = call.reply.send(error_result(
-                                    "desk_turn_cap",
-                                    "Desk turn cap reached (25 tool rounds). Stop calling tools and end this turn now; only final ack/delegate/reply `snippet tool` calls are allowed to wrap up.",
-                                ));
+                            super::desk_cap::CapStep::Block(message) => {
+                                let _ = call.reply.send(error_result("desk_turn_cap", &message));
                                 continue;
                             }
                         }
