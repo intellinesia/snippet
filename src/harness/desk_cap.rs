@@ -1,0 +1,261 @@
+use serde_json::Value;
+
+pub(super) const SOFT_CAP: u32 = 20;
+pub(super) const HARD_CAP: u32 = 25;
+pub(super) const WRAPUP_BUDGET: u32 = 5;
+
+pub(super) const WRAPUP_TOOLS: &[&str] = &[
+    "message.send",
+    "message.group",
+    "message.task",
+    "event.ack",
+    "event.noop",
+    "event.defer",
+    "event.release",
+    "event.hidden",
+    "session.create",
+    "task.start",
+    "task.claim",
+    "task.decline",
+    "task.answer",
+    "task.cancel",
+    "task.update",
+    "present.share",
+    "slot.claim",
+];
+
+pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining `snippet tool` calls together immediately and end your turn to free the desk.</system-reminder>";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CapStep {
+    Run,
+    RunWithWarning,
+    Block(String),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DeskCap {
+    rounds: u32,
+    wrapups: u32,
+}
+
+impl DeskCap {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn on_call(&mut self, tool_name: &str, args: &Value) -> CapStep {
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds == SOFT_CAP {
+            return CapStep::RunWithWarning;
+        }
+        if self.rounds <= HARD_CAP {
+            return CapStep::Run;
+        }
+        if !is_wrapup_command(tool_name, args) {
+            return CapStep::Block(blocked_message(WRAPUP_BUDGET.saturating_sub(self.wrapups)));
+        }
+        if self.wrapups >= WRAPUP_BUDGET {
+            return CapStep::Block(blocked_message(0));
+        }
+        self.wrapups += 1;
+        CapStep::Run
+    }
+}
+
+fn blocked_message(left: u32) -> String {
+    if left == 0 {
+        return format!(
+            "Desk turn cap reached ({HARD_CAP} tool rounds) and all {WRAPUP_BUDGET} wrap-up calls are used. End this turn now; open events come back next turn."
+        );
+    }
+    format!(
+        "Desk turn cap reached ({HARD_CAP} tool rounds). Investigation is blocked; end this turn now. To wrap up ({left} calls left), call `bash` with only `snippet tool <name> key=value ...` commands, chained with `&&` or `;` if needed, and nothing else: no reads, pipes, redirects, `$(...)` or other programs. <name> is one of: {}.",
+        WRAPUP_TOOLS.join(", ")
+    )
+}
+
+pub(super) fn is_wrapup_command(tool_name: &str, args: &Value) -> bool {
+    if tool_name != "bash" {
+        return false;
+    }
+    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(commands) = split_commands(cmd) else {
+        return false;
+    };
+    !commands.is_empty() && commands.iter().all(|words| is_wrapup_words(words))
+}
+
+fn is_wrapup_words(words: &[String]) -> bool {
+    let [program, tool, name, ..] = words else {
+        return false;
+    };
+    (program == "snippet" || program.ends_with("/snippet"))
+        && tool == "tool"
+        && WRAPUP_TOOLS.contains(&name.as_str())
+}
+
+fn split_commands(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' => end_word(&mut words, &mut word, &mut in_word),
+            '\n' | ';' => {
+                end_word(&mut words, &mut word, &mut in_word);
+                if !words.is_empty() {
+                    commands.push(std::mem::take(&mut words));
+                }
+            }
+            '&' => {
+                if chars.next_if_eq(&'&').is_none() {
+                    return None;
+                }
+                end_word(&mut words, &mut word, &mut in_word);
+                if words.is_empty() {
+                    return None;
+                }
+                commands.push(std::mem::take(&mut words));
+            }
+            '|' | '<' | '>' | '`' | '(' | ')' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            '#' if !in_word => while chars.next_if(|&n| n != '\n').is_some() {},
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(n) => {
+                    word.push(n);
+                    in_word = true;
+                }
+                None => return None,
+            },
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        n => word.push(n),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if chars.peek() == Some(&'(') => return None,
+                        '\\' => word.push(chars.next()?),
+                        n => word.push(n),
+                    }
+                }
+            }
+            n => {
+                word.push(n);
+                in_word = true;
+            }
+        }
+    }
+    end_word(&mut words, &mut word, &mut in_word);
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    Some(commands)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bash(cmd: &str) -> Value {
+        json!({"command": cmd})
+    }
+
+    fn past_cap() -> DeskCap {
+        let mut cap = DeskCap::default();
+        for _ in 0..HARD_CAP {
+            assert!(!matches!(
+                cap.on_call("bash", &bash("rg foo")),
+                CapStep::Block(_)
+            ));
+        }
+        cap
+    }
+
+    #[test]
+    fn final_messages_pass_the_cap_and_investigation_does_not() {
+        let mut cap = past_cap();
+        for cmd in [
+            "cat notes.md",
+            "rg -n cap src",
+            "snippet tool read.thread thread_id=t1",
+            "snippet tool message.send to=human text=hi && cat x",
+            "snippet tool message.send to=human text=hi; ls",
+            "snippet tool message.send to=human text=hi | tee log",
+            "snippet tool message.send to=human text=\"$(cat x)\"",
+            "snippet tool message.send to=human text=`cat x`",
+            "snippet tool message.send to=human text=hi > out",
+            "snippet tool message.send to=human text=hi & cat x",
+            "snippet tool message.send to=human text='unterminated",
+        ] {
+            assert!(
+                matches!(cap.on_call("bash", &bash(cmd)), CapStep::Block(_)),
+                "{cmd}"
+            );
+        }
+        assert!(matches!(
+            cap.on_call("view_image", &json!({"path": "a.png"})),
+            CapStep::Block(_)
+        ));
+        for cmd in [
+            "snippet tool message.group thread_id=g1 text=\"Done && shipped; see PR | notes\"",
+            "snippet tool message.send to=human text='It is $(fine) here' re=e1",
+            "snippet tool event.ack ids=e1 && snippet tool event.noop ids=e2,e3",
+            "snippet tool event.release thread_id=g1 assign=acra",
+            "/home/snippet/.cargo/bin/snippet tool message.send to=human text=\"line one\nline two\"",
+        ] {
+            assert_eq!(cap.on_call("bash", &bash(cmd)), CapStep::Run, "{cmd}");
+        }
+        assert!(matches!(
+            cap.on_call(
+                "bash",
+                &bash("snippet tool message.send to=human text=late")
+            ),
+            CapStep::Block(_)
+        ));
+    }
+
+    #[test]
+    fn blocked_calls_do_not_spend_the_wrapup_budget() {
+        let mut cap = past_cap();
+        for _ in 0..20 {
+            assert!(matches!(
+                cap.on_call("bash", &bash("cat x")),
+                CapStep::Block(_)
+            ));
+        }
+        assert_eq!(
+            cap.on_call(
+                "bash",
+                &bash("snippet tool message.group thread_id=g1 text=done")
+            ),
+            CapStep::Run
+        );
+        cap.reset();
+        for _ in 1..SOFT_CAP {
+            assert_eq!(cap.on_call("bash", &bash("cat x")), CapStep::Run);
+        }
+        assert_eq!(cap.on_call("bash", &bash("cat x")), CapStep::RunWithWarning);
+    }
+}

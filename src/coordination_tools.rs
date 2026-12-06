@@ -6084,7 +6084,14 @@ mod group_round_tool_tests {
         let out = DeskGuideTool.execute(&ctx, json!({})).await.unwrap();
         assert_eq!(
             out.value["data"]["topics"],
-            json!(["loop", "threads", "drafting", "orchestration", "parallelism"])
+            json!([
+                "loop",
+                "threads",
+                "drafting",
+                "orchestration",
+                "parallelism",
+                "learning"
+            ])
         );
         let out = DeskGuideTool
             .execute(&ctx, json!({"topic": "Threads"}))
