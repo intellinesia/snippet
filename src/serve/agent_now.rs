@@ -77,9 +77,9 @@ fn extract_question_detail(state_json: &str) -> String {
     String::new()
 }
 
-fn is_awaiting_human_review(store: &Store, task: &Task, state: Option<&TaskState>) -> bool {
+fn awaiting_verdict(store: &Store, task: &Task, state: Option<&TaskState>) -> Option<VerifyMode> {
     if task.status != TaskStatus::InReview {
-        return false;
+        return None;
     }
     let default_state;
     let st = match state {
@@ -93,10 +93,10 @@ fn is_awaiting_human_review(store: &Store, task: &Task, state: Option<&TaskState
             &default_state
         }
     };
-    matches!(
-        crate::review_tools::review_route(store, task, st),
-        VerifyMode::Lead | VerifyMode::User
-    )
+    match crate::review_tools::review_route(store, task, st) {
+        mode @ (VerifyMode::Lead | VerifyMode::User) => Some(mode),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -322,8 +322,10 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                         session,
                     },
                 );
-            } else if is_awaiting_human_review(store, &task, t_state.as_ref()) {
-                review_tasks.insert(task.id.clone());
+            } else if let Some(mode) = awaiting_verdict(store, &task, t_state.as_ref()) {
+                if mode == VerifyMode::User {
+                    review_tasks.insert(task.id.clone());
+                }
                 let detail = t_state
                     .as_ref()
                     .and_then(|s| s.pending_report.as_ref())
@@ -707,7 +709,7 @@ mod tests {
         make_agent(&d.store, "ag-busy");
 
         // ag-busy has an open question in session s-wait and a running tool in s-work;
-        // also an in-review task awaiting human (lead).
+        // also an in-review task awaiting the user's verdict.
         crate::harness::presence::record_session_presence(
             "s-work",
             Some("ag-busy".into()),
@@ -760,7 +762,7 @@ mod tests {
             .unwrap();
         d.store
             .modify_task_state("t-rev", "2026-11-12T18:30:00Z", |s| {
-                s.verify_mode = Some(VerifyMode::Lead);
+                s.verify_mode = Some(VerifyMode::User);
                 s.pending_report = Some(PendingReport {
                     summary: "v5 ready".into(),
                     artifacts: vec![],
@@ -789,6 +791,51 @@ mod tests {
         assert_eq!(busy["presence"]["state"], "waiting");
         assert_eq!(busy["presence"]["detail"], "May I release the machine now?");
         assert_eq!(busy["presence"]["session"], "s-wait");
+    }
+
+    #[tokio::test]
+    async fn lead_review_after_send_back_is_not_needs_you() {
+        crate::harness::presence::clear_presence_for_test();
+        let d = test_daemon();
+        make_agent(&d.store, "snippet");
+        let mut task = Task::filed_by_human(
+            "be3d5d06".into(),
+            "Implement vault approval sheet".into(),
+            "desc".into(),
+            "s-vault".into(),
+            0,
+            "2026-12-06T10:00:00Z".into(),
+        );
+        task.status = TaskStatus::InReview;
+        task.updated_at = "2026-12-06T11:00:00Z".into();
+        d.store.create_task(&task).unwrap();
+        d.store
+            .add_task_agent_full(
+                "be3d5d06",
+                "snippet",
+                "implementer",
+                Some("s-vault"),
+                "",
+                "active",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+        d.store
+            .modify_task_state("be3d5d06", "2026-12-06T11:00:00Z", |s| {
+                s.verify_mode = Some(VerifyMode::Reviewer);
+                s.review_rounds = 1;
+            })
+            .unwrap();
+        let state = d.store.task_state("be3d5d06").unwrap().unwrap();
+        let task = d.store.get_task("be3d5d06").unwrap().unwrap();
+        assert_eq!(
+            crate::review_tools::review_route(&d.store, &task, &state),
+            VerifyMode::Lead
+        );
+
+        let (presence, needs_you) = agent_presence_and_needs(&d.store, "snippet");
+        assert_eq!(needs_you, 0);
+        assert_eq!(presence.unwrap().state, "reviewing");
     }
 
     #[tokio::test]
