@@ -184,7 +184,7 @@ impl Store {
             && let Some(thread) = event.thread_id.as_deref()
             && let Some(open) = self.with_connection(|conn| {
                 conn.query_row(
-                    &format!("SELECT {COLUMNS} FROM desk_inbox WHERE agent_id = ?1 AND thread_id = ?2 AND kind = ?3 AND resolved_at IS NULL ORDER BY created_at LIMIT 1"),
+                    &format!("SELECT {COLUMNS} FROM desk_inbox WHERE agent_id = ?1 AND thread_id = ?2 AND kind = ?3 AND resolved_at IS NULL AND delivered_at IS NULL ORDER BY created_at LIMIT 1"),
                     params![agent, thread, event.kind],
                     row,
                 )
@@ -195,7 +195,7 @@ impl Store {
             if recent.is_empty() {
                 recent.push(open.summary.clone());
             }
-            recent.push(part);
+            recent.push(part.clone());
             let keep = recent.len().saturating_sub(RECENT_PARTS);
             recent.drain(..keep);
             let count = count + 1;
@@ -211,13 +211,13 @@ impl Store {
             let summary = chat_summary(count, &recent);
             let created = open.created_at.clone();
             let reply = event.reply_thread.clone().or(open.reply_thread.clone());
-            let deadline = deadline.or(open.deadline_at.clone());
-            self.with_connection(|conn| {
+            let deadline = deadline.clone().or(open.deadline_at.clone());
+            let merged = self.with_connection(|conn| {
                 conn.execute(
                     "UPDATE desk_inbox SET summary = ?2, payload_json = ?3, is_mention = MAX(is_mention, ?4),
-                         priority = MAX(priority, ?5), updated_at = ?6, created_at = ?7, presented_at = NULL,
+                         priority = MAX(priority, ?5), updated_at = ?6, created_at = ?7,
                          reply_thread = ?8, deadline_at = ?9, wake = MAX(wake, ?10)
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND delivered_at IS NULL AND resolved_at IS NULL",
                     params![
                         open.id,
                         summary,
@@ -232,9 +232,11 @@ impl Store {
                     ],
                 )
             })?;
-            return self
-                .get_desk_event(agent, &open.id)?
-                .ok_or_else(|| StoreError::InvalidInput("coalesced event vanished".into()));
+            if merged > 0 {
+                return self
+                    .get_desk_event(agent, &open.id)?
+                    .ok_or_else(|| StoreError::InvalidInput("coalesced event vanished".into()));
+            }
         }
         let mut payload = match &event.payload {
             Some(Value::Object(map)) => map.clone(),
@@ -354,6 +356,34 @@ impl Store {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Freeze a due batch for delivery: stamp `delivered_at` and re-read the
+    /// rows under the same lock, so what the desk is shown is exactly what an
+    /// ack can settle. Later chat lands in a fresh row.
+    pub fn claim_desk_batch(&self, batch: &DeskBatch, now: &str) -> Result<DeskBatch, StoreError> {
+        let now = normalize_ts(now)?;
+        self.with_connection(|conn| {
+            let mut events = Vec::with_capacity(batch.events.len());
+            for event in &batch.events {
+                conn.execute(
+                    "UPDATE desk_inbox SET delivered_at = COALESCE(delivered_at, ?2) WHERE id = ?1",
+                    params![event.id, now],
+                )?;
+                let fresh = conn
+                    .query_row(
+                        &format!("SELECT {COLUMNS} FROM desk_inbox WHERE id = ?1 AND resolved_at IS NULL"),
+                        params![event.id],
+                        row,
+                    )
+                    .optional()?;
+                events.extend(fresh);
+            }
+            Ok(DeskBatch {
+                agent_id: batch.agent_id.clone(),
+                events,
+            })
         })
     }
 
@@ -642,15 +672,14 @@ mod tests {
         let c = store
             .enqueue_desk_event(&chat("a", "dm", "t1", "one more", false), T2)
             .unwrap();
-        assert_eq!(c.id, a.id);
-        assert!(c.presented_at.is_none(), "new messages are presented again");
+        assert_ne!(c.id, a.id, "a presented row is never rewritten");
         for i in 0..6 {
             store
                 .enqueue_desk_event(&chat("a", "dm", "t1", &format!("m{i}"), false), T2)
                 .unwrap();
         }
-        let d = store.get_desk_event("a", &a.id).unwrap().unwrap();
-        assert_eq!(d.summary, "(5 earlier) m2 | m3 | m4 | m5");
+        let d = store.get_desk_event("a", &c.id).unwrap().unwrap();
+        assert_eq!(d.summary, "(3 earlier) m2 | m3 | m4 | m5");
     }
 
     #[test]
@@ -835,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reopened_chat_row_keeps_its_age_and_debounces_from_its_latest_message() {
+    fn chat_after_presentation_is_a_fresh_row_that_debounces_from_its_own_message() {
         let store = Store::open_in_memory().unwrap();
         let first = store
             .enqueue_desk_event(&chat("a", "dm", "t1", "x", false), T0)
@@ -846,7 +875,8 @@ mod tests {
         let again = store
             .enqueue_desk_event(&chat("a", "dm", "t1", "y", false), "2026-11-26T10:05:00Z")
             .unwrap();
-        assert_eq!(again.created_at, T0);
+        assert_ne!(again.id, first.id);
+        assert_eq!(again.summary, "y");
         assert!(
             store
                 .due_desk_batches("2026-11-26T10:05:10Z", 30, 30)
@@ -860,6 +890,82 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn present(store: &Store, at: &str) -> Vec<DeskEvent> {
+        let batch = store.due_desk_batches(at, 0, 0).unwrap().pop().unwrap();
+        let shown = store.claim_desk_batch(&batch, at).unwrap();
+        let ids: Vec<String> = shown.events.iter().map(|e| e.id.clone()).collect();
+        store.mark_desk_events_presented(&ids, at).unwrap();
+        shown.events
+    }
+
+    fn human_group(text: &str, event_id: &str) -> NewDeskEvent {
+        NewDeskEvent {
+            source_ref: Some(event_id.into()),
+            payload: Some(json!({"awaits_reply": true})),
+            ..chat("a", "group", "group:g", text, false)
+        }
+    }
+
+    #[test]
+    fn messages_batched_before_presentation_are_acked_together() {
+        let store = Store::open_in_memory().unwrap();
+        store.enqueue_desk_event(&human_group("why slow?", "e1"), T0).unwrap();
+        store.enqueue_desk_event(&human_group("and duplicates?", "e2"), T1).unwrap();
+        let shown = present(&store, T2);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].summary, "why slow? | and duplicates?");
+        store.ack_desk_events("a", &[shown[0].id.clone()], T2).unwrap();
+        assert!(store.list_open_desk_events("a", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_human_message_after_delivery_survives_the_ack_of_the_delivered_row() {
+        let store = Store::open_in_memory().unwrap();
+        store.enqueue_desk_event(&human_group("latency?", "seq414"), T0).unwrap();
+        let shown = present(&store, T1);
+        let late = store
+            .enqueue_desk_event(&human_group("also the duplicates", "seq417"), "2026-11-26T10:00:15Z")
+            .unwrap();
+        assert_ne!(late.id, shown[0].id);
+        store.ack_desk_events("a", &[shown[0].id.clone()], T2).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].summary, "also the duplicates");
+        assert_eq!(open[0].payload["awaits_reply"], true);
+        assert!(open[0].presented_at.is_none() && open[0].delivered_at.is_none());
+        let next = present(&store, "2026-11-26T10:00:30Z");
+        assert_eq!(next.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [late.id.as_str()]);
+    }
+
+    #[test]
+    fn a_message_landing_between_due_query_and_delivery_waits_for_its_own_presentation() {
+        let store = Store::open_in_memory().unwrap();
+        store.enqueue_desk_event(&human_group("one", "e1"), T0).unwrap();
+        let due = store.due_desk_batches(T1, 0, 0).unwrap().pop().unwrap();
+        store.enqueue_desk_event(&human_group("two", "e2"), T1).unwrap();
+        let shown = store.claim_desk_batch(&due, T1).unwrap();
+        assert_eq!(shown.events[0].summary, "one | two", "claim renders the row as it is frozen");
+        store.mark_desk_events_presented(&[shown.events[0].id.clone()], T1).unwrap();
+        let three = store.enqueue_desk_event(&human_group("three", "e3"), T2).unwrap();
+        store.ack_desk_events("a", &[shown.events[0].id.clone()], T2).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(open.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [three.id.as_str()]);
+    }
+
+    #[test]
+    fn a_deferred_row_does_not_absorb_new_chat() {
+        let store = Store::open_in_memory().unwrap();
+        store.enqueue_desk_event(&chat("a", "dm", "t1", "x", false), T0).unwrap();
+        let shown = present(&store, T1);
+        store
+            .defer_desk_event("a", &shown[0].id, "2026-11-26T11:00:00Z", T1)
+            .unwrap();
+        let y = store.enqueue_desk_event(&chat("a", "dm", "t1", "y", false), T2).unwrap();
+        assert_ne!(y.id, shown[0].id);
+        store.ack_desk_events("a", &[shown[0].id.clone()], T2).unwrap();
+        assert_eq!(store.list_open_desk_events("a", 10).unwrap()[0].id, y.id);
     }
 
     #[test]
