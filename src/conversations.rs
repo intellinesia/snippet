@@ -126,6 +126,9 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              created_at TEXT NOT NULL,
              PRIMARY KEY (session_id, ordinal)
          );
+         -- Per-kind reads (plan summaries on every session list) otherwise scan every payload.
+         CREATE INDEX IF NOT EXISTS session_events_kind
+             ON session_events(json_extract(payload_json, '$.kind'), session_id, ordinal);
 
          -- Client request ids accepted by the daemon. Kept independently of a
          -- session row so pre-migration file sessions also get replay protection.
@@ -1533,12 +1536,10 @@ impl Store {
             Vec<(Vec<crate::harness::PlanStep>, Option<i64>)>,
         > = std::collections::HashMap::new();
         let _ = self.with_connection(|conn| {
-            // Substring prefilter avoids JSON parsing rows that are not plan updates.
             let mut stmt = conn.prepare(
                 "SELECT session_id, payload_json, created_at
-                 FROM session_events
-                 WHERE payload_json LIKE '%\"plan_updated\"%'
-                   AND json_extract(payload_json, '$.kind') = 'plan_updated'
+                 FROM session_events INDEXED BY session_events_kind
+                 WHERE json_extract(payload_json, '$.kind') = 'plan_updated'
                  ORDER BY session_id, ordinal DESC",
             )?;
             let mut rows = stmt.query([])?;
@@ -2050,6 +2051,73 @@ mod tests {
         );
         assert_eq!(cards[1].payload["decision"]["outcome"], "answered");
         assert_eq!(cards[1].payload["decision"]["answer"], "Blue");
+    }
+
+    #[test]
+    fn session_plans_backfill_and_read_through_the_kind_index() {
+        use crate::harness::{PlanStatus, PlanStep};
+        let plan = |steps: &[(&str, PlanStatus)]| HarnessEvent::PlanUpdated {
+            steps: steps
+                .iter()
+                .map(|(s, st)| PlanStep { step: (*s).into(), status: *st })
+                .collect(),
+            explanation: None,
+        };
+        let text = |t: &str| HarnessEvent::AssistantText { text: t.into(), quiet: false };
+        let db = db();
+        db.create_conversation(&session("a"), &[user("go")], "[]").unwrap();
+        db.create_conversation(&session("b"), &[user("go")], "[]").unwrap();
+        db.create_conversation(&session("c"), &[user("go")], "[]").unwrap();
+        db.with_connection(|c| c.execute_batch("DROP INDEX session_events_kind"))
+            .unwrap();
+        db.append_conversation_events(
+            "a",
+            &[
+                plan(&[("one", PlanStatus::InProgress), ("two", PlanStatus::Pending)]),
+                text("mentions \"plan_updated\" in prose"),
+            ],
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        db.append_conversation_events(
+            "a",
+            &[plan(&[("one", PlanStatus::InProgress), ("two", PlanStatus::Pending)])],
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
+        db.append_conversation_events("b", &[text("no plan")], "2026-01-01T00:00:00Z")
+            .unwrap();
+        db.append_conversation_events(
+            "c",
+            &[plan(&[("x", PlanStatus::Done)]), plan(&[])],
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        db.with_connection(ensure_schema).unwrap();
+        db.append_conversation_events(
+            "a",
+            &[plan(&[("one", PlanStatus::Done), ("two", PlanStatus::InProgress)])],
+            "2026-01-01T00:02:00Z",
+        )
+        .unwrap();
+
+        let plans = db.session_plans();
+        assert_eq!(plans.len(), 1);
+        let a = &plans["a"];
+        assert_eq!((a.done, a.total, a.current.as_deref()), (1, 2, Some("two")));
+        assert_eq!(a.step_started_at, Some(1767225720));
+
+        let detail: String = db
+            .with_connection(|c| {
+                c.query_row(
+                    "EXPLAIN QUERY PLAN SELECT session_id FROM session_events
+                     WHERE json_extract(payload_json, '$.kind') = 'plan_updated'",
+                    [],
+                    |row| row.get(3),
+                )
+            })
+            .unwrap();
+        assert!(detail.contains("USING INDEX session_events_kind"), "{detail}");
     }
 }
 
