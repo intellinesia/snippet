@@ -3202,7 +3202,7 @@ mod round_tests {
     }
 
     #[test]
-    fn a_post_coalesced_into_a_presented_row_keeps_the_round_picked_up() {
+    fn a_post_after_a_presented_row_keeps_the_round_picked_up() {
         let (db, g) = group(&[("a", "A"), ("b", "B")], "a");
         human(&db, &g, "why is it slow?", T0);
         let round = db.open_group_round(&g).unwrap().unwrap();
@@ -3220,8 +3220,8 @@ mod round_tests {
         db.mark_desk_events_presented(&[first.id.clone()], T1).unwrap();
         human(&db, &g, "and the duplicates?", T2);
         let merged = db.enqueue_desk_event(&row("and the duplicates?"), T2).unwrap();
-        assert_eq!(merged.id, first.id);
-        assert!(merged.presented_at.is_none(), "the new part still has to be presented");
+        assert_ne!(merged.id, first.id, "the new post gets its own row");
+        assert!(merged.presented_at.is_none(), "the new post still has to be presented");
         assert!(
             db.desk_picked_up_group("a", &g, &round.opened_at).unwrap(),
             "the lead already working the round is not passed over"

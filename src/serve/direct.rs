@@ -852,6 +852,14 @@ async fn present_desk_batches(d: &Shared, now: &str) {
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
             continue;
         }
+        let batch = match d.store.claim_desk_batch(&batch, now) {
+            Ok(batch) if !batch.events.is_empty() => batch,
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("[desk events] claim for {}: {error}", batch.agent_id);
+                continue;
+            }
+        };
         let session = crate::session::inbox_session_id(&batch.agent_id);
         let delivered = async {
             ensure_agent_inbox(d, &batch.agent_id).await?;
