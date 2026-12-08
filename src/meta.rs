@@ -385,7 +385,7 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
     if lane_id.is_none() && collapsed_len < MIN_DELEGATE_DESCRIPTION_CHARS {
         return Err(format!(
             "delegate.run needs a brief describing what the lane should do and what it should \
-             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters — a sentence or two)."
+             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters, a sentence or two)."
         ));
     }
 

@@ -305,7 +305,7 @@ impl CodingHarness {
                 model.swap_reasoning_effort(next.map(str::to_string));
                 state.events.push(HarnessEvent::SystemDecision {
                     step: format!(
-                        "reasoning effort `{current}` rejected by the model — retrying at `{}`",
+                        "reasoning effort `{current}` rejected by the model; retrying at `{}`",
                         next.unwrap_or("provider default")
                     ),
                     reasoning: raw

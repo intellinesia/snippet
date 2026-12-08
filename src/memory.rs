@@ -591,7 +591,7 @@ impl MemoryRepo {
             return Ok(());
         }
         let line = match title {
-            Some(title) => format!("- {link} — {title}"),
+            Some(title) => format!("- {link}: {title}"),
             None => format!("- {link}"),
         };
         let updated = if text.contains(INDEX_HEADING) {
@@ -628,7 +628,7 @@ pub fn render_prompt(repos: &[MemoryRepo]) -> String {
             ScopeKind::Task => format!("Task ({})", repo.label),
         };
         out.push_str(&format!(
-            "\n### {scope} memory — {}\nHolds {}.\n\n{}\n",
+            "\n### {scope} memory: {}\nHolds {}.\n\n{}\n",
             repo.root.display(),
             repo.kind.purpose(),
             clip(repo.entry_point().trim(), ENTRY_PROMPT_CHARS)

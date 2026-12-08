@@ -744,7 +744,7 @@ fn await_claim(d: &Daemon, task_id: &str, now: &str) -> Result<Option<Task>, Str
         &crate::coordination::NewBoardEntry {
             session_id: Some(&task.session_id),
             workspace: None,
-            summary: &format!("{} — offered to you: {}", task.id, task.title),
+            summary: &format!("{} - offered to you: {}", task.id, task.title),
             correlation_id: Some(&task.id),
             created_at: now,
         },

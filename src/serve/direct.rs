@@ -695,7 +695,7 @@ fn tell_desk_of_question(
                 .attr("desk_may_answer", "no")
                 .child("held_for_user", reason);
             format!(
-                "only the user can answer this; do not post prose asking them to open the session — the daemon forwards the question card after {} minutes if still pending.",
+                "only the user can answer this; do not post prose asking them to open the session; the daemon forwards the question card after {} minutes if still pending.",
                 DESK_FALLBACK_SECS / 60
             )
         }
@@ -1161,7 +1161,7 @@ pub(crate) fn relay_stop(
         envelope = envelope.child("question", text);
         {
             note.push_str(&format!(
-                " Answer it with task.answer when you can; if it is held for the user, do not post prose — the daemon forwards the question card after {} minutes if still pending.",
+                " Answer it with task.answer when you can; if it is held for the user, do not post prose; the daemon forwards the question card after {} minutes if still pending.",
                 DESK_FALLBACK_SECS / 60
             ));
         }
@@ -1476,7 +1476,7 @@ pub(super) async fn ensure_agent_inbox(d: &Shared, agent_id: &str) -> Result<(),
         "# {name}\n\nYou are {name}, a durable agent in this device's coordination \
          directory. Direct messages from the human and from peer agents arrive in this \
          inbox. Answer each one where it came from: the envelope's `reply_to` names that \n\
-         session, and that is where the sender is reading — not this inbox. Your shell \n\
+         session, and that is where the sender is reading, not this inbox. Your shell \n\
          is read-only: answer and look things up yourself, and send anything that changes \n\
          files, has side effects or takes long to `lead` as a task request.\n",
         name = agent.display_name,

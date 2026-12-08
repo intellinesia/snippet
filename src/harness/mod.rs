@@ -904,7 +904,7 @@ mod meta_tools;
 mod persistence;
 pub mod presence;
 pub(crate) use persistence::ensure_snippet_gitignored;
-mod prompts;
+pub(crate) mod prompts;
 mod runner;
 pub mod state;
 mod step;

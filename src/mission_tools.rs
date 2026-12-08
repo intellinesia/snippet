@@ -202,7 +202,7 @@ impl Tool for AnswerWorker {
             description: "Answer the question a worker session is paused on, as if the user answered it there. The worker resumes with the answer.".into(),
             input_schema: schema(json!({
                 "session_id": {"type": "string", "description": "The waiting session's id, from the <worker_question>."},
-                "answer": {"type": "string", "description": "The answer, e.g. \"Blue — the user wants colour files blue.\""}
+                "answer": {"type": "string", "description": "The answer, e.g. \"Blue: the user wants colour files blue.\""}
             }), &["session_id", "answer"]),
         }
     }
@@ -2073,7 +2073,7 @@ async fn open_folder_session(
     }
     let note = if moved {
         format!(
-            "Created idle in {} — sessions never run in Lead's own folder. Give it work with tasks.create(session, handoff_mode=fresh); the work itself happens in that session.",
+            "Created idle in {}; sessions never run in Lead's own folder. Give it work with tasks.create(session, handoff_mode=fresh); the work itself happens in that session.",
             folder.display()
         )
     } else {
@@ -2505,7 +2505,7 @@ async fn create_task(
         let resolved = resolve_target_session(&args.session_id)?;
         if crate::session::is_inbox_session_id(&resolved) {
             return Err(ToolError::msg(
-                "that session is an agent's inbox — it answers messages and routes work, it cannot \
+                "that session is an agent's inbox: it answers messages and routes work, it cannot \
                  do work. Dispatch to a session in the target workspace instead; read.sessions \
                  does not offer inboxes.",
             ));
@@ -2820,7 +2820,7 @@ async fn create_task(
                 &crate::coordination::NewBoardEntry {
                     session_id: Some(&task.session_id),
                     workspace: None,
-                    summary: &format!("{} — claimed: {}", task.id, task.title),
+                    summary: &format!("{} - claimed: {}", task.id, task.title),
                     correlation_id: Some(task.id.as_str()),
                     created_at: &event.created_at,
                 },
@@ -3314,7 +3314,7 @@ pub(crate) fn require_working_agent(store: &Store, agent_id: &str) -> Result<(),
         .map_err(|e| ToolError::msg(format!("look up agent: {e}")))?
     {
         None => Err(ToolError::msg(format!(
-            "unknown agent `{agent_id}` — snippet tool list_coordination_agents shows the directory"
+            "unknown agent `{agent_id}`; snippet tool list_coordination_agents shows the directory"
         ))),
         Some(agent) if agent.status != crate::coordination::types::AgentStatus::Active => {
             Err(ToolError::msg(format!(
@@ -3335,7 +3335,7 @@ pub(crate) async fn check_profile(name: &str) -> Result<(), ToolError> {
         .map_err(|e| ToolError::msg(format!("read config: {e}")))?;
     if !config.profile_names().iter().any(|known| known == name) {
         return Err(ToolError::msg(format!(
-            "unknown profile `{name}` — snippet tool list_profiles shows the available names"
+            "unknown profile `{name}`; snippet tool list_profiles shows the available names"
         )));
     }
     Ok(())
@@ -4553,7 +4553,7 @@ pub(crate) fn announce_report(
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{} — {verb}: {summary_for_board}", task.id),
+                summary: &format!("{} - {verb}: {summary_for_board}", task.id),
                 correlation_id: Some(&task.id),
                 created_at: &now,
             },
@@ -5069,7 +5069,7 @@ mod tests {
         assert_eq!(
             db.list_task_agents(&task_id).unwrap()[0].status,
             "active",
-            "still the desk's own claim — dispatch will not offer it"
+            "still the desk's own claim; dispatch will not offer it"
         );
     }
 
