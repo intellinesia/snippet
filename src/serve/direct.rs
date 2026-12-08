@@ -773,7 +773,7 @@ const DESK_MAX_WAIT_SECS: i64 = 30;
 const DESK_SWEEP_SECS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer. No routing, queue or task mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that conversation: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -802,6 +802,7 @@ pub(crate) fn group_rosters(
 pub(crate) fn desk_events_envelope(
     events: &[crate::coordination::desk_inbox::DeskEvent],
     rosters: &[(String, String)],
+    contexts: &[(String, String)],
 ) -> String {
     let mut envelope = crate::envelope::Envelope::new("desk_events")
         .attr("count", events.len().to_string());
@@ -810,6 +811,9 @@ pub(crate) fn desk_events_envelope(
     }
     for (thread, line) in rosters {
         envelope = envelope.child_with("roster", &[("group", thread.as_str())], line);
+    }
+    for (thread, lines) in contexts {
+        envelope = envelope.child_with("thread_context", &[("thread", thread.as_str())], lines);
     }
     for e in events {
         let priority = e.priority.to_string();
@@ -868,7 +872,8 @@ async fn present_desk_batches(d: &Shared, now: &str) {
             };
             drop(tx);
             let rosters = group_rosters(&d.store, &batch.events);
-            let mut envelope = desk_events_envelope(&batch.events, &rosters);
+            let contexts = d.store.desk_thread_contexts(&batch.agent_id, &batch.events);
+            let mut envelope = desk_events_envelope(&batch.events, &rosters, &contexts);
             let batch_ids: Vec<&str> = batch.events.iter().map(|e| e.id.as_str()).collect();
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
@@ -4342,7 +4347,7 @@ mod tests {
         let events = vec![event("one", &g), event("two", "direct:x"), event("three", &g)];
         let rosters = super::group_rosters(&db, &events);
         assert_eq!(rosters, [(g.clone(), "acra (lead); snippet: client UI".to_string())]);
-        let text = super::desk_events_envelope(&events, &rosters);
+        let text = super::desk_events_envelope(&events, &rosters, &[]);
         assert_eq!(text.matches("<roster ").count(), 1, "{text}");
         assert!(text.contains(&format!("<roster group=\"{g}\">acra (lead); snippet: client UI</roster>")), "{text}");
     }
@@ -4365,7 +4370,9 @@ mod tests {
                 "2026-11-26T10:00:00Z",
             )
             .unwrap();
-        let text = super::desk_events_envelope(&[e.clone()], &[]);
+        let context = [("t1".to_string(), "[msg:m0] human: earlier\n[msg:m1] you: on it".to_string())];
+        let text = super::desk_events_envelope(&[e.clone()], &[], &context);
+        assert!(text.contains("<thread_context thread=\"t1\">\n[msg:m0] human: earlier\n[msg:m1] you: on it\n</thread_context>"), "{text}");
         assert!(crate::envelope::is(&text, "desk_events"));
         assert_eq!(crate::envelope::child(&text, "event").as_deref(), Some("ping"));
         let attrs = crate::envelope::child_attrs(&text, "event");
@@ -4382,7 +4389,7 @@ mod tests {
         peer.thread_id = "direct:agent:a|agent:b".into();
         super::enqueue_direct_for_desk(&store, "a", &peer).unwrap();
         let open = store.list_open_desk_events("a", 10).unwrap();
-        let text = super::desk_events_envelope(&open, &[]);
+        let text = super::desk_events_envelope(&open, &[], &[]);
         assert!(!text.contains("user_waiting"), "{text}");
 
         super::enqueue_direct_for_desk(&store, "a", &event(1, "human", "why so slow?", "agent:a")).unwrap();
@@ -4395,14 +4402,14 @@ mod tests {
             .find(|e| e.thread_id.as_deref() == Some("direct:agent:a|human:local"))
             .unwrap()
             .clone();
-        let text = super::desk_events_envelope(&open, &[]);
+        let text = super::desk_events_envelope(&open, &[], &[]);
         assert!(text.contains("user_waiting: the user is waiting"), "{text}");
         assert!(text.contains("never imply something is done"), "{text}");
         assert_eq!(text.matches("user_waiting=\"yes\"").count(), 1, "{text}");
 
         store.ack_desk_events("a", &[human.id.clone()], "2026-01-01T00:01:00Z").unwrap();
         let settled = store.get_desk_event("a", &human.id).unwrap().unwrap();
-        assert!(!super::desk_events_envelope(&[settled], &[]).contains("user_waiting"));
+        assert!(!super::desk_events_envelope(&[settled], &[], &[]).contains("user_waiting"));
     }
 
     #[test]

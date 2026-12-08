@@ -11,6 +11,9 @@ use super::{Store, StoreError};
 pub const APPROVAL_PRIORITY: i64 = 50;
 const SUMMARY_PART_CHARS: usize = 800;
 const RECENT_PARTS: usize = 4;
+const CONTEXT_MESSAGES: usize = 5;
+const CONTEXT_CHARS: usize = 240;
+const CONTEXT_THREADS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeskEvent {
@@ -149,7 +152,103 @@ fn parts_of(payload: &Value) -> (i64, Vec<String>) {
     (count, recent)
 }
 
+fn shown_message_ids(events: &[DeskEvent]) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for e in events {
+        let mut rest = e.summary.as_str();
+        while let Some(start) = rest.find("[msg:") {
+            rest = &rest[start + 5..];
+            if let Some(end) = rest.find(']') {
+                ids.insert(rest[..end].to_string());
+                rest = &rest[end..];
+            }
+        }
+        if let Some(id) = e.payload.get("event_id").and_then(Value::as_str) {
+            ids.insert(id.to_string());
+        }
+    }
+    ids
+}
+
+fn context_line(agent_id: &str, m: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+    let field = |k: &str| {
+        m.payload
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let speaker = match m.actor_kind.as_str() {
+        "human" => "human".to_string(),
+        "agent" if m.actor_id == agent_id => "you".to_string(),
+        "agent" => m.actor_id.clone(),
+        other => format!("{other}:{}", m.actor_id),
+    };
+    let quote = field("reply_to")
+        .or(field("in_reply_to"))
+        .map(|id| format!(" (re msg:{id})"))
+        .unwrap_or_default();
+    let text = match (field("reaction"), field("body")) {
+        (Some(reaction), _) => format!("reacted :{reaction}"),
+        (None, Some(body)) => clip(body, CONTEXT_CHARS),
+        (None, None) => return None,
+    };
+    Some(format!("[msg:{}] {speaker}{quote}: {text}", m.event_id))
+}
+
 impl Store {
+    /// The recent conversation around each chat thread in a desk batch: one
+    /// block per thread, at most [`CONTEXT_MESSAGES`] lines of the thread's
+    /// newest messages the batch does not already show, and only for threads
+    /// the agent takes part in.
+    pub fn desk_thread_contexts(
+        &self,
+        agent_id: &str,
+        events: &[DeskEvent],
+    ) -> Vec<(String, String)> {
+        let shown = shown_message_ids(events);
+        let mut out: Vec<(String, String)> = Vec::new();
+        for e in events {
+            if out.len() >= CONTEXT_THREADS {
+                break;
+            }
+            let Some(thread) = e.thread_id.as_deref() else {
+                continue;
+            };
+            if !(is_chat_kind(&e.kind) || e.kind == "round") || out.iter().any(|(t, _)| t == thread) {
+                continue;
+            }
+            let member = if thread.starts_with("group:") {
+                self.is_group_member(thread, "agent", agent_id).unwrap_or(false)
+            } else if let Some(ends) = thread.strip_prefix("direct:") {
+                let me = super::direct::actor_ref("agent", agent_id);
+                ends.split('|').any(|end| end == me)
+            } else {
+                false
+            };
+            if !member {
+                continue;
+            }
+            let fetch = (CONTEXT_MESSAGES + shown.len()).min(40) as u32;
+            let Ok(recent) = self.recent_thread_messages(thread, fetch) else {
+                continue;
+            };
+            let mut lines: Vec<String> = recent
+                .iter()
+                .rev()
+                .filter(|m| !shown.contains(&m.event_id))
+                .filter_map(|m| context_line(agent_id, m))
+                .take(CONTEXT_MESSAGES)
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            lines.reverse();
+            out.push((thread.to_string(), lines.join("\n")));
+        }
+        out
+    }
+
     /// Chat kinds with a thread coalesce into that thread's open row; every
     /// other kind is a new ordered row. A relay (approval or question) with a
     /// `source_ref` is enqueued once per ref.
@@ -1067,5 +1166,139 @@ mod tests {
         assert_eq!(open[0].id, other.id);
         let closed = store.get_desk_event("a", &approval.id).unwrap().unwrap();
         assert_eq!(closed.resolution.as_deref(), Some("restart"));
+    }
+
+    fn agents(store: &Store, ids: &[&str]) {
+        for id in ids {
+            store
+                .create_agent(&crate::coordination::types::Agent {
+                    id: (*id).into(),
+                    display_name: (*id).into(),
+                    handle: (*id).into(),
+                    kind: crate::coordination::types::AgentKind::Worker,
+                    status: crate::coordination::types::AgentStatus::Active,
+                    capabilities: vec![],
+                })
+                .unwrap();
+        }
+    }
+
+    fn seen(store: &Store, agent: &str, msg: &crate::coordination::types::CoordinationEvent, kind: &str) -> DeskEvent {
+        let from = if msg.actor_kind == "human" { "human".to_string() } else { msg.actor_id.clone() };
+        let body = msg.payload["body"].as_str().unwrap_or_default();
+        store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: agent.into(),
+                    kind: kind.into(),
+                    thread_id: Some(msg.thread_id.clone()),
+                    reply_thread: Some(msg.thread_id.clone()),
+                    source_ref: Some(msg.event_id.clone()),
+                    summary: format!("{from} [msg:{}]: {body}", msg.event_id),
+                    payload: Some(json!({"event_id": msg.event_id})),
+                    wake: true,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn group_batches_carry_one_capped_context_block_without_repeating_shown_messages() {
+        let store = Store::open_in_memory().unwrap();
+        agents(&store, &["a", "b", "c"]);
+        let g = store
+            .create_group("harness", ("human", "human"), &["a".into(), "b".into()], Some("a"), T0)
+            .unwrap()
+            .id;
+        let long = "x".repeat(1000);
+        let mut posts = Vec::new();
+        for i in 0..8 {
+            let (actor, body) = match i % 3 {
+                0 => (("human", "human"), format!("question {i}")),
+                1 => (("agent", "a"), format!("on it {i}")),
+                _ => (("agent", "b"), if i == 5 { long.clone() } else { format!("note {i}") }),
+            };
+            let reply = (i == 4).then(|| posts.last().map(|p: &crate::coordination::types::CoordinationEvent| p.event_id.clone())).flatten();
+            posts.push(
+                store
+                    .post_group_message(&g, actor, &body, &[], reply.as_deref(), &format!("k{i}"), T0)
+                    .unwrap(),
+            );
+        }
+        seen(&store, "a", &posts[6], "group");
+        seen(&store, "a", &posts[7], "group");
+        let events = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(events.len(), 1, "same-thread chat coalesces");
+        let contexts = store.desk_thread_contexts("a", &events);
+        assert_eq!(contexts.len(), 1);
+        let (thread, text) = &contexts[0];
+        assert_eq!(thread, &g);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), CONTEXT_MESSAGES, "{text}");
+        assert!(!text.contains(&posts[6].event_id) && !text.contains(&posts[7].event_id), "{text}");
+        assert!(lines[0].starts_with(&format!("[msg:{}]", posts[1].event_id)), "{text}");
+        assert!(lines[0].contains("] you: on it 1"), "{text}");
+        assert!(text.contains(&format!("(re msg:{})", posts[3].event_id)), "{text}");
+        assert!(lines[4].len() < CONTEXT_CHARS + 60, "{text}");
+
+        let round = NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "round".into(),
+            thread_id: Some(g.clone()),
+            summary: "You lead this round".into(),
+            wake: true,
+            ..Default::default()
+        };
+        store.enqueue_desk_event(&round, T0).unwrap();
+        let events = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(store.desk_thread_contexts("a", &events).len(), 1, "one block per thread");
+
+        seen(&store, "c", &posts[7], "group");
+        let outsider = store.list_open_desk_events("c", 10).unwrap();
+        assert!(store.desk_thread_contexts("c", &outsider).is_empty(), "non-members get no history");
+    }
+
+    #[test]
+    fn dm_batches_carry_the_preceding_exchange_only_to_participants() {
+        let store = Store::open_in_memory().unwrap();
+        agents(&store, &["a", "b"]);
+        let human = ("human", "human");
+        let me = ("agent", "a");
+        let m1 = store.send_direct_message(human, me, "why is it slow?", "d1", T0).unwrap();
+        let m2 = store.send_direct_message(me, human, "Checking the logs, a minute.", "d2", T0).unwrap();
+        let m3 = store.send_direct_message(human, me, "and the duplicates?", "d3", T0).unwrap();
+        let events = vec![seen(&store, "a", &m3, "dm")];
+        let contexts = store.desk_thread_contexts("a", &events);
+        assert_eq!(contexts.len(), 1);
+        let (thread, text) = &contexts[0];
+        assert_eq!(thread, &m3.thread_id);
+        assert_eq!(
+            text,
+            &format!(
+                "[msg:{}] human: why is it slow?\n[msg:{}] you: Checking the logs, a minute.",
+                m1.event_id, m2.event_id
+            )
+        );
+        let mut foreign = events[0].clone();
+        foreign.agent_id = "b".into();
+        assert!(store.desk_thread_contexts("b", &[foreign]).is_empty());
+    }
+
+    #[test]
+    fn context_is_capped_to_a_few_threads_per_batch() {
+        let store = Store::open_in_memory().unwrap();
+        agents(&store, &["a"]);
+        let mut events = Vec::new();
+        for i in 0..(CONTEXT_THREADS + 2) {
+            let peer = format!("p{i}");
+            agents(&store, &[peer.as_str()]);
+            store.send_direct_message(("agent", &peer), ("agent", "a"), "earlier", &format!("e{i}"), T0).unwrap();
+            let last = store.send_direct_message(("agent", &peer), ("agent", "a"), "latest", &format!("l{i}"), T0).unwrap();
+            events.push(seen(&store, "a", &last, "dm"));
+        }
+        assert_eq!(store.desk_thread_contexts("a", &events).len(), CONTEXT_THREADS);
     }
 }
