@@ -133,7 +133,7 @@ budget = "about 2.5k tokens; over budget, the oldest and lowest-value detail goe
 [how]
 calls = "read_memory (when offered) precedes update_memory; update_memory and write_table go in the same response; write_table fills every required section in one call""#;
 
-pub(super) fn summarizer_tools() -> Vec<crate::llm::NativeToolDefinition> {
+pub(crate) fn summarizer_tools() -> Vec<crate::llm::NativeToolDefinition> {
     // One tool that writes the ENTIRE table in a single call — a string field per
     // section. Filling it in one shot is the whole job (the loop only comes back
     // for a missing required section or a budget trim), which is what keeps the

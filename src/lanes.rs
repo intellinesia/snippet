@@ -860,7 +860,7 @@ impl LaneManager {
         };
         if record.status == LaneStatus::Running {
             return Err(format!(
-                "lane `{lane_id}` is still running; its report will will arrive as a <lane_report>."
+                "lane `{lane_id}` is still running; its report will arrive as a <lane_report>."
             ));
         }
         let check_paths = if !record.read_only && !record.paths.is_empty() {

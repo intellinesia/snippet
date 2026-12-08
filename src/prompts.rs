@@ -410,6 +410,23 @@ mod seat_layer_tests {
                 assert!(!text.contains('\u{2014}'), "{role} tool `{}` contains an em dash", d.name);
             }
         }
+        let key = Some("k".to_string());
+        let mut work = crate::session::work_tool_registry(key.clone(), None).definitions();
+        work.extend(crate::meta::conversation_meta_definitions_for(false, true));
+        let mut lead = crate::session::lead_tool_registry(key).definitions();
+        lead.extend(crate::meta::conversation_meta_definitions_for(false, false));
+        let code_mode = [
+            (crate::surface::SeatRole::Work, work),
+            (crate::surface::SeatRole::Lead, lead),
+        ]
+        .into_iter()
+        .flat_map(|(role, defs)| {
+            crate::code_mode::runner::seat_tools(role, defs, crate::config::ToolMode::Code).0
+        });
+        for d in code_mode.chain(crate::harness::prompts::summarizer_tools()) {
+            let text = format!("{} {}", d.description, d.input_schema);
+            assert!(!text.contains('\u{2014}'), "tool `{}` contains an em dash", d.name);
+        }
     }
 
     #[test]

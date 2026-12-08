@@ -466,7 +466,7 @@ fn round_envelope(
             let note = match session.as_ref().map(|s| s.status) {
                 _ if waiting.contains_key(&t.id) => {
                     format!(
-                        "waiting on {} — starts by itself",
+                        "waiting on {}; starts by itself",
                         waiting[&t.id].join(", ")
                     )
                 }
@@ -481,7 +481,7 @@ fn round_envelope(
                 Some(HarnessStatus::WaitingForInput) => "worker waiting for input".to_string(),
                 _ if t.status == TaskStatus::InProgress && idle > STALL_SECS => {
                     format!(
-                        "no worker activity, last update {} — may be stalled",
+                        "no worker activity, last update {}; may be stalled",
                         ago(idle)
                     )
                 }
@@ -565,7 +565,7 @@ fn round_envelope(
         .attr(
             "quiet_hours",
             if quiet_hours {
-                "yes — non-urgent pings are held until morning"
+                "yes; non-urgent pings are held until morning"
             } else {
                 ""
             },
