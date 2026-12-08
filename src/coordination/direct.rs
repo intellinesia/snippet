@@ -981,29 +981,6 @@ impl Store {
         })
     }
 
-    /// The newest `limit` conversational messages of a DM or group thread,
-    /// oldest first, without the daemon's own automatic or system posts.
-    pub fn recent_thread_messages(
-        &self,
-        thread_id: &str,
-        limit: u32,
-    ) -> Result<Vec<CoordinationEvent>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {EVENT_COLUMNS} FROM board_events
-                 WHERE thread_id = ?1
-                   AND event_type IN ('direct_message.sent', 'group_message')
-                   AND json_extract(payload_json, '$.auto') IS NULL
-                   AND COALESCE(json_extract(payload_json, '$.system'), 0) = 0
-                 ORDER BY sequence DESC LIMIT ?2"
-            ))?;
-            let rows = stmt.query_map(params![thread_id, limit], event_from_row)?;
-            let mut events = rows.collect::<Result<Vec<_>, _>>()?;
-            events.reverse();
-            Ok(events)
-        })
-    }
-
     /// Whether `agent_id` has sent anything on `thread_id` after `since`. The
     /// daemon's own acknowledgements (`auto` set) do not count as the agent.
     pub fn agent_replied_on_thread_since(
