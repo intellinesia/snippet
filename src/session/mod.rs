@@ -496,7 +496,7 @@ impl AgentRuntime {
             SessionRole::Coordination => {
                 let identity = config.agent.as_ref().ok_or_else(|| {
                     ToolError::msg(
-                        "a coordination session requires an agent identity — its board is per agent",
+                        "a coordination session requires an agent identity; its board is per agent",
                     )
                 })?;
                 Self::coordination(
@@ -1407,7 +1407,8 @@ fn effective_title(state: &HarnessState) -> String {
 pub(crate) fn request_label(request: &str) -> String {
     let text = request.trim();
     if let Some(job) = text
-        .strip_prefix("**Scheduled run — ")
+        .strip_prefix("**Scheduled run: ")
+        .or_else(|| text.strip_prefix("**Scheduled run — "))
         .and_then(|rest| rest.split("**").next())
     {
         return format!("Scheduled: {}", job.trim());
@@ -1816,6 +1817,10 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
     } else if matches!(kind, "call_prompt" | "call_state") {
         value["destination"] =
             serde_json::json!({"type": "session", "id": crate::lead::SESSION_ID});
+    } else if kind == "coordination_event"
+        && crate::coordination::unsend::is_unsent(&event["event"]["payload"])
+    {
+        return None;
     } else if kind == "coordination_event" && event["event"]["event_type"] == "group_message" {
         let source = &event["event"];
         let payload = &source["payload"];
@@ -1987,6 +1992,7 @@ fn notification_tuple_page(
     let mut has_more = more_rows;
     for row in rows {
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["created_at"]
                 .as_i64()
                 .is_some_and(|ts| ts >= now - NOTIFICATION_RETENTION_SECS)
@@ -2004,7 +2010,12 @@ fn notification_tuple_page(
             events.push(row);
         }
     }
-    Ok(serde_json::json!({"events": events, "next_cursor": cursor, "has_more": has_more}))
+    Ok(serde_json::json!({
+        "events": events,
+        "next_cursor": cursor,
+        "has_more": has_more,
+        "revoked": store.revoked_notification_ids().unwrap_or_default(),
+    }))
 }
 
 pub fn replay_notification_events(since: u64, limit: usize) -> Result<serde_json::Value, String> {
@@ -2038,6 +2049,7 @@ fn notification_page_from_store(
     if more_rows {
         page["has_more"] = serde_json::json!(true);
     }
+    page["revoked"] = serde_json::json!(store.revoked_notification_ids().unwrap_or_default());
     Ok(page)
 }
 
@@ -2055,6 +2067,7 @@ fn notification_page(
     for row in rows {
         let id = row["event_id"].as_u64().unwrap_or(cursor);
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["expires_at"]
                 .as_i64()
                 .is_some_and(|expiry| expiry > now)
@@ -2165,7 +2178,7 @@ pub fn create_blank_session_in(
     // row exists, whether or not any file was ever written for it.
     if !new_conversation && store.has_conversation(&id).unwrap_or(false) {
         return Err(
-            "this folder already has a default session — pass new_conversation=true or route to the existing id".into(),
+            "this folder already has a default session; pass new_conversation=true or route to the existing id".into(),
         );
     }
 

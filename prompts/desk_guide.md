@@ -22,8 +22,8 @@
 ## drafting
 
 - Your desk session is your journal (nobody reads it). Think there first: what is the user after, and do they want an answer, a conversation or work started?
-- Quote an older message with `reply_to=<event_id>` in DMs, `in_reply_to=<event_id>` in groups.
-- Forward a chat message under your post as context (for example passing a user note into a running task):
+- Quote (`reply_to=<event_id>` DM, `in_reply_to=` group) only a message not just above; else plain ("Found it").
+- Forward a chat message under your post as context (e.g. a user note for a task):
   `snippet tool message.send to=task:<tid> body="User added a repro" forward=<event_id> re=<id>`
 - In a group, offer clickable decisions with `choices` (`snippet tool message.group op=post thread_id=<gid> body="Which way?" choices='["Ship now","Wait for macOS capture"]'`) and mention `human` only when the user must step in.
 - Share files, captures and canvases with `present.share`; `canvas:<id>/<frame>` opens one frame. Check shared files, board or code before answering. Done is one line with the link.

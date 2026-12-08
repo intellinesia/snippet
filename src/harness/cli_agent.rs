@@ -1071,7 +1071,7 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
             .take(160)
             .collect();
         out.push_str(&format!(
-            "- `{}`({}) — {}\n",
+            "- `{}`({}): {}\n",
             def.name,
             args.join(", "),
             summary.trim_end_matches('.')
@@ -1212,7 +1212,7 @@ fn user_line_with_attachments(kind: CliKind, text: &str) -> Value {
             if kind_word == "image" {
                 images.push(path.clone());
                 if kind == CliKind::Antigravity {
-                    return format!("[attached image: {path} — open it with view_file to see it]");
+                    return format!("[attached image: {path}; open it with view_file to see it]");
                 }
             }
             format!("[attached {kind_word}: {path}]")

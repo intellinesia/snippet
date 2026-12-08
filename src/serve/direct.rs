@@ -48,6 +48,7 @@ pub(super) fn with_history(
         .iter()
         .filter(|prior| {
             prior.payload.get("auto").is_none()
+                && !crate::coordination::unsend::is_unsent(&prior.payload)
                 && !prior
                     .payload
                     .get("system")
@@ -695,7 +696,7 @@ fn tell_desk_of_question(
                 .attr("desk_may_answer", "no")
                 .child("held_for_user", reason);
             format!(
-                "only the user can answer this; do not post prose asking them to open the session — the daemon forwards the question card after {} minutes if still pending.",
+                "only the user can answer this; do not post prose asking them to open the session; the daemon forwards the question card after {} minutes if still pending.",
                 DESK_FALLBACK_SECS / 60
             )
         }
@@ -773,7 +774,7 @@ const DESK_MAX_WAIT_SECS: i64 = 30;
 const DESK_SWEEP_SECS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer. No routing, queue or task mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that exchange, reading the last few messages first only if it needs earlier context: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -795,6 +796,48 @@ pub(crate) fn group_rosters(
         }
     }
     out
+}
+
+const ALIAS_PEER_CAP: usize = 12;
+
+/// The `<aliases>` line for `self_id`: its own nickname marked as itself, then peers'.
+pub(crate) fn alias_note(
+    nicknames: &std::collections::HashMap<String, String>,
+    self_id: &str,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(nick) = nicknames.get(self_id).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        parts.push(format!(
+            "\"{nick}\" is the user's nickname for you ({self_id}); a message that says {nick} means you, not another agent."
+        ));
+    }
+    let mut peers: Vec<(&str, &str)> = nicknames
+        .iter()
+        .map(|(id, n)| (id.as_str(), n.trim()))
+        .filter(|(id, n)| *id != self_id && !n.is_empty())
+        .collect();
+    peers.sort();
+    if !peers.is_empty() {
+        let list: Vec<String> = peers
+            .iter()
+            .take(ALIAS_PEER_CAP)
+            .map(|(id, n)| format!("{n} = {id}"))
+            .collect();
+        parts.push(format!("Peer nicknames: {}.", list.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Prepend the current `<aliases>` for `self_id`, read now so renames reach a running desk.
+pub(crate) fn with_aliases(store: &crate::store::Store, self_id: &str, envelope: String) -> String {
+    let nicknames = store.agent_nicknames().unwrap_or_default();
+    match alias_note(&nicknames, self_id) {
+        Some(note) => crate::envelope::insert_first_child(
+            &envelope,
+            &format!("<aliases>{}</aliases>", crate::envelope::escape_text(&note)),
+        ),
+        None => envelope,
+    }
 }
 
 /// One `<desk_events>` envelope for a batch, most pressing first, with one
@@ -868,7 +911,11 @@ async fn present_desk_batches(d: &Shared, now: &str) {
             };
             drop(tx);
             let rosters = group_rosters(&d.store, &batch.events);
-            let mut envelope = desk_events_envelope(&batch.events, &rosters);
+            let mut envelope = with_aliases(
+                &d.store,
+                &batch.agent_id,
+                desk_events_envelope(&batch.events, &rosters),
+            );
             let batch_ids: Vec<&str> = batch.events.iter().map(|e| e.id.as_str()).collect();
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
@@ -1115,7 +1162,7 @@ pub(crate) fn relay_stop(
         envelope = envelope.child("question", text);
         {
             note.push_str(&format!(
-                " Answer it with task.answer when you can; if it is held for the user, do not post prose — the daemon forwards the question card after {} minutes if still pending.",
+                " Answer it with task.answer when you can; if it is held for the user, do not post prose; the daemon forwards the question card after {} minutes if still pending.",
                 DESK_FALLBACK_SECS / 60
             ));
         }
@@ -1430,7 +1477,7 @@ pub(super) async fn ensure_agent_inbox(d: &Shared, agent_id: &str) -> Result<(),
         "# {name}\n\nYou are {name}, a durable agent in this device's coordination \
          directory. Direct messages from the human and from peer agents arrive in this \
          inbox. Answer each one where it came from: the envelope's `reply_to` names that \n\
-         session, and that is where the sender is reading — not this inbox. Your shell \n\
+         session, and that is where the sender is reading, not this inbox. Your shell \n\
          is read-only: answer and look things up yourself, and send anything that changes \n\
          files, has side effects or takes long to `lead` as a task request.\n",
         name = agent.display_name,
@@ -1710,7 +1757,11 @@ async fn deliver_direct(
             deliver_by_urgency(
                 d,
                 &session_id,
-                direct_message_envelope(event, &history),
+                with_aliases(
+                    &d.store,
+                    &session_owner(d, &session_id),
+                    direct_message_envelope(event, &history),
+                ),
                 &event.payload,
                 event.actor_kind == "human"
                     || event
@@ -1774,11 +1825,15 @@ async fn deliver_direct(
             } else {
                 "human".to_string()
             };
-            let envelope = session_message_envelope(
-                event,
-                Some(&reply_to),
-                "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
-                &body,
+            let envelope = with_aliases(
+                &d.store,
+                &session_owner(d, &session_id),
+                session_message_envelope(
+                    event,
+                    Some(&reply_to),
+                    "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
+                    &body,
+                ),
             );
             deliver_by_urgency(
                 d,
@@ -1867,7 +1922,7 @@ async fn deliver_direct(
         .into_iter()
         .filter(|prior| prior.sequence < event.sequence)
         .collect();
-    let envelope = direct_message_envelope(event, &history);
+    let envelope = with_aliases(&d.store, agent_id, direct_message_envelope(event, &history));
     drop(tx);
     // The user is talking to the agent: steer a running desk turn rather than
     // wait behind it, as an agent's reply already does.
@@ -2087,6 +2142,16 @@ fn desk_open_tasks_envelope(
         crate::envelope::escape_text(tasks_block.trim_end())
     );
     crate::envelope::insert_before_child(&envelope, "body", &now)
+}
+
+fn session_owner(d: &crate::serve::Daemon, session_id: &str) -> String {
+    let row_agent = d
+        .store
+        .get_session_row(session_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.agent_id);
+    crate::session::owner_agent_id_for(session_id, row_agent.as_deref())
 }
 
 fn agent_reply_envelope(
@@ -2523,6 +2588,49 @@ pub(super) async fn direct_list_messages(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("read direct messages: {error}"),
         ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct UnsendReq {
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+/// POST /coordination/messages/:event_id/unsend {thread_id?} — the user
+/// unsends a group post or direct message within 30 minutes of posting. The
+/// event keeps its id and sequence with its content redacted; clients get a
+/// silent `message_unsent` frame. Errors carry `code`.
+pub(super) async fn unsend_message(
+    axum::extract::Path(event_id): axum::extract::Path<String>,
+    State(d): State<Shared>,
+    body: Option<Json<UnsendReq>>,
+) -> Response {
+    use crate::coordination::unsend::UnsendError;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let thread = req.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let now = chrono::Utc::now().to_rfc3339();
+    match d.store.unsend_message(&event_id, thread, ("human", crate::coordination::LOCAL_HUMAN_ID), &now) {
+        Ok(unsent) => {
+            crate::coordination::unsend::announce(&unsent);
+            Json(json!({
+                "event": unsent.event,
+                "revoked_notifications": unsent.revoked_notifications,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let status = match &error {
+                UnsendError::NotFound(_) => StatusCode::NOT_FOUND,
+                UnsendError::WrongThread { .. } | UnsendError::NotUnsendable(..) => {
+                    StatusCode::BAD_REQUEST
+                }
+                UnsendError::NotAllowed => StatusCode::FORBIDDEN,
+                UnsendError::AlreadyUnsent(_) | UnsendError::Expired(_) => StatusCode::CONFLICT,
+                UnsendError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({"error": error.to_string(), "code": error.code()}))).into_response()
+        }
     }
 }
 
@@ -4366,12 +4474,77 @@ mod tests {
             )
             .unwrap();
         let text = super::desk_events_envelope(&[e.clone()], &[]);
+        assert!(!text.contains("thread_context"), "{text}");
         assert!(crate::envelope::is(&text, "desk_events"));
         assert_eq!(crate::envelope::child(&text, "event").as_deref(), Some("ping"));
         let attrs = crate::envelope::child_attrs(&text, "event");
         assert!(attrs.contains(&("id".to_string(), e.id.clone())));
         assert!(attrs.contains(&("reply_thread".to_string(), "t1".to_string())));
         assert!(attrs.contains(&("mention".to_string(), "yes".to_string())));
+    }
+
+    #[test]
+    fn desk_and_direct_envelopes_name_the_desks_own_nickname_as_itself() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        for id in ["snippet", "acra", "plain"] {
+            store.create_agent(&agent(id)).unwrap();
+        }
+        store.set_agent_nickname("snippet", Some("Duke")).unwrap();
+        store.set_agent_nickname("acra", Some("Ari")).unwrap();
+        let mut duke = event(1, "local", "duke", "agent:snippet");
+        duke.thread_id = "direct:agent:snippet|human:local".into();
+        super::enqueue_direct_for_desk(&store, "snippet", &duke).unwrap();
+        let mut not_duke = event(2, "local", "you are not duke?", "agent:snippet");
+        not_duke.thread_id = duke.thread_id.clone();
+        super::enqueue_direct_for_desk(&store, "snippet", &not_duke).unwrap();
+        let open = store.list_open_desk_events("snippet", 10).unwrap();
+        let render = || super::with_aliases(&store, "snippet", super::desk_events_envelope(&open, &[]));
+
+        let text = render();
+        assert!(crate::envelope::is(&text, "desk_events"), "{text}");
+        let aliases = crate::envelope::child(&text, "aliases").unwrap();
+        assert!(aliases.contains("\"Duke\" is the user's nickname for you (snippet)"), "{text}");
+        assert!(aliases.contains("means you, not another agent"), "{text}");
+        assert!(aliases.contains("Peer nicknames: Ari = acra."), "{text}");
+        assert!(text.find("<aliases>").unwrap() < text.find("<event ").unwrap(), "{text}");
+        assert!(text.contains("you are not duke?"), "{text}");
+
+        store.set_agent_nickname("snippet", Some("Duchess")).unwrap();
+        let renamed = render();
+        assert!(renamed.contains("\"Duchess\" is the user's nickname for you (snippet)"), "{renamed}");
+        assert!(!renamed.contains("\"Duke\""), "{renamed}");
+
+        let direct = super::with_aliases(&store, "snippet", super::direct_message_envelope(&duke, &[]));
+        assert!(crate::envelope::is(&direct, "direct_message"), "{direct}");
+        assert_eq!(crate::envelope::child(&direct, "body").as_deref(), Some("duke"));
+        assert!(crate::envelope::child(&direct, "aliases").unwrap().contains("\"Duchess\" is the user's nickname for you (snippet)"));
+
+        let peer_view = super::with_aliases(&store, "acra", super::direct_message_envelope(&duke, &[]));
+        let peer_aliases = crate::envelope::child(&peer_view, "aliases").unwrap();
+        assert!(peer_aliases.contains("\"Ari\" is the user's nickname for you (acra)"), "{peer_view}");
+        assert!(peer_aliases.contains("Duchess = snippet"), "{peer_view}");
+
+        let plain = super::with_aliases(&store, "plain", super::direct_message_envelope(&duke, &[]));
+        assert!(!crate::envelope::child(&plain, "aliases").unwrap().contains("for you"), "{plain}");
+        store.set_agent_nickname("snippet", None).unwrap();
+        store.set_agent_nickname("acra", None).unwrap();
+        let bare = super::direct_message_envelope(&duke, &[]);
+        assert_eq!(super::with_aliases(&store, "snippet", bare.clone()), bare);
+    }
+
+    #[test]
+    fn desk_batches_show_only_the_new_message_and_leave_earlier_context_to_the_desk() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let (human, me) = (("human", "human"), ("agent", "a"));
+        store.send_direct_message(human, me, "why is it slow?", "d1", "2026-11-26T10:00:00Z").unwrap();
+        store.send_direct_message(me, human, "Checking the logs.", "d2", "2026-11-26T10:00:01Z").unwrap();
+        let latest = store.send_direct_message(human, me, "and the duplicates?", "d3", "2026-11-26T10:00:02Z").unwrap();
+        super::enqueue_direct_for_desk(&store, "a", &latest).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        let text = super::desk_events_envelope(&open, &[]);
+        assert!(text.contains("and the duplicates?"), "{text}");
+        assert!(!text.contains("thread_context") && !text.contains("why is it slow?") && !text.contains("Checking the logs."), "{text}");
+        assert!(text.contains("reading the last few messages first only if it needs earlier context"), "{text}");
     }
 
     #[test]

@@ -242,13 +242,13 @@ pub fn claim_or_decline(
     let (kind, summary) = if claim {
         (
             crate::coordination::BoardEntryKind::Dispatched,
-            format!("{offer_id} — claimed lane: {}", offer.title),
+            format!("{offer_id} - claimed lane: {}", offer.title),
         )
     } else {
         (
             crate::coordination::BoardEntryKind::Noted,
             format!(
-                "{offer_id} — declined lane {}: {}",
+                "{offer_id} - declined lane {}: {}",
                 offer.title,
                 note.unwrap_or("")
             ),
@@ -311,7 +311,7 @@ pub fn withdraw(
             session_id: Some(session_id),
             workspace: None,
             summary: &format!(
-                "{offer_id} — lane offer withdrawn: {} — {reason}",
+                "{offer_id} - lane offer withdrawn: {} ({reason})",
                 offer.title
             ),
             correlation_id: Some(offer_id),
@@ -435,9 +435,9 @@ pub fn offer_lane(
         &now,
     )?;
     let summary = if merged {
-        format!("{} — lane offer resent: {}", offer.id, offer.title)
+        format!("{} - lane offer resent: {}", offer.id, offer.title)
     } else {
-        format!("{} — lane offered to you: {}", offer.id, offer.title)
+        format!("{} - lane offered to you: {}", offer.id, offer.title)
     };
     let _ = store.record_board_entry(
         agent_id,

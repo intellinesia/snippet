@@ -230,7 +230,7 @@ fn render_lanes(state: &HarnessState) -> String {
             LaneStatus::Running => unreachable!("filtered above"),
         };
         text.push_str(&format!(
-            "\n- \"{}\"{} — {status} ({})",
+            "\n- \"{}\"{}: {status} ({})",
             clip(&l.title, 40),
             tags(l),
             l.id

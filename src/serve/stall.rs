@@ -289,6 +289,57 @@ pub(super) fn seat_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
     touched
 }
 
+/// How long a session may sit waiting without a visible ask before its desk
+/// hears, so a question still being written is not flagged.
+const INVISIBLE_ASK_GRACE_SECS: i64 = 60;
+
+/// Tell each desk, once per waiting spell, about a session of its parked on the
+/// user with no question or approval the user can see. Returns the sessions newly flagged.
+pub(super) fn invisible_ask_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
+    let stamp = now.to_rfc3339();
+    let mut flagged = Vec::new();
+    for ask in super::agent_now::invisible_asks(store) {
+        let waited = DateTime::parse_from_rfc3339(&ask.updated_at)
+            .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
+            .unwrap_or(i64::MAX);
+        if waited < INVISIBLE_ASK_GRACE_SECS {
+            continue;
+        }
+        let link = format!("[{}](session:{})", ask.title.trim(), ask.session_id);
+        let event = crate::coordination::desk_inbox::NewDeskEvent {
+            agent_id: ask.desk.clone(),
+            kind: "invisible_ask".into(),
+            reply_thread: Some("human".into()),
+            source_ref: Some(format!("invisible-ask:{}:{}", ask.session_id, ask.mark)),
+            priority: 15,
+            summary: format!(
+                "{link} is waiting for the user, but the user has no question or approval to see, so it would sit forever. Check it with read.session. If it needs the user, ask them yourself: message.send to human, kind question, with {link} verbatim. If it does not, tell it to carry on: message.send to session:{}. event.noop if it has already moved on.",
+                ask.session_id
+            ),
+            payload: Some(serde_json::json!({
+                "session": ask.session_id,
+                "link": link,
+                "event": "invisible_ask",
+            })),
+            wake: true,
+            ..Default::default()
+        };
+        let told: bool = store
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE agent_id = ?1 AND source_ref = ?2)",
+                    rusqlite::params![event.agent_id, event.source_ref],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or(true);
+        if !told && store.enqueue_desk_event(&event, &stamp).is_ok() {
+            flagged.push(ask.session_id);
+        }
+    }
+    flagged
+}
+
 const OWED_AFTER_MINUTES: i64 = 20;
 
 /// Notices for questions and blockers that have waited past the threshold with no
@@ -631,6 +682,73 @@ mod tests {
             .add_task_agent_full(id, "w", "implementer", None, "", seat, &at)
             .unwrap();
         at
+    }
+
+    fn wait_in(store: &Store, session: &str, desk: &str, minutes_ago: i64, ask: bool) {
+        let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+        let questions = serde_json::json!({"questions": [{"text": "Ship it?"}]});
+        let scalar = if ask {
+            serde_json::json!({"pending_question": questions})
+        } else {
+            serde_json::json!({})
+        };
+        store
+            .save_session_scalar(
+                session,
+                "wk",
+                "/tmp",
+                Some("Worker"),
+                "waiting_for_input",
+                &scalar.to_string(),
+                &at,
+                &at,
+            )
+            .unwrap();
+        store
+            .set_session_role(session, "standard", Some(desk))
+            .unwrap();
+        let event = if ask {
+            crate::harness::HarnessEvent::UserQuestion { questions }
+        } else {
+            crate::harness::HarnessEvent::AssistantText {
+                text: "Shall I go on?".into(),
+                quiet: false,
+            }
+        };
+        store
+            .append_conversation_events(session, &[event], &at)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_invisible_ask_tells_its_desk_once_per_spell() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        wait_in(&store, "s-hidden", "w", 5, false);
+        wait_in(&store, "s-asks", "w", 5, true);
+        wait_in(&store, "s-fresh", "w", 0, false);
+        let now = Utc::now();
+
+        assert_eq!(
+            invisible_ask_sweep(&store, now),
+            vec!["s-hidden".to_string()]
+        );
+        assert!(invisible_ask_sweep(&store, now).is_empty());
+        let open = store.list_open_desk_events("w", 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, "invisible_ask");
+        assert!(open[0].summary.contains("[Worker](session:s-hidden)"));
+
+        store
+            .resolve_desk_events("w", &[open[0].id.clone()], "noop", &now.to_rfc3339())
+            .unwrap();
+        assert!(invisible_ask_sweep(&store, now).is_empty());
+
+        wait_in(&store, "s-hidden", "w", 3, false);
+        assert_eq!(
+            invisible_ask_sweep(&store, now),
+            vec!["s-hidden".to_string()]
+        );
     }
 
     fn not_started_notes(store: &Store, id: &str) -> Vec<String> {

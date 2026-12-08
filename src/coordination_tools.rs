@@ -42,6 +42,7 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
     registry.insert(crate::mission_tools::ReachPolicyTool);
     registry.insert(ShareArtifactTool);
     registry.insert(GroupThread);
+    registry.insert(UnsendMessage);
     // One chat surface over every thread kind: list them, read any, post to any.
     registry.insert(Chats);
     registry.insert(ReadChat);
@@ -566,6 +567,7 @@ fn thread_page(
     let messages: Vec<Value> = events
         .iter()
         .filter(|event| !hide_auto || event.payload.get("auto").is_none())
+        .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
         .map(flatten_event)
         .collect();
     Ok(json!({
@@ -795,7 +797,7 @@ impl Tool for SendAgentMessage {
             {
                 None => {
                     return Err(ToolError::msg(format!(
-                        "unknown agent `{to_id}` — snippet tool list_coordination_agents shows the directory. Use `human` to reply to the person."
+                        "unknown agent `{to_id}`; snippet tool list_coordination_agents shows the directory. Use `human` to reply to the person."
                     )));
                 }
                 Some(agent)
@@ -987,7 +989,7 @@ impl Tool for SendAgentMessage {
             "thread_id": saved.thread_id,
             "sequence": saved.sequence,
             "to": format!("{to_kind}:{to_id}"),
-            "note": "Accepted and queued for delivery. This is conversation only — it does not start work.",
+            "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
         });
         if desk_to_user && reaction.is_none() && body.chars().count() > 400 {
             res["hint"] = json!(
@@ -1014,7 +1016,7 @@ impl Tool for ReadAgentThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_agent_thread".into(),
-            description: "Read your direct conversation with one agent — or with `human`/`local` for the user — oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history. For group threads, task rooms and any thread by id, use read_chat.".into(),
+            description: "Read your direct conversation with one agent (or with `human`/`local` for the user), oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history. For group threads, task rooms and any thread by id, use read_chat.".into(),
             input_schema: schema(
                 json!({
                     "peer":{"type":"string","description":"peer agent id or `human`"},
@@ -1052,7 +1054,11 @@ impl Tool for ReadAgentThread {
         Ok(ToolResult::success(json!({
             "thread_id": thread_id,
             "peer": if peer_kind == "human" { "human" } else { peer },
-            "messages": events.iter().map(flatten_event).collect::<Vec<_>>(),
+            "messages": events
+                .iter()
+                .filter(|e| !crate::coordination::unsend::is_unsent(&e.payload))
+                .map(flatten_event)
+                .collect::<Vec<_>>(),
             "oldest_sequence": events.first().map(|e| e.sequence).unwrap_or(0),
             "newest_sequence": events.last().map(|e| e.sequence).unwrap_or(0),
         })))
@@ -1204,7 +1210,7 @@ impl Tool for ReadCoordinationBoard {
             Some(raw) => Some(crate::coordination::BoardEntryKind::parse(raw).ok_or_else(
                 || {
                     ToolError::msg(format!(
-                        "unknown kind `{raw}` — use dispatched, reported, noted, or progress"
+                        "unknown kind `{raw}`; use dispatched, reported, noted, or progress"
                     ))
                 },
             )?),
@@ -1919,7 +1925,7 @@ impl Tool for ClaimAndDispatchTask {
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&queued.session_id),
                 workspace: None,
-                summary: &format!("{task_id} — claimed: {}", task.title),
+                summary: &format!("{task_id} - claimed: {}", task.title),
                 correlation_id: Some(task_id),
                 created_at: &event.created_at,
             },
@@ -2016,7 +2022,7 @@ impl Tool for DeclineTask {
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{task_id} — declined: {reason}"),
+                summary: &format!("{task_id} - declined: {reason}"),
                 correlation_id: Some(task_id),
                 created_at: &now,
             },
@@ -2045,6 +2051,72 @@ impl Tool for DeclineTask {
             "task_id": task_id,
             "note": "Lead has been told why; the task waits as blocked until it is reassigned or reshaped.",
         })))
+    }
+}
+
+/// Unsend one of the caller's own group posts or direct messages.
+pub struct UnsendMessage;
+
+#[async_trait]
+impl Tool for UnsendMessage {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "unsend_message".into(),
+            description: "Unsend your own group post or direct message within 30 minutes of posting. The channel hides it with no notice and its notifications are withdrawn; anyone who already read it keeps what they read.".into(),
+            input_schema: schema(
+                json!({
+                    "event_id": {"type": "string", "description": "the message's event id"},
+                    "thread_id": {"type": "string", "description": "optional; must be the message's thread"}
+                }),
+                &["event_id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let event_id = arguments
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::msg("`event_id` is required"))?;
+        let thread_id = arguments
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let db = db(ctx)?;
+        let (kind, id) = actor(ctx)?;
+        let mut identities = vec![(kind.to_string(), id)];
+        if ctx.is_lead() {
+            for kind in ["agent", "session"] {
+                let lead = (kind.to_string(), crate::lead::SESSION_ID.to_string());
+                if !identities.contains(&lead) {
+                    identities.push(lead);
+                }
+            }
+        }
+        let now = now_rfc3339();
+        let mut result = None;
+        for (kind, id) in &identities {
+            let attempt = db.unsend_message(event_id, thread_id, (kind, id), &now);
+            let denied = matches!(attempt, Err(crate::coordination::unsend::UnsendError::NotAllowed));
+            result = Some(attempt);
+            if !denied {
+                break;
+            }
+        }
+        match result.expect("at least one identity") {
+            Ok(unsent) => {
+                crate::coordination::unsend::announce(&unsent);
+                Ok(ToolResult::success(json!({
+                    "event_id": unsent.event.event_id,
+                    "thread_id": unsent.event.thread_id,
+                    "unsent": unsent.event.payload["unsent"],
+                })))
+            }
+            Err(error) => Err(ToolError::msg(error.to_string())),
+        }
     }
 }
 
@@ -2332,9 +2404,10 @@ impl Tool for GroupThread {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 200) as u32;
-                let events = db
+                let mut events = db
                     .events_for_thread(thread_id, after, limit)
                     .map_err(|e| ToolError::msg(format!("read group: {e}")))?;
+                events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
                 Ok(ToolResult::success(json!(events)))
             }
             "post" => {

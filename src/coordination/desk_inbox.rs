@@ -98,7 +98,7 @@ pub fn is_chat_kind(kind: &str) -> bool {
 }
 
 fn is_relay_kind(kind: &str) -> bool {
-    matches!(kind, "approval" | "question" | "idle_check")
+    matches!(kind, "approval" | "question" | "idle_check" | "invisible_ask")
 }
 
 /// One UTC second-precision form, so stored timestamps compare as text.
@@ -147,6 +147,62 @@ fn parts_of(payload: &Value) -> (i64, Vec<String>) {
         })
         .unwrap_or_default();
     (count, recent)
+}
+
+/// Drop an unsent message's part from every desk row not yet handed to a
+/// desk; a row left with nothing is settled `unsent`. Delivered rows stay
+/// frozen: what a desk was shown cannot be taken back. Answers rows touched.
+pub(super) fn scrub_unsent(
+    conn: &rusqlite::Connection,
+    event_id: &str,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    let marker = format!("[msg:{event_id}]");
+    let like = format!("%{}%", marker.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let unanswered = format!("unanswered:{event_id}");
+    let rows = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM desk_inbox
+             WHERE resolved_at IS NULL AND delivered_at IS NULL
+               AND (summary LIKE ?1 ESCAPE '\\' OR payload_json LIKE ?1 ESCAPE '\\' OR source_ref = ?2)"
+        ))?
+        .query_map(params![like, unanswered], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for event in &rows {
+        let (count, recent) = parts_of(&event.payload);
+        let kept: Vec<String> = recent
+            .iter()
+            .filter(|part| !part.contains(&marker))
+            .cloned()
+            .collect();
+        let removed = (recent.len() - kept.len()) as i64;
+        let chat = is_chat_kind(&event.kind);
+        if chat && removed == 0 {
+            continue;
+        }
+        if !chat || kept.is_empty() {
+            conn.execute(
+                "UPDATE desk_inbox SET resolved_at = ?2, resolution = 'unsent', updated_at = ?2,
+                     summary = '(unsent)', payload_json = '{}'
+                 WHERE id = ?1 AND resolved_at IS NULL AND delivered_at IS NULL",
+                params![event.id, now],
+            )?;
+            continue;
+        }
+        let count = (count - removed).max(kept.len() as i64);
+        let mut payload = match event.payload.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("count".into(), json!(count));
+        payload.insert("recent".into(), json!(kept));
+        conn.execute(
+            "UPDATE desk_inbox SET summary = ?2, payload_json = ?3
+             WHERE id = ?1 AND resolved_at IS NULL AND delivered_at IS NULL",
+            params![event.id, chat_summary(count, &kept), Value::Object(payload).to_string()],
+        )?;
+    }
+    Ok(rows.len())
 }
 
 impl Store {

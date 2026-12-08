@@ -107,7 +107,7 @@ impl WatchManager {
     ) -> Result<WatchRecord, String> {
         if self.records.len() >= MAX_WATCHES {
             return Err(format!(
-                "{MAX_WATCHES} watches are already active — remove one (action:\"remove\") before adding more."
+                "{MAX_WATCHES} watches are already active; remove one (action:\"remove\") before adding more."
             ));
         }
         let resolved = self.resolve(path);
@@ -120,7 +120,7 @@ impl WatchManager {
             .any(|r| r.path == resolved.display().to_string())
         {
             return Err(format!(
-                "`{path}` is already being watched — remove it first to change the filter."
+                "`{path}` is already being watched; remove it first to change the filter."
             ));
         }
         // Start the tail at the CURRENT end of file: "monitor this" means wake on

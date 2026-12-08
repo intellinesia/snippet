@@ -31,6 +31,7 @@ pub mod slots;
 mod task_state;
 mod tasks;
 pub mod types;
+pub mod unsend;
 
 pub use crate::store::{Store, StoreError};
 pub use agents::AgentRemoval;

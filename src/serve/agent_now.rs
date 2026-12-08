@@ -77,9 +77,9 @@ fn extract_question_detail(state_json: &str) -> String {
     String::new()
 }
 
-fn is_awaiting_human_review(store: &Store, task: &Task, state: Option<&TaskState>) -> bool {
+fn awaiting_verdict(store: &Store, task: &Task, state: Option<&TaskState>) -> Option<VerifyMode> {
     if task.status != TaskStatus::InReview {
-        return false;
+        return None;
     }
     let default_state;
     let st = match state {
@@ -93,10 +93,10 @@ fn is_awaiting_human_review(store: &Store, task: &Task, state: Option<&TaskState
             &default_state
         }
     };
-    matches!(
-        crate::review_tools::review_route(store, task, st),
-        VerifyMode::Lead | VerifyMode::User
-    )
+    match crate::review_tools::review_route(store, task, st) {
+        mode @ (VerifyMode::Lead | VerifyMode::User) => Some(mode),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -157,7 +157,70 @@ pub fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value>
     })
 }
 
-/// Compute `(presence, needs_you)` for `agent_id`.
+/// The question or approval a waiting session shows the user, if it has one.
+pub fn visible_session_ask(store: &Store, session_id: &str) -> Option<Value> {
+    store.current_attention(session_id).ok().flatten()
+}
+
+/// A session parked on the user with nothing the user can see or answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvisibleAsk {
+    pub session_id: String,
+    pub title: String,
+    pub desk: String,
+    pub updated_at: String,
+    pub mark: i64,
+}
+
+/// Waiting sessions with no visible ask, each with the desk that owns it and
+/// the last event ordinal, which names this waiting spell.
+pub fn invisible_asks(store: &Store) -> Vec<InvisibleAsk> {
+    let rows: Vec<(String, String, String, String, i64)> = store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, COALESCE(NULLIF(s.title, ''), s.id), COALESCE(s.agent_id, ''), s.updated_at,
+                        COALESCE((SELECT MAX(ordinal) FROM session_events e WHERE e.session_id = s.id), 0)
+                 FROM sessions s
+                 WHERE s.status = 'waiting_for_input'
+                   AND s.settled_at IS NULL
+                   AND s.id NOT LIKE '%/lanes/%'",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            mapped.collect()
+        })
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(session_id, title, agent_id, updated_at, mark)| {
+            let desk = session_id
+                .strip_prefix("inbox-")
+                .map(str::to_string)
+                .unwrap_or(agent_id);
+            if desk.is_empty() || desk == crate::lead::SESSION_ID {
+                return None;
+            }
+            store.get_agent(&desk).ok().flatten()?;
+            if visible_session_ask(store, &session_id).is_some() {
+                return None;
+            }
+            Some(InvisibleAsk {
+                session_id,
+                title,
+                desk,
+                updated_at,
+                mark,
+            })
+        })
+        .collect()
+}
+
+/// Compute `(presence, needs_you)` for `agent_id`. `needs_you` counts only asks
+/// the user can open: a session's current question or approval, a review
+/// routed to the user, and the desk's own open question.
+///
+/// A waiting session with no visible ask is left out; the stall sweep tells its
+/// desk instead.
 pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentPresence>, u64) {
     let mut best: Option<Candidate> = None;
     let mut question_sessions = std::collections::HashSet::<String>::new();
@@ -220,19 +283,26 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
         .unwrap_or_default();
 
     for (session_id, status, updated_at, state_json) in rows {
-        let q_detail = extract_question_detail(&state_json);
-        let has_question = status == "waiting_for_input" || !q_detail.is_empty();
-        if has_question {
-            question_sessions.insert(session_id.clone());
-        }
         let since_secs = secs_from_rfc3339(&updated_at);
-        if has_question {
+        if status == "waiting_for_input" {
+            let Some(attention) = visible_session_ask(store, &session_id) else {
+                continue;
+            };
+            question_sessions.insert(session_id.clone());
+            let q_detail = extract_question_detail(&state_json);
             let detail = if !q_detail.is_empty() {
                 q_detail
             } else {
-                live.get(&session_id)
-                    .map(|p| p.detail.clone())
-                    .filter(|d| !d.is_empty() && d != "user")
+                attention
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        live.get(&session_id)
+                            .map(|p| p.detail.clone())
+                            .filter(|d| !d.is_empty() && d != "user")
+                    })
                     .unwrap_or_default()
             };
             push_candidate(
@@ -322,8 +392,10 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                         session,
                     },
                 );
-            } else if is_awaiting_human_review(store, &task, t_state.as_ref()) {
-                review_tasks.insert(task.id.clone());
+            } else if let Some(mode) = awaiting_verdict(store, &task, t_state.as_ref()) {
+                if mode == VerifyMode::User {
+                    review_tasks.insert(task.id.clone());
+                }
                 let detail = t_state
                     .as_ref()
                     .and_then(|s| s.pending_report.as_ref())
@@ -707,7 +779,7 @@ mod tests {
         make_agent(&d.store, "ag-busy");
 
         // ag-busy has an open question in session s-wait and a running tool in s-work;
-        // also an in-review task awaiting human (lead).
+        // also an in-review task awaiting the user's verdict.
         crate::harness::presence::record_session_presence(
             "s-work",
             Some("ag-busy".into()),
@@ -735,6 +807,15 @@ mod tests {
         d.store
             .set_session_role("s-wait", "standard", Some("ag-busy"))
             .unwrap();
+        d.store
+            .append_conversation_events(
+                "s-wait",
+                &[crate::harness::HarnessEvent::UserQuestion {
+                    questions: json!({"questions": [{"text": "May I release the machine now?"}]}),
+                }],
+                "2026-11-12T18:58:00Z",
+            )
+            .unwrap();
 
         let mut task = Task::filed_by_human(
             "t-rev".into(),
@@ -760,7 +841,7 @@ mod tests {
             .unwrap();
         d.store
             .modify_task_state("t-rev", "2026-11-12T18:30:00Z", |s| {
-                s.verify_mode = Some(VerifyMode::Lead);
+                s.verify_mode = Some(VerifyMode::User);
                 s.pending_report = Some(PendingReport {
                     summary: "v5 ready".into(),
                     artifacts: vec![],
@@ -789,6 +870,112 @@ mod tests {
         assert_eq!(busy["presence"]["state"], "waiting");
         assert_eq!(busy["presence"]["detail"], "May I release the machine now?");
         assert_eq!(busy["presence"]["session"], "s-wait");
+    }
+
+    #[test]
+    fn a_waiting_session_needs_the_user_only_with_a_visible_ask() {
+        let store = Store::open_in_memory().unwrap();
+        make_agent(&store, "w");
+        let wait = |id: &str, scalar: Value, event: Option<crate::harness::HarnessEvent>| {
+            store
+                .save_session_scalar(
+                    id,
+                    "wk",
+                    "/tmp",
+                    None,
+                    "waiting_for_input",
+                    &scalar.to_string(),
+                    "2026-12-08T09:00:00Z",
+                    "2026-12-08T09:00:00Z",
+                )
+                .unwrap();
+            store.set_session_role(id, "standard", Some("w")).unwrap();
+            if let Some(event) = event {
+                store
+                    .append_conversation_events(id, &[event], "2026-12-08T09:00:00Z")
+                    .unwrap();
+            }
+        };
+        wait("s-hidden", json!({}), None);
+        let (presence, needs_you) = agent_presence_and_needs(&store, "w");
+        assert_eq!(needs_you, 0);
+        assert!(presence.is_none_or(|p| p.state != "waiting"));
+        assert_eq!(invisible_asks(&store).len(), 1);
+
+        let questions = json!({"questions": [{"text": "Ship it?"}]});
+        wait(
+            "s-asks",
+            json!({"pending_question": questions}),
+            Some(crate::harness::HarnessEvent::UserQuestion {
+                questions: questions.clone(),
+            }),
+        );
+        wait(
+            "s-approval",
+            json!({}),
+            Some(crate::harness::HarnessEvent::ApprovalRequest {
+                tool_name: "bash".into(),
+                summary: "rm -rf build".into(),
+                index: 1,
+                total: 1,
+                title: None,
+                reason: None,
+                rule: None,
+            }),
+        );
+        let (presence, needs_you) = agent_presence_and_needs(&store, "w");
+        assert_eq!(needs_you, 2);
+        assert_eq!(presence.unwrap().state, "waiting");
+        let hidden: Vec<_> = invisible_asks(&store)
+            .into_iter()
+            .map(|a| a.session_id)
+            .collect();
+        assert_eq!(hidden, vec!["s-hidden".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn lead_review_after_send_back_is_not_needs_you() {
+        crate::harness::presence::clear_presence_for_test();
+        let d = test_daemon();
+        make_agent(&d.store, "snippet");
+        let mut task = Task::filed_by_human(
+            "be3d5d06".into(),
+            "Implement vault approval sheet".into(),
+            "desc".into(),
+            "s-vault".into(),
+            0,
+            "2026-12-06T10:00:00Z".into(),
+        );
+        task.status = TaskStatus::InReview;
+        task.updated_at = "2026-12-06T11:00:00Z".into();
+        d.store.create_task(&task).unwrap();
+        d.store
+            .add_task_agent_full(
+                "be3d5d06",
+                "snippet",
+                "implementer",
+                Some("s-vault"),
+                "",
+                "active",
+                "2026-12-06T10:00:00Z",
+            )
+            .unwrap();
+        d.store
+            .modify_task_state("be3d5d06", "2026-12-06T11:00:00Z", |s| {
+                s.verify_mode = Some(VerifyMode::Reviewer);
+                s.review_rounds = 1;
+            })
+            .unwrap();
+        let state = d.store.task_state("be3d5d06").unwrap().unwrap();
+        let task = d.store.get_task("be3d5d06").unwrap().unwrap();
+        assert_eq!(
+            crate::review_tools::review_route(&d.store, &task, &state),
+            VerifyMode::Lead
+        );
+
+        let (presence, needs_you) = agent_presence_and_needs(&d.store, "snippet");
+        assert_eq!(needs_you, 0);
+        assert_eq!(presence.unwrap().state, "reviewing");
     }
 
     #[tokio::test]

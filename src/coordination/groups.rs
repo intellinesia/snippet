@@ -332,6 +332,7 @@ fn group_from_row(
             "SELECT actor_kind, actor_id, payload_json, created_at FROM board_events
              WHERE thread_id = ?1 AND event_type = 'group_message'
                AND json_extract(payload_json, '$.reaction') IS NULL
+               AND json_extract(payload_json, '$.unsent') IS NULL
              ORDER BY sequence DESC LIMIT 1",
             params![id],
             |r| {

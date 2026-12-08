@@ -75,7 +75,7 @@ fn code_definitions() -> Vec<NativeToolDefinition> {
         def(
             "code_run",
             "Run JavaScript that calls your tools.",
-            json!({"code": {"type": "string", "description": "Body of an async function. Every tool is a function: `await task.update({...})` for a grouped tool's action, `await bash({command})` for a plain tool, and `await Promise.all([...])` runs calls concurrently. Untruncated file helpers: `await fs.read(path)`, `fs.write(path, text)`, `fs.replace(path, find, replacement, all?)`, `fs.exists(path)`, `fs.list(dir?)`. `return` only the compact value you need (skip raw tool envelopes); console.log lines come back too. Tool calls return their normal JSON and errors include the call's TypeScript signature when arguments fail—check `status`. Call direct `bash`, `change_files` or `view_image` for single steps, edits with `${...}`, or standalone image views; pause with `await agent.ask(question, data)` or `await agent.look(path, question)` only when later script steps depend on your answer, then continue with code.resume."}}),
+            json!({"code": {"type": "string", "description": "Body of an async function. Every tool is a function: `await task.update({...})` for a grouped tool's action, `await bash({command})` for a plain tool, and `await Promise.all([...])` runs calls concurrently. Untruncated file helpers: `await fs.read(path)`, `fs.write(path, text)`, `fs.replace(path, find, replacement, all?)`, `fs.exists(path)`, `fs.list(dir?)`. `return` only the compact value you need (skip raw tool envelopes); console.log lines come back too. Tool calls return their normal JSON and errors include the call's TypeScript signature when arguments fail; check `status`. Call direct `bash`, `change_files` or `view_image` for single steps, edits with `${...}`, or standalone image views; pause with `await agent.ask(question, data)` or `await agent.look(path, question)` only when later script steps depend on your answer, then continue with code.resume."}}),
             &["code"],
         ),
         def(
@@ -170,7 +170,7 @@ fn annotate(advertised: &mut [NativeToolDefinition], all: &[NativeToolDefinition
     }
     if let Some(code) = advertised.iter_mut().find(|d| d.name == "code") {
         code.description.push_str(&format!(
-            "\nFunctions ONLY inside `code` scripts (NOT direct MCP tools — calling them directly fails): {}. Passing `code` without `action` defaults to `action: \"run\"`.",
+            "\nFunctions ONLY inside `code` scripts (NOT direct MCP tools; calling them directly fails): {}. Passing `code` without `action` defaults to `action: \"run\"`.",
             names.join(", ")
         ));
     }
@@ -1039,7 +1039,7 @@ pub fn switch_notice(
         crate::config::ToolMode::Code => {
             let names: Vec<&str> = direct_tools.iter().map(|d| d.name.as_str()).collect();
             format!(
-                "Tool mode switched to code mode. Direct tools now available: {}. Every other surface (`message`, `task`, `read`, `wake`, `delegate`, `web`, `present`, `canvas`, etc.) is ONLY callable inside `code` scripts — calling them directly as MCP tools will fail. Inside `code` scripts you also have `Promise.all` concurrency and untruncated `fs.{{read,write,replace,exists,list}}` helpers. Call `bash`, `change_files` and `view_image` directly for single steps, file edits or standalone images.",
+                "Tool mode switched to code mode. Direct tools now available: {}. Every other surface (`message`, `task`, `read`, `wake`, `delegate`, `web`, `present`, `canvas`, etc.) is ONLY callable inside `code` scripts; calling them directly as MCP tools will fail. Inside `code` scripts you also have `Promise.all` concurrency and untruncated `fs.{{read,write,replace,exists,list}}` helpers. Call `bash`, `change_files` and `view_image` directly for single steps, file edits or standalone images.",
                 names.join(", ")
             )
         }
