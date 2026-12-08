@@ -48,6 +48,7 @@ pub(super) fn with_history(
         .iter()
         .filter(|prior| {
             prior.payload.get("auto").is_none()
+                && !crate::coordination::unsend::is_unsent(&prior.payload)
                 && !prior
                     .payload
                     .get("system")
@@ -2523,6 +2524,49 @@ pub(super) async fn direct_list_messages(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("read direct messages: {error}"),
         ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct UnsendReq {
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+/// POST /coordination/messages/:event_id/unsend {thread_id?} — the user
+/// unsends a group post or direct message within 30 minutes of posting. The
+/// event keeps its id and sequence with its content redacted; clients get a
+/// silent `message_unsent` frame. Errors carry `code`.
+pub(super) async fn unsend_message(
+    axum::extract::Path(event_id): axum::extract::Path<String>,
+    State(d): State<Shared>,
+    body: Option<Json<UnsendReq>>,
+) -> Response {
+    use crate::coordination::unsend::UnsendError;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let thread = req.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let now = chrono::Utc::now().to_rfc3339();
+    match d.store.unsend_message(&event_id, thread, ("human", crate::coordination::LOCAL_HUMAN_ID), &now) {
+        Ok(unsent) => {
+            crate::coordination::unsend::announce(&unsent);
+            Json(json!({
+                "event": unsent.event,
+                "revoked_notifications": unsent.revoked_notifications,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let status = match &error {
+                UnsendError::NotFound(_) => StatusCode::NOT_FOUND,
+                UnsendError::WrongThread { .. } | UnsendError::NotUnsendable(..) => {
+                    StatusCode::BAD_REQUEST
+                }
+                UnsendError::NotAllowed => StatusCode::FORBIDDEN,
+                UnsendError::AlreadyUnsent(_) | UnsendError::Expired(_) => StatusCode::CONFLICT,
+                UnsendError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({"error": error.to_string(), "code": error.code()}))).into_response()
+        }
     }
 }
 

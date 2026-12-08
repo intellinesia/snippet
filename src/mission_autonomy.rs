@@ -56,6 +56,8 @@ pub struct HeldPing {
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -302,8 +304,8 @@ pub fn quiet_ends_after(
     }
 }
 
-fn emit(title: &str, message: &str, kind: &str, urgent: bool, agent: &str) {
-    crate::session::emit_device_event(json!({
+fn emit(title: &str, message: &str, kind: &str, urgent: bool, agent: &str, source_key: Option<&str>) {
+    let mut event = json!({
         "kind": "ping",
         "session": crate::lead::SESSION_ID,
         "agent": agent,
@@ -312,15 +314,22 @@ fn emit(title: &str, message: &str, kind: &str, urgent: bool, agent: &str) {
         "message": message,
         "ping_kind": kind,
         "urgent": urgent || kind == "urgent",
-    }));
+    });
+    if let Some(key) = source_key {
+        event["source_key"] = json!(key);
+    }
+    crate::session::emit_device_event(event);
 }
 
+/// `source_key` ties a ping to the message it announces, so unsending that
+/// message can withdraw it.
 pub fn hold_ping_in(
     store: &Store,
     agent: &str,
     title: &str,
     message: &str,
     kind: &str,
+    source_key: Option<&str>,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
     update_in(store, |state| {
@@ -330,8 +339,17 @@ pub fn hold_ping_in(
             kind: kind.to_string(),
             at: now,
             agent: Some(agent.to_string()),
+            source_key: source_key.map(str::to_string),
         });
     })
+}
+
+pub fn drop_held_pings_in(store: &Store, source_key: &str) {
+    let _ = update_in(store, |state| {
+        state
+            .held_pings
+            .retain(|p| p.source_key.as_deref() != Some(source_key));
+    });
 }
 
 pub fn send_ping_in(
@@ -341,11 +359,12 @@ pub fn send_ping_in(
     message: &str,
     kind: &str,
     urgent: bool,
+    source_key: Option<&str>,
 ) -> Result<(), String> {
     update_in(store, |state| {
         state.pings_sent += 1;
     })?;
-    emit(title, message, kind, urgent, agent);
+    emit(title, message, kind, urgent, agent, source_key);
     Ok(())
 }
 
@@ -362,11 +381,12 @@ pub fn ping(title: &str, message: &str, kind: &str) -> Result<&'static str, Stri
                 kind: kind.to_string(),
                 at: now,
                 agent: Some(agent.to_string()),
+                source_key: None,
             });
             "held"
         } else {
             state.pings_sent += 1;
-            emit(title, message, kind, kind == "urgent", agent);
+            emit(title, message, kind, kind == "urgent", agent, None);
             "sent"
         }
     })
@@ -392,6 +412,7 @@ pub fn release_held_pings() {
                 &held[0].kind,
                 held[0].kind == "urgent",
                 agent,
+                held[0].source_key.as_deref(),
             );
         }
         n => {
@@ -402,6 +423,7 @@ pub fn release_held_pings() {
                 "update",
                 false,
                 crate::lead::SESSION_ID,
+                None,
             );
         }
     }

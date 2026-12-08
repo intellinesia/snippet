@@ -550,6 +550,7 @@ impl Store {
                      OR (e.event_type = 'message.posted' AND EXISTS (
                             SELECT 1 FROM json_each(e.payload_json, '$.to') j
                             WHERE j.value = ?1)))
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
                    AND (?2 IS NULL OR e.rowid < ?2)
                    AND (?3 IS NULL OR json_extract(e.payload_json, '$.body') LIKE ?3 ESCAPE '\\')
                    AND (?4 IS NULL

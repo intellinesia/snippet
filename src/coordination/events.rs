@@ -159,6 +159,7 @@ impl Store {
                  WHERE thread_id = ?1
                    AND sequence < ?2
                    AND json_extract(payload_json, '$.auto') IS NULL
+                   AND json_extract(payload_json, '$.unsent') IS NULL
                  ORDER BY sequence DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![thread_id, sequence, limit], event_from_row)?;
