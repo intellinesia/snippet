@@ -1111,6 +1111,8 @@ pub fn register_builtin_agents(d: &Shared) {
 static SEAT_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static START_CHECK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 const START_CHECK_EVERY_SECS: i64 = 30;
+static INVISIBLE_ASK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const INVISIBLE_ASK_EVERY_SECS: i64 = 60;
 
 pub async fn dispatch_loop(daemon: Shared) {
     loop {
@@ -1139,6 +1141,17 @@ pub async fn dispatch_loop(daemon: Shared) {
         {
             START_CHECK_AT.store(start_check.timestamp(), std::sync::atomic::Ordering::Relaxed);
             super::stall::not_started_sweep(&daemon.store, start_check, super::stall::probe_session);
+        }
+        if start_check.timestamp() - INVISIBLE_ASK_AT.load(std::sync::atomic::Ordering::Relaxed)
+            >= INVISIBLE_ASK_EVERY_SECS
+        {
+            INVISIBLE_ASK_AT.store(
+                start_check.timestamp(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if !crate::mission_autonomy::in_quiet_hours(&crate::mission_autonomy::load().settings) {
+                super::stall::invisible_ask_sweep(&daemon.store, start_check);
+            }
         }
         let sweep_now = chrono::Utc::now();
         let last_sweep =
