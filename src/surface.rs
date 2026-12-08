@@ -230,6 +230,11 @@ const MESSAGE: Surface = Surface {
             "group_thread",
             "create or post in group threads, set the lead, add members.",
         ),
+        act(
+            "unsend",
+            "unsend_message",
+            "unsend your own group post or direct message within 30 minutes; no notice, notifications withdrawn, readers keep what they read.",
+        ),
         act("push", "ping_user", "push-notify the user's phone."),
     ],
 };

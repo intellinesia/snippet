@@ -1357,6 +1357,10 @@ pub async fn run_serve(
             get(direct::direct_list_threads),
         )
         .route("/coordination/direct/read", post(direct::direct_mark_read))
+        .route(
+            "/coordination/messages/{event_id}/unsend",
+            post(direct::unsend_message),
+        )
         .route("/coordination/direct/answer", post(direct::direct_answer))
         .route("/sessions", get(list_sessions).post(open_session))
         .route("/usage", get(usage_summary))

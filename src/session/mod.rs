@@ -1817,6 +1817,10 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
     } else if matches!(kind, "call_prompt" | "call_state") {
         value["destination"] =
             serde_json::json!({"type": "session", "id": crate::lead::SESSION_ID});
+    } else if kind == "coordination_event"
+        && crate::coordination::unsend::is_unsent(&event["event"]["payload"])
+    {
+        return None;
     } else if kind == "coordination_event" && event["event"]["event_type"] == "group_message" {
         let source = &event["event"];
         let payload = &source["payload"];
@@ -1988,6 +1992,7 @@ fn notification_tuple_page(
     let mut has_more = more_rows;
     for row in rows {
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["created_at"]
                 .as_i64()
                 .is_some_and(|ts| ts >= now - NOTIFICATION_RETENTION_SECS)
@@ -2005,7 +2010,12 @@ fn notification_tuple_page(
             events.push(row);
         }
     }
-    Ok(serde_json::json!({"events": events, "next_cursor": cursor, "has_more": has_more}))
+    Ok(serde_json::json!({
+        "events": events,
+        "next_cursor": cursor,
+        "has_more": has_more,
+        "revoked": store.revoked_notification_ids().unwrap_or_default(),
+    }))
 }
 
 pub fn replay_notification_events(since: u64, limit: usize) -> Result<serde_json::Value, String> {
@@ -2039,6 +2049,7 @@ fn notification_page_from_store(
     if more_rows {
         page["has_more"] = serde_json::json!(true);
     }
+    page["revoked"] = serde_json::json!(store.revoked_notification_ids().unwrap_or_default());
     Ok(page)
 }
 
@@ -2056,6 +2067,7 @@ fn notification_page(
     for row in rows {
         let id = row["event_id"].as_u64().unwrap_or(cursor);
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["expires_at"]
                 .as_i64()
                 .is_some_and(|expiry| expiry > now)

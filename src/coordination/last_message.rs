@@ -143,6 +143,7 @@ impl Store {
                 "SELECT payload_json, actor_kind, created_at FROM board_events
                  WHERE thread_id = ?1 AND event_type = 'direct_message.sent'
                    AND COALESCE(json_extract(payload_json, '$.system'), 0) = 0
+                   AND json_extract(payload_json, '$.unsent') IS NULL
                  ORDER BY rowid DESC LIMIT 1",
                 params![thread],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
