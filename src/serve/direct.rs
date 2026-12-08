@@ -773,7 +773,7 @@ const DESK_MAX_WAIT_SECS: i64 = 30;
 const DESK_SWEEP_SECS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer. No routing, queue or task mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that exchange, reading the last few messages first only if it needs earlier context: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -4430,6 +4430,7 @@ mod tests {
             )
             .unwrap();
         let text = super::desk_events_envelope(&[e.clone()], &[]);
+        assert!(!text.contains("thread_context"), "{text}");
         assert!(crate::envelope::is(&text, "desk_events"));
         assert_eq!(crate::envelope::child(&text, "event").as_deref(), Some("ping"));
         let attrs = crate::envelope::child_attrs(&text, "event");
@@ -4485,6 +4486,21 @@ mod tests {
         store.set_agent_nickname("acra", None).unwrap();
         let bare = super::direct_message_envelope(&duke, &[]);
         assert_eq!(super::with_aliases(&store, "snippet", bare.clone()), bare);
+    }
+
+    #[test]
+    fn desk_batches_show_only_the_new_message_and_leave_earlier_context_to_the_desk() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let (human, me) = (("human", "human"), ("agent", "a"));
+        store.send_direct_message(human, me, "why is it slow?", "d1", "2026-11-26T10:00:00Z").unwrap();
+        store.send_direct_message(me, human, "Checking the logs.", "d2", "2026-11-26T10:00:01Z").unwrap();
+        let latest = store.send_direct_message(human, me, "and the duplicates?", "d3", "2026-11-26T10:00:02Z").unwrap();
+        super::enqueue_direct_for_desk(&store, "a", &latest).unwrap();
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        let text = super::desk_events_envelope(&open, &[]);
+        assert!(text.contains("and the duplicates?"), "{text}");
+        assert!(!text.contains("thread_context") && !text.contains("why is it slow?") && !text.contains("Checking the logs."), "{text}");
+        assert!(text.contains("reading the last few messages first only if it needs earlier context"), "{text}");
     }
 
     #[test]
