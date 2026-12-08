@@ -797,6 +797,48 @@ pub(crate) fn group_rosters(
     out
 }
 
+const ALIAS_PEER_CAP: usize = 12;
+
+/// The `<aliases>` line for `self_id`: its own nickname marked as itself, then peers'.
+pub(crate) fn alias_note(
+    nicknames: &std::collections::HashMap<String, String>,
+    self_id: &str,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(nick) = nicknames.get(self_id).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        parts.push(format!(
+            "\"{nick}\" is the user's nickname for you ({self_id}); a message that says {nick} means you, not another agent."
+        ));
+    }
+    let mut peers: Vec<(&str, &str)> = nicknames
+        .iter()
+        .map(|(id, n)| (id.as_str(), n.trim()))
+        .filter(|(id, n)| *id != self_id && !n.is_empty())
+        .collect();
+    peers.sort();
+    if !peers.is_empty() {
+        let list: Vec<String> = peers
+            .iter()
+            .take(ALIAS_PEER_CAP)
+            .map(|(id, n)| format!("{n} = {id}"))
+            .collect();
+        parts.push(format!("Peer nicknames: {}.", list.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Prepend the current `<aliases>` for `self_id`, read now so renames reach a running desk.
+pub(crate) fn with_aliases(store: &crate::store::Store, self_id: &str, envelope: String) -> String {
+    let nicknames = store.agent_nicknames().unwrap_or_default();
+    match alias_note(&nicknames, self_id) {
+        Some(note) => crate::envelope::insert_first_child(
+            &envelope,
+            &format!("<aliases>{}</aliases>", crate::envelope::escape_text(&note)),
+        ),
+        None => envelope,
+    }
+}
+
 /// One `<desk_events>` envelope for a batch, most pressing first, with one
 /// `<roster>` line per group it touches so ownership survives compaction.
 pub(crate) fn desk_events_envelope(
@@ -868,7 +910,11 @@ async fn present_desk_batches(d: &Shared, now: &str) {
             };
             drop(tx);
             let rosters = group_rosters(&d.store, &batch.events);
-            let mut envelope = desk_events_envelope(&batch.events, &rosters);
+            let mut envelope = with_aliases(
+                &d.store,
+                &batch.agent_id,
+                desk_events_envelope(&batch.events, &rosters),
+            );
             let batch_ids: Vec<&str> = batch.events.iter().map(|e| e.id.as_str()).collect();
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
@@ -1710,7 +1756,11 @@ async fn deliver_direct(
             deliver_by_urgency(
                 d,
                 &session_id,
-                direct_message_envelope(event, &history),
+                with_aliases(
+                    &d.store,
+                    &session_owner(d, &session_id),
+                    direct_message_envelope(event, &history),
+                ),
                 &event.payload,
                 event.actor_kind == "human"
                     || event
@@ -1774,11 +1824,15 @@ async fn deliver_direct(
             } else {
                 "human".to_string()
             };
-            let envelope = session_message_envelope(
-                event,
-                Some(&reply_to),
-                "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
-                &body,
+            let envelope = with_aliases(
+                &d.store,
+                &session_owner(d, &session_id),
+                session_message_envelope(
+                    event,
+                    Some(&reply_to),
+                    "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
+                    &body,
+                ),
             );
             deliver_by_urgency(
                 d,
@@ -1867,7 +1921,7 @@ async fn deliver_direct(
         .into_iter()
         .filter(|prior| prior.sequence < event.sequence)
         .collect();
-    let envelope = direct_message_envelope(event, &history);
+    let envelope = with_aliases(&d.store, agent_id, direct_message_envelope(event, &history));
     drop(tx);
     // The user is talking to the agent: steer a running desk turn rather than
     // wait behind it, as an agent's reply already does.
@@ -2087,6 +2141,16 @@ fn desk_open_tasks_envelope(
         crate::envelope::escape_text(tasks_block.trim_end())
     );
     crate::envelope::insert_before_child(&envelope, "body", &now)
+}
+
+fn session_owner(d: &crate::serve::Daemon, session_id: &str) -> String {
+    let row_agent = d
+        .store
+        .get_session_row(session_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.agent_id);
+    crate::session::owner_agent_id_for(session_id, row_agent.as_deref())
 }
 
 fn agent_reply_envelope(
@@ -4372,6 +4436,55 @@ mod tests {
         assert!(attrs.contains(&("id".to_string(), e.id.clone())));
         assert!(attrs.contains(&("reply_thread".to_string(), "t1".to_string())));
         assert!(attrs.contains(&("mention".to_string(), "yes".to_string())));
+    }
+
+    #[test]
+    fn desk_and_direct_envelopes_name_the_desks_own_nickname_as_itself() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        for id in ["snippet", "acra", "plain"] {
+            store.create_agent(&agent(id)).unwrap();
+        }
+        store.set_agent_nickname("snippet", Some("Duke")).unwrap();
+        store.set_agent_nickname("acra", Some("Ari")).unwrap();
+        let mut duke = event(1, "local", "duke", "agent:snippet");
+        duke.thread_id = "direct:agent:snippet|human:local".into();
+        super::enqueue_direct_for_desk(&store, "snippet", &duke).unwrap();
+        let mut not_duke = event(2, "local", "you are not duke?", "agent:snippet");
+        not_duke.thread_id = duke.thread_id.clone();
+        super::enqueue_direct_for_desk(&store, "snippet", &not_duke).unwrap();
+        let open = store.list_open_desk_events("snippet", 10).unwrap();
+        let render = || super::with_aliases(&store, "snippet", super::desk_events_envelope(&open, &[]));
+
+        let text = render();
+        assert!(crate::envelope::is(&text, "desk_events"), "{text}");
+        let aliases = crate::envelope::child(&text, "aliases").unwrap();
+        assert!(aliases.contains("\"Duke\" is the user's nickname for you (snippet)"), "{text}");
+        assert!(aliases.contains("means you, not another agent"), "{text}");
+        assert!(aliases.contains("Peer nicknames: Ari = acra."), "{text}");
+        assert!(text.find("<aliases>").unwrap() < text.find("<event ").unwrap(), "{text}");
+        assert!(text.contains("you are not duke?"), "{text}");
+
+        store.set_agent_nickname("snippet", Some("Duchess")).unwrap();
+        let renamed = render();
+        assert!(renamed.contains("\"Duchess\" is the user's nickname for you (snippet)"), "{renamed}");
+        assert!(!renamed.contains("\"Duke\""), "{renamed}");
+
+        let direct = super::with_aliases(&store, "snippet", super::direct_message_envelope(&duke, &[]));
+        assert!(crate::envelope::is(&direct, "direct_message"), "{direct}");
+        assert_eq!(crate::envelope::child(&direct, "body").as_deref(), Some("duke"));
+        assert!(crate::envelope::child(&direct, "aliases").unwrap().contains("\"Duchess\" is the user's nickname for you (snippet)"));
+
+        let peer_view = super::with_aliases(&store, "acra", super::direct_message_envelope(&duke, &[]));
+        let peer_aliases = crate::envelope::child(&peer_view, "aliases").unwrap();
+        assert!(peer_aliases.contains("\"Ari\" is the user's nickname for you (acra)"), "{peer_view}");
+        assert!(peer_aliases.contains("Duchess = snippet"), "{peer_view}");
+
+        let plain = super::with_aliases(&store, "plain", super::direct_message_envelope(&duke, &[]));
+        assert!(!crate::envelope::child(&plain, "aliases").unwrap().contains("for you"), "{plain}");
+        store.set_agent_nickname("snippet", None).unwrap();
+        store.set_agent_nickname("acra", None).unwrap();
+        let bare = super::direct_message_envelope(&duke, &[]);
+        assert_eq!(super::with_aliases(&store, "snippet", bare.clone()), bare);
     }
 
     #[test]

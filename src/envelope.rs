@@ -314,6 +314,20 @@ pub fn prefix_child(text: &str, name: &str, prefix: &str) -> String {
     }
 }
 
+/// Insert rendered XML on its own line as the envelope's first child.
+pub fn insert_first_child(text: &str, xml: &str) -> String {
+    let lead = text.len() - text.trim_start().len();
+    match open_tag(text) {
+        Some(tag) if !tag.ends_with('/') => {
+            let after = lead + tag.len() + 1;
+            let sep = if text[after..].starts_with('\n') { 1 } else { 0 };
+            format!("{}\n{xml}\n{}", &text[..after], &text[after + sep..])
+        }
+        Some(_) => insert_before_child(text, "body", xml),
+        None => format!("{xml}\n{text}"),
+    }
+}
+
 /// Insert rendered XML on its own line before the first `<name>` child, or before the close.
 pub fn insert_before_child(text: &str, name: &str, xml: &str) -> String {
     if let (Some(tag), Some(open)) = (kind(text), text.trim_end().strip_suffix("/>"))
