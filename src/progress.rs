@@ -325,7 +325,7 @@ fn recent_active_sessions(db: &Store) -> Vec<String> {
                 .map(|s| {
                     let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
                     let clipped: String = clean.chars().take(60).collect();
-                    format!(" — {clipped}")
+                    format!(": {clipped}")
                 })
                 .unwrap_or_default();
             format!("[{title_short}](session:{id}) [{state}, {managed_by}, ws:{ws_name}]{note}")

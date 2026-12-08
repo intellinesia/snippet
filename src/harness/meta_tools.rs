@@ -145,7 +145,7 @@ impl CodingHarness {
                 if !resolved.exists() {
                     return (
                         tool_error(format!(
-                            "present.show: `{path}` does not exist — write it before presenting it."
+                            "present.show: `{path}` does not exist; write it before presenting it."
                         )),
                         MetaControl::Continue,
                     );

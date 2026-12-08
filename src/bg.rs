@@ -405,7 +405,7 @@ pub fn render_live(workspace: &Path) -> Option<String> {
             .unwrap_or_else(|| entry.log.clone());
         if pid_is_recorded_process(entry.pid, &entry.started_at) {
             lines.push(format!(
-                "- [{}] {} — pid {}, running. log: {}",
+                "- [{}] {}: pid {}, running. log: {}",
                 entry.id, display_name, entry.pid, log
             ));
         } else {
@@ -420,7 +420,7 @@ pub fn render_live(workspace: &Path) -> Option<String> {
                 _ => "exited".to_string(),
             };
             lines.push(format!(
-                "- [{}] {} — {}. log: {}",
+                "- [{}] {}: {}. log: {}",
                 entry.id, display_name, status, log
             ));
             let _ = std::fs::remove_file(&path);
@@ -472,7 +472,7 @@ mod tests {
         std::fs::write(status_path(ws, id), "0").unwrap();
 
         let rendered = render_live(ws).unwrap();
-        assert!(rendered.contains("- [srv9999] Start Auth Server — exited (ok)."));
+        assert!(rendered.contains("- [srv9999] Start Auth Server: exited (ok)."));
     }
 
     #[test]

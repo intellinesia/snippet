@@ -445,7 +445,7 @@ impl CodingHarness {
                     data.insert(
                         "image_note".to_string(),
                         Value::String(format!(
-                            "[image at {path} not shown — the current model is text-only]"
+                            "[image at {path} not shown: the current model is text-only]"
                         )),
                     );
                 }
@@ -458,7 +458,7 @@ impl CodingHarness {
                     data.insert(
                         "image_note".to_string(),
                         Value::String(format!(
-                            "[image at {path} was shown in an earlier turn — call view_image again if you need to see it now]"
+                            "[image at {path} was shown in an earlier turn; call view_image again if you need to see it now]"
                         )),
                     );
                 }
@@ -945,7 +945,7 @@ impl CodingHarness {
         state.watches = watches.records().to_vec();
         let skipped_note = if event.skipped > 0 {
             format!(
-                "\n(…{} earlier bytes of this burst omitted — read the file for the full text)",
+                "\n(…{} earlier bytes of this burst omitted; read the file for the full text)",
                 event.skipped
             )
         } else {
@@ -973,7 +973,7 @@ impl CodingHarness {
         let preview: String = appended.trim().chars().take(120).collect();
         state.events.push(HarnessEvent::SystemDecision {
             step: "file_watch".to_string(),
-            reasoning: format!("\"{}\" — {} grew: {preview}", event.label, event.path),
+            reasoning: format!("\"{}\": {} grew: {preview}", event.label, event.path),
         });
     }
 

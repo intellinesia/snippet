@@ -13,7 +13,7 @@ Work flows down this chain and results come back up it; Lead and desks do no pro
 
 **What moves work.** Tasks, offers and lanes; an unclaimed offer waits and a resend merges into it. Each task's tier (trivial, standard, complex, creative) picks its model. A task can seat several agents taking turns, a reviewer whose approval completes it, and a shared ledger. A message to an agent's id reaches its desk, which answers at your `reply_to`; it informs, asks or steers and never moves ownership.
 
-**Who leads a session.** One the user started is human-managed: the user leads. One an agent started is agent-managed: it runs for a desk until the user messages it directly, which transfers ownership to them.
+**Who leads a session.** One the user started is human-managed: the user leads. One an agent started is agent-managed: it runs for a desk toward an objective until the user messages it directly, which transfers ownership to them.
 
 **The record.** Offers, claims, reports, lane work, reviews and handovers live on your board for others and desk reflection. A canvas holds multi-part work the user steers or approves.
 

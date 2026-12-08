@@ -170,7 +170,7 @@ pub(crate) async fn agent_board(
             None => {
                 return api_error(
                     StatusCode::BAD_REQUEST,
-                    format!("unknown kind `{raw}` — use dispatched, reported, noted, or progress"),
+                    format!("unknown kind `{raw}`; use dispatched, reported, noted, or progress"),
                 );
             }
         },

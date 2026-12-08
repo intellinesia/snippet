@@ -402,6 +402,14 @@ mod seat_layer_tests {
         }
         assert!(HARNESS_CORE.contains("em dashes"));
         assert!(LANE_LAYER.contains("em dashes"));
+        for role in ["work", "lead", "desk", "lane"] {
+            let (defs, _) = crate::lanes::role_tool_definitions(role, None)
+                .unwrap_or_else(|| panic!("missing role_tool_definitions for {role}"));
+            for d in defs {
+                let text = format!("{} {}", d.description, d.input_schema);
+                assert!(!text.contains('\u{2014}'), "{role} tool `{}` contains an em dash", d.name);
+            }
+        }
     }
 
     #[test]

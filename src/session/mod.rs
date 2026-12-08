@@ -496,7 +496,7 @@ impl AgentRuntime {
             SessionRole::Coordination => {
                 let identity = config.agent.as_ref().ok_or_else(|| {
                     ToolError::msg(
-                        "a coordination session requires an agent identity — its board is per agent",
+                        "a coordination session requires an agent identity; its board is per agent",
                     )
                 })?;
                 Self::coordination(
@@ -1407,7 +1407,8 @@ fn effective_title(state: &HarnessState) -> String {
 pub(crate) fn request_label(request: &str) -> String {
     let text = request.trim();
     if let Some(job) = text
-        .strip_prefix("**Scheduled run — ")
+        .strip_prefix("**Scheduled run: ")
+        .or_else(|| text.strip_prefix("**Scheduled run — "))
         .and_then(|rest| rest.split("**").next())
     {
         return format!("Scheduled: {}", job.trim());
@@ -2165,7 +2166,7 @@ pub fn create_blank_session_in(
     // row exists, whether or not any file was ever written for it.
     if !new_conversation && store.has_conversation(&id).unwrap_or(false) {
         return Err(
-            "this folder already has a default session — pass new_conversation=true or route to the existing id".into(),
+            "this folder already has a default session; pass new_conversation=true or route to the existing id".into(),
         );
     }
 

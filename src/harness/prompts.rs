@@ -151,7 +151,7 @@ pub(super) fn summarizer_tools() -> Vec<crate::llm::NativeToolDefinition> {
     }
     vec![crate::llm::NativeToolDefinition {
         name: "write_table".to_string(),
-        description: "Write the ENTIRE context summary in one call — fill every section with dense \
+        description: "Write the ENTIRE context summary in one call. Fill every section with dense \
             markdown bullets and maintain the chronological numbered user_requests list. This summary replaces the raw history, so anything you omit is lost from active context. \
             You are only asked again to fill a required section you left empty or to compress to fit \
             the budget."
@@ -447,7 +447,7 @@ pub(super) fn render_window(
     for (i, m) in older.iter().enumerate() {
         if i == focus_start && focus_start > 0 {
             rendered.push(
-                "\n=== MOST RECENT ACTIVITY — capture this in extra detail (what just happened, current state, next steps) ===".to_string(),
+                "\n=== MOST RECENT ACTIVITY: capture this in extra detail (what just happened, current state, next steps) ===".to_string(),
             );
         }
         let line = match m {
@@ -499,7 +499,7 @@ pub(super) fn render_window(
             skip += 1;
         }
         out.push_str(&format!(
-            "[…{skip} oldest message(s) elided to fit the window budget — rely on the PRIOR TABLE for that span]\n"
+            "[…{skip} oldest message(s) elided to fit the window budget; rely on the PRIOR TABLE for that span]\n"
         ));
         for line in &rendered[skip..] {
             out.push_str(line);

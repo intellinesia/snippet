@@ -734,7 +734,7 @@ impl LaneManager {
         };
         if self.active_count() >= MAX_ACTIVE_LANES {
             return Err(format!(
-                "{MAX_ACTIVE_LANES} lanes are already running — wait for some to report before delegating more."
+                "{MAX_ACTIVE_LANES} lanes are already running; wait for some to report before delegating more."
             ));
         }
 
@@ -844,7 +844,7 @@ impl LaneManager {
         }
         if self.active_count() >= MAX_ACTIVE_LANES {
             return Err(format!(
-                "{MAX_ACTIVE_LANES} lanes are already running — wait for some to report before delegating more."
+                "{MAX_ACTIVE_LANES} lanes are already running; wait for some to report before delegating more."
             ));
         }
         let Some(record) = self.records.iter_mut().find(|r| r.id == lane_id) else {
@@ -860,7 +860,7 @@ impl LaneManager {
         };
         if record.status == LaneStatus::Running {
             return Err(format!(
-                "lane `{lane_id}` is still running — its report will arrive as a <lane_report>."
+                "lane `{lane_id}` is still running; its report will will arrive as a <lane_report>."
             ));
         }
         let check_paths = if !record.read_only && !record.paths.is_empty() {
@@ -1179,7 +1179,7 @@ impl LaneManager {
                 agent.as_deref(),
                 &result.id,
                 &format!(
-                    "lane {} {}: {} — {outcome}",
+                    "lane {} {}: {} - {outcome}",
                     result.id,
                     format!("{:?}", result.status).to_lowercase(),
                     result.title

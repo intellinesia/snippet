@@ -795,7 +795,7 @@ impl Tool for SendAgentMessage {
             {
                 None => {
                     return Err(ToolError::msg(format!(
-                        "unknown agent `{to_id}` — snippet tool list_coordination_agents shows the directory. Use `human` to reply to the person."
+                        "unknown agent `{to_id}`; snippet tool list_coordination_agents shows the directory. Use `human` to reply to the person."
                     )));
                 }
                 Some(agent)
@@ -987,7 +987,7 @@ impl Tool for SendAgentMessage {
             "thread_id": saved.thread_id,
             "sequence": saved.sequence,
             "to": format!("{to_kind}:{to_id}"),
-            "note": "Accepted and queued for delivery. This is conversation only — it does not start work.",
+            "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
         });
         if desk_to_user && reaction.is_none() && body.chars().count() > 400 {
             res["hint"] = json!(
@@ -1014,7 +1014,7 @@ impl Tool for ReadAgentThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_agent_thread".into(),
-            description: "Read your direct conversation with one agent — or with `human`/`local` for the user — oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history. For group threads, task rooms and any thread by id, use read_chat.".into(),
+            description: "Read your direct conversation with one agent (or with `human`/`local` for the user), oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history. For group threads, task rooms and any thread by id, use read_chat.".into(),
             input_schema: schema(
                 json!({
                     "peer":{"type":"string","description":"peer agent id or `human`"},
@@ -1204,7 +1204,7 @@ impl Tool for ReadCoordinationBoard {
             Some(raw) => Some(crate::coordination::BoardEntryKind::parse(raw).ok_or_else(
                 || {
                     ToolError::msg(format!(
-                        "unknown kind `{raw}` — use dispatched, reported, noted, or progress"
+                        "unknown kind `{raw}`; use dispatched, reported, noted, or progress"
                     ))
                 },
             )?),
@@ -1919,7 +1919,7 @@ impl Tool for ClaimAndDispatchTask {
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&queued.session_id),
                 workspace: None,
-                summary: &format!("{task_id} — claimed: {}", task.title),
+                summary: &format!("{task_id} - claimed: {}", task.title),
                 correlation_id: Some(task_id),
                 created_at: &event.created_at,
             },
@@ -2016,7 +2016,7 @@ impl Tool for DeclineTask {
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{task_id} — declined: {reason}"),
+                summary: &format!("{task_id} - declined: {reason}"),
                 correlation_id: Some(task_id),
                 created_at: &now,
             },

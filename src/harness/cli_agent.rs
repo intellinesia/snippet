@@ -1071,7 +1071,7 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
             .take(160)
             .collect();
         out.push_str(&format!(
-            "- `{}`({}) — {}\n",
+            "- `{}`({}): {}\n",
             def.name,
             args.join(", "),
             summary.trim_end_matches('.')
