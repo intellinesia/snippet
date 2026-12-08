@@ -223,9 +223,13 @@ impl Store {
                 "SELECT json_extract(payload_json, '$.notification_id') FROM notification_journal
                  WHERE json_extract(payload_json, '$.revoked_at') IS NOT NULL
                    AND json_extract(payload_json, '$.notification_id') IS NOT NULL
+                   AND created_at >= ?1
                  ORDER BY event_id",
             )?
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map(
+                params![chrono::Utc::now().timestamp() - 24 * 60 * 60],
+                |row| row.get::<_, String>(0),
+            )?
             .collect()
         })
     }
