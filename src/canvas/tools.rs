@@ -514,20 +514,33 @@ struct CanvasPinsArgs {
 
 pub struct CanvasPinsTool;
 
+/// A pin as JSON plus its `canvas:` link so agents can cite the exact frame, element and rev.
+pub fn pin_view(canvas_id: &str, pin: &super::model::Pin) -> Value {
+    let mut v = serde_json::to_value(pin).unwrap_or_default();
+    let link = super::links::CanvasLink::new(
+        canvas_id,
+        &pin.frame_id,
+        pin.el_id.clone(),
+        (pin.rev > 0).then_some(pin.rev),
+    );
+    v["link"] = json!(link.to_ref());
+    v
+}
+
 #[async_trait]
 impl Tool for CanvasPinsTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "canvas_pins".to_string(),
             description:
-                "List, reply to, or resolve feedback pins anchored to elements on canvas frames."
+                "List, reply to, resolve or reopen comment threads (pins) anchored to a frame, element and rev. Each pin carries its `comments` thread, `link` and any `instructions` it was sent as."
                     .to_string(),
             input_schema: schema(
                 json!({
-                    "action": {"type": "string", "enum": ["list", "reply", "resolve"], "description": "Pin operation to perform."},
+                    "action": {"type": "string", "enum": ["list", "reply", "resolve", "reopen"], "description": "Thread operation to perform."},
                     "frame_id": {"type": "string", "description": "Optional frame id filter for `list`."},
                     "status": {"type": "string", "enum": ["open", "resolved"], "description": "Optional status filter for `list`."},
-                    "pin_id": {"type": "string", "description": "Pin id required for `reply` and `resolve`."},
+                    "pin_id": {"type": "string", "description": "Pin id required for `reply`, `resolve` and `reopen`."},
                     "reply": {"type": "string", "description": "Reply text for `reply` (and optional closing note for `resolve`)."},
                     "canvas_id": {"type": "string", "description": "Optional explicit canvas id; defaults to this project's canvas."}
                 }),
@@ -543,7 +556,7 @@ impl Tool for CanvasPinsTool {
             .as_deref()
             .or(args.op.as_deref())
             .ok_or_else(|| {
-                ToolError::msg("canvas_pins requires `action` (list, reply, resolve)")
+                ToolError::msg("canvas_pins requires `action` (list, reply, resolve, reopen)")
             })?;
         let svc = active_canvas_service();
         let cid = resolve_canvas_id(ctx, args.canvas_id.as_deref());
@@ -552,6 +565,7 @@ impl Tool for CanvasPinsTool {
         let status = args.status;
         let pin_id = args.pin_id;
         let reply = args.reply;
+        let author = Author::agent(ctx.agent_id().unwrap_or(ctx.owner()));
         let payload = tokio::task::spawn_blocking(move || {
             let store = svc
                 .store(&cid)
@@ -559,7 +573,12 @@ impl Tool for CanvasPinsTool {
             let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
             match op.as_str() {
                 "list" => {
-                    let all_pins = s.pins(frame_id.as_deref(), status);
+                    let canvas_id = s.canvas_id().to_string();
+                    let all_pins: Vec<Value> = s
+                        .pins(frame_id.as_deref(), status)
+                        .iter()
+                        .map(|p| pin_view(&canvas_id, p))
+                        .collect();
                     let total = all_pins.len();
                     let mut kept = Vec::new();
                     let mut used = 256usize;
@@ -597,22 +616,26 @@ impl Tool for CanvasPinsTool {
                             ToolError::msg("canvas_pins reply requires non-empty `reply`")
                         })?;
                     let pin = s
-                        .update_pin(pin_id, None, Some(reply), None)
+                        .reply_pin(pin_id, &reply, author, None)
                         .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
-                    Ok(json!({ "pin": pin }))
+                    Ok(json!({ "pin": pin_view(s.canvas_id(), &pin) }))
                 }
-                "resolve" => {
-                    let pin_id = pin_id
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .ok_or_else(|| ToolError::msg("canvas_pins resolve requires `pin_id`"))?;
+                "resolve" | "reopen" => {
+                    let pin_id = pin_id.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
+                        ToolError::msg(format!("canvas_pins {op} requires `pin_id`"))
+                    })?;
+                    let status = if op == "resolve" {
+                        PinStatus::Resolved
+                    } else {
+                        PinStatus::Open
+                    };
                     let pin = s
-                        .update_pin(pin_id, Some(PinStatus::Resolved), reply, None)
+                        .update_pin(pin_id, Some(status), reply, None, author, None)
                         .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
-                    Ok(json!({ "pin": pin }))
+                    Ok(json!({ "pin": pin_view(s.canvas_id(), &pin) }))
                 }
                 other => Err(ToolError::msg(format!(
-                    "canvas_pins action must be list, reply, or resolve (got `{other}`)"
+                    "canvas_pins action must be list, reply, resolve or reopen (got `{other}`)"
                 ))),
             }
         })

@@ -41,6 +41,7 @@ pub struct Frame {
 pub enum AuthorKind {
     User,
     Agent,
+    Guest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,13 @@ impl Author {
     pub fn agent(id: impl Into<String>) -> Self {
         Self {
             kind: AuthorKind::Agent,
+            id: id.into(),
+        }
+    }
+
+    pub fn guest(id: impl Into<String>) -> Self {
+        Self {
+            kind: AuthorKind::Guest,
             id: id.into(),
         }
     }
@@ -137,11 +145,36 @@ pub enum PinStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub author: Author,
+    pub text: String,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_share: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instruction {
+    pub to_kind: String,
+    pub to_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub author: Author,
+    pub ts: i64,
+}
+
+/// A comment thread anchored to a frame, optional element and the frame rev it was left on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
     pub id: String,
     pub frame_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub el_id: Option<String>,
+    #[serde(default)]
+    pub rev: u64,
     pub dx: f32,
     pub dy: f32,
     pub text: String,
@@ -150,6 +183,129 @@ pub struct Pin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     pub created_ts: i64,
+    #[serde(default)]
+    pub updated_ts: i64,
+    #[serde(default)]
+    pub comments: Vec<Comment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<Author>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<Instruction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CommentEvent {
+    Open {
+        thread_id: String,
+        comment_id: String,
+        frame_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        el_id: Option<String>,
+        rev: u64,
+        dx: f32,
+        dy: f32,
+        text: String,
+    },
+    Reply {
+        thread_id: String,
+        comment_id: String,
+        text: String,
+    },
+    Edit {
+        thread_id: String,
+        comment_id: String,
+        text: String,
+    },
+    Resolve {
+        thread_id: String,
+    },
+    Reopen {
+        thread_id: String,
+    },
+    Promote {
+        thread_id: String,
+        to_kind: String,
+        to_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+}
+
+/// One line of the append-only `comments.jsonl` log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommentRecord {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    pub ts: i64,
+    pub author: Author,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_share: Option<String>,
+    #[serde(flatten)]
+    pub event: CommentEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareScope {
+    View,
+    Comment,
+}
+
+impl ShareScope {
+    pub fn allows_comment(self) -> bool {
+        matches!(self, ShareScope::Comment)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Share {
+    pub id: String,
+    pub scope: ShareScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_by: Author,
+    pub created_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_ts: Option<i64>,
+}
+
+impl Share {
+    pub fn is_active(&self, now: i64) -> bool {
+        self.revoked_ts.is_none() && self.expires_ts.is_none_or(|exp| exp > now)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ShareEvent {
+    Create {
+        share_id: String,
+        scope: ShareScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        secret_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_ts: Option<i64>,
+    },
+    Revoke {
+        share_id: String,
+    },
+}
+
+/// One line of the append-only `shares.jsonl` log; only a hash of each link secret is stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    pub ts: i64,
+    pub author: Author,
+    #[serde(flatten)]
+    pub event: ShareEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +353,10 @@ pub enum CanvasError {
     BatchNotFound(String),
     #[error("pin `{0}` not found (call canvas_pins with action `list` to see pin ids)")]
     PinNotFound(String),
+    #[error("comment `{0}` not found")]
+    CommentNotFound(String),
+    #[error("share `{0}` not found")]
+    ShareNotFound(String),
     #[error("batch must contain at least one op")]
     EmptyBatch,
     #[error("invalid argument: {0}")]

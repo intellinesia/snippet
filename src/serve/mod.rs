@@ -61,6 +61,7 @@ mod artifact_routes;
 pub(crate) mod attention;
 mod autonomy;
 mod canvas_routes;
+mod canvas_share_routes;
 mod fs;
 mod git;
 mod github_routes;

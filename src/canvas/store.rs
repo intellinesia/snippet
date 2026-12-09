@@ -1,4 +1,4 @@
-//! Persistent per-project canvas store, append-only op log, snapshots, pins, and render cache.
+//! Persistent per-project canvas store: append-only op, comment and share logs, snapshots, and render cache.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -13,14 +13,17 @@ use tokio::sync::Semaphore;
 use super::html::{self, IdGen};
 use super::links::{CanvasLink, format_markdown_link, is_safe_component};
 use super::model::{
-    Author, Batch, BatchCommit, CANVAS_FORMAT_VERSION, CanvasError, CanvasSnapshot, Frame, Op, Pin,
-    PinStatus, PinsFile,
+    Author, Batch, BatchCommit, CANVAS_FORMAT_VERSION, CanvasError, CanvasSnapshot, CommentEvent,
+    CommentRecord, Frame, Op, Pin, PinStatus, PinsFile, Share, ShareEvent, ShareRecord, ShareScope,
 };
 use super::render::{
     ElementRect, FrameRenderer, MAX_RENDER_SCALE, MIN_RENDER_SCALE, RenderError, Rendered,
     StubRenderer,
 };
 use super::secrets;
+use super::threads::{
+    self, MAX_SHARES_PER_CANVAS, MAX_THREADS_PER_CANVAS, ShareEntry, apply_comment, apply_share,
+};
 use super::tokens;
 
 pub const SNAPSHOT_INTERVAL: u64 = 50;
@@ -49,6 +52,8 @@ const META_FILE: &str = "meta.json";
 const MAX_CANVASES_LISTED: usize = 200;
 const MAX_CANVAS_TITLE_CHARS: usize = 120;
 const PINS_FILE: &str = "pins.json";
+const COMMENTS_FILE: &str = "comments.jsonl";
+const SHARES_FILE: &str = "shares.jsonl";
 const SNAPSHOTS_DIR: &str = "snapshots";
 const CACHE_DIR: &str = "cache";
 
@@ -138,6 +143,61 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CanvasError> {
     Ok(())
 }
 
+fn clean_comment_text(text: &str) -> Result<String, CanvasError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(CanvasError::InvalidArgument(
+            "comment text cannot be empty".into(),
+        ));
+    }
+    if text.chars().count() > MAX_PIN_TEXT_CHARS {
+        return Err(CanvasError::InvalidArgument(format!(
+            "comment text exceeds {MAX_PIN_TEXT_CHARS} characters"
+        )));
+    }
+    secrets::check_text("comment text", text, &secrets::vault_scrubber())?;
+    Ok(text.to_string())
+}
+
+fn append_jsonl<T: serde::Serialize>(
+    root: &Path,
+    file: &str,
+    records: &[T],
+) -> Result<(), CanvasError> {
+    fs::create_dir_all(root)?;
+    let mut buf = String::new();
+    for rec in records {
+        buf.push_str(&serde_json::to_string(rec)?);
+        buf.push('\n');
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(file))?;
+    f.write_all(buf.as_bytes())?;
+    f.flush()?;
+    f.sync_data()?;
+    Ok(())
+}
+
+fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, CanvasError> {
+    let raw = fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(v) => out.push(v),
+            Err(_) if i + 1 == lines.len() && !raw.ends_with('\n') => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
@@ -216,8 +276,20 @@ pub struct CanvasStore {
     frames: BTreeMap<String, Frame>,
     ops_log: Vec<Batch>,
     pins: Vec<Pin>,
+    shares: Vec<ShareEntry>,
     meta: CanvasMeta,
     tokens: BTreeMap<String, String>,
+}
+
+/// Where a new comment thread is anchored; `rev` defaults to the frame's current rev.
+#[derive(Debug, Clone)]
+pub struct NewPin {
+    pub frame_id: String,
+    pub el_id: Option<String>,
+    pub rev: Option<u64>,
+    pub dx: f32,
+    pub dy: f32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -257,6 +329,7 @@ impl CanvasStore {
             frames: BTreeMap::new(),
             ops_log: Vec::new(),
             pins: Vec::new(),
+            shares: Vec::new(),
             meta: CanvasMeta::default(),
             tokens: BTreeMap::new(),
         };
@@ -377,15 +450,24 @@ impl CanvasStore {
             .collect()
     }
 
+    pub fn pin(&self, pin_id: &str) -> Option<Pin> {
+        self.pins.iter().find(|p| p.id == pin_id).cloned()
+    }
+
     pub fn add_pin(
         &mut self,
-        frame_id: String,
-        el_id: Option<String>,
-        dx: f32,
-        dy: f32,
-        text: String,
+        new: NewPin,
         author: Author,
+        via_share: Option<String>,
     ) -> Result<Pin, CanvasError> {
+        let NewPin {
+            frame_id,
+            el_id,
+            rev,
+            dx,
+            dy,
+            text,
+        } = new;
         if !is_safe_component(&frame_id) {
             return Err(CanvasError::InvalidId(frame_id));
         }
@@ -394,9 +476,19 @@ impl CanvasStore {
         {
             return Err(CanvasError::InvalidId(el.clone()));
         }
-        if !self.frames.contains_key(&frame_id) {
+        let Some(frame) = self.frames.get(&frame_id) else {
             return Err(CanvasError::FrameNotFound(frame_id));
-        }
+        };
+        let rev = match rev {
+            None => frame.rev,
+            Some(r) if r >= 1 && r <= self.rev => r,
+            Some(r) => {
+                return Err(CanvasError::InvalidArgument(format!(
+                    "rev {r} is outside 1..={}",
+                    self.rev
+                )));
+            }
+        };
         if !dx.is_finite()
             || !dy.is_finite()
             || !(0.0..=1.0).contains(&dx)
@@ -406,88 +498,261 @@ impl CanvasStore {
                 "dx and dy must be finite fractions in 0.0..=1.0".into(),
             ));
         }
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            return Err(CanvasError::InvalidArgument(
-                "pin text cannot be empty".into(),
-            ));
-        }
-        secrets::check_text("pin text", &text, &secrets::vault_scrubber())?;
-        if text.chars().count() > MAX_PIN_TEXT_CHARS {
+        if self.pins.len() >= MAX_THREADS_PER_CANVAS {
             return Err(CanvasError::InvalidArgument(format!(
-                "pin text exceeds {MAX_PIN_TEXT_CHARS} characters"
+                "canvas has reached {MAX_THREADS_PER_CANVAS} comment threads"
             )));
         }
-        let pin = Pin {
-            id: format!("pin-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        let thread_id = format!("pin-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let event = CommentEvent::Open {
+            thread_id: thread_id.clone(),
+            comment_id: threads::new_comment_id(),
             frame_id,
             el_id,
+            rev,
             dx,
             dy,
-            text,
-            author,
-            status: PinStatus::Open,
-            reply: None,
-            created_ts: chrono::Utc::now().timestamp(),
+            text: clean_comment_text(&text)?,
         };
-        let mut next_pins = self.pins.clone();
-        next_pins.push(pin.clone());
-        self.write_pins_slice(&next_pins)?;
-        self.pins = next_pins;
-        Ok(pin)
+        self.commit_comments(vec![event], &author, via_share)?;
+        Ok(self.pin(&thread_id).expect("thread just opened"))
     }
 
+    pub fn reply_pin(
+        &mut self,
+        pin_id: &str,
+        text: &str,
+        author: Author,
+        via_share: Option<String>,
+    ) -> Result<Pin, CanvasError> {
+        self.update_pin(
+            pin_id,
+            None,
+            Some(text.to_string()),
+            None,
+            author,
+            via_share,
+        )
+    }
+
+    /// Append reply, root edit and status change for one thread as one atomic log write.
     pub fn update_pin(
         &mut self,
         pin_id: &str,
         status: Option<PinStatus>,
         reply: Option<String>,
         text: Option<String>,
+        author: Author,
+        via_share: Option<String>,
     ) -> Result<Pin, CanvasError> {
         if !is_safe_component(pin_id) {
             return Err(CanvasError::InvalidId(pin_id.to_string()));
         }
-        if let Some(ref r) = reply
-            && r.chars().count() > MAX_PIN_TEXT_CHARS
-        {
-            return Err(CanvasError::InvalidArgument(format!(
-                "pin reply exceeds {MAX_PIN_TEXT_CHARS} characters"
-            )));
-        }
-        if let Some(ref t) = text
-            && t.trim().chars().count() > MAX_PIN_TEXT_CHARS
-        {
-            return Err(CanvasError::InvalidArgument(format!(
-                "pin text exceeds {MAX_PIN_TEXT_CHARS} characters"
-            )));
-        }
-        let scrub = secrets::vault_scrubber();
-        if let Some(ref r) = reply {
-            secrets::check_text("pin reply", r, &scrub)?;
-        }
-        if let Some(ref t) = text {
-            secrets::check_text("pin text", t, &scrub)?;
-        }
-        let mut next_pins = self.pins.clone();
-        let Some(pin) = next_pins.iter_mut().find(|p| p.id == pin_id) else {
+        let Some(current) = self.pin(pin_id) else {
             return Err(CanvasError::PinNotFound(pin_id.to_string()));
         };
-        if let Some(status) = status {
-            pin.status = status;
-        }
-        if let Some(reply) = reply {
-            pin.reply = Some(reply);
-        }
-        if let Some(text) = text {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                pin.text = trimmed.to_string();
+        let thread_id = pin_id.to_string();
+        let mut events = Vec::new();
+        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+            let text = clean_comment_text(&text)?;
+            if text != current.text {
+                events.push(CommentEvent::Edit {
+                    thread_id: thread_id.clone(),
+                    comment_id: current
+                        .comments
+                        .first()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default(),
+                    text,
+                });
             }
         }
-        let updated = pin.clone();
-        self.write_pins_slice(&next_pins)?;
-        self.pins = next_pins;
-        Ok(updated)
+        if let Some(reply) = reply.filter(|r| !r.trim().is_empty()) {
+            events.push(CommentEvent::Reply {
+                thread_id: thread_id.clone(),
+                comment_id: threads::new_comment_id(),
+                text: clean_comment_text(&reply)?,
+            });
+        }
+        match status {
+            Some(PinStatus::Resolved) if current.status != PinStatus::Resolved => {
+                events.push(CommentEvent::Resolve {
+                    thread_id: thread_id.clone(),
+                })
+            }
+            Some(PinStatus::Open) if current.status != PinStatus::Open => {
+                events.push(CommentEvent::Reopen {
+                    thread_id: thread_id.clone(),
+                })
+            }
+            _ => {}
+        }
+        if !events.is_empty() {
+            self.commit_comments(events, &author, via_share)?;
+        }
+        Ok(self.pin(pin_id).expect("thread exists"))
+    }
+
+    /// Record that a thread was handed to an agent or session as an instruction; idempotent per message.
+    pub fn record_instruction(
+        &mut self,
+        pin_id: &str,
+        to_kind: &str,
+        to_id: &str,
+        message_id: Option<String>,
+        author: Author,
+    ) -> Result<Pin, CanvasError> {
+        let Some(current) = self.pin(pin_id) else {
+            return Err(CanvasError::PinNotFound(pin_id.to_string()));
+        };
+        let duplicate = message_id.is_some()
+            && current
+                .instructions
+                .iter()
+                .any(|i| i.message_id == message_id);
+        if !duplicate {
+            self.commit_comments(
+                vec![CommentEvent::Promote {
+                    thread_id: pin_id.to_string(),
+                    to_kind: to_kind.to_string(),
+                    to_id: to_id.to_string(),
+                    message_id,
+                }],
+                &author,
+                None,
+            )?;
+        }
+        Ok(self.pin(pin_id).expect("thread exists"))
+    }
+
+    fn commit_comments(
+        &mut self,
+        events: Vec<CommentEvent>,
+        author: &Author,
+        via_share: Option<String>,
+    ) -> Result<(), CanvasError> {
+        let ts = chrono::Utc::now().timestamp();
+        let records: Vec<CommentRecord> = events
+            .into_iter()
+            .map(|event| CommentRecord {
+                format_version: CANVAS_FORMAT_VERSION,
+                ts,
+                author: author.clone(),
+                via_share: via_share.clone(),
+                event,
+            })
+            .collect();
+        let mut next = self.pins.clone();
+        for rec in &records {
+            apply_comment(&mut next, rec)?;
+        }
+        append_jsonl(&self.root, COMMENTS_FILE, &records)?;
+        self.pins = next;
+        Ok(())
+    }
+
+    pub fn shares(&self) -> Vec<Share> {
+        self.shares.iter().map(|e| e.share.clone()).collect()
+    }
+
+    /// Create a share link; the secret is returned once and only its hash is persisted.
+    pub fn create_share(
+        &mut self,
+        scope: ShareScope,
+        label: Option<String>,
+        expires_in_secs: Option<i64>,
+        author: Author,
+    ) -> Result<(Share, String), CanvasError> {
+        let now = chrono::Utc::now().timestamp();
+        if self
+            .shares
+            .iter()
+            .filter(|e| e.share.is_active(now))
+            .count()
+            >= MAX_SHARES_PER_CANVAS
+        {
+            return Err(CanvasError::InvalidArgument(format!(
+                "canvas has reached {MAX_SHARES_PER_CANVAS} active share links; revoke one first"
+            )));
+        }
+        let expires_ts = match expires_in_secs {
+            None => None,
+            Some(secs) if secs > 0 => Some(now.saturating_add(secs)),
+            Some(_) => {
+                return Err(CanvasError::InvalidArgument(
+                    "expires_in_secs must be positive".into(),
+                ));
+            }
+        };
+        let label = label
+            .map(|l| l.trim().chars().take(MAX_LABEL_CHARS).collect::<String>())
+            .filter(|l| !l.is_empty());
+        let secret = threads::new_share_secret();
+        let share_id = format!("share-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let rec = ShareRecord {
+            format_version: CANVAS_FORMAT_VERSION,
+            ts: now,
+            author,
+            event: ShareEvent::Create {
+                share_id: share_id.clone(),
+                scope,
+                label,
+                secret_sha256: threads::secret_hash(&secret),
+                expires_ts,
+            },
+        };
+        self.commit_share(rec)?;
+        let share = self
+            .shares
+            .iter()
+            .find(|e| e.share.id == share_id)
+            .map(|e| e.share.clone())
+            .expect("share just created");
+        Ok((share, secret))
+    }
+
+    pub fn revoke_share(&mut self, share_id: &str, author: Author) -> Result<Share, CanvasError> {
+        let Some(entry) = self.shares.iter().find(|e| e.share.id == share_id) else {
+            return Err(CanvasError::ShareNotFound(share_id.to_string()));
+        };
+        if entry.share.revoked_ts.is_none() {
+            self.commit_share(ShareRecord {
+                format_version: CANVAS_FORMAT_VERSION,
+                ts: chrono::Utc::now().timestamp(),
+                author,
+                event: ShareEvent::Revoke {
+                    share_id: share_id.to_string(),
+                },
+            })?;
+        }
+        Ok(self
+            .shares
+            .iter()
+            .find(|e| e.share.id == share_id)
+            .map(|e| e.share.clone())
+            .expect("share exists"))
+    }
+
+    /// The active share a link secret grants, if any.
+    pub fn verify_share(&self, secret: &str) -> Option<Share> {
+        let hash = threads::secret_hash(secret);
+        let now = chrono::Utc::now().timestamp();
+        let mut found = None;
+        for entry in &self.shares {
+            if threads::constant_time_eq(&entry.secret_sha256, &hash) && entry.share.is_active(now)
+            {
+                found = Some(entry.share.clone());
+            }
+        }
+        found
+    }
+
+    fn commit_share(&mut self, rec: ShareRecord) -> Result<(), CanvasError> {
+        let mut next = self.shares.clone();
+        apply_share(&mut next, &rec)?;
+        append_jsonl(&self.root, SHARES_FILE, std::slice::from_ref(&rec))?;
+        self.shares = next;
+        Ok(())
     }
 
     /// Atomically apply a batch of ops: if any op fails, nothing is mutated or persisted.
@@ -1059,15 +1324,6 @@ impl CanvasStore {
         atomic_write(&path, &bytes)
     }
 
-    fn write_pins_slice(&self, pins: &[Pin]) -> Result<(), CanvasError> {
-        let doc = PinsFile {
-            format_version: CANVAS_FORMAT_VERSION,
-            pins: pins.to_vec(),
-        };
-        let bytes = serde_json::to_vec_pretty(&doc)?;
-        atomic_write(&self.root.join(PINS_FILE), &bytes)
-    }
-
     fn load_latest_snapshot(&self) -> Result<Option<CanvasSnapshot>, CanvasError> {
         let dir = self.root.join(SNAPSHOTS_DIR);
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -1092,6 +1348,76 @@ impl CanvasStore {
         let snap: CanvasSnapshot = serde_json::from_slice(&bytes)?;
         check_format_version(snap.format_version)?;
         Ok(Some(snap))
+    }
+
+    /// Seed `comments.jsonl` once from a pre-thread `pins.json`, which is then left untouched.
+    fn migrate_legacy_pins(&mut self) -> Result<(), CanvasError> {
+        let pins_path = self.root.join(PINS_FILE);
+        if !pins_path.is_file() {
+            return Ok(());
+        }
+        let bytes = fs::read(&pins_path)?;
+        let legacy = match serde_json::from_slice::<PinsOnDisk>(&bytes)? {
+            PinsOnDisk::Versioned(f) => {
+                check_format_version(f.format_version)?;
+                f.pins
+            }
+            PinsOnDisk::Legacy(pins) => pins,
+        };
+        let mut records = Vec::new();
+        for pin in legacy {
+            let rec = |ts: i64, author: Author, event: CommentEvent| CommentRecord {
+                format_version: CANVAS_FORMAT_VERSION,
+                ts,
+                author,
+                via_share: None,
+                event,
+            };
+            let rev = self.frames.get(&pin.frame_id).map(|f| f.rev).unwrap_or(0);
+            records.push(rec(
+                pin.created_ts,
+                pin.author.clone(),
+                CommentEvent::Open {
+                    thread_id: pin.id.clone(),
+                    comment_id: format!("{}-c0", pin.id),
+                    frame_id: pin.frame_id.clone(),
+                    el_id: pin.el_id.clone(),
+                    rev: if pin.rev > 0 { pin.rev } else { rev },
+                    dx: pin.dx,
+                    dy: pin.dy,
+                    text: pin.text.clone(),
+                },
+            ));
+            if let Some(reply) = pin.reply.filter(|r| !r.trim().is_empty()) {
+                records.push(rec(
+                    pin.created_ts,
+                    Author::agent("agent"),
+                    CommentEvent::Reply {
+                        thread_id: pin.id.clone(),
+                        comment_id: format!("{}-c1", pin.id),
+                        text: reply,
+                    },
+                ));
+            }
+            if pin.status == PinStatus::Resolved {
+                records.push(rec(
+                    pin.created_ts,
+                    Author::agent("agent"),
+                    CommentEvent::Resolve {
+                        thread_id: pin.id.clone(),
+                    },
+                ));
+            }
+        }
+        let mut next = Vec::new();
+        for r in &records {
+            apply_comment(&mut next, r)?;
+        }
+        if !records.is_empty() {
+            append_jsonl(&self.root, COMMENTS_FILE, &records)?;
+        }
+        self.pins = next;
+        Ok(())
     }
 
     fn load_from_disk(&mut self) -> Result<(), CanvasError> {
@@ -1138,16 +1464,21 @@ impl CanvasStore {
             self.rev = batch.rev;
         }
 
-        let pins_path = self.root.join(PINS_FILE);
-        if pins_path.is_file() {
-            let bytes = fs::read(&pins_path)?;
-            self.pins = match serde_json::from_slice::<PinsOnDisk>(&bytes)? {
-                PinsOnDisk::Versioned(f) => {
-                    check_format_version(f.format_version)?;
-                    f.pins
-                }
-                PinsOnDisk::Legacy(pins) => pins,
-            };
+        let comments_path = self.root.join(COMMENTS_FILE);
+        if comments_path.is_file() {
+            for rec in read_jsonl::<CommentRecord>(&comments_path)? {
+                check_format_version(rec.format_version)?;
+                apply_comment(&mut self.pins, &rec)?;
+            }
+        } else {
+            self.migrate_legacy_pins()?;
+        }
+        let shares_path = self.root.join(SHARES_FILE);
+        if shares_path.is_file() {
+            for rec in read_jsonl::<ShareRecord>(&shares_path)? {
+                check_format_version(rec.format_version)?;
+                apply_share(&mut self.shares, &rec)?;
+            }
         }
         Ok(())
     }
