@@ -103,6 +103,7 @@ fn canvas_error_response(err: CanvasError) -> Response {
         | CanvasError::EmptyBatch
         | CanvasError::InvalidArgument(_)
         | CanvasError::Html(_) => StatusCode::BAD_REQUEST,
+        CanvasError::SecretRejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
         CanvasError::FrameExists(_) => StatusCode::CONFLICT,
         CanvasError::Render(RenderError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
         CanvasError::Render(_)
@@ -192,6 +193,8 @@ async fn get_canvas(State(d): State<Shared>, Query(q): Query<CanvasQuery>) -> Re
             "canvas_id": s.canvas_id(),
             "rev": s.rev(),
             "frames": frames,
+            "tokens": s.tokens(),
+            "tokens_css": crate::canvas::tokens::root_css(s.token_overrides()),
         }))
     })
     .await;
