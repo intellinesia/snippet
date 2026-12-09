@@ -424,17 +424,29 @@ const SEARCHABLE_KINDS: [&str; 5] = [
 ];
 
 fn event_text(kind: &str, payload: &Value) -> String {
-    let field = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let field = |k: &str| {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
     match kind {
         "tool_call" => format!(
             "{} {}",
             field("tool_name"),
-            payload.get("arguments").map(Value::to_string).unwrap_or_default()
+            payload
+                .get("arguments")
+                .map(Value::to_string)
+                .unwrap_or_default()
         ),
         "tool_result" => format!(
             "{} {}",
             field("tool_name"),
-            payload.get("result").map(Value::to_string).unwrap_or_default()
+            payload
+                .get("result")
+                .map(Value::to_string)
+                .unwrap_or_default()
         ),
         "system_decision" => format!("{}: {}", field("step"), field("reasoning")),
         _ => field("text"),
@@ -466,7 +478,11 @@ fn hit_snippet(text: &str, words: &[String]) -> String {
         .copied()
         .unwrap_or(0);
     let piece = clip_text(&flat[from..], 220);
-    if from > 0 { format!("…{piece}") } else { piece }
+    if from > 0 {
+        format!("…{piece}")
+    } else {
+        piece
+    }
 }
 
 fn like_pattern(word: &str) -> String {
@@ -502,7 +518,10 @@ pub fn search_events(
          WHERE session_id = ?1 AND json_extract(payload_json, '$.kind') IN ({kinds})"
     );
     for i in 0..words.len() {
-        sql.push_str(&format!(" AND lower(payload_json) LIKE ?{} ESCAPE '\\'", i + 2));
+        sql.push_str(&format!(
+            " AND lower(payload_json) LIKE ?{} ESCAPE '\\'",
+            i + 2
+        ));
     }
     sql.push_str(
         " ORDER BY json_extract(payload_json, '$.kind') NOT IN ('user_input', 'assistant_text'), ordinal DESC LIMIT 500",
@@ -579,7 +598,12 @@ pub fn render_event(hit: &EventHit) -> String {
         .get(..16)
         .unwrap_or(&hit.created_at)
         .replace('T', " ");
-    format!("e{}  {}  {when}\n{}\n", hit.ordinal, hit.kind, hit.text.trim_end())
+    format!(
+        "e{}  {}  {when}\n{}\n",
+        hit.ordinal,
+        hit.kind,
+        hit.text.trim_end()
+    )
 }
 
 pub const HISTORY_NOTE: &str = "`snippet history search <words>` searches this session's full log, messages first and newest first (`--session <id>` for another session); `snippet history show <id>...` or `--from <id> --to <id>` prints messages in full (bash).";
@@ -611,11 +635,12 @@ pub fn render_micro_pointers(goal: &str, turns: &[ArchivedTurnSummary]) -> Strin
     }
     crate::envelope::Envelope::new("archived_history")
         .child("initial_goal", goal)
-        .child_with("turns", &[("columns", "#id|tool|summary|paths|status")], rows)
-        .child(
-            "note",
-            HISTORY_NOTE,
+        .child_with(
+            "turns",
+            &[("columns", "#id|tool|summary|paths|status")],
+            rows,
         )
+        .child("note", HISTORY_NOTE)
         .render()
 }
 

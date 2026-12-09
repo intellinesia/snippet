@@ -528,9 +528,8 @@ pub fn goal_addendum(
         ),
         ReportTo::None => "the run log only".to_string(),
     };
-    let mut out = format!(
-        "\n\n---\n\nThis is your scheduled wake. Your final reply summary goes to {dest}"
-    );
+    let mut out =
+        format!("\n\n---\n\nThis is your scheduled wake. Your final reply summary goes to {dest}");
     if policy.report.only_on_change {
         out.push_str(&format!(
             ", unless nothing changed: then start it with {NO_CHANGE}"

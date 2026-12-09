@@ -306,7 +306,11 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
             let limit = limit.clamp(1, 50);
             let events = search_events(&store, &session, &query, limit)?;
             for hit in &events {
-                let when = hit.created_at.get(..16).unwrap_or(&hit.created_at).replace('T', " ");
+                let when = hit
+                    .created_at
+                    .get(..16)
+                    .unwrap_or(&hit.created_at)
+                    .replace('T', " ");
                 println!("e{}  {}  {when}", hit.ordinal, hit.kind);
                 println!("    {}", hit.text);
             }

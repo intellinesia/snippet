@@ -326,8 +326,6 @@ fn the_task_api_exposes_ledger_acceptance_verify_mode_review_and_revision_additi
     assert_eq!(view["ledger"]["version"], 2);
 }
 
-
-
 #[test]
 fn board_message_envelope_includes_bounded_history() {
     let prior = |seq: u64, who: &str, body: &str| crate::coordination::types::CoordinationEvent {

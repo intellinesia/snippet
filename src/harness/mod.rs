@@ -372,8 +372,6 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-
-
 /// A human message the session owes an answer to; cleared once the human is told something.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HumanWait {
@@ -950,9 +948,8 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
     crate::envelope::kind(first).is_some_and(|tag| tag != "ambient_turn")
 }
 
-static NEXT_SHELL_GRANTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static NEXT_SHELL_GRANTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Arm a one-time approval bypass for the next gated `bash` command on `session_id`.
 pub fn grant_next_shell(session_id: &str) {

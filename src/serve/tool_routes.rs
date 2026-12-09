@@ -609,7 +609,11 @@ mod tests {
 
         let failed = run(json!({"re": relay.id})).await;
         assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(d.store.list_open_desk_events("scout", 10).unwrap().len(), 1, "a failed call acks nothing");
+        assert_eq!(
+            d.store.list_open_desk_events("scout", 10).unwrap().len(),
+            1,
+            "a failed call acks nothing"
+        );
 
         let ok = run(json!({"summary": "told the user about the approval", "in_minutes": 30, "re": relay.id})).await;
         assert_eq!(ok.status(), StatusCode::OK);
@@ -617,7 +621,12 @@ mod tests {
         assert_eq!(body["re_acked"], json!([relay.id]));
         let settled = d.store.get_desk_event("scout", &relay.id).unwrap().unwrap();
         assert_eq!(settled.resolution.as_deref(), Some("ack"));
-        assert!(d.store.due_desk_fallbacks("2999-01-01T00:00:00Z", 10).unwrap().is_empty());
+        assert!(
+            d.store
+                .due_desk_fallbacks("2999-01-01T00:00:00Z", 10)
+                .unwrap()
+                .is_empty()
+        );
         let open = d.store.list_open_desk_events("scout", 10).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].kind, "self");
@@ -652,7 +661,10 @@ mod tests {
             "desk.guide",
             "slot.claim",
         ] {
-            assert!(names.iter().any(|n| n == name), "{name} missing from {names:?}");
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} missing from {names:?}"
+            );
         }
     }
 

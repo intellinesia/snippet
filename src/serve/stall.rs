@@ -119,7 +119,6 @@ pub(super) fn sweep(
     flagged
 }
 
-
 const NOT_STARTED_FIRST_SECS: i64 = 120;
 const NOT_STARTED_AGAIN_SECS: i64 = 600;
 
@@ -138,7 +137,9 @@ pub(super) fn not_started_sweep(
             task.status,
             TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Blocked
         ) || task.notifications.iter().any(|n| n.kind == "blocked")
-            || SEEN_STARTED.lock().is_ok_and(|seen| seen.contains(&task.id))
+            || SEEN_STARTED
+                .lock()
+                .is_ok_and(|seen| seen.contains(&task.id))
         {
             continue;
         }
@@ -193,12 +194,16 @@ pub(super) fn not_started_sweep(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("it waits on {on} and starts only when that finishes; if it does not really depend on it, cancel this one and start it in its own session")
+            format!(
+                "it waits on {on} and starts only when that finishes; if it does not really depend on it, cancel this one and start it in its own session"
+            )
         } else if sub.status_reason.as_deref() == Some("awaiting_paths") {
             "another in-progress task holds its owned paths".to_string()
         } else if task.status == TaskStatus::InProgress && state == "idle" && told == 0 {
             redeliver = true;
-            format!("its brief never reached its {session}, which is idle; the daemon is delivering it again once")
+            format!(
+                "its brief never reached its {session}, which is idle; the daemon is delivering it again once"
+            )
         } else {
             format!("its brief has not reached its {session}, which is {state}")
         };
@@ -651,8 +656,6 @@ mod tests {
         );
     }
 
-
-
     fn agent(store: &Store, id: &str) {
         store
             .create_agent(&crate::coordination::types::Agent {
@@ -666,7 +669,13 @@ mod tests {
             .unwrap();
     }
 
-    fn accepted(store: &Store, id: &str, minutes_ago: i64, status: TaskStatus, seat: &str) -> String {
+    fn accepted(
+        store: &Store,
+        id: &str,
+        minutes_ago: i64,
+        status: TaskStatus,
+        seat: &str,
+    ) -> String {
         let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
         let mut task = Task::filed_by_human(
             id.into(),
@@ -780,23 +789,45 @@ mod tests {
             .unwrap();
 
         let now = Utc::now();
-        assert_eq!(not_started_sweep(&store, now, running), vec!["ns-queued".to_string()]);
+        assert_eq!(
+            not_started_sweep(&store, now, running),
+            vec!["ns-queued".to_string()]
+        );
         let notes = not_started_notes(&store, "ns-queued");
-        assert!(notes[0].contains("not started 3 min") && notes[0].contains("which is running"), "{notes:?}");
+        assert!(
+            notes[0].contains("not started 3 min") && notes[0].contains("which is running"),
+            "{notes:?}"
+        );
         assert!(notes[0].contains("do not file a duplicate"), "{notes:?}");
-        assert!(not_started_sweep(&store, now, running).is_empty(), "once per stage");
+        assert!(
+            not_started_sweep(&store, now, running).is_empty(),
+            "once per stage"
+        );
 
         let later = now + chrono::Duration::minutes(10);
         let mut second = not_started_sweep(&store, later, running);
         second.sort();
-        assert_eq!(second, vec!["ns-fresh".to_string(), "ns-queued".to_string()]);
-        assert!(not_started_sweep(&store, later + chrono::Duration::hours(1), running)
-            .iter()
-            .all(|id| id != "ns-queued"));
-        assert_eq!(not_started_notes(&store, "ns-queued").len(), 2, "at most two notices");
+        assert_eq!(
+            second,
+            vec!["ns-fresh".to_string(), "ns-queued".to_string()]
+        );
+        assert!(
+            not_started_sweep(&store, later + chrono::Duration::hours(1), running)
+                .iter()
+                .all(|id| id != "ns-queued")
+        );
+        assert_eq!(
+            not_started_notes(&store, "ns-queued").len(),
+            2,
+            "at most two notices"
+        );
         assert!(not_started_notes(&store, "ns-started").is_empty());
         assert!(not_started_notes(&store, "ns-offered").is_empty());
-        assert_eq!(store.list_tasks(None, None).unwrap().len(), 4, "nothing is re-filed");
+        assert_eq!(
+            store.list_tasks(None, None).unwrap().len(),
+            4,
+            "nothing is re-filed"
+        );
     }
 
     #[test]
@@ -813,11 +844,23 @@ mod tests {
                 created_at: at,
             })
             .unwrap();
-        assert_eq!(not_started_sweep(&store, Utc::now(), running), vec!["ns-after".to_string()]);
+        assert_eq!(
+            not_started_sweep(&store, Utc::now(), running),
+            vec!["ns-after".to_string()]
+        );
         let notes = not_started_notes(&store, "ns-after");
-        assert!(notes[0].contains("waits on [T ns-busy](task:ns-busy) (in_progress)"), "{notes:?}");
-        assert!(notes[0].contains("start it in its own session"), "{notes:?}");
-        assert_eq!(store.get_task("ns-after").unwrap().unwrap().status, TaskStatus::Blocked);
+        assert!(
+            notes[0].contains("waits on [T ns-busy](task:ns-busy) (in_progress)"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[0].contains("start it in its own session"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            store.get_task("ns-after").unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
     }
 
     #[test]
@@ -826,18 +869,33 @@ mod tests {
         agent(&store, "w");
         let at = accepted(&store, "ns-lost", 3, TaskStatus::Todo, "active");
         store.claim_task_for_dispatch("ns-lost", &at).unwrap();
-        assert_eq!(store.get_task("ns-lost").unwrap().unwrap().status, TaskStatus::InProgress);
+        assert_eq!(
+            store.get_task("ns-lost").unwrap().unwrap().status,
+            TaskStatus::InProgress
+        );
 
         let now = Utc::now();
-        assert_eq!(not_started_sweep(&store, now, idle), vec!["ns-lost".to_string()]);
+        assert_eq!(
+            not_started_sweep(&store, now, idle),
+            vec!["ns-lost".to_string()]
+        );
         let task = store.get_task("ns-lost").unwrap().unwrap();
-        assert_eq!(task.status, TaskStatus::Todo, "handed back to the dispatcher");
+        assert_eq!(
+            task.status,
+            TaskStatus::Todo,
+            "handed back to the dispatcher"
+        );
         assert!(task.reporting_session.is_none());
         assert!(not_started_notes(&store, "ns-lost")[0].contains("delivering it again once"));
 
-        store.claim_task_for_dispatch("ns-lost", &now.to_rfc3339()).unwrap();
+        store
+            .claim_task_for_dispatch("ns-lost", &now.to_rfc3339())
+            .unwrap();
         let later = now + chrono::Duration::minutes(11);
-        assert_eq!(not_started_sweep(&store, later, idle), vec!["ns-lost".to_string()]);
+        assert_eq!(
+            not_started_sweep(&store, later, idle),
+            vec!["ns-lost".to_string()]
+        );
         assert_eq!(
             store.get_task("ns-lost").unwrap().unwrap().status,
             TaskStatus::InProgress,

@@ -1112,7 +1112,11 @@ pub fn save_config(config: &SnippetConfig, path: &Path) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.toml");
-    let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)

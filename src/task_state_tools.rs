@@ -26,11 +26,7 @@ pub fn ledger_block(store: &Store, task: &Task, full: bool) -> String {
             } else {
                 String::new()
             };
-            format!(
-                "{}{}{log}",
-                state.render(full),
-                memory_line(task),
-            )
+            format!("{}{}{log}", state.render(full), memory_line(task),)
         }
         _ => String::new(),
     }

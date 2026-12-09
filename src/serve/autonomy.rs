@@ -113,9 +113,7 @@ pub async fn autonomy_loop(daemon: Shared) {
             .list_tasks(None, None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| {
-                t.created_by_kind != "agent" || t.created_by_id == crate::lead::SESSION_ID
-            })
+            .filter(|t| t.created_by_kind != "agent" || t.created_by_id == crate::lead::SESSION_ID)
             .collect();
         let digest = board_digest(&tasks);
         let due = mission_autonomy::take_due_followups(now);
@@ -328,8 +326,6 @@ pub(super) fn question_text(question: &Value) -> String {
     lines.join("\n")
 }
 
-
-
 fn pending_offers(
     daemon: &Shared,
     tasks: &[crate::coordination::Task],
@@ -419,8 +415,6 @@ fn waiting_on(
         .collect()
 }
 
-
-
 #[allow(clippy::too_many_arguments)]
 fn round_envelope(
     tasks: &[crate::coordination::Task],
@@ -465,10 +459,7 @@ fn round_envelope(
             let session = session_status(&t.session_id);
             let note = match session.as_ref().map(|s| s.status) {
                 _ if waiting.contains_key(&t.id) => {
-                    format!(
-                        "waiting on {}; starts by itself",
-                        waiting[&t.id].join(", ")
-                    )
+                    format!("waiting on {}; starts by itself", waiting[&t.id].join(", "))
                 }
                 _ if offers.contains_key(&t.id) => {
                     format!(
@@ -663,6 +654,4 @@ mod tests {
             Round::NotDue
         );
     }
-
-
 }

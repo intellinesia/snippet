@@ -306,9 +306,7 @@ fn parse_devin_models(raw: &Value) -> Vec<CatalogModel> {
                 continue;
             }
             match crate::devin::classify_model_uid(uid, family_uid) {
-                crate::devin::DevinVariantClass::Tier(t)
-                    if DEVIN_PICKER_TIERS.contains(&t) =>
-                {
+                crate::devin::DevinVariantClass::Tier(t) if DEVIN_PICKER_TIERS.contains(&t) => {
                     tiers.push(t);
                 }
                 crate::devin::DevinVariantClass::Extra => extras.push(v),
@@ -362,13 +360,7 @@ fn parse_devin_models(raw: &Value) -> Vec<CatalogModel> {
 fn devin_catalog() -> Vec<CatalogModel> {
     const LADDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
     [
-        (
-            "swe-2",
-            "SWE-2",
-            None,
-            vec!["medium", "high", "max"],
-            false,
-        ),
+        ("swe-2", "SWE-2", None, vec!["medium", "high", "max"], false),
         ("swe-2.1", "SWE-2.1", Some(262_144), LADDER.to_vec(), false),
         (
             "swe-2-flash",

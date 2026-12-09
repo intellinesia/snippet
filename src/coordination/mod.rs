@@ -44,8 +44,8 @@ pub use direct::{
     PendingDirectMessage, actor_ref, direct_thread_id,
 };
 pub use groups::{
-    GROUP_ROUND_ACK_SECONDS, GroupMember, GroupReceipt, GroupReceiptState, GroupReceipts, GroupRound,
-    GroupRole, GroupSnooze, GroupSummary, HumanReceipt,
+    GROUP_ROUND_ACK_SECONDS, GroupMember, GroupReceipt, GroupReceiptState, GroupReceipts,
+    GroupRole, GroupRound, GroupSnooze, GroupSummary, HumanReceipt,
 };
 pub use identity::{AgentHome, IdentityError};
 pub use task_state::{Decision, PendingReport, StatePatch, TaskState, VerifyMethod, VerifyMode};

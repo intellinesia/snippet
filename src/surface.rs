@@ -430,7 +430,11 @@ const EVENT: Surface = Surface {
     name: "event",
     intro: "Your desk events: what you were told and have not settled yet.",
     acts: &[
-        act("list", "desk_event_list", "open events, most pressing first."),
+        act(
+            "list",
+            "desk_event_list",
+            "open events, most pressing first.",
+        ),
         act(
             "ack",
             "desk_event_ack",
@@ -522,7 +526,11 @@ const SESSION: Surface = Surface {
             "desk_session_create",
             "open an idle work session (workspace, profile, tool_mode).",
         ),
-        act("stop", "desk_session_stop", "stop a running managed session."),
+        act(
+            "stop",
+            "desk_session_stop",
+            "stop a running managed session.",
+        ),
         act(
             "delete",
             "desk_session_delete",
@@ -863,10 +871,8 @@ pub fn desk_cli_definitions(internal: &[NativeToolDefinition]) -> Vec<NativeTool
     const DESK_CLI_SURFACES: &[&Surface] = &[
         &MESSAGE, &READ, &TASK, &WAKE, &EVENT, &GROUP, &DESK, &SLOT, &SESSION, &PRESENT, &WEB,
     ];
-    let by_name: HashMap<&str, &NativeToolDefinition> = internal
-        .iter()
-        .map(|d| (d.name.as_str(), d))
-        .collect();
+    let by_name: HashMap<&str, &NativeToolDefinition> =
+        internal.iter().map(|d| (d.name.as_str(), d)).collect();
     let mut out = Vec::new();
     let mut seen_internal: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for surface in DESK_CLI_SURFACES {
@@ -1313,13 +1319,19 @@ mod tests {
             "session.delete",
             "list_profiles",
         ] {
-            assert!(desk_cli.iter().any(|n| n == name), "{name} missing from {desk_cli:?}");
+            assert!(
+                desk_cli.iter().any(|n| n == name),
+                "{name} missing from {desk_cli:?}"
+            );
         }
         assert!(!desk_cli.iter().any(|n| n.starts_with("progress")));
         let (internal, args) = lower_dotted("progress.report", &json!({"summary": "s"}))
             .unwrap()
             .unwrap();
-        assert_eq!((internal.as_str(), args), ("progress_report", json!({"summary": "s"})));
+        assert_eq!(
+            (internal.as_str(), args),
+            ("progress_report", json!({"summary": "s"}))
+        );
         assert_eq!(lead_names.len(), 14);
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));

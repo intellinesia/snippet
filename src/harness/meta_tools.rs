@@ -670,7 +670,6 @@ impl CodingHarness {
         }
         (shown, all)
     }
-
 }
 
 #[cfg(test)]
@@ -698,8 +697,6 @@ mod tests {
             })
         }
     }
-
-
 
     #[tokio::test]
     async fn delegate_task_review_of_requires_completed_lane_and_prefixes_read_only_brief() {
@@ -856,6 +853,4 @@ mod tests {
             "unexpected handoff: {handoff}"
         );
     }
-
-
 }

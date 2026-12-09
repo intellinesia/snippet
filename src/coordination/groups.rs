@@ -118,7 +118,12 @@ const GENERIC_TERMS: &[&str] = &["snippet", "lead"];
 pub(crate) fn named_in_body(body: &str, members: &[(String, String, String)]) -> Vec<String> {
     let terms: Vec<(String, Vec<String>)> = members
         .iter()
-        .map(|(id, display, handle)| (id.clone(), vec![id.clone(), handle.clone(), display.clone()]))
+        .map(|(id, display, handle)| {
+            (
+                id.clone(),
+                vec![id.clone(), handle.clone(), display.clone()],
+            )
+        })
         .collect();
     named_by_terms(body, &terms)
 }
@@ -209,7 +214,11 @@ fn scope_stem(word: &str) -> String {
     if n > 4 && w.ends_with("ies") {
         return format!("{}y", &w[..w.len() - 3]);
     }
-    if n > 4 && ["ches", "shes", "sses", "xes", "zes"].iter().any(|s| w.ends_with(s)) {
+    if n > 4
+        && ["ches", "shes", "sses", "xes", "zes"]
+            .iter()
+            .any(|s| w.ends_with(s))
+    {
         return w[..w.len() - 2].to_string();
     }
     if n > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") {
@@ -238,7 +247,10 @@ pub(crate) fn scope_owner(body: &str, scopes: &[(String, String)]) -> Option<Str
     let words = scope_terms(body);
     let mut owners = sets.iter().filter(|(agent, terms)| {
         terms.iter().any(|t| {
-            words.contains(t) && !sets.iter().any(|(other, o)| other != agent && o.contains(t))
+            words.contains(t)
+                && !sets
+                    .iter()
+                    .any(|(other, o)| other != agent && o.contains(t))
         })
     });
     match (owners.next(), owners.next()) {
@@ -360,13 +372,20 @@ fn group_from_row(
         last_event_at: row.get(4)?,
         unread: row.get(5)?,
         last_message,
-        status: if archived_at.is_some() { "archived" } else { "active" },
+        status: if archived_at.is_some() {
+            "archived"
+        } else {
+            "active"
+        },
         archived_at,
         roles,
     })
 }
 
-fn load_roles(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<GroupRole>, rusqlite::Error> {
+fn load_roles(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Vec<GroupRole>, rusqlite::Error> {
     conn.prepare(
         "SELECT agent_id, scope, set_by, updated_at FROM group_roles
          WHERE thread_id = ?1 ORDER BY agent_id",
@@ -693,7 +712,11 @@ impl Store {
             .iter()
             .filter(|m| m.kind == "agent")
             .map(|m| {
-                let lead = if group.lead.as_deref() == Some(m.id.as_str()) { " (lead)" } else { "" };
+                let lead = if group.lead.as_deref() == Some(m.id.as_str()) {
+                    " (lead)"
+                } else {
+                    ""
+                };
                 match group.roles.iter().find(|r| r.agent_id == m.id) {
                     Some(role) => format!("{}{lead}: {}", m.id, role.scope),
                     None => format!("{}{lead}", m.id),
@@ -1670,7 +1693,11 @@ impl Store {
             if row.kind == "group_unanswered" && (row.delivered_at.is_none() || row.skipped) {
                 continue;
             }
-            let at = match receipts.agents.iter().position(|r| r.agent_id == row.agent_id) {
+            let at = match receipts
+                .agents
+                .iter()
+                .position(|r| r.agent_id == row.agent_id)
+            {
                 Some(at) => at,
                 None => {
                     receipts.agents.push(GroupReceipt {
@@ -1931,7 +1958,10 @@ impl Store {
         pending: &PendingDirectMessage,
         now: &str,
     ) -> Result<bool, StoreError> {
-        if !matches!(pending.recipient_kind.as_str(), "group" | "group_deferred" | "group_peer") {
+        if !matches!(
+            pending.recipient_kind.as_str(),
+            "group" | "group_deferred" | "group_peer"
+        ) {
             return Ok(false);
         }
         let agent = pending.recipient_id.as_str();
@@ -1939,7 +1969,10 @@ impl Store {
             return Ok(false);
         }
         let payload = &pending.event.payload;
-        let body = payload.get("body").and_then(|v| v.as_str()).unwrap_or_default();
+        let body = payload
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         let mentions: Vec<String> = payload
             .get("mentions")
             .and_then(|v| v.as_array())
@@ -2175,7 +2208,9 @@ impl Store {
         now: &str,
     ) -> Result<Option<GroupRound>, StoreError> {
         if by_agent == to_agent {
-            return Err(StoreError::InvalidInput("you already lead this round".into()));
+            return Err(StoreError::InvalidInput(
+                "you already lead this round".into(),
+            ));
         }
         let now = ts(now)?;
         let nudge_at = chrono::DateTime::parse_from_rfc3339(&now)
@@ -2255,11 +2290,22 @@ impl Store {
         let post = self.event_by_id(&round.latest_event_id)?;
         let body = post
             .as_ref()
-            .and_then(|p| p.payload.get("body").and_then(|b| b.as_str()).map(str::to_owned))
+            .and_then(|p| {
+                p.payload
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .map(str::to_owned)
+            })
             .unwrap_or_default();
         let from = post
             .as_ref()
-            .map(|p| if p.actor_kind == "human" { "human".to_string() } else { p.actor_id.clone() })
+            .map(|p| {
+                if p.actor_kind == "human" {
+                    "human".to_string()
+                } else {
+                    p.actor_id.clone()
+                }
+            })
             .unwrap_or_else(|| "human".into());
         let mut payload = serde_json::json!({
             "event_id": round.latest_event_id,
@@ -2337,7 +2383,11 @@ impl Store {
     }
 
     /// Park a round nobody can take, so its one notice is posted once.
-    pub fn stall_group_round(&self, round_id: &str, expected_lead: &str) -> Result<bool, StoreError> {
+    pub fn stall_group_round(
+        &self,
+        round_id: &str,
+        expected_lead: &str,
+    ) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE group_rounds SET status = 'stalled'
@@ -2363,7 +2413,11 @@ impl Store {
 
     /// Whether any agent has posted in the thread after `after_seq`
     /// (reactions aside): one reply answers a whole burst.
-    pub fn has_agent_reply_after(&self, thread_id: &str, after_seq: u64) -> Result<bool, StoreError> {
+    pub fn has_agent_reply_after(
+        &self,
+        thread_id: &str,
+        after_seq: u64,
+    ) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM board_events
@@ -2489,7 +2543,10 @@ mod tests {
             before,
             "a reaction schedules no group wake"
         );
-        let last = db.list_groups(false).unwrap()[0].last_message.clone().unwrap();
+        let last = db.list_groups(false).unwrap()[0]
+            .last_message
+            .clone()
+            .unwrap();
         assert_eq!(last.body, "shipped", "the preview skips reactions");
         let events = db.events_for_thread(&id, 0, 10).unwrap();
         assert_eq!(events.len(), 2, "the reaction is an event on the thread");
@@ -2531,7 +2588,10 @@ mod tests {
             .unwrap();
         db.post_group_message(&id, ("agent", "a"), "second", &[], None, "k2", T2)
             .unwrap();
-        let last = db.list_groups(false).unwrap()[0].last_message.clone().unwrap();
+        let last = db.list_groups(false).unwrap()[0]
+            .last_message
+            .clone()
+            .unwrap();
         assert_eq!((last.from_id.as_str(), last.body.as_str()), ("a", "second"));
     }
 
@@ -2758,25 +2818,50 @@ mod tests {
         use GroupReceiptState::*;
         assert_eq!(
             state(&db, &post.event_id),
-            vec![("a".into(), Queued), ("b".into(), Queued), ("c".into(), Queued)]
+            vec![
+                ("a".into(), Queued),
+                ("b".into(), Queued),
+                ("c".into(), Queued)
+            ]
         );
         let receipts = db.group_receipts(&[post.event_id.clone()]).unwrap();
         assert!(receipts[&post.event_id].human.is_none());
 
-        db.mark_direct_delivered(&post.event_id, "group", "a", T1).unwrap();
-        let seen = db.mark_group_seen("a", &[post.event_id.clone()], T1).unwrap();
+        db.mark_direct_delivered(&post.event_id, "group", "a", T1)
+            .unwrap();
+        let seen = db
+            .mark_group_seen("a", &[post.event_id.clone()], T1)
+            .unwrap();
         assert_eq!(seen, vec![(post.event_id.clone(), id.clone())]);
-        assert!(db.mark_group_seen("a", &[post.event_id.clone()], T2).unwrap().is_empty());
+        assert!(
+            db.mark_group_seen("a", &[post.event_id.clone()], T2)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             state(&db, &post.event_id),
-            vec![("a".into(), Seen), ("b".into(), Queued), ("c".into(), Queued)]
+            vec![
+                ("a".into(), Seen),
+                ("b".into(), Queued),
+                ("c".into(), Queued)
+            ]
         );
 
         let reply = db
-            .post_group_message(&id, ("agent", "a"), "green", &[], Some(&post.event_id), "k2", T2)
+            .post_group_message(
+                &id,
+                ("agent", "a"),
+                "green",
+                &[],
+                Some(&post.event_id),
+                "k2",
+                T2,
+            )
             .unwrap();
-        db.mark_group_wake_skipped(&post.event_id, "group_deferred", "b", T2).unwrap();
-        db.mark_direct_delivered(&post.event_id, "group_deferred", "c", T2).unwrap();
+        db.mark_group_wake_skipped(&post.event_id, "group_deferred", "b", T2)
+            .unwrap();
+        db.mark_direct_delivered(&post.event_id, "group_deferred", "c", T2)
+            .unwrap();
         let receipts = db.group_receipts(&[post.event_id.clone()]).unwrap();
         let a = &receipts[&post.event_id].agents[0];
         assert_eq!(
@@ -2785,7 +2870,11 @@ mod tests {
         );
         assert_eq!(
             state(&db, &post.event_id),
-            vec![("a".into(), Replied), ("b".into(), Skipped), ("c".into(), Delivered)]
+            vec![
+                ("a".into(), Replied),
+                ("b".into(), Skipped),
+                ("c".into(), Delivered)
+            ]
         );
 
         let human = |db: &Store| {
@@ -2990,7 +3079,6 @@ mod tests {
         );
         assert_eq!(db.group_post_replies(&p2.event_id).unwrap().len(), 1);
     }
-
 }
 
 #[cfg(test)]
@@ -3030,41 +3118,71 @@ mod round_tests {
     }
 
     fn human(db: &Store, g: &str, body: &str, at: &str) -> CoordinationEvent {
-        db.post_group_message(g, ("human", "human"), body, &[], None, &uuid::Uuid::new_v4().to_string(), at)
-            .unwrap()
+        db.post_group_message(
+            g,
+            ("human", "human"),
+            body,
+            &[],
+            None,
+            &uuid::Uuid::new_v4().to_string(),
+            at,
+        )
+        .unwrap()
     }
 
     fn pending_for(db: &Store, event_id: &str, kind: &str, agent: &str) -> PendingDirectMessage {
         db.list_pending_group_deliveries(100, "2999-01-01T00:00:00Z")
             .unwrap()
             .into_iter()
-            .find(|p| p.event.event_id == event_id && p.recipient_kind == kind && p.recipient_id == agent)
+            .find(|p| {
+                p.event.event_id == event_id && p.recipient_kind == kind && p.recipient_id == agent
+            })
             .unwrap_or_else(|| panic!("no {kind} wake for {agent}"))
     }
 
     #[test]
     fn nicknames_route_mentions_and_bare_snippet_is_prose() {
         let (db, g) = group(
-            &[("mobile-design", "Mobile Design"), ("snippet", "Snippet"), ("x-scout", "X Scout")],
+            &[
+                ("mobile-design", "Mobile Design"),
+                ("snippet", "Snippet"),
+                ("x-scout", "X Scout"),
+            ],
             "x-scout",
         );
-        db.set_agent_nickname("mobile-design", Some("Sashy")).unwrap();
+        db.set_agent_nickname("mobile-design", Some("Sashy"))
+            .unwrap();
 
         let p = human(&db, &g, "Sashy, can you redo the onboarding screen?", T0);
         assert_eq!(immediate(&db, &p.event_id), vec!["mobile-design"]);
 
         let p = db
-            .post_group_message(&g, ("human", "human"), "thoughts?", &["@sashy".into()], None, "k-nick", T1)
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "thoughts?",
+                &["@sashy".into()],
+                None,
+                "k-nick",
+                T1,
+            )
             .unwrap();
         assert_eq!(immediate(&db, &p.event_id), vec!["mobile-design"]);
 
         let p = human(&db, &g, "the snippet app crashes on launch", T1);
-        assert_eq!(immediate(&db, &p.event_id), vec!["x-scout"], "bare snippet is the product");
+        assert_eq!(
+            immediate(&db, &p.event_id),
+            vec!["x-scout"],
+            "bare snippet is the product"
+        );
 
         let p = human(&db, &g, "@snippet please look at the crash", T2);
         assert_eq!(immediate(&db, &p.event_id), vec!["snippet"]);
 
-        let terms = vec![("snippet".to_string(), vec!["snippet".to_string(), "Snippet".to_string()])];
+        let terms = vec![(
+            "snippet".to_string(),
+            vec!["snippet".to_string(), "Snippet".to_string()],
+        )];
         assert!(named_by_terms("Snippet is slow today.", &terms).is_empty());
         assert_eq!(named_by_terms("ask @Snippet.", &terms), vec!["snippet"]);
         assert!(named_by_terms("mail me@snippet.dev", &terms).is_empty());
@@ -3080,10 +3198,24 @@ mod round_tests {
         let _ = pending_for(&db, &p1.event_id, "group_unanswered", "a");
         let _ = pending_for(&db, &p1.event_id, "group_deferred", "b");
 
-        db.post_group_message(&g, ("agent", "a"), "covering both", &[], Some(&p2.event_id), "r1", T2)
-            .unwrap();
-        assert!(db.group_post_answered(&p1).unwrap(), "the owed-reply nudge for p1 is moot");
-        assert!(db.group_post_answered(&p2).unwrap(), "the deferred wake for p2 is moot");
+        db.post_group_message(
+            &g,
+            ("agent", "a"),
+            "covering both",
+            &[],
+            Some(&p2.event_id),
+            "r1",
+            T2,
+        )
+        .unwrap();
+        assert!(
+            db.group_post_answered(&p1).unwrap(),
+            "the owed-reply nudge for p1 is moot"
+        );
+        assert!(
+            db.group_post_answered(&p2).unwrap(),
+            "the deferred wake for p2 is moot"
+        );
         assert!(!db.has_agent_reply_after(&g, p2.sequence + 1).unwrap());
     }
 
@@ -3091,9 +3223,21 @@ mod round_tests {
     fn leaving_archives_the_group_and_settles_everything_pending() {
         let (db, g) = group(&[("a", "a"), ("b", "b")], "a");
         human(&db, &g, "anyone?", T0);
-        db.post_group_message(&g, ("agent", "b"), "unread for the human", &[], None, "kb", T0)
-            .unwrap();
-        assert!(!db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
+        db.post_group_message(
+            &g,
+            ("agent", "b"),
+            "unread for the human",
+            &[],
+            None,
+            "kb",
+            T0,
+        )
+        .unwrap();
+        assert!(
+            !db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z")
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.open_group_round(&g).unwrap().is_some());
 
         assert!(db.leave_group(&g, T1).unwrap());
@@ -3102,9 +3246,16 @@ mod round_tests {
         assert_eq!(left.status, "archived");
         assert_eq!(left.unread, 0);
         assert!(!left.members.iter().any(|m| m.kind == "human"));
-        assert!(db.list_groups(false).unwrap().is_empty(), "archived groups are hidden by default");
+        assert!(
+            db.list_groups(false).unwrap().is_empty(),
+            "archived groups are hidden by default"
+        );
         assert_eq!(db.list_groups(true).unwrap()[0].status, "archived");
-        assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
+        assert!(
+            db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z")
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.open_group_round(&g).unwrap().is_none());
         assert!(db.list_unacked_group_rounds().unwrap().is_empty());
         for actor in [("agent", "a"), ("human", "human")] {
@@ -3117,9 +3268,18 @@ mod round_tests {
         assert_eq!(back.status, "active");
         assert_eq!(db.list_groups(false).unwrap().len(), 1);
         assert!(back.members.iter().any(|m| m.kind == "human"));
-        assert!(db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty(), "nothing replays on rejoin");
+        assert!(
+            db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z")
+                .unwrap()
+                .is_empty(),
+            "nothing replays on rejoin"
+        );
         human(&db, &g, "back again", T2);
-        assert!(!db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z").unwrap().is_empty());
+        assert!(
+            !db.list_pending_group_deliveries(100, "2099-01-01T00:00:00Z")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3132,7 +3292,10 @@ mod round_tests {
         assert_eq!(db.list_unacked_group_rounds().unwrap().len(), 1);
         db.post_group_message(&g, ("agent", "a"), "done", &[], Some(&p1.event_id), "r", T2)
             .unwrap();
-        assert!(db.list_unacked_group_rounds().unwrap().is_empty(), "the lead's post acks the round");
+        assert!(
+            db.list_unacked_group_rounds().unwrap().is_empty(),
+            "the lead's post acks the round"
+        );
         human(&db, &g, "three", T2);
         let next = db.open_group_round(&g).unwrap().unwrap();
         assert_ne!(next.round_id, round.round_id);
@@ -3143,36 +3306,62 @@ mod round_tests {
         let (db, g) = group(&[("a", "a"), ("b", "b"), ("c", "c")], "a");
         let now = "2026-01-01T00:00:05Z";
         db.set_group_snooze("b", &g, None, T0).unwrap();
-        db.set_group_snooze("c", &g, Some("2026-01-01T01:00:00Z"), T0).unwrap();
+        db.set_group_snooze("c", &g, Some("2026-01-01T01:00:00Z"), T0)
+            .unwrap();
         assert_eq!(db.list_active_group_snoozes("b", now).unwrap().len(), 1);
 
         let p = human(&db, &g, "status?", T1);
-        assert!(db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "b"), now).unwrap());
-        assert!(db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "c"), now).unwrap());
         assert!(
-            !db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "c"), "2026-01-01T02:00:00Z")
-                .unwrap(),
+            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "b"), now)
+                .unwrap()
+        );
+        assert!(
+            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "c"), now)
+                .unwrap()
+        );
+        assert!(
+            !db.group_wake_snoozed(
+                &pending_for(&db, &p.event_id, "group_deferred", "c"),
+                "2026-01-01T02:00:00Z"
+            )
+            .unwrap(),
             "a timed snooze lapses"
         );
-        assert!(!db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_unanswered", "a"), now).unwrap());
+        assert!(
+            !db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_unanswered", "a"), now)
+                .unwrap()
+        );
 
         let mut addressed = pending_for(&db, &p.event_id, "group_deferred", "c");
         addressed.event.payload["body"] = serde_json::json!("@c can you check?");
-        assert!(!db.group_wake_snoozed(&addressed, now).unwrap(), "@mention gets through");
+        assert!(
+            !db.group_wake_snoozed(&addressed, now).unwrap(),
+            "@mention gets through"
+        );
 
         db.set_group_snooze("a", &g, None, T0).unwrap();
         let p = human(&db, &g, "anyone around?", T1);
         assert!(
-            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group", "a"), now).unwrap(),
+            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group", "a"), now)
+                .unwrap(),
             "a snoozed lead is not woken for a post that does not name it"
         );
         let named = human(&db, &g, "@a over to you", T1);
-        assert!(!db.group_wake_snoozed(&pending_for(&db, &named.event_id, "group", "a"), now).unwrap());
+        assert!(
+            !db.group_wake_snoozed(&pending_for(&db, &named.event_id, "group", "a"), now)
+                .unwrap()
+        );
 
         let p = human(&db, &g, "@b and @c, please weigh in", T2);
         assert_eq!(immediate(&db, &p.event_id), vec!["b", "c"]);
-        assert!(!db.is_group_snoozed("b", &g, now).unwrap(), "a ping ends an until-pinged snooze");
-        assert!(db.is_group_snoozed("c", &g, now).unwrap(), "a timed snooze outlasts a ping");
+        assert!(
+            !db.is_group_snoozed("b", &g, now).unwrap(),
+            "a ping ends an until-pinged snooze"
+        );
+        assert!(
+            db.is_group_snoozed("c", &g, now).unwrap(),
+            "a timed snooze outlasts a ping"
+        );
     }
 
     #[test]
@@ -3182,24 +3371,50 @@ mod round_tests {
         let round = db.open_group_round(&g).unwrap().unwrap();
         assert_eq!(round.lead_agent, "a");
 
-        assert!(!db.failover_group_round(&round.round_id, "b", "c", T1).unwrap(), "fenced on the expected lead");
-        assert!(db.failover_group_round(&round.round_id, "a", "b", T1).unwrap());
-        assert!(!db.failover_group_round(&round.round_id, "a", "c", T1).unwrap(), "a stale failover loses");
+        assert!(
+            !db.failover_group_round(&round.round_id, "b", "c", T1)
+                .unwrap(),
+            "fenced on the expected lead"
+        );
+        assert!(
+            db.failover_group_round(&round.round_id, "a", "b", T1)
+                .unwrap()
+        );
+        assert!(
+            !db.failover_group_round(&round.round_id, "a", "c", T1)
+                .unwrap(),
+            "a stale failover loses"
+        );
         let moved = db.open_group_round(&g).unwrap().unwrap();
         assert_eq!((moved.lead_agent.as_str(), moved.failover_count), ("b", 1));
-        assert_eq!(db.get_group(&g).unwrap().unwrap().lead.as_deref(), Some("a"));
+        assert_eq!(
+            db.get_group(&g).unwrap().unwrap().lead.as_deref(),
+            Some("a")
+        );
 
-        assert!(db.release_group_round(&g, "a", None, T2).unwrap().is_none(), "only the round lead releases");
-        let released = db.release_group_round(&g, "b", Some("wait for CI"), T2).unwrap().unwrap();
+        assert!(
+            db.release_group_round(&g, "a", None, T2).unwrap().is_none(),
+            "only the round lead releases"
+        );
+        let released = db
+            .release_group_round(&g, "b", Some("wait for CI"), T2)
+            .unwrap()
+            .unwrap();
         assert_eq!(released.status, "released");
         assert_eq!(released.lead_decision.as_deref(), Some("wait for CI"));
-        assert!(!db.failover_group_round(&round.round_id, "b", "c", T2).unwrap());
+        assert!(
+            !db.failover_group_round(&round.round_id, "b", "c", T2)
+                .unwrap()
+        );
 
         human(&db, &g, "next one", T2);
         assert_eq!(db.open_group_round(&g).unwrap().unwrap().lead_agent, "a");
         let stalled = db.open_group_round(&g).unwrap().unwrap();
         assert!(db.stall_group_round(&stalled.round_id, "a").unwrap());
-        assert!(!db.stall_group_round(&stalled.round_id, "a").unwrap(), "one notice per round");
+        assert!(
+            !db.stall_group_round(&stalled.round_id, "a").unwrap(),
+            "one notice per round"
+        );
     }
 
     #[test]
@@ -3218,11 +3433,17 @@ mod round_tests {
         };
         let first = db.enqueue_desk_event(&row("why is it slow?"), T0).unwrap();
         assert!(!db.desk_picked_up_group("a", &g, &round.opened_at).unwrap());
-        db.mark_desk_events_presented(&[first.id.clone()], T1).unwrap();
+        db.mark_desk_events_presented(&[first.id.clone()], T1)
+            .unwrap();
         human(&db, &g, "and the duplicates?", T2);
-        let merged = db.enqueue_desk_event(&row("and the duplicates?"), T2).unwrap();
+        let merged = db
+            .enqueue_desk_event(&row("and the duplicates?"), T2)
+            .unwrap();
         assert_ne!(merged.id, first.id, "the new post gets its own row");
-        assert!(merged.presented_at.is_none(), "the new post still has to be presented");
+        assert!(
+            merged.presented_at.is_none(),
+            "the new post still has to be presented"
+        );
         assert!(
             db.desk_picked_up_group("a", &g, &round.opened_at).unwrap(),
             "the lead already working the round is not passed over"
@@ -3245,9 +3466,24 @@ mod round_tests {
         rows
     }
 
-    fn agent_post(db: &Store, g: &str, who: &str, body: &str, reply_to: Option<&str>, at: &str) -> CoordinationEvent {
-        db.post_group_message(g, ("agent", who), body, &[], reply_to, &uuid::Uuid::new_v4().to_string(), at)
-            .unwrap()
+    fn agent_post(
+        db: &Store,
+        g: &str,
+        who: &str,
+        body: &str,
+        reply_to: Option<&str>,
+        at: &str,
+    ) -> CoordinationEvent {
+        db.post_group_message(
+            g,
+            ("agent", who),
+            body,
+            &[],
+            reply_to,
+            &uuid::Uuid::new_v4().to_string(),
+            at,
+        )
+        .unwrap()
     }
 
     fn lead_desk_row(db: &Store, g: &str, post: &CoordinationEvent) {
@@ -3275,30 +3511,60 @@ mod round_tests {
         let post = human(&db, &g, "the new tab button is broken", T0);
         lead_desk_row(&db, &g, &post);
 
-        assert!(db.assign_group_round(&g, "b", "c", None, T1).unwrap().is_none(), "fenced on the round lead");
+        assert!(
+            db.assign_group_round(&g, "b", "c", None, T1)
+                .unwrap()
+                .is_none(),
+            "fenced on the round lead"
+        );
         assert!(db.assign_group_round(&g, "a", "a", None, T1).is_err());
-        let err = db.assign_group_round(&g, "a", "zed", None, T1).unwrap_err().to_string();
+        let err = db
+            .assign_group_round(&g, "a", "zed", None, T1)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not an agent in this group"), "{err}");
 
-        let round = db.assign_group_round(&g, "a", "b", Some("client UI"), T1).unwrap().unwrap();
+        let round = db
+            .assign_group_round(&g, "a", "b", Some("client UI"), T1)
+            .unwrap()
+            .unwrap();
         assert_eq!(round.lead_agent, "b");
         assert_eq!(round.assigned_by.as_deref(), Some("a"));
-        assert!(round.lead_acked_at.is_none(), "the assignee gets a fresh failover clock");
-        assert!(db.assign_group_round(&g, "a", "c", None, T2).unwrap().is_none(), "a stale assignment loses");
-        assert_eq!(db.get_group(&g).unwrap().unwrap().lead.as_deref(), Some("a"), "the group lead is unchanged");
+        assert!(
+            round.lead_acked_at.is_none(),
+            "the assignee gets a fresh failover clock"
+        );
+        assert!(
+            db.assign_group_round(&g, "a", "c", None, T2)
+                .unwrap()
+                .is_none(),
+            "a stale assignment loses"
+        );
+        assert_eq!(
+            db.get_group(&g).unwrap().unwrap().lead.as_deref(),
+            Some("a"),
+            "the group lead is unchanged"
+        );
 
         let a = open_events(&db, "a");
         assert_eq!(a.len(), 1, "{a:?}");
         assert_eq!(a[0].kind, "round");
         assert!(!a[0].wake, "the assigner keeps only a quiet note");
-        assert!(a.iter().all(|e| e.payload.get("awaits_reply").is_none()), "the assigner owes nothing");
+        assert!(
+            a.iter().all(|e| e.payload.get("awaits_reply").is_none()),
+            "the assigner owes nothing"
+        );
 
         let b = open_events(&db, "b");
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, "group");
         assert!(b[0].wake && b[0].is_mention);
         assert_eq!(b[0].payload["awaits_reply"], true);
-        assert!(b[0].summary.contains("assigned to you by a: client UI"), "{}", b[0].summary);
+        assert!(
+            b[0].summary.contains("assigned to you by a: client UI"),
+            "{}",
+            b[0].summary
+        );
 
         assert_eq!(
             undelivered(&db, &post.event_id),
@@ -3323,53 +3589,156 @@ mod round_tests {
     fn the_assignees_first_post_reaches_peers_as_context_and_later_ones_do_not() {
         let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
         human(&db, &g, "client tab bug", T0);
-        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        db.assign_group_round(&g, "a", "b", None, T1)
+            .unwrap()
+            .unwrap();
 
-        let first = agent_post(&db, &g, "b", "on it: the tab strip hides the button", None, T2);
+        let first = agent_post(
+            &db,
+            &g,
+            "b",
+            "on it: the tab strip hides the button",
+            None,
+            T2,
+        );
         assert_eq!(
             undelivered(&db, &first.event_id),
-            [("group_peer".to_string(), "a".to_string()), ("group_peer".to_string(), "c".to_string())],
+            [
+                ("group_peer".to_string(), "a".to_string()),
+                ("group_peer".to_string(), "c".to_string())
+            ],
             "peers including the lead see it as context, nobody owes a reply"
         );
-        assert!(db.open_group_round(&g).unwrap().unwrap().lead_acked_at.is_some());
-        let second = agent_post(&db, &g, "b", "fixed in the next build", None, "2026-01-01T00:00:03+00:00");
-        assert!(undelivered(&db, &second.event_id).is_empty(), "later posts wake only whom they name");
+        assert!(
+            db.open_group_round(&g)
+                .unwrap()
+                .unwrap()
+                .lead_acked_at
+                .is_some()
+        );
+        let second = agent_post(
+            &db,
+            &g,
+            "b",
+            "fixed in the next build",
+            None,
+            "2026-01-01T00:00:03+00:00",
+        );
+        assert!(
+            undelivered(&db, &second.event_id).is_empty(),
+            "later posts wake only whom they name"
+        );
     }
 
     #[test]
     fn follow_ups_stick_to_the_agent_replied_to_or_the_assignee() {
         let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
         human(&db, &g, "client tab bug", T0);
-        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        db.assign_group_round(&g, "a", "b", None, T1)
+            .unwrap()
+            .unwrap();
         let answer = agent_post(&db, &g, "b", "fixed", None, T2);
 
-        let follow = human(&db, &g, "the new tab button showing is not relevant here", "2026-01-01T00:01:00+00:00");
-        assert_eq!(immediate(&db, &follow.event_id), ["b"], "an open assigned round keeps follow-ups");
+        let follow = human(
+            &db,
+            &g,
+            "the new tab button showing is not relevant here",
+            "2026-01-01T00:01:00+00:00",
+        );
+        assert_eq!(
+            immediate(&db, &follow.event_id),
+            ["b"],
+            "an open assigned round keeps follow-ups"
+        );
         let round = db.open_group_round(&g).unwrap().unwrap();
-        assert_eq!((round.lead_agent.as_str(), round.assigned_by.as_deref()), ("b", Some("a")));
-        assert_eq!(undelivered(&db, &follow.event_id).iter().filter(|(k, _)| k == "group_unanswered").count(), 1);
+        assert_eq!(
+            (round.lead_agent.as_str(), round.assigned_by.as_deref()),
+            ("b", Some("a"))
+        );
+        assert_eq!(
+            undelivered(&db, &follow.event_id)
+                .iter()
+                .filter(|(k, _)| k == "group_unanswered")
+                .count(),
+            1
+        );
         pending_for(&db, &follow.event_id, "group_unanswered", "b");
 
         let named = db
-            .post_group_message(&g, ("human", "human"), "@a what about the daemon?", &[], None, "k-a", "2026-01-01T00:01:10+00:00")
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "@a what about the daemon?",
+                &[],
+                None,
+                "k-a",
+                "2026-01-01T00:01:10+00:00",
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &named.event_id), ["a"], "an explicit mention overrides");
+        assert_eq!(
+            immediate(&db, &named.event_id),
+            ["a"],
+            "an explicit mention overrides"
+        );
 
-        let c_post = agent_post(&db, &g, "c", "the API side is fine", None, "2026-01-01T00:01:20+00:00");
+        let c_post = agent_post(
+            &db,
+            &g,
+            "c",
+            "the API side is fine",
+            None,
+            "2026-01-01T00:01:20+00:00",
+        );
         let reply = db
-            .post_group_message(&g, ("human", "human"), "why?", &[], Some(&c_post.event_id), "k-r", "2026-01-01T00:01:30+00:00")
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "why?",
+                &[],
+                Some(&c_post.event_id),
+                "k-r",
+                "2026-01-01T00:01:30+00:00",
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &reply.event_id), ["c"], "a reply goes to the agent it answers");
+        assert_eq!(
+            immediate(&db, &reply.event_id),
+            ["c"],
+            "a reply goes to the agent it answers"
+        );
         let reply_named = db
-            .post_group_message(&g, ("human", "human"), "b, check this", &["b".into()], Some(&c_post.event_id), "k-rb", "2026-01-01T00:01:40+00:00")
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "b, check this",
+                &["b".into()],
+                Some(&c_post.event_id),
+                "k-rb",
+                "2026-01-01T00:01:40+00:00",
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &reply_named.event_id), ["b"], "a mention beats the replied-to author");
+        assert_eq!(
+            immediate(&db, &reply_named.event_id),
+            ["b"],
+            "a mention beats the replied-to author"
+        );
 
         let human_post = human(&db, &g, "ok", "2026-01-01T00:01:50+00:00");
         let to_human = db
-            .post_group_message(&g, ("human", "human"), "and this?", &[], Some(&human_post.event_id), "k-h", "2026-01-01T00:02:00+00:00")
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "and this?",
+                &[],
+                Some(&human_post.event_id),
+                "k-h",
+                "2026-01-01T00:02:00+00:00",
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &to_human.event_id), ["a"], "a reply to a human post falls through");
+        assert_eq!(
+            immediate(&db, &to_human.event_id),
+            ["a"],
+            "a reply to a human post falls through"
+        );
         let _ = answer;
     }
 
@@ -3377,27 +3746,62 @@ mod round_tests {
     fn stale_or_snoozed_assignments_fall_back_to_the_configured_lead() {
         let (db, g) = group(&[("a", "A"), ("b", "B")], "a");
         human(&db, &g, "client tab bug", T0);
-        db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
+        db.assign_group_round(&g, "a", "b", None, T1)
+            .unwrap()
+            .unwrap();
         agent_post(&db, &g, "b", "fixed", None, T2);
         let late = human(&db, &g, "new topic", "2026-01-01T00:31:00+00:00");
-        assert_eq!(immediate(&db, &late.event_id), ["a"], "an old assignment no longer sticks");
-        assert!(db.open_group_round(&g).unwrap().unwrap().assigned_by.is_none());
+        assert_eq!(
+            immediate(&db, &late.event_id),
+            ["a"],
+            "an old assignment no longer sticks"
+        );
+        assert!(
+            db.open_group_round(&g)
+                .unwrap()
+                .unwrap()
+                .assigned_by
+                .is_none()
+        );
 
-        db.assign_group_round(&g, "a", "b", None, "2026-01-01T00:31:01+00:00").unwrap().unwrap();
+        db.assign_group_round(&g, "a", "b", None, "2026-01-01T00:31:01+00:00")
+            .unwrap()
+            .unwrap();
         agent_post(&db, &g, "b", "looking", None, "2026-01-01T00:31:02+00:00");
-        db.set_group_snooze("b", &g, None, "2026-01-01T00:31:03+00:00").unwrap();
+        db.set_group_snooze("b", &g, None, "2026-01-01T00:31:03+00:00")
+            .unwrap();
         let snoozed = human(&db, &g, "still broken", "2026-01-01T00:31:10+00:00");
-        assert_eq!(immediate(&db, &snoozed.event_id), ["a"], "a snoozed assignee is passed over");
+        assert_eq!(
+            immediate(&db, &snoozed.event_id),
+            ["a"],
+            "a snoozed assignee is passed over"
+        );
     }
 
     #[test]
     fn failing_back_to_the_assigner_clears_the_assignment() {
         let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
         human(&db, &g, "client tab bug", T0);
-        let round = db.assign_group_round(&g, "a", "b", None, T1).unwrap().unwrap();
-        assert!(db.failover_group_round(&round.round_id, "b", "c", T2).unwrap());
-        assert_eq!(db.open_group_round(&g).unwrap().unwrap().assigned_by.as_deref(), Some("a"));
-        assert!(db.failover_group_round(&round.round_id, "c", "a", T2).unwrap());
+        let round = db
+            .assign_group_round(&g, "a", "b", None, T1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.failover_group_round(&round.round_id, "b", "c", T2)
+                .unwrap()
+        );
+        assert_eq!(
+            db.open_group_round(&g)
+                .unwrap()
+                .unwrap()
+                .assigned_by
+                .as_deref(),
+            Some("a")
+        );
+        assert!(
+            db.failover_group_round(&round.round_id, "c", "a", T2)
+                .unwrap()
+        );
         let back = db.open_group_round(&g).unwrap().unwrap();
         assert_eq!((back.lead_agent.as_str(), back.assigned_by), ("a", None));
     }
@@ -3405,11 +3809,28 @@ mod round_tests {
     #[test]
     fn scopes_are_one_line_per_member_and_render_in_the_roster() {
         let (db, g) = group(&[("a", "A"), ("b", "B"), ("c", "C")], "a");
-        db.set_group_role(&g, "a", Some("  harness backend  "), "a", T0).unwrap();
-        db.set_group_role(&g, "b", Some("client UI"), "human", T0).unwrap();
-        assert!(db.set_group_role(&g, "b", Some("two\nlines"), "b", T0).is_err());
-        assert!(db.set_group_role(&g, "b", Some(&"x".repeat(GROUP_SCOPE_MAX_CHARS + 1)), "b", T0).is_err());
-        let err = db.set_group_role(&g, "zed", Some("x"), "human", T0).unwrap_err().to_string();
+        db.set_group_role(&g, "a", Some("  harness backend  "), "a", T0)
+            .unwrap();
+        db.set_group_role(&g, "b", Some("client UI"), "human", T0)
+            .unwrap();
+        assert!(
+            db.set_group_role(&g, "b", Some("two\nlines"), "b", T0)
+                .is_err()
+        );
+        assert!(
+            db.set_group_role(
+                &g,
+                "b",
+                Some(&"x".repeat(GROUP_SCOPE_MAX_CHARS + 1)),
+                "b",
+                T0
+            )
+            .is_err()
+        );
+        let err = db
+            .set_group_role(&g, "zed", Some("x"), "human", T0)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not an agent in this group"), "{err}");
 
         let summary = db.get_group(&g).unwrap().unwrap();
@@ -3421,36 +3842,79 @@ mod round_tests {
             "a (lead): harness backend; b: client UI; c"
         );
 
-        assert!(db.set_group_role(&g, "a", Some("  "), "a", T1).unwrap().is_none(), "blank clears");
+        assert!(
+            db.set_group_role(&g, "a", Some("  "), "a", T1)
+                .unwrap()
+                .is_none(),
+            "blank clears"
+        );
         db.remove_group_member(&g, "b").unwrap();
         assert!(db.get_group(&g).unwrap().unwrap().roles.is_empty());
         assert_eq!(db.group_roster_line(&g).unwrap().unwrap(), "a (lead); c");
     }
 
     fn scopes(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(a, s)| (a.to_string(), s.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(a, s)| (a.to_string(), s.to_string()))
+            .collect()
     }
 
     #[test]
     fn scope_owner_needs_one_member_with_a_unique_whole_term() {
         let roles = scopes(&[
-            ("client", "Flutter client: desktop and mobile app, settings screen"),
-            ("harness", "harness backend: daemon routing, offers, wakes and compaction"),
+            (
+                "client",
+                "Flutter client: desktop and mobile app, settings screen",
+            ),
+            (
+                "harness",
+                "harness backend: daemon routing, offers, wakes and compaction",
+            ),
         ]);
         let owner = |body: &str| scope_owner(body, &roles);
-        assert_eq!(owner("The MOBILE app crashes on launch").as_deref(), Some("client"));
-        assert_eq!(owner("why did the daemon drop that offer?").as_deref(), Some("harness"));
-        assert_eq!(owner("routes are wrong and the wake fired twice").as_deref(), Some("harness"), "plural to singular");
-        assert_eq!(owner("check the screens").as_deref(), Some("client"), "plural post, singular scope");
-        assert_eq!(owner("mobile routing is broken"), None, "two owners is a tie");
+        assert_eq!(
+            owner("The MOBILE app crashes on launch").as_deref(),
+            Some("client")
+        );
+        assert_eq!(
+            owner("why did the daemon drop that offer?").as_deref(),
+            Some("harness")
+        );
+        assert_eq!(
+            owner("routes are wrong and the wake fired twice").as_deref(),
+            Some("harness"),
+            "plural to singular"
+        );
+        assert_eq!(
+            owner("check the screens").as_deref(),
+            Some("client"),
+            "plural post, singular scope"
+        );
+        assert_eq!(
+            owner("mobile routing is broken"),
+            None,
+            "two owners is a tie"
+        );
         assert_eq!(owner("what is the weather like"), None);
-        assert_eq!(owner("the immobile daemons"), Some("harness".into()), "immobile is not mobile");
+        assert_eq!(
+            owner("the immobile daemons"),
+            Some("harness".into()),
+            "immobile is not mobile"
+        );
         assert_eq!(owner("an applet misbehaves"), None, "no substring matches");
         assert_eq!(owner("and the of with"), None, "stopwords never match");
 
         let shared = scopes(&[("a", "desktop app shell"), ("b", "desktop installer")]);
-        assert_eq!(scope_owner("the desktop is slow", &shared), None, "a shared term identifies nobody");
-        assert_eq!(scope_owner("desktop installer fails", &shared).as_deref(), Some("b"));
+        assert_eq!(
+            scope_owner("the desktop is slow", &shared),
+            None,
+            "a shared term identifies nobody"
+        );
+        assert_eq!(
+            scope_owner("desktop installer fails", &shared).as_deref(),
+            Some("b")
+        );
         assert_eq!(scope_stem("libraries"), "library");
         assert_eq!(scope_stem("patches"), "patch");
         assert_eq!(scope_stem("status"), "status");
@@ -3458,10 +3922,28 @@ mod round_tests {
     }
 
     fn scoped_group() -> (Store, String) {
-        let (db, g) = group(&[("acra", "Acra"), ("lead", "Lead Desk"), ("ui", "UI")], "lead");
-        db.set_group_role(&g, "acra", Some("harness backend: daemon, routing and wakes"), "human", T0).unwrap();
-        db.set_group_role(&g, "ui", Some("client: desktop and mobile app"), "human", T0).unwrap();
-        db.set_group_role(&g, "lead", Some("coordination and planning"), "human", T0).unwrap();
+        let (db, g) = group(
+            &[("acra", "Acra"), ("lead", "Lead Desk"), ("ui", "UI")],
+            "lead",
+        );
+        db.set_group_role(
+            &g,
+            "acra",
+            Some("harness backend: daemon, routing and wakes"),
+            "human",
+            T0,
+        )
+        .unwrap();
+        db.set_group_role(
+            &g,
+            "ui",
+            Some("client: desktop and mobile app"),
+            "human",
+            T0,
+        )
+        .unwrap();
+        db.set_group_role(&g, "lead", Some("coordination and planning"), "human", T0)
+            .unwrap();
         (db, g)
     }
 
@@ -3471,7 +3953,10 @@ mod round_tests {
         let post = human(&db, &g, "The mobile app shows a blank tab", T1);
         assert_eq!(immediate(&db, &post.event_id), ["ui"]);
         let round = db.open_group_round(&g).unwrap().unwrap();
-        assert_eq!((round.lead_agent.as_str(), round.assigned_by.as_deref()), ("ui", None));
+        assert_eq!(
+            (round.lead_agent.as_str(), round.assigned_by.as_deref()),
+            ("ui", None)
+        );
         let mut rows = undelivered(&db, &post.event_id);
         rows.sort();
         assert_eq!(
@@ -3485,7 +3970,12 @@ mod round_tests {
         );
         agent_post(&db, &g, "ui", "on it", None, T2);
 
-        let harness = human(&db, &g, "the daemon wakes are late", "2026-01-01T00:01:00+00:00");
+        let harness = human(
+            &db,
+            &g,
+            "the daemon wakes are late",
+            "2026-01-01T00:01:00+00:00",
+        );
         assert_eq!(immediate(&db, &harness.event_id), ["acra"]);
         assert_eq!(db.open_group_round(&g).unwrap().unwrap().lead_agent, "acra");
     }
@@ -3494,22 +3984,68 @@ mod round_tests {
     fn mentions_and_sticky_responders_beat_scope_and_ties_fall_back_to_the_lead() {
         let (db, g) = scoped_group();
         let named = db
-            .post_group_message(&g, ("human", "human"), "@acra the mobile app is blank", &[], None, "k1", T1)
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "@acra the mobile app is blank",
+                &[],
+                None,
+                "k1",
+                T1,
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &named.event_id), ["acra"], "a mention beats scope");
+        assert_eq!(
+            immediate(&db, &named.event_id),
+            ["acra"],
+            "a mention beats scope"
+        );
 
         let answer = agent_post(&db, &g, "acra", "looking", None, T2);
         let reply = db
-            .post_group_message(&g, ("human", "human"), "is the mobile app fixed?", &[], Some(&answer.event_id), "k2", "2026-01-01T00:00:30+00:00")
+            .post_group_message(
+                &g,
+                ("human", "human"),
+                "is the mobile app fixed?",
+                &[],
+                Some(&answer.event_id),
+                "k2",
+                "2026-01-01T00:00:30+00:00",
+            )
             .unwrap();
-        assert_eq!(immediate(&db, &reply.event_id), ["acra"], "a sticky responder beats scope");
+        assert_eq!(
+            immediate(&db, &reply.event_id),
+            ["acra"],
+            "a sticky responder beats scope"
+        );
 
-        let tie = human(&db, &g, "mobile routing is broken", "2026-01-01T00:01:00+00:00");
-        assert_eq!(immediate(&db, &tie.event_id), ["lead"], "a tie goes to the configured lead");
-        let none = human(&db, &g, "any news on the weather?", "2026-01-01T00:01:10+00:00");
-        assert_eq!(immediate(&db, &none.event_id), ["lead"], "no match goes to the configured lead");
+        let tie = human(
+            &db,
+            &g,
+            "mobile routing is broken",
+            "2026-01-01T00:01:00+00:00",
+        );
+        assert_eq!(
+            immediate(&db, &tie.event_id),
+            ["lead"],
+            "a tie goes to the configured lead"
+        );
+        let none = human(
+            &db,
+            &g,
+            "any news on the weather?",
+            "2026-01-01T00:01:10+00:00",
+        );
+        assert_eq!(
+            immediate(&db, &none.event_id),
+            ["lead"],
+            "no match goes to the configured lead"
+        );
         let sub = human(&db, &g, "an applet misbehaves", "2026-01-01T00:01:20+00:00");
-        assert_eq!(immediate(&db, &sub.event_id), ["lead"], "a substring is no match");
+        assert_eq!(
+            immediate(&db, &sub.event_id),
+            ["lead"],
+            "a substring is no match"
+        );
     }
 
     #[test]

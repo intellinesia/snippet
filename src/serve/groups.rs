@@ -297,9 +297,9 @@ async fn update_group(
     }
     let now = chrono::Utc::now().to_rfc3339();
     for (agent, scope) in req.roles.iter().flatten() {
-        if let Err(error) = d
-            .store
-            .set_group_role(&id, agent.trim(), scope.as_deref(), "human", &now)
+        if let Err(error) =
+            d.store
+                .set_group_role(&id, agent.trim(), scope.as_deref(), "human", &now)
         {
             return store_error(StatusCode::BAD_REQUEST, error);
         }
@@ -778,15 +778,14 @@ async fn deliver_group(
             .get("mentions")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(|m| {
-                        let norm = m.trim().trim_start_matches('@');
-                        norm.eq_ignore_ascii_case(agent_id)
-                            || norm.eq_ignore_ascii_case("everyone")
-                    })
+                arr.iter().filter_map(serde_json::Value::as_str).any(|m| {
+                    let norm = m.trim().trim_start_matches('@');
+                    norm.eq_ignore_ascii_case(agent_id) || norm.eq_ignore_ascii_case("everyone")
+                })
             })
-            || body.to_ascii_lowercase().contains(&format!("@{}", agent_id.to_ascii_lowercase()))
+            || body
+                .to_ascii_lowercase()
+                .contains(&format!("@{}", agent_id.to_ascii_lowercase()))
             || body.to_ascii_lowercase().contains("@everyone");
         let is_lead = lead.is_some_and(|(_, mine)| mine);
         let context_only = wake != GroupWakeKind::Asked;
@@ -807,9 +806,15 @@ async fn deliver_group(
             .get("reaction")
             .and_then(serde_json::Value::as_str)
         {
-            format!("[{title}] {sender} reacted :{reaction} [msg:{}]", event.event_id)
+            format!(
+                "[{title}] {sender} reacted :{reaction} [msg:{}]",
+                event.event_id
+            )
         } else {
-            format!("[{title}] {sender} [msg:{}]{lead_tag}: {body}", event.event_id)
+            format!(
+                "[{title}] {sender} [msg:{}]{lead_tag}: {body}",
+                event.event_id
+            )
         };
         let mut payload = serde_json::json!({
             "event_id": event.event_id,
@@ -885,7 +890,8 @@ fn round_failover_reason(
         return (waited >= crate::coordination::groups::GROUP_UNANSWERED_SECONDS)
             .then_some("did not answer within 10 min");
     }
-    (waited >= crate::coordination::GROUP_ROUND_ACK_SECONDS).then_some("did not pick it up within 90s")
+    (waited >= crate::coordination::GROUP_ROUND_ACK_SECONDS)
+        .then_some("did not pick it up within 90s")
 }
 
 /// The members after `lead` in rotation order, the lead itself last out.
@@ -901,7 +907,10 @@ fn rotation_after(agents: &[String], lead: &str) -> Vec<String> {
 
 /// Who may take a passed-over round, in order: whoever assigned it first,
 /// then the rotation. None once the round has failed over once per member.
-fn failover_order(agents: &[String], round: &crate::coordination::GroupRound) -> Option<Vec<String>> {
+fn failover_order(
+    agents: &[String],
+    round: &crate::coordination::GroupRound,
+) -> Option<Vec<String>> {
     let assigner = round
         .assigned_by
         .clone()
@@ -975,13 +984,17 @@ async fn check_round_failovers(d: &Shared) {
                     || d.store
                         .is_group_snoozed(&candidate, &round.thread_id, &now_s)
                         .unwrap_or(true)
-                    || d.store.get_agent(&candidate).ok().flatten().is_none_or(|a| {
-                        matches!(
-                            a.status,
-                            crate::coordination::types::AgentStatus::Paused
-                                | crate::coordination::types::AgentStatus::Disabled
-                        )
-                    })
+                    || d.store
+                        .get_agent(&candidate)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|a| {
+                            matches!(
+                                a.status,
+                                crate::coordination::types::AgentStatus::Paused
+                                    | crate::coordination::types::AgentStatus::Disabled
+                            )
+                        })
                     || super::routing_routes::is_desk_profile_limited(d, &candidate).await
                 {
                     continue;
@@ -1152,12 +1165,24 @@ mod tests {
             assigned_by: None,
         };
         let fresh = round(now - chrono::Duration::seconds(10));
-        assert_eq!(super::round_failover_reason(&fresh, false, false, false, now), None);
-        assert_eq!(super::round_failover_reason(&fresh, true, false, false, now), Some("is rate-limited"));
-        assert_eq!(super::round_failover_reason(&fresh, false, true, false, now), Some("has snoozed this group"));
+        assert_eq!(
+            super::round_failover_reason(&fresh, false, false, false, now),
+            None
+        );
+        assert_eq!(
+            super::round_failover_reason(&fresh, true, false, false, now),
+            Some("is rate-limited")
+        );
+        assert_eq!(
+            super::round_failover_reason(&fresh, false, true, false, now),
+            Some("has snoozed this group")
+        );
         let stale = round(now - chrono::Duration::seconds(91));
         assert!(super::round_failover_reason(&stale, false, false, false, now).is_some());
-        assert_eq!(super::round_failover_reason(&stale, false, false, true, now), None);
+        assert_eq!(
+            super::round_failover_reason(&stale, false, false, true, now),
+            None
+        );
     }
 
     #[test]
@@ -1175,13 +1200,21 @@ mod tests {
             status: "open".into(),
             assigned_by: None,
         };
-        assert_eq!(super::failover_order(&agents, &round).unwrap(), ["c", "d", "a"]);
+        assert_eq!(
+            super::failover_order(&agents, &round).unwrap(),
+            ["c", "d", "a"]
+        );
         round.assigned_by = Some("d".into());
-        assert_eq!(super::failover_order(&agents, &round).unwrap(), ["d", "c", "a"]);
+        assert_eq!(
+            super::failover_order(&agents, &round).unwrap(),
+            ["d", "c", "a"]
+        );
         round.failover_count = 4;
-        assert!(super::failover_order(&agents, &round).is_none(), "an assigned round is capped like any other");
+        assert!(
+            super::failover_order(&agents, &round).is_none(),
+            "an assigned round is capped like any other"
+        );
     }
-
 
     #[test]
     fn group_added_notice_names_members_and_says_no_reply() {

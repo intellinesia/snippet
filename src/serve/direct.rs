@@ -778,7 +778,11 @@ const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. You
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
-        && event.payload.get("awaits_reply").and_then(serde_json::Value::as_bool) == Some(true)
+        && event
+            .payload
+            .get("awaits_reply")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
 }
 
 /// The roster line of each group a batch touches, as `(thread_id, line)`.
@@ -806,7 +810,11 @@ pub(crate) fn alias_note(
     self_id: &str,
 ) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(nick) = nicknames.get(self_id).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+    if let Some(nick) = nicknames
+        .get(self_id)
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+    {
         parts.push(format!(
             "\"{nick}\" is the user's nickname for you ({self_id}); a message that says {nick} means you, not another agent."
         ));
@@ -846,8 +854,8 @@ pub(crate) fn desk_events_envelope(
     events: &[crate::coordination::desk_inbox::DeskEvent],
     rosters: &[(String, String)],
 ) -> String {
-    let mut envelope = crate::envelope::Envelope::new("desk_events")
-        .attr("count", events.len().to_string());
+    let mut envelope =
+        crate::envelope::Envelope::new("desk_events").attr("count", events.len().to_string());
     if events.iter().any(awaits_user_reply) {
         envelope = envelope.child("note", USER_WAITING_NOTE);
     }
@@ -887,7 +895,10 @@ pub(crate) fn desk_events_envelope(
 }
 
 async fn present_desk_batches(d: &Shared, now: &str) {
-    let due = match d.store.due_desk_batches(now, DESK_QUIET_SECS, DESK_MAX_WAIT_SECS) {
+    let due = match d
+        .store
+        .due_desk_batches(now, DESK_QUIET_SECS, DESK_MAX_WAIT_SECS)
+    {
         Ok(due) => due,
         Err(error) => {
             eprintln!("[desk events] due query failed: {error}");
@@ -931,12 +942,19 @@ async fn present_desk_batches(d: &Shared, now: &str) {
         }
         .await;
         if let Err(error) = &delivered {
-            eprintln!("[desk events] {} for {}: {error}", batch.events.len(), batch.agent_id);
+            eprintln!(
+                "[desk events] {} for {}: {error}",
+                batch.events.len(),
+                batch.agent_id
+            );
             continue;
         }
         let ids: Vec<String> = batch.events.iter().map(|e| e.id.clone()).collect();
         if let Err(error) = d.store.mark_desk_events_presented(&ids, now) {
-            eprintln!("[desk events] mark presented for {}: {error}", batch.agent_id);
+            eprintln!(
+                "[desk events] mark presented for {}: {error}",
+                batch.agent_id
+            );
         }
     }
 }
@@ -1013,7 +1031,10 @@ pub(crate) async fn desk_fallback_loop(d: Shared) {
         let now = chrono::Utc::now().to_rfc3339();
         match d.store.run_slots_paused_safety_net(&now) {
             Ok(claims) if !claims.is_empty() => {
-                eprintln!("[slots] safety net queued {} claim(s) for unacked pauses", claims.len())
+                eprintln!(
+                    "[slots] safety net queued {} claim(s) for unacked pauses",
+                    claims.len()
+                )
             }
             Ok(_) => {}
             Err(error) => eprintln!("[slots] paused safety net: {error}"),
@@ -1117,7 +1138,12 @@ pub(crate) fn relay_stop(
         .map(super::autonomy::question_text)
         .filter(|q| !q.trim().is_empty());
     let approval = pending_approval(state);
-    if quiet_stop(store, session_id, status, question.is_some() || approval.is_some()) {
+    if quiet_stop(
+        store,
+        session_id,
+        status,
+        question.is_some() || approval.is_some(),
+    ) {
         return;
     }
     let title = row
@@ -1996,15 +2022,25 @@ fn enqueue_direct_for_desk(
         )
     } else if auto.is_some() {
         let (k, p) = match auto {
-            Some("session_question") => ("question", crate::coordination::desk_inbox::APPROVAL_PRIORITY),
-            Some("session_approval") => ("approval", crate::coordination::desk_inbox::APPROVAL_PRIORITY),
+            Some("session_question") => (
+                "question",
+                crate::coordination::desk_inbox::APPROVAL_PRIORITY,
+            ),
+            Some("session_approval") => (
+                "approval",
+                crate::coordination::desk_inbox::APPROVAL_PRIORITY,
+            ),
             _ => ("session", 20),
         };
         (k, p, format!("{sender} [msg:{}]: {body}", event.event_id))
     } else {
         awaits_reply = event.actor_kind == "human";
         let prio = if awaits_reply { 30 } else { 15 };
-        ("dm", prio, format!("{sender} [msg:{}]: {body}", event.event_id))
+        (
+            "dm",
+            prio,
+            format!("{sender} [msg:{}]: {body}", event.event_id),
+        )
     };
     let mut payload = serde_json::json!({
         "event_id": event.event_id,
@@ -2611,9 +2647,18 @@ pub(super) async fn unsend_message(
 ) -> Response {
     use crate::coordination::unsend::UnsendError;
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let thread = req.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let thread = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     let now = chrono::Utc::now().to_rfc3339();
-    match d.store.unsend_message(&event_id, thread, ("human", crate::coordination::LOCAL_HUMAN_ID), &now) {
+    match d.store.unsend_message(
+        &event_id,
+        thread,
+        ("human", crate::coordination::LOCAL_HUMAN_ID),
+        &now,
+    ) {
         Ok(unsent) => {
             crate::coordination::unsend::announce(&unsent);
             Json(json!({
@@ -2632,7 +2677,11 @@ pub(super) async fn unsend_message(
                 UnsendError::AlreadyUnsent(_) | UnsendError::Expired(_) => StatusCode::CONFLICT,
                 UnsendError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (status, Json(json!({"error": error.to_string(), "code": error.code()}))).into_response()
+            (
+                status,
+                Json(json!({"error": error.to_string(), "code": error.code()})),
+            )
+                .into_response()
         }
     }
 }
@@ -4079,13 +4128,23 @@ mod tests {
                 ("agent", "snippet"),
                 ("session", "sess-short"),
             );
-            store.recent_direct_thread_events(&thread, 50).unwrap().len()
+            store
+                .recent_direct_thread_events(&thread, 50)
+                .unwrap()
+                .len()
         };
 
-        assert!(!super::quiet_stop(&store, "sess-short", "idle", false), "untracked sessions notify");
-        store.mark_session_turn_start("sess-short", None, now).unwrap();
+        assert!(
+            !super::quiet_stop(&store, "sess-short", "idle", false),
+            "untracked sessions notify"
+        );
+        store
+            .mark_session_turn_start("sess-short", None, now)
+            .unwrap();
         for _ in 0..9 {
-            store.record_session_tool_round("sess-short", None, now).unwrap();
+            store
+                .record_session_tool_round("sess-short", None, now)
+                .unwrap();
         }
         assert!(super::quiet_stop(&store, "sess-short", "idle", false));
         assert!(!super::quiet_stop(&store, "sess-short", "idle", true));
@@ -4093,10 +4152,21 @@ mod tests {
         super::relay_stop(&store, "sess-short", "idle", &idle);
         assert_eq!(stops(&store), 0, "9 rounds and nothing pending stays quiet");
 
-        super::relay_stop(&store, "sess-short", "waiting_for_input", &waiting_question_state());
-        assert_eq!(stops(&store), 1, "a pending question always reaches the desk");
+        super::relay_stop(
+            &store,
+            "sess-short",
+            "waiting_for_input",
+            &waiting_question_state(),
+        );
+        assert_eq!(
+            stops(&store),
+            1,
+            "a pending question always reaches the desk"
+        );
 
-        store.record_session_tool_round("sess-short", None, now).unwrap();
+        store
+            .record_session_tool_round("sess-short", None, now)
+            .unwrap();
         assert!(!super::quiet_stop(&store, "sess-short", "idle", false));
         idle.events.push(E::AssistantText {
             text: "Shipped.".into(),
@@ -4366,7 +4436,10 @@ mod tests {
         assert_eq!(open.len(), 1, "the settled wait closed its event: {open:?}");
         let relay = &open[0];
         assert_eq!(relay.kind, "question");
-        assert_eq!(relay.priority, crate::coordination::desk_inbox::APPROVAL_PRIORITY);
+        assert_eq!(
+            relay.priority,
+            crate::coordination::desk_inbox::APPROVAL_PRIORITY
+        );
         store
             .send_direct_message_typed(
                 ("agent", "a"),
@@ -4432,15 +4505,32 @@ mod tests {
             .unwrap();
         }
         let g = db
-            .create_group("harness", ("human", "human"), &["acra".into(), "snippet".into()], Some("acra"), "2026-01-01T00:00:00Z")
+            .create_group(
+                "harness",
+                ("human", "human"),
+                &["acra".into(), "snippet".into()],
+                Some("acra"),
+                "2026-01-01T00:00:00Z",
+            )
             .unwrap()
             .id;
-        db.set_group_role(&g, "snippet", Some("client UI"), "human", "2026-01-01T00:00:00Z").unwrap();
+        db.set_group_role(
+            &g,
+            "snippet",
+            Some("client UI"),
+            "human",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
         let event = |id: &str, thread: &str| {
             db.enqueue_desk_event(
                 &crate::coordination::desk_inbox::NewDeskEvent {
                     agent_id: "acra".into(),
-                    kind: if thread.starts_with("group:") { "group".into() } else { "dm".into() },
+                    kind: if thread.starts_with("group:") {
+                        "group".into()
+                    } else {
+                        "dm".into()
+                    },
                     thread_id: Some(thread.to_string()),
                     summary: id.to_string(),
                     wake: true,
@@ -4450,12 +4540,24 @@ mod tests {
             )
             .unwrap()
         };
-        let events = vec![event("one", &g), event("two", "direct:x"), event("three", &g)];
+        let events = vec![
+            event("one", &g),
+            event("two", "direct:x"),
+            event("three", &g),
+        ];
         let rosters = super::group_rosters(&db, &events);
-        assert_eq!(rosters, [(g.clone(), "acra (lead); snippet: client UI".to_string())]);
+        assert_eq!(
+            rosters,
+            [(g.clone(), "acra (lead); snippet: client UI".to_string())]
+        );
         let text = super::desk_events_envelope(&events, &rosters);
         assert_eq!(text.matches("<roster ").count(), 1, "{text}");
-        assert!(text.contains(&format!("<roster group=\"{g}\">acra (lead); snippet: client UI</roster>")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "<roster group=\"{g}\">acra (lead); snippet: client UI</roster>"
+            )),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4479,7 +4581,10 @@ mod tests {
         let text = super::desk_events_envelope(&[e.clone()], &[]);
         assert!(!text.contains("thread_context"), "{text}");
         assert!(crate::envelope::is(&text, "desk_events"));
-        assert_eq!(crate::envelope::child(&text, "event").as_deref(), Some("ping"));
+        assert_eq!(
+            crate::envelope::child(&text, "event").as_deref(),
+            Some("ping")
+        );
         let attrs = crate::envelope::child_attrs(&text, "event");
         assert!(attrs.contains(&("id".to_string(), e.id.clone())));
         assert!(attrs.contains(&("reply_thread".to_string(), "t1".to_string())));
@@ -4509,34 +4614,67 @@ mod tests {
         not_duke.thread_id = duke.thread_id.clone();
         super::enqueue_direct_for_desk(&store, "snippet", &not_duke).unwrap();
         let open = store.list_open_desk_events("snippet", 10).unwrap();
-        let render = || super::with_aliases(&store, "snippet", super::desk_events_envelope(&open, &[]));
+        let render =
+            || super::with_aliases(&store, "snippet", super::desk_events_envelope(&open, &[]));
 
         let text = render();
         assert!(crate::envelope::is(&text, "desk_events"), "{text}");
         let aliases = crate::envelope::child(&text, "aliases").unwrap();
-        assert!(aliases.contains("\"Duke\" is the user's nickname for you (snippet)"), "{text}");
+        assert!(
+            aliases.contains("\"Duke\" is the user's nickname for you (snippet)"),
+            "{text}"
+        );
         assert!(aliases.contains("means you, not another agent"), "{text}");
         assert!(aliases.contains("Peer nicknames: Ari = acra."), "{text}");
-        assert!(text.find("<aliases>").unwrap() < text.find("<event ").unwrap(), "{text}");
+        assert!(
+            text.find("<aliases>").unwrap() < text.find("<event ").unwrap(),
+            "{text}"
+        );
         assert!(text.contains("you are not duke?"), "{text}");
 
-        store.set_agent_nickname("snippet", Some("Duchess")).unwrap();
+        store
+            .set_agent_nickname("snippet", Some("Duchess"))
+            .unwrap();
         let renamed = render();
-        assert!(renamed.contains("\"Duchess\" is the user's nickname for you (snippet)"), "{renamed}");
+        assert!(
+            renamed.contains("\"Duchess\" is the user's nickname for you (snippet)"),
+            "{renamed}"
+        );
         assert!(!renamed.contains("\"Duke\""), "{renamed}");
 
-        let direct = super::with_aliases(&store, "snippet", super::direct_message_envelope(&duke, &[]));
+        let direct = super::with_aliases(
+            &store,
+            "snippet",
+            super::direct_message_envelope(&duke, &[]),
+        );
         assert!(crate::envelope::is(&direct, "direct_message"), "{direct}");
-        assert_eq!(crate::envelope::child(&direct, "body").as_deref(), Some("duke"));
-        assert!(crate::envelope::child(&direct, "aliases").unwrap().contains("\"Duchess\" is the user's nickname for you (snippet)"));
+        assert_eq!(
+            crate::envelope::child(&direct, "body").as_deref(),
+            Some("duke")
+        );
+        assert!(
+            crate::envelope::child(&direct, "aliases")
+                .unwrap()
+                .contains("\"Duchess\" is the user's nickname for you (snippet)")
+        );
 
-        let peer_view = super::with_aliases(&store, "acra", super::direct_message_envelope(&duke, &[]));
+        let peer_view =
+            super::with_aliases(&store, "acra", super::direct_message_envelope(&duke, &[]));
         let peer_aliases = crate::envelope::child(&peer_view, "aliases").unwrap();
-        assert!(peer_aliases.contains("\"Ari\" is the user's nickname for you (acra)"), "{peer_view}");
+        assert!(
+            peer_aliases.contains("\"Ari\" is the user's nickname for you (acra)"),
+            "{peer_view}"
+        );
         assert!(peer_aliases.contains("Duchess = snippet"), "{peer_view}");
 
-        let plain = super::with_aliases(&store, "plain", super::direct_message_envelope(&duke, &[]));
-        assert!(!crate::envelope::child(&plain, "aliases").unwrap().contains("for you"), "{plain}");
+        let plain =
+            super::with_aliases(&store, "plain", super::direct_message_envelope(&duke, &[]));
+        assert!(
+            !crate::envelope::child(&plain, "aliases")
+                .unwrap()
+                .contains("for you"),
+            "{plain}"
+        );
         store.set_agent_nickname("snippet", None).unwrap();
         store.set_agent_nickname("acra", None).unwrap();
         let bare = super::direct_message_envelope(&duke, &[]);
@@ -4547,15 +4685,41 @@ mod tests {
     fn desk_batches_show_only_the_new_message_and_leave_earlier_context_to_the_desk() {
         let store = crate::store::Store::open_in_memory().unwrap();
         let (human, me) = (("human", "human"), ("agent", "a"));
-        store.send_direct_message(human, me, "why is it slow?", "d1", "2026-11-26T10:00:00Z").unwrap();
-        store.send_direct_message(me, human, "Checking the logs.", "d2", "2026-11-26T10:00:01Z").unwrap();
-        let latest = store.send_direct_message(human, me, "and the duplicates?", "d3", "2026-11-26T10:00:02Z").unwrap();
+        store
+            .send_direct_message(human, me, "why is it slow?", "d1", "2026-11-26T10:00:00Z")
+            .unwrap();
+        store
+            .send_direct_message(
+                me,
+                human,
+                "Checking the logs.",
+                "d2",
+                "2026-11-26T10:00:01Z",
+            )
+            .unwrap();
+        let latest = store
+            .send_direct_message(
+                human,
+                me,
+                "and the duplicates?",
+                "d3",
+                "2026-11-26T10:00:02Z",
+            )
+            .unwrap();
         super::enqueue_direct_for_desk(&store, "a", &latest).unwrap();
         let open = store.list_open_desk_events("a", 10).unwrap();
         let text = super::desk_events_envelope(&open, &[]);
         assert!(text.contains("and the duplicates?"), "{text}");
-        assert!(!text.contains("thread_context") && !text.contains("why is it slow?") && !text.contains("Checking the logs."), "{text}");
-        assert!(text.contains("reading the last few messages first only if it needs earlier context"), "{text}");
+        assert!(
+            !text.contains("thread_context")
+                && !text.contains("why is it slow?")
+                && !text.contains("Checking the logs."),
+            "{text}"
+        );
+        assert!(
+            text.contains("reading the last few messages first only if it needs earlier context"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4569,7 +4733,8 @@ mod tests {
         let text = super::desk_events_envelope(&open, &[]);
         assert!(!text.contains("user_waiting"), "{text}");
 
-        super::enqueue_direct_for_desk(&store, "a", &event(1, "human", "why so slow?", "agent:a")).unwrap();
+        super::enqueue_direct_for_desk(&store, "a", &event(1, "human", "why so slow?", "agent:a"))
+            .unwrap();
         let mut thumbs = event(3, "human", "", "agent:a");
         thumbs.payload = json!({"reaction": "thumbs_up", "recipient": "agent:a"});
         super::enqueue_direct_for_desk(&store, "a", &thumbs).unwrap();
@@ -4584,7 +4749,9 @@ mod tests {
         assert!(text.contains("never imply something is done"), "{text}");
         assert_eq!(text.matches("user_waiting=\"yes\"").count(), 1, "{text}");
 
-        store.ack_desk_events("a", &[human.id.clone()], "2026-01-01T00:01:00Z").unwrap();
+        store
+            .ack_desk_events("a", &[human.id.clone()], "2026-01-01T00:01:00Z")
+            .unwrap();
         let settled = store.get_desk_event("a", &human.id).unwrap().unwrap();
         assert!(!super::desk_events_envelope(&[settled], &[]).contains("user_waiting"));
     }

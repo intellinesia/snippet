@@ -2059,21 +2059,33 @@ mod tests {
         let plan = |steps: &[(&str, PlanStatus)]| HarnessEvent::PlanUpdated {
             steps: steps
                 .iter()
-                .map(|(s, st)| PlanStep { step: (*s).into(), status: *st })
+                .map(|(s, st)| PlanStep {
+                    step: (*s).into(),
+                    status: *st,
+                })
                 .collect(),
             explanation: None,
         };
-        let text = |t: &str| HarnessEvent::AssistantText { text: t.into(), quiet: false };
+        let text = |t: &str| HarnessEvent::AssistantText {
+            text: t.into(),
+            quiet: false,
+        };
         let db = db();
-        db.create_conversation(&session("a"), &[user("go")], "[]").unwrap();
-        db.create_conversation(&session("b"), &[user("go")], "[]").unwrap();
-        db.create_conversation(&session("c"), &[user("go")], "[]").unwrap();
+        db.create_conversation(&session("a"), &[user("go")], "[]")
+            .unwrap();
+        db.create_conversation(&session("b"), &[user("go")], "[]")
+            .unwrap();
+        db.create_conversation(&session("c"), &[user("go")], "[]")
+            .unwrap();
         db.with_connection(|c| c.execute_batch("DROP INDEX session_events_kind"))
             .unwrap();
         db.append_conversation_events(
             "a",
             &[
-                plan(&[("one", PlanStatus::InProgress), ("two", PlanStatus::Pending)]),
+                plan(&[
+                    ("one", PlanStatus::InProgress),
+                    ("two", PlanStatus::Pending),
+                ]),
                 text("mentions \"plan_updated\" in prose"),
             ],
             "2026-01-01T00:00:00Z",
@@ -2081,7 +2093,10 @@ mod tests {
         .unwrap();
         db.append_conversation_events(
             "a",
-            &[plan(&[("one", PlanStatus::InProgress), ("two", PlanStatus::Pending)])],
+            &[plan(&[
+                ("one", PlanStatus::InProgress),
+                ("two", PlanStatus::Pending),
+            ])],
             "2026-01-01T00:01:00Z",
         )
         .unwrap();
@@ -2096,7 +2111,10 @@ mod tests {
         db.with_connection(ensure_schema).unwrap();
         db.append_conversation_events(
             "a",
-            &[plan(&[("one", PlanStatus::Done), ("two", PlanStatus::InProgress)])],
+            &[plan(&[
+                ("one", PlanStatus::Done),
+                ("two", PlanStatus::InProgress),
+            ])],
             "2026-01-01T00:02:00Z",
         )
         .unwrap();
@@ -2117,7 +2135,10 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(detail.contains("USING INDEX session_events_kind"), "{detail}");
+        assert!(
+            detail.contains("USING INDEX session_events_kind"),
+            "{detail}"
+        );
     }
 }
 

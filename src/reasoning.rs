@@ -91,8 +91,7 @@ pub fn spec(provider: &str, model: &str) -> ReasoningSpec {
             let swe2 = m == "swe"
                 || m == "swe-2"
                 || m == "swe-2-flash"
-                || m
-                    .strip_prefix("swe-2-")
+                || m.strip_prefix("swe-2-")
                     .is_some_and(|rest| !rest.starts_with('1'));
             let fixed = m == "adaptive"
                 || m == "swe-1-6"

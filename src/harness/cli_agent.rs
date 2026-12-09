@@ -505,7 +505,9 @@ impl CliParse {
             return;
         }
         let previous = self.prev_prompt_tokens;
-        if previous > SILENT_COMPACTION_FLOOR && current.saturating_mul(10) < previous.saturating_mul(6) {
+        if previous > SILENT_COMPACTION_FLOOR
+            && current.saturating_mul(10) < previous.saturating_mul(6)
+        {
             self.silent_compaction = true;
         }
         self.prev_prompt_tokens = current;
@@ -1851,13 +1853,25 @@ impl CodingHarness {
         ));
         lines.push(format!("workspace: {}", root.display()));
         if let Ok(out) = std::process::Command::new("git")
-            .args(["-C", &root.display().to_string(), "rev-parse", "--abbrev-ref", "HEAD"])
+            .args([
+                "-C",
+                &root.display().to_string(),
+                "rev-parse",
+                "--abbrev-ref",
+                "HEAD",
+            ])
             .output()
             && out.status.success()
         {
             let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let sha = std::process::Command::new("git")
-                .args(["-C", &root.display().to_string(), "rev-parse", "--short", "HEAD"])
+                .args([
+                    "-C",
+                    &root.display().to_string(),
+                    "rev-parse",
+                    "--short",
+                    "HEAD",
+                ])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -1883,7 +1897,14 @@ impl CodingHarness {
                 }
             }
             if let Ok(log) = std::process::Command::new("git")
-                .args(["-C", &root.display().to_string(), "log", "-n", "5", "--oneline"])
+                .args([
+                    "-C",
+                    &root.display().to_string(),
+                    "log",
+                    "-n",
+                    "5",
+                    "--oneline",
+                ])
                 .output()
                 && log.status.success()
             {
@@ -1920,7 +1941,10 @@ impl CodingHarness {
                 lines.push(format!("top_level: {}{suffix}", names.join(", ")));
             }
         }
-        format!("<session_context>\n{}\n</session_context>", lines.join("\n"))
+        format!(
+            "<session_context>\n{}\n</session_context>",
+            lines.join("\n")
+        )
     }
 
     fn memory_on(&self) -> bool {
@@ -1985,7 +2009,11 @@ impl CodingHarness {
     pub(super) fn note_tool_round(&self) -> Option<String> {
         let (store, key) = self.progress_store()?;
         let (rounds, since) = store
-            .record_session_tool_round(&key, self.context.agent_id(), &chrono::Utc::now().to_rfc3339())
+            .record_session_tool_round(
+                &key,
+                self.context.agent_id(),
+                &chrono::Utc::now().to_rfc3339(),
+            )
             .ok()?;
         if since == 0 || since % crate::coordination::slots::PROGRESS_EVERY_ROUNDS != 0 {
             return None;
@@ -4456,43 +4484,42 @@ impl CodingHarness {
                         .get("AbsolutePath")
                         .and_then(Value::as_str)
                         .is_some_and(|p| p.contains("/.gemini/antigravity-cli/"));
-                let (mcp, name, arguments) =
-                    if let Some(stripped) = raw_name
-                        .strip_prefix(MCP_PREFIX)
-                        .or_else(|| raw_name.strip_prefix(crate::antigravity::ACP_TOOL_PREFIX))
-                    {
-                        if let Some(obj) = raw_input.as_object_mut() {
-                            obj.remove("toolSummary");
-                        }
-                        let (n, a) = unwrap_custom(stripped.to_string(), raw_input);
-                        (true, n, a)
-                    } else if raw_name == "mcp_call_tool" || raw_name == "call_mcp_tool" {
-                        let inner = raw_input
-                            .get("tool_name")
-                            .or_else(|| raw_input.get("ToolName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        let args = raw_input
-                            .get("arguments")
-                            .or_else(|| raw_input.get("Arguments"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let (n, a) = unwrap_custom(inner, args);
-                        (true, n, a)
-                    } else if raw_name == "view_file"
-                        && let Some(path) = raw_input
-                            .get("AbsolutePath")
-                            .and_then(Value::as_str)
-                            .filter(|p| {
-                                !p.contains("/.gemini/antigravity-cli/")
-                                    && crate::antigravity::is_image(p)
-                            })
-                    {
-                        (false, "view_image".to_string(), json!({ "path": path }))
-                    } else {
-                        (false, raw_name.to_string(), raw_input)
-                    };
+                let (mcp, name, arguments) = if let Some(stripped) = raw_name
+                    .strip_prefix(MCP_PREFIX)
+                    .or_else(|| raw_name.strip_prefix(crate::antigravity::ACP_TOOL_PREFIX))
+                {
+                    if let Some(obj) = raw_input.as_object_mut() {
+                        obj.remove("toolSummary");
+                    }
+                    let (n, a) = unwrap_custom(stripped.to_string(), raw_input);
+                    (true, n, a)
+                } else if raw_name == "mcp_call_tool" || raw_name == "call_mcp_tool" {
+                    let inner = raw_input
+                        .get("tool_name")
+                        .or_else(|| raw_input.get("ToolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args = raw_input
+                        .get("arguments")
+                        .or_else(|| raw_input.get("Arguments"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let (n, a) = unwrap_custom(inner, args);
+                    (true, n, a)
+                } else if raw_name == "view_file"
+                    && let Some(path) = raw_input
+                        .get("AbsolutePath")
+                        .and_then(Value::as_str)
+                        .filter(|p| {
+                            !p.contains("/.gemini/antigravity-cli/")
+                                && crate::antigravity::is_image(p)
+                        })
+                {
+                    (false, "view_image".to_string(), json!({ "path": path }))
+                } else {
+                    (false, raw_name.to_string(), raw_input)
+                };
                 if agy_internal_read {
                     if !call_id.is_empty() {
                         parse.tool_names.insert(call_id, format!("__meta:{name}"));
@@ -4501,7 +4528,9 @@ impl CodingHarness {
                 }
                 if !call_id.is_empty() {
                     if mcp {
-                        parse.tool_hashes.insert(call_id.clone(), hash_tool_args(&arguments));
+                        parse
+                            .tool_hashes
+                            .insert(call_id.clone(), hash_tool_args(&arguments));
                     }
                     parse.tool_names.insert(
                         call_id.clone(),
@@ -5398,7 +5427,10 @@ done
         assert!(!parse.silent_compaction, "small contexts never count");
         harness.apply_devin_event(&mut state, &usage(120_000), None, &mut parse);
         harness.apply_devin_event(&mut state, &usage(80_000), None, &mut parse);
-        assert!(!parse.silent_compaction, "a modest drop is not a compaction");
+        assert!(
+            !parse.silent_compaction,
+            "a modest drop is not a compaction"
+        );
         harness.apply_devin_event(&mut state, &usage(30_000), None, &mut parse);
         assert!(parse.silent_compaction);
         assert_eq!(parse.prev_prompt_tokens, 30_000);
@@ -5441,7 +5473,10 @@ done
         let (changed, finished) = harness.apply_devin_event(&mut state, &call, None, &mut parse);
         assert!(changed && !finished);
         match state.events.last() {
-            Some(HarnessEvent::ToolCall { tool_name, arguments }) => {
+            Some(HarnessEvent::ToolCall {
+                tool_name,
+                arguments,
+            }) => {
                 assert_eq!(tool_name, "bash");
                 assert_eq!(arguments.get("command").and_then(Value::as_str), Some("ls"));
                 assert!(arguments.get("toolSummary").is_none());
@@ -5516,7 +5551,8 @@ done
         assert_eq!(reply["id"], 42);
         assert_eq!(reply["result"]["outcome"]["optionId"], "ok");
 
-        let unknown = json!({"jsonrpc": "2.0", "id": 43, "method": "fs/read_text_file", "params": {}});
+        let unknown =
+            json!({"jsonrpc": "2.0", "id": 43, "method": "fs/read_text_file", "params": {}});
         let err = acp_server_request_reply(&unknown);
         assert_eq!(err["error"]["code"], -32601);
 
@@ -5533,8 +5569,14 @@ done
             let mut served = parse.served.lock().unwrap();
             let q = served.entry("bash".to_string()).or_default();
             // Suppose B finished first in the MCP server, then A.
-            q.push_back((hash_tool_args(&args_b), json!({"schema_version": 1, "status": "success", "data": {"output": "B"}})));
-            q.push_back((hash_tool_args(&args_a), json!({"schema_version": 1, "status": "success", "data": {"output": "A"}})));
+            q.push_back((
+                hash_tool_args(&args_b),
+                json!({"schema_version": 1, "status": "success", "data": {"output": "B"}}),
+            ));
+            q.push_back((
+                hash_tool_args(&args_a),
+                json!({"schema_version": 1, "status": "success", "data": {"output": "A"}}),
+            ));
         }
 
         for (cid, cmd, lbl) in [("c1", "echo A", "a"), ("c2", "echo B", "b")] {
@@ -5984,7 +6026,10 @@ mod devinrel_tests {
             .iter()
             .find(|t| t.contains("<user_message_mid_turn>"))
             .unwrap();
-        assert!(user.contains("use the staging db") && !user.contains("progress_nudge"), "{user}");
+        assert!(
+            user.contains("use the staging db") && !user.contains("progress_nudge"),
+            "{user}"
+        );
         assert!(texts.iter().any(|t| *t == nudge), "{texts:?}");
     }
 
@@ -6126,21 +6171,48 @@ mod preamble_tests {
     #[test]
     fn each_preamble_names_its_runtime_and_stays_small() {
         let cases: [(CliKind, &[&str]); 3] = [
-            (CliKind::ClaudeCode, &["Claude Code", "stream-json", "/compact", "mcp__snippet__bash"]),
+            (
+                CliKind::ClaudeCode,
+                &[
+                    "Claude Code",
+                    "stream-json",
+                    "/compact",
+                    "mcp__snippet__bash",
+                ],
+            ),
             (
                 CliKind::Devin,
-                &["`devin acp`", "AGENTS.md", "own context compaction", "mcp_call_tool", "arguments"],
+                &[
+                    "`devin acp`",
+                    "AGENTS.md",
+                    "own context compaction",
+                    "mcp_call_tool",
+                    "arguments",
+                ],
             ),
             (
                 CliKind::Antigravity,
-                &["`agy acp`", "own context compaction", "mcp_snippet_bash", "view_file", ".gemini"],
+                &[
+                    "`agy acp`",
+                    "own context compaction",
+                    "mcp_snippet_bash",
+                    "view_file",
+                    ".gemini",
+                ],
             ),
         ];
         for (kind, facts) in cases {
             let text = tool_prompt_preamble(kind);
-            assert!(text.len() <= 1100, "{kind:?} preamble is {} bytes", text.len());
+            assert!(
+                text.len() <= 1100,
+                "{kind:?} preamble is {} bytes",
+                text.len()
+            );
             for fact in facts {
-                assert!(text.contains(fact), "{kind:?} preamble lacks {fact}: {text}");
+                assert!(
+                    text.contains(fact),
+                    "{kind:?} preamble lacks {fact}: {text}"
+                );
             }
         }
     }

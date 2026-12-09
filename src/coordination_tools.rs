@@ -993,9 +993,8 @@ impl Tool for SendAgentMessage {
             "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
         });
         if desk_to_user && reaction.is_none() && body.chars().count() > 400 {
-            res["hint"] = json!(
-                "Long DM (>400 chars); keep user DMs to 1-2 lines + link/artifact."
-            );
+            res["hint"] =
+                json!("Long DM (>400 chars); keep user DMs to 1-2 lines + link/artifact.");
         }
         Ok(ToolResult::success(res))
     }
@@ -2101,7 +2100,10 @@ impl Tool for UnsendMessage {
         let mut result = None;
         for (kind, id) in &identities {
             let attempt = db.unsend_message(event_id, thread_id, (kind, id), &now);
-            let denied = matches!(attempt, Err(crate::coordination::unsend::UnsendError::NotAllowed));
+            let denied = matches!(
+                attempt,
+                Err(crate::coordination::unsend::UnsendError::NotAllowed)
+            );
             result = Some(attempt);
             if !denied {
                 break;
@@ -2799,9 +2801,7 @@ fn deliver_share(
     } else if target == "human" {
         extra.insert("channel".into(), json!("chat"));
         if sender_kind == "agent" && sender_id != crate::lead::SESSION_ID {
-            crate::coordination::reach::apply_outbound_human(
-                db, &sender_id, &body, &mut extra,
-            );
+            crate::coordination::reach::apply_outbound_human(db, &sender_id, &body, &mut extra);
         }
         let key = Uuid::new_v4().to_string();
         let ev = db
@@ -2832,9 +2832,7 @@ fn deliver_share(
                     "unknown target `{target}`; supported targets are `human`, a directory agent id, `channel:chat`, or `channel:push`"
                 )));
             }
-            Some(agent)
-                if agent.status == crate::coordination::types::AgentStatus::Disabled =>
-            {
+            Some(agent) if agent.status == crate::coordination::types::AgentStatus::Disabled => {
                 return Err(ToolError::msg(format!("agent `{target}` is disabled")));
             }
             Some(_) => {}
@@ -2916,7 +2914,15 @@ impl Tool for ShareArtifactTool {
                 ));
             }
             let (canvas_id, link) = canvas_share_ref(raw)?;
-            return share_canvas(ctx, session, target, &canvas_id, &link, title, args.note.as_deref());
+            return share_canvas(
+                ctx,
+                session,
+                target,
+                &canvas_id,
+                &link,
+                title,
+                args.note.as_deref(),
+            );
         }
         let mut shared_from: Option<String> = None;
         let artifact = match (artifact_id, path) {
@@ -3346,14 +3352,23 @@ impl Tool for DeskEventList {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_event_list".into(),
-            description: "Your open desk events, most pressing first: mentions, then priority, then age.".into(),
-            input_schema: schema(json!({"limit": {"type": "integer", "minimum": 1, "maximum": 100}}), &[]),
+            description:
+                "Your open desk events, most pressing first: mentions, then priority, then age."
+                    .into(),
+            input_schema: schema(
+                json!({"limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+                &[],
+            ),
         }
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let agent = desk_agent(ctx)?;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, 100) as u32;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 100) as u32;
         let events = db(ctx)?
             .list_open_desk_events(&agent, limit)
             .map_err(|e| ToolError::msg(format!("list events: {e}")))?;
@@ -3363,11 +3378,21 @@ impl Tool for DeskEventList {
     }
 }
 
-async fn settle_events(ctx: &ToolContext, args: &Value, resolution: &str) -> Result<ToolResult, ToolError> {
+async fn settle_events(
+    ctx: &ToolContext,
+    args: &Value,
+    resolution: &str,
+) -> Result<ToolResult, ToolError> {
     let agent = desk_agent(ctx)?;
-    let ids = parse_event_ids(args.get("ids").or_else(|| args.get("id")).unwrap_or(&Value::Null));
+    let ids = parse_event_ids(
+        args.get("ids")
+            .or_else(|| args.get("id"))
+            .unwrap_or(&Value::Null),
+    );
     if ids.is_empty() {
-        return Err(ToolError::msg("ids is required (comma-separated or an array)"));
+        return Err(ToolError::msg(
+            "ids is required (comma-separated or an array)",
+        ));
     }
     let db = db(ctx)?;
     let now = now_rfc3339();
@@ -3378,7 +3403,10 @@ async fn settle_events(ctx: &ToolContext, args: &Value, resolution: &str) -> Res
     }
     .map_err(|e| ToolError::msg(format!("{resolution} events: {e}")))?;
     let done: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
-    let unknown: Vec<&String> = ids.iter().filter(|id| !done.contains(&id.as_str())).collect();
+    let unknown: Vec<&String> = ids
+        .iter()
+        .filter(|id| !done.contains(&id.as_str()))
+        .collect();
     Ok(ToolResult::success(json!({
         "resolution": resolution,
         "settled": done,
@@ -3565,9 +3593,20 @@ impl Tool for DeskEventCreate {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let priority = args.get("priority").and_then(Value::as_i64).unwrap_or(0).clamp(0, 100);
+        let priority = args
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, 100);
         let event = db(ctx)?
-            .create_self_desk_event(&agent, summary, deadline.as_deref(), thread, priority, &now_rfc3339())
+            .create_self_desk_event(
+                &agent,
+                summary,
+                deadline.as_deref(),
+                thread,
+                priority,
+                &now_rfc3339(),
+            )
             .map_err(|e| ToolError::msg(format!("create event: {e}")))?;
         Ok(ToolResult::success(json!({"event": event_json(&event)})))
     }
@@ -3596,16 +3635,22 @@ fn member_group(
 }
 
 /// A group member that can take desk events: an agent with a desk, not Lead.
-fn desk_member(
-    group: &crate::coordination::GroupSummary,
-    raw: &str,
-) -> Result<String, ToolError> {
+fn desk_member(group: &crate::coordination::GroupSummary, raw: &str) -> Result<String, ToolError> {
     let id = bare_address(raw).to_string();
     if id == crate::lead::SESSION_ID {
-        return Err(ToolError::msg("Lead has no desk inbox; reach it with message.send"));
+        return Err(ToolError::msg(
+            "Lead has no desk inbox; reach it with message.send",
+        ));
     }
-    if !group.members.iter().any(|m| m.kind == "agent" && m.id == id) {
-        return Err(ToolError::msg(format!("`{id}` is not an agent member of `{}`", group.id)));
+    if !group
+        .members
+        .iter()
+        .any(|m| m.kind == "agent" && m.id == id)
+    {
+        return Err(ToolError::msg(format!(
+            "`{id}` is not an agent member of `{}`",
+            group.id
+        )));
     }
     Ok(id)
 }
@@ -3644,7 +3689,9 @@ impl Tool for DeskEventHidden {
             .ok_or_else(|| ToolError::msg("to is required"))?;
         let to = desk_member(&group, to)?;
         if to == caller {
-            return Err(ToolError::msg("that is you; event.create opens an event for yourself"));
+            return Err(ToolError::msg(
+                "that is you; event.create opens an event for yourself",
+            ));
         }
         let summary = args
             .get("summary")
@@ -3667,7 +3714,10 @@ impl Tool for DeskEventHidden {
                     reply_thread: Some(group.id.clone()),
                     priority,
                     is_mention: true,
-                    summary: format!("from {caller} about \"{}\": {summary}", clipped_title(&group.title)),
+                    summary: format!(
+                        "from {caller} about \"{}\": {summary}",
+                        clipped_title(&group.title)
+                    ),
                     payload: Some(json!({"from": caller})),
                     deadline_at: deadline,
                     wake: true,
@@ -3676,7 +3726,9 @@ impl Tool for DeskEventHidden {
                 &now_rfc3339(),
             )
             .map_err(|e| ToolError::msg(format!("hidden event: {e}")))?;
-        Ok(ToolResult::success(json!({"to": to, "event": event_json(&event)})))
+        Ok(ToolResult::success(
+            json!({"to": to, "event": event_json(&event)}),
+        ))
     }
 }
 
@@ -3727,7 +3779,10 @@ impl Tool for DeskEventRelease {
         else {
             let open = db.open_group_round(&group.id).ok().flatten();
             return Err(ToolError::msg(match open {
-                Some(round) => format!("this round is led by {}; only its lead releases it", round.lead_agent),
+                Some(round) => format!(
+                    "this round is led by {}; only its lead releases it",
+                    round.lead_agent
+                ),
                 None => "there is no open round in this group to release".to_string(),
             }));
         };
@@ -3780,7 +3835,9 @@ impl Tool for DeskEventRelease {
                 }
                 enqueue(
                     id,
-                    format!("{caller} released the round in \"{title}\"{said}. Engage only if you add something, else event.noop."),
+                    format!(
+                        "{caller} released the round in \"{title}\"{said}. Engage only if you add something, else event.noop."
+                    ),
                     0,
                     false,
                     wake.is_empty(),
@@ -3819,7 +3876,9 @@ fn assign_round(
     args: &Value,
 ) -> Result<ToolResult, ToolError> {
     if args.get("wake_agents").is_some_and(|v| !v.is_null()) {
-        return Err(ToolError::msg("assign hands the round to one member; drop wake_agents"));
+        return Err(ToolError::msg(
+            "assign hands the round to one member; drop wake_agents",
+        ));
     }
     let to = desk_member(group, raw)?;
     if to == caller {
@@ -3842,7 +3901,9 @@ fn assign_round(
         None
     };
     if let Some(why) = unavailable {
-        return Err(ToolError::msg(format!("{to} {why}; answer this round yourself")));
+        return Err(ToolError::msg(format!(
+            "{to} {why}; answer this round yourself"
+        )));
     }
     let note = args
         .get("decision")
@@ -3855,7 +3916,10 @@ fn assign_round(
     else {
         let open = db.open_group_round(&group.id).ok().flatten();
         return Err(ToolError::msg(match open {
-            Some(round) => format!("this round is led by {}; only its lead assigns it", round.lead_agent),
+            Some(round) => format!(
+                "this round is led by {}; only its lead assigns it",
+                round.lead_agent
+            ),
             None => "there is no open round in this group to assign".to_string(),
         }));
     };
@@ -3965,9 +4029,10 @@ impl Tool for GroupSnooze {
         };
         let now = now_rfc3339();
         if let Some(at) = until.as_deref()
-            && at <= crate::coordination::desk_inbox::normalize_ts(&now)
-                .map_err(|e| ToolError::msg(e.to_string()))?
-                .as_str()
+            && at
+                <= crate::coordination::desk_inbox::normalize_ts(&now)
+                    .map_err(|e| ToolError::msg(e.to_string()))?
+                    .as_str()
         {
             return Err(ToolError::msg("until must be in the future"));
         }
@@ -4091,7 +4156,10 @@ impl Tool for DeskParallelismTool {
             return Err(ToolError::msg("pass max_parallel or auto: true, not both"));
         }
         let set = if auto {
-            Some((crate::coordination::slots::auto_parallel_cap(window), "auto"))
+            Some((
+                crate::coordination::slots::auto_parallel_cap(window),
+                "auto",
+            ))
         } else {
             max.map(|m| (m.min(u32::MAX as u64) as u32, "manual"))
         };
@@ -4230,7 +4298,8 @@ impl Tool for DeskGuideTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_guide".into(),
-            description: "The desk handbook, one topic at a time. Without topic it lists the topics.".into(),
+            description:
+                "The desk handbook, one topic at a time. Without topic it lists the topics.".into(),
             input_schema: schema(json!({"topic": {"type": "string"}}), &[]),
         }
     }
@@ -4248,12 +4317,13 @@ impl Tool for DeskGuideTool {
                 "next": "desk.guide topic=<name>",
             })));
         };
-        let section = crate::prompts::desk_guide_section(&topic.to_ascii_lowercase()).ok_or_else(|| {
-            ToolError::msg(format!(
-                "unknown topic `{topic}`; topics: {}",
-                topics.join(", ")
-            ))
-        })?;
+        let section =
+            crate::prompts::desk_guide_section(&topic.to_ascii_lowercase()).ok_or_else(|| {
+                ToolError::msg(format!(
+                    "unknown topic `{topic}`; topics: {}",
+                    topics.join(", ")
+                ))
+            })?;
         Ok(ToolResult::success(json!({
             "topic": topic.to_ascii_lowercase(),
             "guide": section,
@@ -4296,12 +4366,13 @@ impl Tool for ProgressReportTool {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::msg("progress.report needs a work session"))?;
         if crate::session::is_inbox_session_id(&session) || crate::lead::is_session_id(&session) {
-            return Err(ToolError::msg("progress.report is for work sessions and lanes"));
+            return Err(ToolError::msg(
+                "progress.report is for work sessions and lanes",
+            ));
         }
         let db = db(ctx)?;
-        let desk = crate::coordination::origin::managing_desk(&db, &session).ok_or_else(|| {
-            ToolError::msg("no desk manages this session; nothing to report to")
-        })?;
+        let desk = crate::coordination::origin::managing_desk(&db, &session)
+            .ok_or_else(|| ToolError::msg("no desk manages this session; nothing to report to"))?;
         let summary = match lane.as_deref() {
             Some(lane) => format!("lane {lane}: {}", args.summary.trim()),
             None => args.summary.trim().to_string(),
@@ -4929,10 +5000,7 @@ mod tests {
         let ctx = context(dir.path(), "s-sender").with_agent_id("sender");
 
         let first = SendAgentMessage
-            .execute(
-                &ctx,
-                json!({"to": "peer", "body": "can you verify?"}),
-            )
+            .execute(&ctx, json!({"to": "peer", "body": "can you verify?"}))
             .await
             .unwrap();
         let target_id = first.value["data"]["event_id"]
@@ -4942,10 +5010,7 @@ mod tests {
 
         assert!(
             SendAgentMessage
-                .execute(
-                    &ctx,
-                    json!({"to": "peer", "reaction": "eyes"})
-                )
+                .execute(&ctx, json!({"to": "peer", "reaction": "eyes"}))
                 .await
                 .is_err()
         );
@@ -6114,7 +6179,11 @@ mod group_round_tool_tests {
             .await
             .unwrap();
         assert_eq!(out.value["data"]["to"], "b");
-        assert_eq!(board_count(&db, &group), before, "a hidden event writes no board event");
+        assert_eq!(
+            board_count(&db, &group),
+            before,
+            "a hidden event writes no board event"
+        );
         let open = db.list_open_desk_events("b", 10).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].kind, "hidden");
@@ -6148,13 +6217,24 @@ mod group_round_tool_tests {
     async fn release_wakes_named_agents_and_passes_the_decision() {
         let dir = tempfile::tempdir().unwrap();
         let (db, group) = setup(dir.path());
-        db.post_group_message(&group, ("human", "human"), "what ships today?", &[], None, "k1", "2026-01-01T00:01:00Z")
-            .unwrap();
+        db.post_group_message(
+            &group,
+            ("human", "human"),
+            "what ships today?",
+            &[],
+            None,
+            "k1",
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
         let round = db.open_group_round(&group).unwrap().unwrap();
         assert_eq!(round.lead_agent, "a");
 
         let err = DeskEventRelease
-            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "decision": "ship"}))
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "decision": "ship"}),
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -6176,7 +6256,10 @@ mod group_round_tool_tests {
         assert_eq!(b[0].payload["decision"], "ship the API today");
         let c = db.list_open_desk_events("c", 10).unwrap();
         assert_eq!(c.len(), 1);
-        assert!(!c[0].wake, "with someone named, peers get the decision quietly");
+        assert!(
+            !c[0].wake,
+            "with someone named, peers get the decision quietly"
+        );
         assert!(c[0].summary.contains("ship the API today"));
         assert!(db.open_group_round(&group).unwrap().is_none());
     }
@@ -6185,39 +6268,82 @@ mod group_round_tool_tests {
     async fn assign_hands_the_round_to_an_available_member_only() {
         let dir = tempfile::tempdir().unwrap();
         let (db, group) = setup(dir.path());
-        db.post_group_message(&group, ("human", "human"), "client tab bug", &[], None, "k1", "2026-01-01T00:01:00Z")
-            .unwrap();
+        db.post_group_message(
+            &group,
+            ("human", "human"),
+            "client tab bug",
+            &[],
+            None,
+            "k1",
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
         let run = |who: &str, args: Value| {
             let ctx = desk(dir.path(), who);
             async move { DeskEventRelease.execute(&ctx, args).await }
         };
 
-        let err = run("a", json!({"thread_id": group, "assign": "outsider"})).await.unwrap_err().to_string();
+        let err = run("a", json!({"thread_id": group, "assign": "outsider"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not an agent member"), "{err}");
-        let err = run("a", json!({"thread_id": group, "assign": "a"})).await.unwrap_err().to_string();
+        let err = run("a", json!({"thread_id": group, "assign": "a"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("already lead"), "{err}");
-        let err = run("a", json!({"thread_id": group, "assign": "b", "wake_agents": "c"})).await.unwrap_err().to_string();
+        let err = run(
+            "a",
+            json!({"thread_id": group, "assign": "b", "wake_agents": "c"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("drop wake_agents"), "{err}");
-        let err = run("b", json!({"thread_id": group, "assign": "c"})).await.unwrap_err().to_string();
+        let err = run("b", json!({"thread_id": group, "assign": "c"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("led by a"), "{err}");
 
-        db.set_group_snooze("b", &group, None, &now_rfc3339()).unwrap();
-        let err = run("a", json!({"thread_id": group, "assign": "b"})).await.unwrap_err().to_string();
+        db.set_group_snooze("b", &group, None, &now_rfc3339())
+            .unwrap();
+        let err = run("a", json!({"thread_id": group, "assign": "b"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("snoozed"), "{err}");
         db.clear_group_snooze("b", &group).unwrap();
 
         let profile = format!("limited-{}", uuid::Uuid::new_v4().simple());
         db.set_agent_desk_profile("c", Some(&profile)).unwrap();
         crate::routing::mark_limited(&profile, chrono::Utc::now().timestamp() + 600);
-        let err = run("a", json!({"thread_id": group, "assign": "c"})).await.unwrap_err().to_string();
+        let err = run("a", json!({"thread_id": group, "assign": "c"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("rate-limited"), "{err}");
-        assert_eq!(db.open_group_round(&group).unwrap().unwrap().lead_agent, "a", "a refused assignment leaves the round");
+        assert_eq!(
+            db.open_group_round(&group).unwrap().unwrap().lead_agent,
+            "a",
+            "a refused assignment leaves the round"
+        );
 
-        let out = run("a", json!({"thread_id": group, "assign": "b", "decision": "client UI"})).await.unwrap();
+        let out = run(
+            "a",
+            json!({"thread_id": group, "assign": "b", "decision": "client UI"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.value["data"]["assigned_to"], "b");
         assert_eq!(out.value["data"]["assigned_by"], "a");
         let round = db.open_group_round(&group).unwrap().unwrap();
-        assert_eq!((round.lead_agent.as_str(), round.status.as_str()), ("b", "open"), "assigning keeps the round open");
+        assert_eq!(
+            (round.lead_agent.as_str(), round.status.as_str()),
+            ("b", "open"),
+            "assigning keeps the round open"
+        );
         let b = db.list_open_desk_events("b", 10).unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].payload["awaits_reply"], true);
@@ -6228,46 +6354,70 @@ mod group_round_tool_tests {
         let dir = tempfile::tempdir().unwrap();
         let (db, group) = setup(dir.path());
         GroupRoleTool
-            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "scope": "client UI"}))
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "scope": "client UI"}),
+            )
             .await
             .unwrap();
         let err = GroupRoleTool
-            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "agent": "c", "scope": "docs"}))
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "agent": "c", "scope": "docs"}),
+            )
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("only the group lead"), "{err}");
         GroupRoleTool
-            .execute(&desk(dir.path(), "a"), json!({"thread_id": group, "agent": "c", "scope": "docs"}))
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "agent": "c", "scope": "docs"}),
+            )
             .await
             .unwrap();
         let err = GroupRoleTool
-            .execute(&desk(dir.path(), "a"), json!({"thread_id": group, "agent": "outsider", "scope": "x"}))
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "agent": "outsider", "scope": "x"}),
+            )
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("not an agent in this group"), "{err}");
         assert!(
             GroupRoleTool
-                .execute(&desk(dir.path(), "outsider"), json!({"thread_id": group, "scope": "x"}))
+                .execute(
+                    &desk(dir.path(), "outsider"),
+                    json!({"thread_id": group, "scope": "x"})
+                )
                 .await
                 .is_err()
         );
         let err = GroupRoleTool
-            .execute(&desk(dir.path(), "b"), json!({"thread_id": group, "scope": "a\nb"}))
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "scope": "a\nb"}),
+            )
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("one line"), "{err}");
         let roles = db.get_group(&group).unwrap().unwrap().roles;
-        let pairs: Vec<(&str, &str, &str)> =
-            roles.iter().map(|r| (r.agent_id.as_str(), r.scope.as_str(), r.set_by.as_str())).collect();
+        let pairs: Vec<(&str, &str, &str)> = roles
+            .iter()
+            .map(|r| (r.agent_id.as_str(), r.scope.as_str(), r.set_by.as_str()))
+            .collect();
         assert_eq!(pairs, [("b", "client UI", "b"), ("c", "docs", "a")]);
         GroupRoleTool
             .execute(&desk(dir.path(), "b"), json!({"thread_id": group}))
             .await
             .unwrap();
-        assert_eq!(db.get_group(&group).unwrap().unwrap().roles.len(), 1, "no scope clears yours");
+        assert_eq!(
+            db.get_group(&group).unwrap().unwrap().roles.len(),
+            1,
+            "no scope clears yours"
+        );
     }
 
     #[tokio::test]
@@ -6286,7 +6436,10 @@ mod group_round_tool_tests {
         let later = (chrono::Utc::now() + chrono::Duration::minutes(31)).to_rfc3339();
         assert!(!db.is_group_snoozed("b", &group, &later).unwrap());
 
-        let out = GroupSnooze.execute(&ctx, json!({"thread_id": group})).await.unwrap();
+        let out = GroupSnooze
+            .execute(&ctx, json!({"thread_id": group}))
+            .await
+            .unwrap();
         assert_eq!(out.value["data"]["until"], "pinged");
         assert!(db.is_group_snoozed("b", &group, &later).unwrap());
         let state = crate::progress::desk_state_render(&db, "b");
@@ -6461,8 +6614,14 @@ mod group_round_tool_tests {
                 .is_err()
         );
 
-        let out = SlotClaimTool.execute(&ctx, json!({"for": "docs"})).await.unwrap();
-        assert_eq!(out.value["data"]["free"], true, "under the cap there is nothing to queue");
+        let out = SlotClaimTool
+            .execute(&ctx, json!({"for": "docs"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.value["data"]["free"], true,
+            "under the cap there is nothing to queue"
+        );
 
         db.with_connection(|conn| {
             conn.execute(
@@ -6472,7 +6631,10 @@ mod group_round_tool_tests {
             )
         })
         .unwrap();
-        let out = SlotClaimTool.execute(&ctx, json!({"for": "docs"})).await.unwrap();
+        let out = SlotClaimTool
+            .execute(&ctx, json!({"for": "docs"}))
+            .await
+            .unwrap();
         assert_eq!(out.value["data"]["slots"], "1/1");
         assert_eq!(out.value["data"]["status"], "waiting");
         let state = crate::progress::desk_state_render(&db, "a");
@@ -6495,8 +6657,13 @@ mod group_round_tool_tests {
     async fn progress_report_reaches_the_managing_desk_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = setup(dir.path());
-        db.import_session("work-1", "wk", &crate::harness::HarnessState::blank("/tmp", None), &Default::default())
-            .unwrap();
+        db.import_session(
+            "work-1",
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
         db.set_session_managed_by("work-1", "agent").unwrap();
         let ctx = ToolContext::new(dir.path())
             .unwrap()
@@ -6511,7 +6678,10 @@ mod group_round_tool_tests {
             .execute(&ctx, json!({"summary": "parser done"}))
             .await
             .unwrap();
-        assert_eq!(first.value["data"]["to"], crate::coordination::SNIPPET_AGENT_ID);
+        assert_eq!(
+            first.value["data"]["to"],
+            crate::coordination::SNIPPET_AGENT_ID
+        );
         assert_eq!(first.value["data"]["wake"], false);
         let second = ProgressReportTool
             .execute(&ctx, json!({"summary": "tests pass", "wake": true}))
@@ -6528,7 +6698,11 @@ mod group_round_tool_tests {
                 second.value["data"]["event_id"].as_str().unwrap()
             ]
         );
-        assert!(open[0].summary.contains("r3: parser done"), "{}", open[0].summary);
+        assert!(
+            open[0].summary.contains("r3: parser done"),
+            "{}",
+            open[0].summary
+        );
         assert!(open[1].wake);
         assert!(
             ProgressReportTool

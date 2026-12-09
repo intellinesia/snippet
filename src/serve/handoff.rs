@@ -259,7 +259,12 @@ pub(crate) enum Brief<'a> {
     NotNeeded,
 }
 
-pub(crate) fn handoff_envelope(from: &str, by: &str, brief: &Brief<'_>, request_note: &str) -> String {
+pub(crate) fn handoff_envelope(
+    from: &str,
+    by: &str,
+    brief: &Brief<'_>,
+    request_note: &str,
+) -> String {
     let instructions = match brief {
         Brief::Written(_) => format!(
             "You now own this session. Its history above is {from}'s; {from}'s handoff brief for you is in this message. Start from it, and check live state before acting on anything it calls current."
@@ -344,7 +349,10 @@ async fn request_brief(d: &Shared, session: &str, to: &str, mut pending: Pending
     let Ok(encoded) = serde_json::to_string(&pending) else {
         return;
     };
-    if d.store.set_pending_handoff(session, Some(&encoded)).is_err() {
+    if d.store
+        .set_pending_handoff(session, Some(&encoded))
+        .is_err()
+    {
         return;
     }
     let text = brief_request_envelope(to, &pending.by, &pending.note);
@@ -371,7 +379,12 @@ pub(crate) async fn apply_handoff_now(
     let _ = d.store.set_pending_handoff(session, None);
     let note = match brief {
         Brief::Written(text) if !request_note.trim().is_empty() => {
-            format!("{}\n\nNote from {}: {}", text.trim(), by_label(by), request_note.trim())
+            format!(
+                "{}\n\nNote from {}: {}",
+                text.trim(),
+                by_label(by),
+                request_note.trim()
+            )
         }
         Brief::Written(text) => text.trim().to_string(),
         _ => request_note.trim().to_string(),
