@@ -635,6 +635,16 @@ impl Store {
         .map(|p| p.unwrap_or_else(|| DEFAULT_OVERFLOW_POLICY.to_string()))
     }
 
+    pub fn desk_overflow_policies(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare("SELECT agent_id, policy FROM desk_overflow")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()
+        })
+    }
+
     pub fn set_desk_overflow_policy(
         &self,
         agent_id: &str,

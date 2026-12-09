@@ -59,6 +59,7 @@ impl Seat {
                 "context_limit",
                 "reach_policy",
                 "register_agent",
+                "desk_overflow",
             ],
         }
     }
@@ -655,4 +656,103 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn overflow_policy_is_set_by_lead_or_user_and_read_by_its_desk() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        for id in ["scout", "rook"] {
+            d.store
+                .create_agent(&crate::coordination::types::Agent {
+                    id: id.into(),
+                    display_name: id.into(),
+                    handle: id.into(),
+                    kind: crate::coordination::types::AgentKind::Worker,
+                    status: crate::coordination::types::AgentStatus::Active,
+                    capabilities: vec![],
+                })
+                .unwrap();
+        }
+        let app = test_router(d.clone()).merge(
+            Router::new()
+                .route(
+                    "/agents/{agent_id}/overflow",
+                    post(crate::serve::agent_routes::set_agent_overflow),
+                )
+                .with_state(d.clone()),
+        );
+        let run = |session: &'static str, args: Value| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::post("/api/tools/run?token=secret-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"session_id": session, "tool": "desk.overflow", "arguments": args})
+                                    .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (response.status(), body_json(response).await)
+            }
+        };
+
+        let (status, body) = run("lead", json!({"agent_id": "scout", "policy": "lead"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(d.store.desk_overflow_policy("scout").unwrap(), "lead");
+        assert_eq!(run("lead", json!({})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            run("lead", json!({"agent_id": "ghost", "policy": "answer"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (status, body) = run("inbox-scout", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["policy"], "lead");
+        let (status, body) = run(
+            "inbox-scout",
+            json!({"agent_id": "rook", "policy": "answer"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("only Lead"), "{body}");
+        assert_eq!(d.store.desk_overflow_policy("rook").unwrap(), "defer");
+        assert_eq!(
+            run("inbox-scout", json!({"policy": "delegate"})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(d.store.desk_overflow_policy("scout").unwrap(), "delegate");
+
+        let post_policy = |agent: &'static str, policy: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::post(format!("/agents/{agent}/overflow?token=secret-token"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"policy": policy}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(post_policy("rook", "answer").await, StatusCode::OK);
+        assert_eq!(post_policy("rook", "ignore").await, StatusCode::BAD_REQUEST);
+        assert_eq!(post_policy("ghost", "answer").await, StatusCode::NOT_FOUND);
+        let policies = d.store.desk_overflow_policies().unwrap();
+        assert_eq!(policies.get("rook").map(String::as_str), Some("answer"));
+
+        d.store.delete_agent("rook").unwrap();
+        assert!(
+            !d.store
+                .desk_overflow_policies()
+                .unwrap()
+                .contains_key("rook")
+        );
+    }
 }
