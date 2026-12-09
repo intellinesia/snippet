@@ -647,6 +647,7 @@ mod tests {
             "event.release",
             "group.snooze",
             "desk.parallelism",
+            "desk.overflow",
             "desk.guide",
             "slot.claim",
         ] {

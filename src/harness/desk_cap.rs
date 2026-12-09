@@ -24,7 +24,7 @@ pub(super) const WRAPUP_TOOLS: &[&str] = &[
     "slot.claim",
 ];
 
-pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining `snippet tool` calls together immediately and end your turn to free the desk.</system-reminder>";
+pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). Route every open event now: answer it (re=<id>), delegate it (`session.create` + `task.start`), `event.defer` it, or hand a group round on (`event.release assign=`). Reads and investigation are refused from here; only `snippet tool` coordination calls run. A second defer of the same event under this limit follows your `desk.overflow` policy. Batch the calls and end your turn.</system-reminder>";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CapStep {
@@ -44,15 +44,27 @@ impl DeskCap {
         *self = Self::default();
     }
 
+    pub(super) fn under_pressure(&self) -> bool {
+        self.rounds >= SOFT_CAP
+    }
+
     pub(super) fn on_call(&mut self, tool_name: &str, args: &Value) -> CapStep {
         self.rounds = self.rounds.saturating_add(1);
         if self.rounds == SOFT_CAP {
             return CapStep::RunWithWarning;
         }
-        if self.rounds <= HARD_CAP {
+        if self.rounds < SOFT_CAP {
             return CapStep::Run;
         }
-        if !is_wrapup_command(tool_name, args) {
+        let wrapup = is_wrapup_command(tool_name, args);
+        if self.rounds <= HARD_CAP {
+            return if wrapup {
+                CapStep::Run
+            } else {
+                CapStep::Block(route_now_message())
+            };
+        }
+        if !wrapup {
             return CapStep::Block(blocked_message(WRAPUP_BUDGET.saturating_sub(self.wrapups)));
         }
         if self.wrapups >= WRAPUP_BUDGET {
@@ -61,6 +73,12 @@ impl DeskCap {
         self.wrapups += 1;
         CapStep::Run
     }
+}
+
+fn route_now_message() -> String {
+    format!(
+        "Route now: past the desk soft limit ({SOFT_CAP} rounds) reads and investigation are refused. Answer, delegate (`session.create` + `task.start`), `event.defer` or `event.release assign=`, calling `bash` with only `snippet tool <name> key=value ...` commands, then end your turn."
+    )
 }
 
 fn blocked_message(left: u32) -> String {
@@ -184,9 +202,14 @@ mod tests {
 
     fn past_cap() -> DeskCap {
         let mut cap = DeskCap::default();
-        for _ in 0..HARD_CAP {
+        for round in 1..=HARD_CAP {
+            let cmd = if round <= SOFT_CAP {
+                "rg foo"
+            } else {
+                "snippet tool event.noop ids=e0"
+            };
             assert!(!matches!(
-                cap.on_call("bash", &bash("rg foo")),
+                cap.on_call("bash", &bash(cmd)),
                 CapStep::Block(_)
             ));
         }
@@ -256,6 +279,43 @@ mod tests {
         for _ in 1..SOFT_CAP {
             assert_eq!(cap.on_call("bash", &bash("cat x")), CapStep::Run);
         }
+        assert!(!cap.under_pressure());
         assert_eq!(cap.on_call("bash", &bash("cat x")), CapStep::RunWithWarning);
+        assert!(cap.under_pressure());
+    }
+
+    #[test]
+    fn past_the_soft_cap_only_routing_calls_run_until_the_hard_cap() {
+        let mut cap = DeskCap::default();
+        for _ in 1..SOFT_CAP {
+            cap.on_call("bash", &bash("rg foo"));
+        }
+        assert_eq!(
+            cap.on_call("bash", &bash("rg foo")),
+            CapStep::RunWithWarning
+        );
+        match cap.on_call("bash", &bash("snippet tool read.thread thread_id=t1")) {
+            CapStep::Block(m) => assert!(m.starts_with("Route now"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        for cmd in [
+            "snippet tool event.defer id=e1 in_minutes=30",
+            "snippet tool session.create workspace=~/app title=x && snippet tool task.start session=s1 title=x re=e2",
+            "snippet tool event.release thread_id=g1 assign=acra",
+            "snippet tool message.send to=human body=done re=e3",
+        ] {
+            assert_eq!(cap.on_call("bash", &bash(cmd)), CapStep::Run, "{cmd}");
+        }
+        assert_eq!(cap.rounds, HARD_CAP);
+        for _ in 0..WRAPUP_BUDGET {
+            assert_eq!(
+                cap.on_call("bash", &bash("snippet tool event.noop ids=e4")),
+                CapStep::Run
+            );
+        }
+        match cap.on_call("bash", &bash("snippet tool event.noop ids=e5")) {
+            CapStep::Block(m) => assert!(m.contains("all 5 wrap-up calls are used"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

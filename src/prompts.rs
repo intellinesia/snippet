@@ -282,7 +282,7 @@ mod seat_layer_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     const HARNESS_CORE_MAX_BYTES: usize = 5_100;
-    const DESK_LAYER_MAX_BYTES: usize = 7_000;
+    const DESK_LAYER_MAX_BYTES: usize = 7_250;
     const WORK_SESSION_LAYER_MAX_BYTES: usize = 4_400;
     const LANE_LAYER_MAX_BYTES: usize = 1_900;
 
@@ -375,6 +375,55 @@ mod seat_layer_tests {
                 .contains("slot.claim")
         );
         assert!(desk_guide_section("nope").is_none());
+    }
+
+    #[test]
+    fn user_facing_posters_carry_the_post_shape_contract() {
+        let markers = [
+            "verdict first",
+            "markdown list",
+            "blank lines around it",
+            "never inline `1) ... 2)`",
+            "code spans",
+            "one or two sentences",
+        ];
+        for (name, body) in [
+            ("DESK_LAYER", DESK_LAYER),
+            ("LEAD_LAYER", LEAD_LAYER),
+            ("WORK_SESSION_LAYER", WORK_SESSION_LAYER),
+        ] {
+            for marker in markers {
+                assert!(body.contains(marker), "{name} lacks `{marker}`");
+            }
+        }
+        use crate::coordination_tools::{self as ct, POST_BODY};
+        use crate::tools::Tool;
+        assert!(
+            POST_BODY.len() < 240,
+            "POST_BODY is {} bytes",
+            POST_BODY.len()
+        );
+        for marker in markers {
+            assert!(
+                POST_BODY.to_lowercase().contains(&marker.to_lowercase()),
+                "POST_BODY lacks `{marker}`"
+            );
+        }
+        for def in [
+            ct::SendAgentMessage.definition(),
+            ct::GroupThread.definition(),
+            ct::PostTaskCoordination.definition(),
+            ct::PostCoordinationMessage.definition(),
+        ] {
+            let body = def.input_schema["properties"]["body"]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                body.contains(POST_BODY),
+                "`{}` body lacks the post shape",
+                def.name
+            );
+        }
     }
 
     #[test]
