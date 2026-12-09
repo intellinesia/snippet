@@ -308,6 +308,20 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     out.join("\n")
 }
 
+/// Escapes inside backtick code spans are content, and a body that already has real newlines is left unchanged.
+pub(crate) fn check_body_newlines(body: &str) -> Result<(), ToolError> {
+    if body.contains('\n') {
+        return Ok(());
+    }
+    let prose: String = body.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    if prose.contains("\\n") || prose.contains("\\r") {
+        return Err(ToolError::msg(
+            "body contains literal `\\n` escapes and no real newlines, so it would render as one line with visible backslashes; resend it with real line breaks (a heredoc or printf in the shell, or literal newlines in the JSON string), or wrap a literal escape in a code span",
+        ));
+    }
+    Ok(())
+}
+
 fn sanitize_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -422,6 +436,7 @@ impl Tool for PostCoordinationMessage {
         if args.body.trim().is_empty() {
             return Err(ToolError::msg("body must not be empty"));
         }
+        check_body_newlines(&args.body)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &args.thread_id)?;
@@ -644,7 +659,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Readability first: answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences.";
+pub(crate) const POST_BODY: &str = "Answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences. Real newlines, not `\\n` escapes.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
@@ -691,6 +706,7 @@ impl Tool for SendAgentMessage {
         if reaction.is_none() && forward_id.is_none() && args.body.trim().is_empty() {
             return Err(ToolError::msg("body must not be empty"));
         }
+        check_body_newlines(&args.body)?;
         // `human` (or `local`) addresses the operator who is talking to this
         // agent. `session:<id>` answers a message in the session it was asked
         // from, which is where the asker is reading. Without these an agent could
@@ -1483,6 +1499,7 @@ impl Tool for PostTaskCoordination {
         if task_id.is_empty() || body.is_empty() {
             return Err(ToolError::msg("task_id and body must not be empty"));
         }
+        check_body_newlines(body)?;
         let db = db(ctx)?;
         let task = db
             .get_task(task_id)
@@ -2455,6 +2472,7 @@ impl Tool for GroupThread {
                     .filter(|b| !b.is_empty())
                     .ok_or_else(|| ToolError::msg("`body` is required"))?;
                 check_group_post_chatter(body).map_err(ToolError::msg)?;
+                check_body_newlines(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
                 let extra = choices.map(|c| json!({ "choices": c }));
@@ -6071,6 +6089,52 @@ mod tests {
         assert_eq!(events[1].payload["artifact"], *abs_art);
 
         crate::artifacts::delete_session(&session);
+    }
+
+    #[test]
+    fn chat_bodies_reject_literal_newline_escapes_only_when_single_line() {
+        assert!(check_body_newlines("Done.\n\n- one\n- two").is_ok());
+        let err = check_body_newlines("Done.\\n\\n- one\\n- two")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("real line breaks") && err.contains("heredoc"));
+        assert!(check_body_newlines("Line one.\\r\\nLine two.").is_err());
+        assert!(check_body_newlines("Split on `\\n` before parsing.").is_ok());
+        assert!(check_body_newlines("Split on `\\n` then\\nship.").is_err());
+        assert!(check_body_newlines("Mixed:\nreal line, plus a stray \\n escape.").is_ok());
+    }
+
+    #[tokio::test]
+    async fn group_thread_post_rejects_literal_newline_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        db.create_agent(&chat_agent("lead")).unwrap();
+        let group = db
+            .create_group(
+                "escapes",
+                ("agent", "lead"),
+                &["lead".into()],
+                Some("lead"),
+                CHAT_T0,
+            )
+            .unwrap();
+        let ctx = context(dir.path(), "s-lead").with_agent_id("lead");
+        let err = GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "post", "thread_id": group.id, "body": "Cut ready.\\n\\n- render done"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("real line breaks"));
+        GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "post", "thread_id": group.id, "body": "Cut ready.\n\n- render done"}),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
