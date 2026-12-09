@@ -3555,6 +3555,11 @@ fn is_work_session(id: &str) -> bool {
         && !crate::lead::is_session_id(id)
 }
 
+/// A reviewer or a not-yet-accepted seat does not own the task's session.
+fn works_on(seat: &crate::coordination::TaskAgent, agent: &str) -> bool {
+    seat.agent_id == agent && seat.removed_at.is_none() && seat.status == "active" && seat.role != "reviewer"
+}
+
 /// Only explicit task or thread context, or the agent's own home, is a safe place to start work unasked.
 fn overflow_place(
     ctx: &ToolContext,
@@ -3581,7 +3586,7 @@ fn overflow_place(
             .list_task_agents(&task.id)
             .unwrap_or_default()
             .into_iter()
-            .find(|a| a.agent_id == agent && a.removed_at.is_none());
+            .find(|a| works_on(a, agent));
         if let Some(seat) = seat {
             let session = seat
                 .work_session_id
@@ -3601,6 +3606,11 @@ fn overflow_place(
                 .as_deref()
                 .is_some_and(|r| threads.contains(&r))
                 && is_work_session(&w.session_id)
+                && db
+                    .list_task_agents(&w.task_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|a| works_on(a, agent))
         })
     {
         return Ok(OverflowPlace::Session(work.session_id));
@@ -6581,6 +6591,25 @@ mod group_round_tool_tests {
         let out = overflow(room.id.clone()).await;
         assert_eq!(out["placed_in"], "task session", "{out}");
         assert_eq!(out["session_id"], json!(task.session_id));
+
+        let reviewed = crate::coordination::Task::dispatched_to(
+            "rev-1".into(),
+            "someone-elses-session".into(),
+            "their work".into(),
+            "d".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            "b",
+            now.clone(),
+        );
+        db.create_task(&reviewed).unwrap();
+        db.add_task_agent("rev-1", "a", "reviewer", &now).unwrap();
+        let review = db
+            .create_self_desk_event("a", "reviewer note", None, Some(&reviewed.thread_id), 0, &now)
+            .unwrap();
+        let out = overflow(review.id.clone()).await;
+        assert_eq!(out["placed_in"], "agent home", "a reviewer seat is not a place: {out}");
 
         let approval = db
             .enqueue_desk_event(
