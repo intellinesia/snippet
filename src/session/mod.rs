@@ -522,6 +522,7 @@ pub(crate) fn lead_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
     }
     crate::mission_tools::add_lead_tools(&mut tools);
     crate::coordination_tools::add_coordination_tools(&mut tools);
+    tools.insert(crate::coordination_tools::DeskOverflowTool);
     for name in [
         "message_lead",
         "claim_and_dispatch_task",

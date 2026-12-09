@@ -1338,6 +1338,10 @@ pub async fn run_serve(
             post(agent_routes::set_agent_context),
         )
         .route(
+            "/agents/{agent_id}/overflow",
+            post(agent_routes::set_agent_overflow),
+        )
+        .route(
             "/agents/{agent_id}/reach",
             get(get_agent_reach).put(put_agent_reach),
         )
