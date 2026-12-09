@@ -644,7 +644,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer or verdict first. For 3+ items use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences.";
+pub(crate) const POST_BODY: &str = "Readability first: answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
