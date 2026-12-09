@@ -117,7 +117,7 @@ pub fn is_chat_kind(kind: &str) -> bool {
     matches!(kind, "dm" | "group")
 }
 
-fn is_relay_kind(kind: &str) -> bool {
+pub fn is_relay_kind(kind: &str) -> bool {
     matches!(
         kind,
         "approval" | "question" | "idle_check" | "invisible_ask"
