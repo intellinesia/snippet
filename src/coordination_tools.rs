@@ -4278,10 +4278,11 @@ impl Tool for DeskOverflowTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_overflow".into(),
-            description: "Show or set what happens when you defer the same event twice past the soft turn limit. defer (default): it is deferred as asked. answer: it returns next turn and must be answered. delegate: it starts as a task in its task's session, its thread's work session or your home, else returns next turn for a work session. lead: it is handed to Lead with its context and settled on your desk.".into(),
+            description: "Show or set what happens when you defer the same event twice past the soft turn limit. defer (default): it is deferred as asked. answer: it returns next turn and must be answered. delegate: it starts as a task in its task's session, its thread's work session or your home, else returns next turn for a work session. lead: it is handed to Lead with its context and settled on your desk. Lead passes agent_id.".into(),
             input_schema: schema(
                 json!({
-                    "policy": {"type": "string", "enum": crate::coordination::desk_inbox::OVERFLOW_POLICIES}
+                    "policy": {"type": "string", "enum": crate::coordination::desk_inbox::OVERFLOW_POLICIES},
+                    "agent_id": {"type": "string", "description": "Lead only."}
                 }),
                 &[],
             ),
@@ -4289,8 +4290,33 @@ impl Tool for DeskOverflowTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
-        let agent = desk_agent(ctx)?;
+        let named = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let db = db(ctx)?;
+        let agent = if ctx.is_lead() {
+            let agent = named.ok_or_else(|| {
+                ToolError::msg("pass agent_id: the desk whose policy to show or set")
+            })?;
+            if db
+                .get_agent(agent)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .is_none()
+            {
+                return Err(ToolError::msg(format!("no agent `{agent}`")));
+            }
+            agent.to_string()
+        } else {
+            let own = desk_agent(ctx)?;
+            if named.is_some_and(|n| n != own) {
+                return Err(ToolError::msg(
+                    "only Lead or the user can set another agent's overflow policy",
+                ));
+            }
+            own
+        };
         if let Some(policy) = args
             .get("policy")
             .and_then(Value::as_str)
@@ -4304,6 +4330,7 @@ impl Tool for DeskOverflowTool {
             .desk_overflow_policy(&agent)
             .map_err(|e| ToolError::msg(e.to_string()))?;
         Ok(ToolResult::success(json!({
+            "agent_id": agent,
             "policy": policy,
             "options": crate::coordination::desk_inbox::OVERFLOW_POLICIES,
         })))

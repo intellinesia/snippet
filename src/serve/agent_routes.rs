@@ -43,6 +43,7 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
             let profiles = d.store.agent_profiles().unwrap_or_default();
             let desk_models = d.store.agent_desk_profiles().unwrap_or_default();
             let context_limits = d.store.agent_context_limits().unwrap_or_default();
+            let overflow = d.store.desk_overflow_policies().unwrap_or_default();
             let mut last_messages = d.store.agent_last_messages().unwrap_or_default();
             let desks = d.desk_profiles().await;
             let mut grouped: HashMap<String, serde_json::Map<String, serde_json::Value>> =
@@ -103,6 +104,14 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                         object.insert(
                             "max_context_tokens".into(),
                             context_limits.get(&agent.id).copied().into(),
+                        );
+                        object.insert(
+                            "overflow".into(),
+                            overflow
+                                .get(&agent.id)
+                                .map(String::as_str)
+                                .unwrap_or(crate::coordination::desk_inbox::DEFAULT_OVERFLOW_POLICY)
+                                .into(),
                         );
                         let (presence, needs_you) =
                             super::agent_now::agent_presence_and_needs(&d.store, &agent.id);
@@ -789,6 +798,48 @@ pub(crate) async fn set_agent_context(
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("set agent context: {error}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentOverflowReq {
+    pub(crate) policy: String,
+}
+
+/// POST /agents/{id}/overflow — what the desk does with a second defer past the soft turn limit.
+pub(crate) async fn set_agent_overflow(
+    State(d): State<Shared>,
+    axum::extract::Path(agent_id): axum::extract::Path<String>,
+    Json(req): Json<AgentOverflowReq>,
+) -> Response {
+    match d.store.get_agent(&agent_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "no such agent"),
+        Err(error) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {error}"));
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Err(error) = d
+        .store
+        .set_desk_overflow_policy(&agent_id, req.policy.trim(), &now)
+    {
+        return match error {
+            crate::store::StoreError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, msg),
+            other => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("set overflow: {other}"),
+            ),
+        };
+    }
+    match d.store.desk_overflow_policy(&agent_id) {
+        Ok(policy) => {
+            Json(serde_json::json!({ "id": agent_id, "overflow": policy })).into_response()
+        }
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read overflow: {error}"),
         ),
     }
 }
