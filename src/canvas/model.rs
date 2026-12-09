@@ -1,5 +1,7 @@
 //! Data model for the agent-first canvas.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -111,6 +113,9 @@ pub enum Op {
     },
     DeleteFrame {
         frame_id: String,
+    },
+    SetTokens {
+        tokens: BTreeMap<String, Option<String>>,
     },
 }
 
@@ -310,6 +315,8 @@ pub struct CanvasSnapshot {
     pub canvas_id: String,
     pub rev: u64,
     pub frames: Vec<Frame>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tokens: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +335,8 @@ pub struct BatchCommit {
     pub frame_ids: Vec<String>,
     pub created_ids: Vec<String>,
     pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -352,6 +361,8 @@ pub enum CanvasError {
     EmptyBatch,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("secret rejected: {0}")]
+    SecretRejected(String),
     #[error("unsupported canvas persistence format version {found} (supported up to {supported})")]
     UnsupportedFormatVersion { found: u32, supported: u32 },
     #[error("html error: {0}")]

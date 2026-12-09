@@ -20,9 +20,11 @@ use super::render::{
     ElementRect, FrameRenderer, MAX_RENDER_SCALE, MIN_RENDER_SCALE, RenderError, Rendered,
     StubRenderer,
 };
+use super::secrets;
 use super::threads::{
     self, MAX_SHARES_PER_CANVAS, MAX_THREADS_PER_CANVAS, ShareEntry, apply_comment, apply_share,
 };
+use super::tokens;
 
 pub const SNAPSHOT_INTERVAL: u64 = 50;
 pub const THUMB_LINK_TTL_SECS: i64 = 6 * 60 * 60;
@@ -32,6 +34,7 @@ pub const MAX_BATCH_OPS: usize = 200;
 pub const MAX_FRAMES_PER_CANVAS: usize = 500;
 pub const MAX_PIN_TEXT_CHARS: usize = 4_000;
 pub const MAX_LABEL_CHARS: usize = 256;
+pub const MAX_COMMIT_LINKS: usize = 50;
 pub const MAX_CACHE_ENTRIES: usize = 64;
 pub const MAX_CACHE_ENTRIES_CAP: usize = 2048;
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -152,6 +155,7 @@ fn clean_comment_text(text: &str) -> Result<String, CanvasError> {
             "comment text exceeds {MAX_PIN_TEXT_CHARS} characters"
         )));
     }
+    secrets::check_text("comment text", text, &secrets::vault_scrubber())?;
     Ok(text.to_string())
 }
 
@@ -274,6 +278,7 @@ pub struct CanvasStore {
     pins: Vec<Pin>,
     shares: Vec<ShareEntry>,
     meta: CanvasMeta,
+    tokens: BTreeMap<String, String>,
 }
 
 /// Where a new comment thread is anchored; `rev` defaults to the frame's current rev.
@@ -326,6 +331,7 @@ impl CanvasStore {
             pins: Vec::new(),
             shares: Vec::new(),
             meta: CanvasMeta::default(),
+            tokens: BTreeMap::new(),
         };
         if store.root.is_dir() {
             store.load_from_disk()?;
@@ -385,6 +391,39 @@ impl CanvasStore {
 
     pub fn frame(&self, frame_id: &str) -> Option<Frame> {
         self.frames.get(frame_id).cloned()
+    }
+
+    /// Canvas token overrides on top of the Quiet defaults.
+    pub fn token_overrides(&self) -> &BTreeMap<String, String> {
+        &self.tokens
+    }
+
+    pub fn tokens(&self) -> BTreeMap<String, String> {
+        tokens::effective(&self.tokens)
+    }
+
+    pub fn token_overrides_at_rev(&self, target_rev: u64) -> BTreeMap<String, String> {
+        if target_rev >= self.rev {
+            return self.tokens.clone();
+        }
+        let mut out = BTreeMap::new();
+        for batch in self.ops_log.iter().take_while(|b| b.rev <= target_rev) {
+            for op in &batch.ops {
+                if let Op::SetTokens { tokens: set } = op {
+                    Self::merge_tokens(&mut out, set);
+                }
+            }
+        }
+        out
+    }
+
+    fn merge_tokens(into: &mut BTreeMap<String, String>, set: &BTreeMap<String, Option<String>>) {
+        for (name, value) in set {
+            match value {
+                Some(v) => into.insert(name.clone(), v.clone()),
+                None => into.remove(name),
+            };
+        }
     }
 
     pub fn ops_since(&self, since_rev: u64) -> Vec<Batch> {
@@ -780,7 +819,9 @@ impl CanvasStore {
         }
         let next_rev = self.rev + 1;
         let mut staging = self.frames.clone();
+        let mut staging_tokens = self.tokens.clone();
         let mut id_gen = Self::seed_id_gen(&staging);
+        let mut notes: Vec<String> = Vec::new();
 
         let mut concrete_ops = Vec::with_capacity(ops.len());
         let mut inverses = Vec::with_capacity(ops.len());
@@ -789,6 +830,22 @@ impl CanvasStore {
         let mut seen_touched: HashSet<String> = HashSet::new();
 
         for op in ops {
+            if let Op::SetTokens { tokens: set } = op {
+                let (concrete, inverse) = Self::stage_tokens(&mut staging_tokens, set)?;
+                for fid in staging.keys() {
+                    if seen_touched.insert(fid.clone()) {
+                        touched_frames.push(fid.clone());
+                    }
+                }
+                concrete_ops.push(concrete);
+                inverses.push(inverse);
+                continue;
+            }
+            if reverts.is_none()
+                && let Op::Dom { dom, .. } = &op
+            {
+                Self::check_dom_tokens(dom, &tokens::effective(&staging_tokens))?;
+            }
             html::clear_dropped();
             let applied = Self::apply_single_op(&mut staging, op, next_rev, &mut id_gen);
             let dropped = html::take_dropped();
@@ -796,6 +853,14 @@ impl CanvasStore {
                 return Err(CanvasError::Html(html::HtmlError::Unsupported(dropped)));
             }
             let (concrete, inverse, frame_id, new_ids) = applied?;
+            if let Some(authored) = Self::authored_html(&concrete) {
+                let literal = tokens::literal_color_count(authored);
+                if literal > 0 {
+                    notes.push(format!(
+                        "frame `{frame_id}`: {literal} literal colour value(s); prefer var(--sn-*) tokens so theme edits apply everywhere"
+                    ));
+                }
+            }
             if seen_touched.insert(frame_id.clone()) {
                 touched_frames.push(frame_id);
             }
@@ -806,6 +871,7 @@ impl CanvasStore {
 
         // Inverses must run in reverse order to undo the batch.
         inverses.reverse();
+        secrets::check_batch(&label, &concrete_ops, &secrets::vault_scrubber())?;
 
         let batch = Batch {
             format_version: CANVAS_FORMAT_VERSION,
@@ -823,6 +889,7 @@ impl CanvasStore {
         self.append_batch_to_log(&batch)?;
         self.rev = next_rev;
         self.frames = staging;
+        self.tokens = staging_tokens;
         self.ops_log.push(batch.clone());
 
         if self.rev.is_multiple_of(SNAPSHOT_INTERVAL) {
@@ -832,6 +899,7 @@ impl CanvasStore {
 
         let links: Vec<String> = touched_frames
             .iter()
+            .take(MAX_COMMIT_LINKS)
             .map(|fid| {
                 let title = self
                     .frames
@@ -851,7 +919,77 @@ impl CanvasStore {
             frame_ids: touched_frames,
             created_ids,
             links,
+            notes,
         })
+    }
+
+    fn stage_tokens(
+        staging: &mut BTreeMap<String, String>,
+        set: BTreeMap<String, Option<String>>,
+    ) -> Result<(Op, Op), CanvasError> {
+        if set.is_empty() {
+            return Err(CanvasError::InvalidArgument(
+                "set_tokens needs at least one token".into(),
+            ));
+        }
+        let mut concrete = BTreeMap::new();
+        let mut inverse = BTreeMap::new();
+        for (raw, value) in set {
+            let name = tokens::normalize_name(&raw)?;
+            let value = value
+                .map(|v| tokens::validate_value(&name, &v))
+                .transpose()?;
+            inverse
+                .entry(name.clone())
+                .or_insert_with(|| staging.get(&name).cloned());
+            concrete.insert(name, value);
+        }
+        Self::merge_tokens(staging, &concrete);
+        if tokens::effective(staging).len() > tokens::QUIET_TOKENS.len() + tokens::MAX_TOKENS {
+            return Err(CanvasError::InvalidArgument(format!(
+                "canvas allows at most {} custom tokens",
+                tokens::MAX_TOKENS
+            )));
+        }
+        Ok((
+            Op::SetTokens { tokens: concrete },
+            Op::SetTokens { tokens: inverse },
+        ))
+    }
+
+    fn check_dom_tokens(
+        dom: &html::DomOp,
+        known: &BTreeMap<String, String>,
+    ) -> Result<(), CanvasError> {
+        let html::DomOp::Patch { attrs, style, .. } = dom else {
+            return Ok(());
+        };
+        for (prop, value) in style {
+            if let Some(v) = value {
+                tokens::check_style_edit(prop, v, known)?;
+            }
+        }
+        for (name, value) in attrs {
+            if name.eq_ignore_ascii_case("style")
+                && let Some(v) = value
+            {
+                for (prop, val) in tokens::declarations(v) {
+                    tokens::check_style_edit(&prop, &val, known)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn authored_html(op: &Op) -> Option<&str> {
+        match op {
+            Op::CreateFrame { html, .. } | Op::SetHtml { html, .. } => Some(html),
+            Op::Dom {
+                dom: html::DomOp::Insert { html, .. },
+                ..
+            } => Some(html),
+            _ => None,
+        }
     }
 
     fn seed_id_gen(frames: &BTreeMap<String, Frame>) -> IdGen {
@@ -1074,6 +1212,9 @@ impl CanvasStore {
                 };
                 Ok((concrete, inverse, frame_id, Vec::new()))
             }
+            Op::SetTokens { .. } => Err(CanvasError::InvalidArgument(
+                "set_tokens is staged by the batch, not per frame".into(),
+            )),
         }
     }
 
@@ -1152,6 +1293,7 @@ impl CanvasStore {
             Op::DeleteFrame { frame_id } => {
                 frames.remove(frame_id);
             }
+            Op::SetTokens { .. } => {}
         }
         Ok(())
     }
@@ -1175,6 +1317,7 @@ impl CanvasStore {
             canvas_id: self.canvas_id.clone(),
             rev: self.rev,
             frames: self.frames.values().cloned().collect(),
+            tokens: self.tokens.clone(),
         };
         let path = dir.join(format!("rev-{:08}.json", self.rev));
         let bytes = serde_json::to_vec_pretty(&snap)?;
@@ -1299,6 +1442,7 @@ impl CanvasStore {
             for frame in snap.frames {
                 self.frames.insert(frame.id.clone(), frame);
             }
+            self.tokens = snap.tokens;
         }
 
         for batch in &self.ops_log {
@@ -1312,6 +1456,9 @@ impl CanvasStore {
                 IdGen::new(&[])
             };
             for op in &batch.ops {
+                if let Op::SetTokens { tokens: set } = op {
+                    Self::merge_tokens(&mut self.tokens, set);
+                }
                 Self::replay_op_into(&mut self.frames, op, batch.rev, &mut id_gen)?;
             }
             self.rev = batch.rev;
@@ -1343,6 +1490,7 @@ impl CanvasStore {
             | Op::Dom { frame_id: fid, .. }
             | Op::MoveFrame { frame_id: fid, .. }
             | Op::DeleteFrame { frame_id: fid } => fid == frame_id,
+            Op::SetTokens { .. } => false,
         }
     }
 
@@ -1387,16 +1535,28 @@ impl CanvasStore {
         Ok(frames.remove(frame_id))
     }
 
-    pub fn cache_png_path(&self, frame_id: &str, rev: u64, scale_millis: u32) -> PathBuf {
+    pub fn cache_png_path(
+        &self,
+        frame_id: &str,
+        rev: u64,
+        theme: &str,
+        scale_millis: u32,
+    ) -> PathBuf {
         self.root
             .join(CACHE_DIR)
-            .join(format!("{frame_id}-r{rev}-s{scale_millis}.png"))
+            .join(format!("{frame_id}-r{rev}-t{theme}-s{scale_millis}.png"))
     }
 
-    pub fn cache_layout_path(&self, frame_id: &str, rev: u64, scale_millis: u32) -> PathBuf {
-        self.root
-            .join(CACHE_DIR)
-            .join(format!("{frame_id}-r{rev}-s{scale_millis}.layout.json"))
+    pub fn cache_layout_path(
+        &self,
+        frame_id: &str,
+        rev: u64,
+        theme: &str,
+        scale_millis: u32,
+    ) -> PathBuf {
+        self.root.join(CACHE_DIR).join(format!(
+            "{frame_id}-r{rev}-t{theme}-s{scale_millis}.layout.json"
+        ))
     }
 }
 
@@ -1468,7 +1628,7 @@ fn sort_summaries(items: &mut [CanvasSummary]) {
     });
 }
 
-type RenderKey = (String, String, u64, u32);
+type RenderKey = (String, String, u64, String, u32);
 type CachedRender = (PathBuf, Vec<u8>, CachedLayout);
 
 #[derive(Clone)]
@@ -1690,19 +1850,23 @@ impl CanvasService {
         }
         let (scale, scale_millis) = normalize_scale(scale)?;
         let store_arc = self.store(canvas_id)?;
-        let (frame, png_path, layout_path, cache_dir, frame_count) = {
+        let (frame, theme, png_path, layout_path, cache_dir, frame_count) = {
             let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
             let frame = match requested_rev {
                 Some(rev) => store.frame_at_rev(frame_id, rev)?,
                 None => store.frame(frame_id),
             }
             .ok_or_else(|| CanvasError::FrameNotFound(frame_id.to_string()))?;
+            let overrides = store.token_overrides_at_rev(requested_rev.unwrap_or(u64::MAX));
+            let theme = tokens::fingerprint(&overrides);
             let cache_rev = frame.rev;
-            let png_path = store.cache_png_path(&frame.id, cache_rev, scale_millis);
-            let layout_path = store.cache_layout_path(&frame.id, cache_rev, scale_millis);
+            let png_path = store.cache_png_path(&frame.id, cache_rev, &theme, scale_millis);
+            let layout_path = store.cache_layout_path(&frame.id, cache_rev, &theme, scale_millis);
             let cache_dir = store.root().join(CACHE_DIR);
             let frame_count = store.frames.len();
-            (frame, png_path, layout_path, cache_dir, frame_count)
+            let mut frame = frame;
+            frame.html = tokens::render_html(&overrides, &frame.html);
+            (frame, theme, png_path, layout_path, cache_dir, frame_count)
         };
 
         if let Some(hit) = Self::read_cached_render(&png_path, &layout_path) {
@@ -1713,6 +1877,7 @@ impl CanvasService {
             canvas_id.to_string(),
             frame.id.clone(),
             frame.rev,
+            theme,
             scale_millis,
         );
         Ok(CacheLookup::Miss(RenderPlan {
@@ -1890,14 +2055,16 @@ impl CanvasService {
             ));
         }
         let store_arc = self.store(canvas_id)?;
-        let frame = {
+        let (frame, overrides) = {
             let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            store
+            let frame = store
                 .frame(frame_id)
-                .ok_or_else(|| CanvasError::FrameNotFound(frame_id.to_string()))?
+                .ok_or_else(|| CanvasError::FrameNotFound(frame_id.to_string()))?;
+            (frame, store.tokens.clone())
         };
         let width = frame.w.round().max(1.0) as u32;
-        Ok(self.renderer.hit_test(&frame.html, width, x, y))
+        let html = tokens::render_html(&overrides, &frame.html);
+        Ok(self.renderer.hit_test(&html, width, x, y))
     }
 
     /// Async wrapper for [`Self::hit_test`] running on a blocking thread with separate queue wait and execution timeout.

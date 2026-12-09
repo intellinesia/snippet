@@ -4,8 +4,10 @@ pub mod html;
 pub mod links;
 pub mod model;
 pub mod render;
+pub mod secrets;
 pub mod store;
 pub mod threads;
+pub mod tokens;
 pub mod tools;
 
 pub use links::{
@@ -347,6 +349,196 @@ mod tests {
     }
 
     #[test]
+    fn tokens_theme_renders_revert_replay_and_secrets_never_enter_history() {
+        use std::collections::BTreeMap;
+        let dir = TempDir::new().unwrap();
+        let svc = CanvasService::new(dir.path().to_path_buf(), std::sync::Arc::new(BlitzRenderer));
+        let pixel = |png: &[u8]| {
+            let img = image::load_from_memory(png).unwrap().to_rgb8();
+            img.get_pixel(10, 10).0
+        };
+        let set = |name: &str, value: Option<&str>| Op::SetTokens {
+            tokens: BTreeMap::from([(name.to_string(), value.map(str::to_string))]),
+        };
+        let store = svc.store("proj").unwrap();
+        let first = {
+            let mut s = store.lock().unwrap();
+            let c = s
+                .apply_batch(
+                    "card".into(),
+                    vec![Op::CreateFrame {
+                        id: Some("card".into()),
+                        title: "Card".into(),
+                        x: 0.0,
+                        y: 0.0,
+                        w: 100.0,
+                        h: 100.0,
+                        html: r#"<div id="box" style="width:100px;height:100px;background:var(--sn-accent)"></div>"#.into(),
+                    }],
+                    agent(),
+                    None,
+                )
+                .unwrap();
+            assert!(c.notes.is_empty());
+            c
+        };
+        let (_, png, _) = svc.render_frame_cached("proj", "card", None, 1.0).unwrap();
+        assert_eq!(pixel(&png), [0x9D, 0xB0, 0xFF]);
+
+        let themed = {
+            let mut s = store.lock().unwrap();
+            let c = s
+                .apply_batch(
+                    "retheme".into(),
+                    vec![set("sn-accent", Some("#ff0000"))],
+                    agent(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(c.frame_ids, vec!["card".to_string()]);
+            assert_eq!(s.tokens()["--sn-accent"], "#ff0000");
+            c
+        };
+        let (_, png, _) = svc.render_frame_cached("proj", "card", None, 1.0).unwrap();
+        assert_eq!(pixel(&png), [0xFF, 0x00, 0x00]);
+        let (_, png, _) = svc
+            .render_frame_cached("proj", "card", Some(first.rev), 1.0)
+            .unwrap();
+        assert_eq!(
+            pixel(&png),
+            [0x9D, 0xB0, 0xFF],
+            "historical render keeps its theme"
+        );
+
+        {
+            let mut s = store.lock().unwrap();
+            let el = html::element_ids(&s.frame("card").unwrap().html)[0].clone();
+            let patch = |prop: &str, value: &str| Op::Dom {
+                frame_id: "card".into(),
+                dom: html::DomOp::Patch {
+                    el_id: el.clone(),
+                    attrs: vec![],
+                    style: vec![(prop.into(), Some(value.into()))],
+                    text: None,
+                },
+            };
+            let err = s
+                .apply_batch(
+                    "raw colour".into(),
+                    vec![patch("background", "#00ff00")],
+                    agent(),
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("var(--token)"), "{err}");
+            s.apply_batch(
+                "brand".into(),
+                vec![
+                    set("--brand", Some("#00ff00")),
+                    patch("background", "var(--brand)"),
+                ],
+                agent(),
+                None,
+            )
+            .unwrap();
+            let attr_bypass = Op::Dom {
+                frame_id: "card".into(),
+                dom: html::DomOp::Patch {
+                    el_id: el.clone(),
+                    attrs: vec![("style".into(), Some("color: red".into()))],
+                    style: vec![],
+                    text: None,
+                },
+            };
+            assert!(
+                s.apply_batch("bypass".into(), vec![attr_bypass], agent(), None)
+                    .is_err()
+            );
+
+            let noted = s
+                .apply_batch(
+                    "literal".into(),
+                    vec![Op::SetHtml {
+                        frame_id: "card".into(),
+                        html: r#"<div style="color:#123456">x</div>"#.into(),
+                    }],
+                    agent(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(noted.notes.len(), 1);
+            let inner = html::element_ids(&s.frame("card").unwrap().html)[0].clone();
+            let to_token = s
+                .apply_batch(
+                    "tokenise".into(),
+                    vec![Op::Dom {
+                        frame_id: "card".into(),
+                        dom: html::DomOp::Patch {
+                            el_id: inner,
+                            attrs: vec![],
+                            style: vec![("color".into(), Some("var(--sn-text)".into()))],
+                            text: None,
+                        },
+                    }],
+                    agent(),
+                    None,
+                )
+                .unwrap();
+            s.revert_batch(&to_token.batch_id, agent(), None).unwrap();
+            assert!(s.frame("card").unwrap().html.contains("#123456"));
+
+            let rev_before = s.rev();
+            let fake = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g7h8");
+            for bad in [
+                Op::SetHtml {
+                    frame_id: "card".into(),
+                    html: format!("<p>{fake}</p>"),
+                },
+                Op::Dom {
+                    frame_id: "card".into(),
+                    dom: html::DomOp::Insert {
+                        parent_id: el.clone(),
+                        index: 0,
+                        html: "<a href=\"#x\" data-cv-src=\"https://api.example.com/v1?api_key=abc123def456\">x</a>".into(),
+                    },
+                },
+            ] {
+                let err = s.apply_batch("leak".into(), vec![bad], agent(), None).unwrap_err();
+                assert!(matches!(err, CanvasError::SecretRejected(_)), "{err}");
+                assert!(!err.to_string().contains(&fake));
+            }
+            assert!(
+                s.apply_batch(fake.clone(), vec![set("--x", Some("4px"))], agent(), None)
+                    .is_err()
+            );
+            assert_eq!(s.rev(), rev_before);
+            let raw = std::fs::read_to_string(dir.path().join("proj/ops.jsonl")).unwrap();
+            assert!(!raw.contains(&fake) && !raw.contains("abc123def456"));
+
+            s.revert_batch(&themed.batch_id, agent(), None).unwrap();
+            assert_eq!(s.tokens()["--sn-accent"], "#9DB0FF");
+            assert!(s.token_overrides().contains_key("--brand"));
+        }
+        drop(store);
+        let reopened = CanvasStore::open(dir.path(), "proj").unwrap();
+        assert_eq!(
+            reopened
+                .token_overrides()
+                .get("--brand")
+                .map(String::as_str),
+            Some("#00ff00")
+        );
+        assert!(!reopened.token_overrides().contains_key("--sn-accent"));
+        assert_eq!(
+            reopened
+                .token_overrides_at_rev(themed.rev)
+                .get("--sn-accent")
+                .map(String::as_str),
+            Some("#ff0000")
+        );
+    }
+
+    #[test]
     fn canvas_read_cap_events_surface_and_link_passthrough() {
         // 1. Read output cap triggers truncation + narrowing hint.
         let dir = TempDir::new().unwrap();
@@ -382,6 +574,7 @@ mod tests {
             frame_ids: vec!["big".into()],
             created_ids: vec![],
             links: vec!["[Big](canvas:proj/big@7)".into()],
+            notes: vec![],
         };
         emit_canvas_rev_event(&commit);
         let ev = rx.try_recv().expect("canvas_rev event emitted");
@@ -480,7 +673,7 @@ mod tests {
                     dom: html::DomOp::Patch {
                         el_id: inserted_id.clone(),
                         attrs: vec![("class".into(), Some("accent".into()))],
-                        style: vec![("color".into(), Some("blue".into()))],
+                        style: vec![("color".into(), Some("var(--sn-accent)".into()))],
                         text: Some("patched".into()),
                     },
                 }],

@@ -17,6 +17,10 @@ use super::store::{CanvasService, RENDER_TIMEOUT, canvas_id_for_workspace, emit_
 pub const MAX_CANVAS_READ_BYTES: usize = 16_000;
 const MAX_CREATED_IDS_RETURNED: usize = 100;
 
+pub const CANVAS_TOKENS_NOTE: &str = "Design tokens: every frame renders with the canvas tokens as CSS variables, the Quiet set by default (--sn-bg, --sn-surface, --sn-surface-2, --sn-surface-3, --sn-text, --sn-text-2, --sn-muted, --sn-faint, --sn-border, --sn-border-strong, --sn-accent, --sn-accent-text, --sn-accent-bg, --sn-ok, --sn-warn, --sn-danger and their -bg tints, --sn-radius, --sn-radius-sm, --sn-font, --sn-mono, --sn-fs-sm, --sn-fs, --sn-fs-lg, --sn-fs-xl, --sn-space-1..6 = 4,8,12,16,24,32px). Write var(--sn-*) instead of literal colours, fonts and spacing; retheme the whole canvas with set_tokens{tokens:{\"--name\":\"value\"|null}} (null restores the default or removes a custom token; values are colours, lengths, numbers or font stacks). dom patch style edits must use tokens for colour, font-family, radius, shadow and spacing (spacing may also be 0, auto or px in steps of 4); literal colours in authored HTML are reported in `notes`.";
+
+pub const CANVAS_DATA_NOTE: &str = "Real data: op history is permanent and append-only, so never put secrets, credentials, API keys, tokens or signed URLs into a canvas; show a placeholder such as [vault:NAME] or a masked value (sk-…a1b2) instead. Batches containing a vault value or a secret-shaped string are rejected and nothing is applied. Mark injected real data with data-cv-src=\"<source and time, e.g. file:reports/q3.csv or api:mercury/accounts 2026-12-09>\" on its container so readers can trace it.";
+
 pub const CANVAS_HTML_SUBSET_NOTE: &str = "Supported HTML/CSS subset (Blitz renderer, max frame 4000x8000 px, max HTML 512 KiB): block, inline, flex, grid, absolute/relative positioning, margin/padding/border/radius, box-shadow, linear/radial gradients, opacity, overflow hidden, basic transforms, text styling, inline SVG (no <foreignObject> or external <use>), img with raster data:image/(png|jpeg|gif|webp|avif|bmp) URIs only (no SVG data URIs). NO JavaScript, forms, sticky, subgrid, filters, animations, or external resources. Content the sanitiser would remove (script, iframe, on* handlers, external urls, CSS url()/@import) makes canvas_apply fail with an error naming it; nothing is applied. Known renderer gaps: avoid border-collapse tables (use divs), <select> and <input placeholder> (use styled divs), text-overflow: ellipsis, background-clip: text and CSS filter; page CSS does not style inline SVG, so put explicit fill/font-family attributes on SVG text; set the body background on a full-height wrapper div; no non-Latin scripts (emoji are fine). Every element is addressed by `data-cv-id`; whole-frame `set_html` preserves `data-cv-id` of unchanged elements.";
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -335,7 +339,7 @@ pub(crate) fn build_read_payload(
         }
     }
 
-    if truncated {
+    let mut payload = if truncated {
         json!({
             "canvas_id": cid,
             "rev": rev,
@@ -352,7 +356,11 @@ pub(crate) fn build_read_payload(
             "frames": out,
             "truncated": false,
         })
+    };
+    if !store.token_overrides().is_empty() {
+        payload["tokens"] = json!(store.token_overrides());
     }
+    payload
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,14 +379,14 @@ impl Tool for CanvasApplyTool {
         NativeToolDefinition {
             name: "canvas_apply".to_string(),
             description: format!(
-                "Apply an atomic, named batch of canvas ops (`create_frame`, `set_html`, `dom`, `move_frame`, `delete_frame`). Returns the new revision, created element/frame ids, and shareable markdown `[title](canvas:...)` link(s). {CANVAS_HTML_SUBSET_NOTE}"
+                "Apply an atomic, named batch of canvas ops (`create_frame`, `set_html`, `dom`, `move_frame`, `delete_frame`, `set_tokens`). Returns the new revision, created element/frame ids, shareable markdown `[title](canvas:...)` link(s) and any `notes`. {CANVAS_HTML_SUBSET_NOTE} {CANVAS_TOKENS_NOTE} {CANVAS_DATA_NOTE}"
             ),
             input_schema: schema(
                 json!({
                     "label": {"type": "string", "description": "Short human-readable step label shown in history and revert UI."},
                     "ops": {
                         "type": "array",
-                        "description": "Atomic ops (max 200). `op`: create_frame{title,x?,y?,w?(<=4000),h?(<=8000),html?,id?}, set_html{frame_id,html}, dom{frame_id,dom_op:patch{el_id,attrs?,style?,text?}|insert{parent_id,index,html}|remove{el_id}|move{el_id,parent_id,index}}, move_frame{frame_id,x,y,w?,h?,title?}, delete_frame{frame_id}.",
+                        "description": "Atomic ops (max 200). `op`: create_frame{title,x?,y?,w?(<=4000),h?(<=8000),html?,id?}, set_html{frame_id,html}, dom{frame_id,dom_op:patch{el_id,attrs?,style?,text?}|insert{parent_id,index,html}|remove{el_id}|move{el_id,parent_id,index}}, move_frame{frame_id,x,y,w?,h?,title?}, delete_frame{frame_id}, set_tokens{tokens:{name:value|null}}.",
                         "items": {"type": "object"}
                     },
                     "canvas_id": {"type": "string", "description": "Optional explicit canvas id; defaults to this project's canvas."}
