@@ -1,10 +1,11 @@
-//! Agent-first canvas backend: store, append-only op log, snapshots, pins, links, and renderer trait.
+//! Agent-first canvas backend: store, append-only op and comment logs, snapshots, share links, and renderer trait.
 
 pub mod html;
 pub mod links;
 pub mod model;
 pub mod render;
 pub mod store;
+pub mod threads;
 pub mod tools;
 
 pub use links::{
@@ -12,11 +13,12 @@ pub use links::{
 };
 pub use model::{
     Author, AuthorKind, Batch, BatchCommit, CANVAS_FORMAT_VERSION, CanvasError, CanvasSnapshot,
-    DEFAULT_FRAME_H, DEFAULT_FRAME_W, Frame, Op, Pin, PinStatus, PinsFile,
+    Comment, CommentEvent, CommentRecord, DEFAULT_FRAME_H, DEFAULT_FRAME_W, Frame, Instruction, Op,
+    Pin, PinStatus, PinsFile, Share, ShareEvent, ShareRecord, ShareScope,
 };
 pub use render::{BlitzRenderer, ElementRect, FrameRenderer, RenderError, Rendered, StubRenderer};
 pub use store::{
-    CachedLayout, CanvasMeta, CanvasService, CanvasStore, CanvasSummary, HIT_TEST_TIMEOUT,
+    CachedLayout, CanvasMeta, CanvasService, CanvasStore, CanvasSummary, HIT_TEST_TIMEOUT, NewPin,
     RENDER_QUEUE_TIMEOUT, RENDER_TIMEOUT, SNAPSHOT_INTERVAL, THUMB_LINK_TTL_SECS,
     canvas_id_for_workspace, canvases_root, emit_canvas_rev_event, normalize_scale,
     signed_thumb_path, verify_signed_thumb,
@@ -1054,5 +1056,142 @@ mod tests {
         assert!(new_f0.html.contains("v2"));
         assert!(reopened.frame_at_rev("f-001", 2).unwrap().is_some());
         assert!(reopened.frame_at_rev("f-001", 62).unwrap().is_none());
+    }
+
+    #[test]
+    fn comment_threads_replay_and_migrate_legacy_pins() {
+        let dir = TempDir::new().unwrap();
+        let mut store = CanvasStore::open(dir.path(), "proj").unwrap();
+        store
+            .apply_batch(
+                "create".into(),
+                vec![Op::CreateFrame {
+                    id: Some("hero".into()),
+                    title: "Hero".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                    html: "<div>v1</div>".into(),
+                }],
+                agent(),
+                None,
+            )
+            .unwrap();
+        let new = |rev| NewPin {
+            frame_id: "hero".into(),
+            el_id: None,
+            rev,
+            dx: 0.1,
+            dy: 0.2,
+            text: "  Tighten  ".into(),
+        };
+        assert!(
+            store
+                .add_pin(new(Some(9)), Author::user("user"), None)
+                .is_err()
+        );
+        let pin = store
+            .add_pin(new(None), Author::user("user"), None)
+            .unwrap();
+        assert_eq!((pin.rev, pin.text.as_str()), (1, "Tighten"));
+        store
+            .update_pin(
+                &pin.id,
+                Some(PinStatus::Resolved),
+                Some("Done".into()),
+                None,
+                agent(),
+                None,
+            )
+            .unwrap();
+        store
+            .update_pin(
+                &pin.id,
+                Some(PinStatus::Resolved),
+                None,
+                None,
+                agent(),
+                None,
+            )
+            .unwrap();
+        let reopened = store
+            .update_pin(
+                &pin.id,
+                Some(PinStatus::Open),
+                None,
+                Some("Tighten more".into()),
+                Author::user("user"),
+                None,
+            )
+            .unwrap();
+        assert!(reopened.resolved_by.is_none());
+        assert_eq!(reopened.comments[0].text, "Tighten more");
+        assert!(reopened.comments[0].edited_ts.is_some());
+        let log = std::fs::read_to_string(dir.path().join("proj/comments.jsonl")).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            5,
+            "open, reply, resolve, edit, reopen; repeat resolve is a no-op"
+        );
+        let replayed = CanvasStore::open(dir.path(), "proj").unwrap();
+        assert_eq!(replayed.pin(&pin.id), Some(reopened));
+
+        let legacy_root = dir.path().join("old");
+        std::fs::create_dir_all(&legacy_root).unwrap();
+        std::fs::write(
+            legacy_root.join("pins.json"),
+            r#"[{"id":"pin-1","frame_id":"f","dx":0.5,"dy":0.5,"text":"Fix","author":{"kind":"user","id":"user"},"status":"resolved","reply":"Fixed","created_ts":7}]"#,
+        )
+        .unwrap();
+        let migrated = CanvasStore::open(dir.path(), "old").unwrap();
+        let p = migrated.pin("pin-1").unwrap();
+        assert_eq!(
+            (p.status, p.reply.as_deref(), p.comments.len()),
+            (PinStatus::Resolved, Some("Fixed"), 2)
+        );
+        assert!(legacy_root.join("comments.jsonl").is_file());
+        assert_eq!(
+            CanvasStore::open(dir.path(), "old").unwrap().pin("pin-1"),
+            Some(p)
+        );
+    }
+
+    #[test]
+    fn share_links_store_only_hashes_and_honour_revoke_and_expiry() {
+        let dir = TempDir::new().unwrap();
+        let mut store = CanvasStore::open(dir.path(), "proj").unwrap();
+        let (share, secret) = store
+            .create_share(
+                ShareScope::Comment,
+                Some("client".into()),
+                None,
+                Author::user("user"),
+            )
+            .unwrap();
+        let (_, short_secret) = store
+            .create_share(ShareScope::View, None, Some(3600), Author::user("user"))
+            .unwrap();
+        assert!(
+            store
+                .create_share(ShareScope::View, None, Some(0), Author::user("user"))
+                .is_err()
+        );
+        assert_eq!(
+            store.verify_share(&secret).map(|s| s.scope),
+            Some(ShareScope::Comment)
+        );
+        assert_eq!(
+            store.verify_share(&short_secret).map(|s| s.scope),
+            Some(ShareScope::View)
+        );
+        assert!(store.verify_share("0".repeat(64).as_str()).is_none());
+        store.revoke_share(&share.id, Author::user("user")).unwrap();
+        assert!(store.verify_share(&secret).is_none());
+        let reopened = CanvasStore::open(dir.path(), "proj").unwrap();
+        assert!(reopened.verify_share(&secret).is_none());
+        assert!(reopened.verify_share(&short_secret).is_some());
+        let raw = std::fs::read_to_string(dir.path().join("proj/shares.jsonl")).unwrap();
+        assert!(!raw.contains(&secret) && !raw.contains(&short_secret));
     }
 }

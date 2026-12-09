@@ -11,8 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{Shared, api_error};
+use crate::canvas::tools::pin_view;
 use crate::canvas::{
-    Author, CanvasError, HIT_TEST_TIMEOUT, Op, PinStatus, RENDER_TIMEOUT, RenderError,
+    Author, CanvasError, HIT_TEST_TIMEOUT, NewPin, Op, PinStatus, RENDER_TIMEOUT, RenderError,
     THUMB_LINK_TTL_SECS, canvas_id_for_workspace, emit_canvas_rev_event, links::is_safe_component,
     normalize_scale, parse_canvas_ref, signed_thumb_path, verify_signed_thumb,
 };
@@ -32,23 +33,26 @@ pub fn router() -> Router<Shared> {
             get(list_pins).post(create_pin).patch(patch_pin_body),
         )
         .route("/canvas/pins/{id}", patch(patch_pin_by_id))
+        .route("/canvas/pins/{id}/replies", post(post_pin_reply))
+        .route("/canvas/pins/{id}/promote", post(post_pin_promote))
         .route("/canvas/hit", post(post_hit))
         .route("/canvas/link", get(resolve_link))
         .route(
             "/a/canvas/{exp}/{sig}/{canvas_id}/{frame_id}/{rev}/{scale_millis}/thumb.png",
             get(serve_signed_thumb),
         )
+        .merge(super::canvas_share_routes::router())
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct IdQuery {
+pub(super) struct IdQuery {
     #[serde(default)]
-    canvas_id: Option<String>,
+    pub(super) canvas_id: Option<String>,
     #[serde(default)]
-    workspace: Option<String>,
+    pub(super) workspace: Option<String>,
 }
 
-fn resolve_body_canvas_id(
+pub(super) fn resolve_body_canvas_id(
     d: &Shared,
     body_canvas: Option<&str>,
     body_workspace: Option<&str>,
@@ -68,7 +72,11 @@ fn resolve_body_canvas_id(
     resolve_canvas_id(d, canvas, workspace)
 }
 
-fn resolve_canvas_id(d: &Shared, canvas_id: Option<&str>, workspace: Option<&str>) -> String {
+pub(super) fn resolve_canvas_id(
+    d: &Shared,
+    canvas_id: Option<&str>,
+    workspace: Option<&str>,
+) -> String {
     if let Some(cid) = canvas_id.map(str::trim).filter(|s| !s.is_empty()) {
         return cid.to_string();
     }
@@ -84,7 +92,7 @@ fn resolve_canvas_id(d: &Shared, canvas_id: Option<&str>, workspace: Option<&str
     canvas_id_for_workspace(&default_ws)
 }
 
-fn canvas_error_response(err: CanvasError) -> Response {
+pub(super) fn canvas_error_response(err: CanvasError) -> Response {
     if matches!(err, CanvasError::Render(RenderError::Overloaded)) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -96,7 +104,9 @@ fn canvas_error_response(err: CanvasError) -> Response {
     let status = match &err {
         CanvasError::FrameNotFound(_)
         | CanvasError::BatchNotFound(_)
-        | CanvasError::PinNotFound(_) => StatusCode::NOT_FOUND,
+        | CanvasError::PinNotFound(_)
+        | CanvasError::CommentNotFound(_)
+        | CanvasError::ShareNotFound(_) => StatusCode::NOT_FOUND,
         CanvasError::Html(crate::canvas::html::HtmlError::TooLarge(_))
         | CanvasError::Render(RenderError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
         CanvasError::InvalidId(_)
@@ -151,7 +161,7 @@ fn is_lite(flag: Option<&str>) -> bool {
 }
 
 #[derive(serde::Serialize)]
-struct FrameLite {
+pub(super) struct FrameLite {
     id: String,
     title: String,
     x: f32,
@@ -355,6 +365,10 @@ async fn post_revert(
     }
 }
 
+pub(super) fn pins_json(canvas_id: &str, pins: &[crate::canvas::Pin]) -> Vec<serde_json::Value> {
+    pins.iter().map(|p| pin_view(canvas_id, p)).collect()
+}
+
 #[derive(Deserialize, Default)]
 struct PinsQuery {
     frame_id: Option<String>,
@@ -376,7 +390,7 @@ async fn list_pins(State(d): State<Shared>, Query(q): Query<PinsQuery>) -> Respo
         let s = store.lock().unwrap_or_else(|e| e.into_inner());
         Ok::<_, CanvasError>(json!({
             "canvas_id": s.canvas_id(),
-            "pins": s.pins(q.frame_id.as_deref(), q.status),
+            "pins": pins_json(s.canvas_id(), &s.pins(q.frame_id.as_deref(), q.status)),
         }))
     })
     .await;
@@ -392,6 +406,8 @@ struct CreatePinReq {
     frame_id: String,
     #[serde(default)]
     el_id: Option<String>,
+    #[serde(default)]
+    rev: Option<u64>,
     dx: f32,
     dy: f32,
     text: String,
@@ -403,6 +419,27 @@ struct CreatePinReq {
     workspace: Option<String>,
 }
 
+pub(super) async fn run_pin_op<F>(d: &Shared, cid: String, status: StatusCode, f: F) -> Response
+where
+    F: FnOnce(&mut crate::canvas::CanvasStore) -> Result<crate::canvas::Pin, CanvasError>
+        + Send
+        + 'static,
+{
+    let canvas = d.canvas.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = canvas.store(&cid)?;
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let pin = f(&mut s)?;
+        Ok::<_, CanvasError>(pin_view(s.canvas_id(), &pin))
+    })
+    .await;
+    match res {
+        Ok(Ok(pin)) => (status, Json(json!({ "pin": pin }))).into_response(),
+        Ok(Err(e)) => canvas_error_response(e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn create_pin(
     State(d): State<Shared>,
     Query(iq): Query<IdQuery>,
@@ -410,18 +447,18 @@ async fn create_pin(
 ) -> Response {
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
     let author = req.author.unwrap_or_else(|| Author::user("user"));
-    let canvas = d.canvas.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let store = canvas.store(&cid)?;
-        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        s.add_pin(req.frame_id, req.el_id, req.dx, req.dy, req.text, author)
+    let new = NewPin {
+        frame_id: req.frame_id,
+        el_id: req.el_id,
+        rev: req.rev,
+        dx: req.dx,
+        dy: req.dy,
+        text: req.text,
+    };
+    run_pin_op(&d, cid, StatusCode::CREATED, move |s| {
+        s.add_pin(new, author, None)
     })
-    .await;
-    match res {
-        Ok(Ok(pin)) => (StatusCode::CREATED, Json(json!({ "pin": pin }))).into_response(),
-        Ok(Err(e)) => canvas_error_response(e),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    .await
 }
 
 #[derive(Deserialize)]
@@ -434,6 +471,8 @@ struct PatchPinReq {
     reply: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    author: Option<Author>,
     #[serde(default)]
     canvas_id: Option<String>,
     #[serde(default)]
@@ -462,18 +501,177 @@ async fn patch_pin_by_id(
 
 async fn patch_pin_inner(d: Shared, id: String, req: PatchPinReq, iq: IdQuery) -> Response {
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
+    let author = req.author.unwrap_or_else(|| Author::user("user"));
+    run_pin_op(&d, cid, StatusCode::OK, move |s| {
+        s.update_pin(&id, req.status, req.reply, req.text, author, None)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ReplyReq {
+    text: String,
+    #[serde(default)]
+    author: Option<Author>,
+    #[serde(default)]
+    canvas_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+async fn post_pin_reply(
+    State(d): State<Shared>,
+    AxPath(id): AxPath<String>,
+    Query(iq): Query<IdQuery>,
+    Json(req): Json<ReplyReq>,
+) -> Response {
+    let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
+    let author = req.author.unwrap_or_else(|| Author::user("user"));
+    run_pin_op(&d, cid, StatusCode::CREATED, move |s| {
+        if req.text.trim().is_empty() {
+            return Err(CanvasError::InvalidArgument(
+                "comment text cannot be empty".into(),
+            ));
+        }
+        s.reply_pin(&id, &req.text, author, None)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PromoteReq {
+    to_kind: String,
+    to_id: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    canvas_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+fn author_label(a: &Author) -> String {
+    match a.kind {
+        crate::canvas::AuthorKind::User => "user".to_string(),
+        crate::canvas::AuthorKind::Agent => format!("agent {}", a.id),
+        crate::canvas::AuthorKind::Guest => format!("guest {}", a.id),
+    }
+}
+
+/// The instruction an agent receives for a thread: anchor link, the thread verbatim, how to close it.
+fn instruction_body(
+    canvas_id: &str,
+    frame_title: &str,
+    pin: &crate::canvas::Pin,
+    note: Option<&str>,
+) -> String {
+    let link = crate::canvas::CanvasLink::new(
+        canvas_id,
+        &pin.frame_id,
+        pin.el_id.clone(),
+        (pin.rev > 0).then_some(pin.rev),
+    );
+    let mut body = format!(
+        "Act on this canvas comment: {}\n<canvas_thread canvas_id=\"{canvas_id}\" pin_id=\"{}\" status=\"{}\">\n",
+        crate::canvas::format_markdown_link(frame_title, &link),
+        pin.id,
+        match pin.status {
+            PinStatus::Open => "open",
+            PinStatus::Resolved => "resolved",
+        },
+    );
+    for c in &pin.comments {
+        body.push_str(&format!("{}: {}\n", author_label(&c.author), c.text));
+    }
+    body.push_str("</canvas_thread>\n");
+    if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+        body.push_str(&format!("Note: {note}\n"));
+    }
+    body.push_str(&format!(
+        "When done, reply on the thread and resolve it with canvas_pins (canvas_id `{canvas_id}`, pin_id `{}`).",
+        pin.id
+    ));
+    body
+}
+
+/// POST /canvas/pins/{id}/promote: hand a thread to an agent's desk or a session as a direct
+/// message from the user. The recipient owns what happens next; the thread records the hand-off.
+async fn post_pin_promote(
+    State(d): State<Shared>,
+    AxPath(id): AxPath<String>,
+    Query(iq): Query<IdQuery>,
+    Json(req): Json<PromoteReq>,
+) -> Response {
+    if !is_safe_component(&id) {
+        return canvas_error_response(CanvasError::InvalidId(id));
+    }
+    let to_kind = req.to_kind.trim().to_string();
+    let to_id = req.to_id.trim().to_string();
+    if to_kind != "agent" && to_kind != "session" {
+        return api_error(StatusCode::BAD_REQUEST, "to_kind must be agent or session");
+    }
+    if to_id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "to_id is required");
+    }
+    let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
     let canvas = d.canvas.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let store = canvas.store(&cid)?;
-        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        s.update_pin(&id, req.status, req.reply, req.text)
+    let lookup_cid = cid.clone();
+    let lookup_id = id.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let store = canvas.store(&lookup_cid)?;
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let pin = s
+            .pin(&lookup_id)
+            .ok_or_else(|| CanvasError::PinNotFound(lookup_id.clone()))?;
+        let title = s
+            .frame(&pin.frame_id)
+            .map(|f| f.title)
+            .unwrap_or_else(|| pin.frame_id.clone());
+        Ok::<_, CanvasError>((s.canvas_id().to_string(), title, pin))
     })
     .await;
-    match res {
-        Ok(Ok(pin)) => Json(json!({ "pin": pin })).into_response(),
-        Ok(Err(e)) => canvas_error_response(e),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let (canvas_id, title, pin) = match found {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return canvas_error_response(e),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let body = instruction_body(&canvas_id, &title, &pin, req.note.as_deref());
+    let last_comment = pin.comments.last().map(|c| c.id.as_str()).unwrap_or("");
+    let send: super::direct::DirectSendReq = match serde_json::from_value(json!({
+        "from_kind": "human",
+        "from_id": crate::coordination::LOCAL_HUMAN_ID,
+        "to_kind": to_kind,
+        "to_id": to_id,
+        "body": body,
+        "idempotency_key": format!("canvas-promote:{canvas_id}:{}:{last_comment}:{to_kind}:{to_id}", pin.id),
+    })) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let sent = super::direct::direct_send_message(State(d.clone()), Json(send)).await;
+    if sent.status() != StatusCode::ACCEPTED {
+        return sent;
     }
+    let bytes = match axum::body::to_bytes(sent.into_body(), 4 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let message_id = message["event_id"].as_str().map(str::to_string);
+    let res = run_pin_op(&d, cid, StatusCode::OK, move |s| {
+        s.record_instruction(&id, &to_kind, &to_id, message_id, Author::user("user"))
+    })
+    .await;
+    if res.status() != StatusCode::OK {
+        return res;
+    }
+    let bytes = match axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut out: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    out["message"] = message;
+    (StatusCode::ACCEPTED, Json(out)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -484,7 +682,7 @@ struct RenderQuery {
     workspace: Option<String>,
 }
 
-fn png_response(bytes: Vec<u8>) -> Response {
+pub(super) fn png_response(bytes: Vec<u8>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -663,6 +861,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app(dir: &std::path::Path) -> Router {
+        test_app_with_daemon(dir).0
+    }
+
+    fn test_app_with_daemon(dir: &std::path::Path) -> (Router, Shared) {
         let store = crate::store::Store::open_in_memory().unwrap();
         let d: Shared = std::sync::Arc::new(crate::serve::Daemon {
             config: std::sync::Mutex::new(crate::config::SnippetConfig::default()),
@@ -683,14 +885,15 @@ mod tests {
                 dir.join("canvases"),
             )),
         });
-        Router::new()
+        let app = Router::new()
             .merge(crate::serve::artifact_routes::router())
             .merge(router())
             .layer(axum::middleware::from_fn_with_state(
                 d.clone(),
                 crate::serve::require_token,
             ))
-            .with_state(d)
+            .with_state(d.clone());
+        (app, d)
     }
 
     #[tokio::test]
@@ -1106,5 +1309,119 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    #[tokio::test]
+    async fn share_scopes_threads_and_promote_to_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, d) = test_app_with_daemon(dir.path());
+        let frame = json!({"canvas_id": "sh", "label": "f", "ops": [{"op": "create_frame", "id": "hero", "title": "Hero", "html": "<div data-cv-id=\"root\">x</div>"}]});
+        let (st, _) = post_json(&app, "/canvas/batch?token=test-secret", frame).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, view) = post_json(
+            &app,
+            "/canvas/shares?token=test-secret",
+            json!({"canvas_id": "sh", "scope": "view"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{view}");
+        let view_path = view["path"].as_str().unwrap().to_string();
+        let (_, comment) = post_json(
+            &app,
+            "/canvas/shares?token=test-secret",
+            json!({"canvas_id": "sh", "scope": "comment", "label": "client"}),
+        )
+        .await;
+        let comment_path = comment["path"].as_str().unwrap().to_string();
+        let secret = comment_path.rsplit('/').next().unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("canvases/sh/shares.jsonl")).unwrap();
+        assert!(!on_disk.contains(secret), "secret must never be persisted");
+
+        let (st, snap) = get_json(&app, &view_path).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(snap["scope"], "view");
+        assert_eq!(snap["frames"][0]["id"], "hero");
+        let pin = json!({"frame_id": "hero", "el_id": "root", "dx": 0.5, "dy": 0.5, "text": "Bigger CTA", "name": "Dana"});
+        let (st, _) = post_json(&app, &format!("{view_path}/pins"), pin.clone()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, opened) = post_json(&app, &format!("{comment_path}/pins"), pin).await;
+        assert_eq!(st, StatusCode::CREATED, "{opened}");
+        assert_eq!(
+            opened["pin"]["author"],
+            json!({"kind": "guest", "id": "Dana"})
+        );
+        assert_eq!(opened["pin"]["rev"], 1);
+        assert_eq!(opened["pin"]["link"], "canvas:sh/hero/root@1");
+        let pin_id = opened["pin"]["id"].as_str().unwrap().to_string();
+        let (st, replied) = post_json(
+            &app,
+            &format!("/canvas/pins/{pin_id}/replies?token=test-secret&canvas_id=sh"),
+            json!({"text": "On it", "author": {"kind": "agent", "id": "snippet"}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(replied["pin"]["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(replied["pin"]["reply"], "On it");
+
+        let (st, _) = get_json(&app, &format!("{comment_path}x")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let share_id = comment["share"]["id"].as_str().unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::delete(format!(
+                    "/canvas/shares/{share_id}?token=test-secret&canvas_id=sh"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (st, _) = get_json(&app, &format!("{comment_path}/pins")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = get_json(&app, "/canvas/shares?canvas_id=sh").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        d.store
+            .create_agent(&crate::coordination::types::Agent {
+                id: "designer".into(),
+                display_name: "Designer".into(),
+                handle: "designer".into(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: crate::coordination::types::AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        let promote_uri = format!("/canvas/pins/{pin_id}/promote?token=test-secret&canvas_id=sh");
+        let req = json!({"to_kind": "agent", "to_id": "designer", "note": "ship today"});
+        let (st, promoted) = post_json(&app, &promote_uri, req.clone()).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{promoted}");
+        let body = promoted["message"]["payload"]["body"].as_str().unwrap();
+        assert!(body.contains("[Hero](canvas:sh/hero/root@1)"), "{body}");
+        assert!(body.contains("guest Dana: Bigger CTA") && body.contains("Note: ship today"));
+        let (_, again) = post_json(&app, &promote_uri, req).await;
+        assert_eq!(again["pin"]["instructions"].as_array().unwrap().len(), 1);
+        let (st, _) = post_json(
+            &app,
+            &promote_uri,
+            json!({"to_kind": "agent", "to_id": "nobody"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
 }
