@@ -523,17 +523,11 @@ pub(crate) async fn interrupt_session(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let (step, reasoning) = stop_decision(
-            req.actor_kind.as_deref(),
-            req.actor_id.as_deref(),
-            reason,
-        );
+        let (step, reasoning) =
+            stop_decision(req.actor_kind.as_deref(), req.actor_id.as_deref(), reason);
         d.deliver(
             &req.session,
-            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision {
-                step,
-                reasoning,
-            }),
+            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
         )
         .await;
     }
@@ -629,7 +623,11 @@ pub(crate) async fn fork_session(State(d): State<Shared>, Json(req): Json<ForkRe
 
     match crate::session::write_forked_conversation(&sp, &state, point) {
         Ok(mut forked) => {
-            if let Some(custom) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            if let Some(custom) = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 && crate::session::set_session_title(&forked.state_path, custom).is_ok()
             {
                 forked.title = custom.to_string();

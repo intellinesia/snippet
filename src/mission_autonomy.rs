@@ -304,7 +304,14 @@ pub fn quiet_ends_after(
     }
 }
 
-fn emit(title: &str, message: &str, kind: &str, urgent: bool, agent: &str, source_key: Option<&str>) {
+fn emit(
+    title: &str,
+    message: &str,
+    kind: &str,
+    urgent: bool,
+    agent: &str,
+    source_key: Option<&str>,
+) {
     let mut event = json!({
         "kind": "ping",
         "session": crate::lead::SESSION_ID,

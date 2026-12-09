@@ -895,7 +895,10 @@ impl CodingHarness {
         } else if !lane_approved
             && (force_vault_approval || manual_gated)
             && tool_name == "bash"
-            && self.session_id().as_deref().is_some_and(super::take_next_shell)
+            && self
+                .session_id()
+                .as_deref()
+                .is_some_and(super::take_next_shell)
         {
             let summary = approval_summary(&tool_name, &args);
             Self::record_rule_decision(

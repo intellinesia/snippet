@@ -311,7 +311,10 @@ mod tests {
             .unwrap();
         let pinned = pinned_desk_profile(&d, id);
         assert_eq!(pinned.as_deref(), Some("pin-route-a"));
-        assert_eq!(reroute_target(&cfg, id, pinned.as_deref(), "pin-route-a"), None);
+        assert_eq!(
+            reroute_target(&cfg, id, pinned.as_deref(), "pin-route-a"),
+            None
+        );
         assert_eq!(pinned_desk_profile(&d, "work-session"), None);
     }
 

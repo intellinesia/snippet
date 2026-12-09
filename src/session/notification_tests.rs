@@ -143,14 +143,20 @@ fn unsend_frames_never_notify_and_revoked_rows_leave_replay() {
                     "unsent": {"at": "t", "by_kind": "agent", "by_id": "a"}}}});
     assert!(notification_candidate(&unsent).is_none());
     assert!(notification_candidate(&json!({"kind": "message_unsent", "event_id": "e1"})).is_none());
-    assert!(notification_candidate(&json!({"kind": "notification_revoked", "notification_ids": ["n"]})).is_none());
+    assert!(
+        notification_candidate(&json!({"kind": "notification_revoked", "notification_ids": ["n"]}))
+            .is_none()
+    );
 
     let store = crate::store::Store::open_in_memory().unwrap();
     let mut settings = crate::lead::ControlSettings::default();
     settings.notification_policy = "all_sessions".into();
     let shown = store
-        .append_notification_event(json!({"kind": "group_mention", "body": "secret", "source_key": "e1",
-            "destination": {"type": "conversation", "id": "group:g"}}), 86400)
+        .append_notification_event(
+            json!({"kind": "group_mention", "body": "secret", "source_key": "e1",
+            "destination": {"type": "conversation", "id": "group:g"}}),
+            86400,
+        )
         .unwrap();
     let before = notification_page_from_store(&store, &settings, 0, 10).unwrap();
     assert_eq!(before["events"].as_array().unwrap().len(), 1);

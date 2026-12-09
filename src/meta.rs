@@ -116,8 +116,6 @@ fn monitor_tool() -> NativeToolDefinition {
     }
 }
 
-
-
 /// Explicit completion tool for HEADLESS runs (delegated lanes, one-shot
 /// `run()`) — not advertised to the user-facing conversation agent. A lane ends
 /// by calling this with a deliberate `summary` (the structured handoff folded
@@ -169,8 +167,6 @@ pub fn terminate_loop_tool() -> NativeToolDefinition {
         }),
     }
 }
-
-
 
 fn ask_user_tool() -> NativeToolDefinition {
     NativeToolDefinition {

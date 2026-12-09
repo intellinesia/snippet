@@ -119,7 +119,10 @@ impl CodingHarness {
             .attr("archived_messages", older.len().to_string())
             .child(
                 "note",
-                format!("Earlier messages are not in context. {}", crate::history_archive::HISTORY_NOTE),
+                format!(
+                    "Earlier messages are not in context. {}",
+                    crate::history_archive::HISTORY_NOTE
+                ),
             )
             .child("pointers", pointers.trim())
             .render();

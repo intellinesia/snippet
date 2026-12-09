@@ -394,7 +394,8 @@ impl Tool for DeskSessionCreate {
             &args.title,
             true,
             args.force_new,
-            args.isolation.unwrap_or(crate::session::WorkspaceMode::Worktree),
+            args.isolation
+                .unwrap_or(crate::session::WorkspaceMode::Worktree),
             profile,
         )
         .await?;
@@ -494,7 +495,9 @@ impl Tool for DeskSessionDelete {
         if !crate::serve::session_routes::purge_session(daemon, &id, false).await {
             return Err(ToolError::msg(format!("no session `{id}`")));
         }
-        Ok(ToolResult::success(json!({"session_id": id, "deleted": true})))
+        Ok(ToolResult::success(
+            json!({"session_id": id, "deleted": true}),
+        ))
     }
 }
 
@@ -557,7 +560,8 @@ impl Tool for SteerSession {
             .map(str::trim)
             .filter(|a| !a.is_empty());
         let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
-        if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && !args.allow_next_shell {
+        if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && !args.allow_next_shell
+        {
             return Err(ToolError::msg(
                 "give profile, tool_mode, allow_next_shell, to_agent or a mix",
             ));
@@ -2346,7 +2350,11 @@ impl Tool for StartTask {
         }
         let waiting_on: Vec<String> =
             serde_json::from_value(data["waiting_on"].clone()).unwrap_or_default();
-        let label = if title.trim().is_empty() { task_id.as_str() } else { title.trim() };
+        let label = if title.trim().is_empty() {
+            task_id.as_str()
+        } else {
+            title.trim()
+        };
         let next = if waiting_on.is_empty() {
             "running; its result or progress arrives as an event. Paste link when you tell whoever asked."
         } else {
@@ -2450,8 +2458,6 @@ pub(crate) fn resolve_target_session(query: &str) -> Result<String, ToolError> {
     }
 }
 
-
-
 #[cfg(test)]
 pub(crate) async fn create_task_value(ctx: &ToolContext, args: Value) -> Result<Value, ToolError> {
     let args: CreateTaskArgs = serde_json::from_value(args)
@@ -2479,8 +2485,6 @@ fn candidate_list(candidates: &[crate::session_resolve::Candidate]) -> String {
         .collect::<Vec<_>>()
         .join("; ")
 }
-
-
 
 /// File a task: validate the target, record the worker on the roster, link
 /// any blockers, and leave the offer and delivery to the daemon. A task with
@@ -4876,7 +4880,10 @@ mod tests {
         assert_eq!(data["session_id"], session.id);
         let task_id = data["task_id"].as_str().unwrap().to_string();
         assert!(!task_id.is_empty());
-        assert_eq!(data["link"], format!("[Fix the flaky test](task:{task_id})"));
+        assert_eq!(
+            data["link"],
+            format!("[Fix the flaky test](task:{task_id})")
+        );
         assert_eq!(
             data["session_link"],
             format!("[Fix the flaky test](session:{})", session.id)
@@ -4938,7 +4945,10 @@ mod tests {
             )
             .await;
         assert!(
-            queued.as_ref().err().is_none_or(|e| !e.to_string().contains("slot")),
+            queued
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.to_string().contains("slot")),
             "a queued start is not capped: {queued:?}"
         );
 
@@ -4946,12 +4956,16 @@ mod tests {
             conn.execute("UPDATE sessions SET status = 'idle' WHERE id = 'busy'", [])
         })
         .unwrap();
-        db.request_slot_claim("desk-agent", Some("second"), &now).unwrap();
+        db.request_slot_claim("desk-agent", Some("second"), &now)
+            .unwrap();
         db.release_slot_and_grant_next("desk-agent", 0, &now)
             .unwrap()
             .unwrap();
         StartTask.execute(&ctx, args).await.unwrap();
-        assert!(db.consume_slot_claim("desk-agent", &now).unwrap().is_none(), "the grant was used");
+        assert!(
+            db.consume_slot_claim("desk-agent", &now).unwrap().is_none(),
+            "the grant was used"
+        );
     }
 
     /// With no `session`, `start_task` opens a fresh session in `folder`.
@@ -5038,9 +5052,9 @@ mod tests {
         assert_eq!(data["status"], "blocked");
         assert_eq!(data["waiting_on"], json!(["blk-1"]));
         assert!(
-            data["warning"]
-                .as_str()
-                .is_some_and(|w| w.contains("[first things first](task:blk-1)") && w.contains("own session")),
+            data["warning"].as_str().is_some_and(|w| w
+                .contains("[first things first](task:blk-1)")
+                && w.contains("own session")),
             "{data}"
         );
         let task_id = data["task_id"].as_str().unwrap().to_string();
@@ -5773,7 +5787,10 @@ mod desk_session_tests {
             .with_agent_id(&agent);
         assert!(
             DeskSessionCreate
-                .execute(&not_desk, json!({"workspace": folder.path().display().to_string()}))
+                .execute(
+                    &not_desk,
+                    json!({"workspace": folder.path().display().to_string()})
+                )
                 .await
                 .is_err()
         );
@@ -5938,7 +5955,10 @@ mod desk_session_tests {
             )
             .await
             .unwrap();
-        let fresh = res.value["data"]["session_id"].as_str().unwrap().to_string();
+        let fresh = res.value["data"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(res.value["data"]["tool_mode"], "code");
         assert_eq!(
             crate::code_mode::mode::resolve(Some(&fresh), Some(&agent)),

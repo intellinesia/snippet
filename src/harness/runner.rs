@@ -282,7 +282,10 @@ impl CodingHarness {
                                 && is_held_envelope(&text);
                             had_user_msg |= !hold;
                             if !hold {
-                                crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
+                                crate::coordination::envelope_consumed(
+                                    self.session_id().as_deref(),
+                                    &text,
+                                );
                             }
                             if was_running {
                                 // Mid-run steer: the step continues; fold it in.
@@ -948,8 +951,6 @@ impl CodingHarness {
         Ok(())
     }
 }
-
-
 
 fn is_speak_tool(name: &str) -> bool {
     name == "speak" || name.ends_with("__speak")

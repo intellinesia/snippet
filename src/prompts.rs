@@ -456,7 +456,11 @@ mod seat_layer_tests {
                 .unwrap_or_else(|| panic!("missing role_tool_definitions for {role}"));
             for d in defs {
                 let text = format!("{} {}", d.description, d.input_schema);
-                assert!(!text.contains('\u{2014}'), "{role} tool `{}` contains an em dash", d.name);
+                assert!(
+                    !text.contains('\u{2014}'),
+                    "{role} tool `{}` contains an em dash",
+                    d.name
+                );
             }
         }
         let key = Some("k".to_string());
@@ -474,7 +478,11 @@ mod seat_layer_tests {
         });
         for d in code_mode.chain(crate::harness::prompts::summarizer_tools()) {
             let text = format!("{} {}", d.description, d.input_schema);
-            assert!(!text.contains('\u{2014}'), "tool `{}` contains an em dash", d.name);
+            assert!(
+                !text.contains('\u{2014}'),
+                "tool `{}` contains an em dash",
+                d.name
+            );
         }
     }
 

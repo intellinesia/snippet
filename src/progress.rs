@@ -125,8 +125,6 @@ pub fn note_tool_call(ctx: &ToolContext, tool: &str, label: String) -> Option<St
     ))
 }
 
-
-
 fn open_store(ctx: &ToolContext) -> Option<Store> {
     Store::open_cached(
         ctx.store_path()
@@ -300,36 +298,36 @@ fn recent_active_sessions(db: &Store) -> Vec<String> {
         .unwrap_or_default();
 
     rows.into_iter()
-        .map(|(id, title, status, managed_by, workspace, last_active, summary)| {
-            let ws_name = std::path::Path::new(&workspace)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("-");
-            let state = if status == "idle" {
-                let mins = last_active
-                    .map(|la| (now_s - la).max(0) / 60)
-                    .unwrap_or(0);
-                if mins >= 60 {
-                    format!("idle {}h", mins / 60)
+        .map(
+            |(id, title, status, managed_by, workspace, last_active, summary)| {
+                let ws_name = std::path::Path::new(&workspace)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("-");
+                let state = if status == "idle" {
+                    let mins = last_active.map(|la| (now_s - la).max(0) / 60).unwrap_or(0);
+                    if mins >= 60 {
+                        format!("idle {}h", mins / 60)
+                    } else {
+                        format!("idle {mins}m")
+                    }
                 } else {
-                    format!("idle {mins}m")
-                }
-            } else {
-                status
-            };
-            let title_short: String = title.chars().take(42).collect();
-            let note = summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let clipped: String = clean.chars().take(60).collect();
-                    format!(": {clipped}")
-                })
-                .unwrap_or_default();
-            format!("[{title_short}](session:{id}) [{state}, {managed_by}, ws:{ws_name}]{note}")
-        })
+                    status
+                };
+                let title_short: String = title.chars().take(42).collect();
+                let note = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let clipped: String = clean.chars().take(60).collect();
+                        format!(": {clipped}")
+                    })
+                    .unwrap_or_default();
+                format!("[{title_short}](session:{id}) [{state}, {managed_by}, ws:{ws_name}]{note}")
+            },
+        )
         .collect()
 }
 
@@ -394,7 +392,11 @@ pub fn desk_state_render_excluding(
     if let Ok((used, cap)) =
         crate::coordination_tools::slot_usage(db, agent_id, &chrono::Utc::now().to_rfc3339())
     {
-        let hint = if used >= cap { " (at cap: slot.claim)" } else { "" };
+        let hint = if used >= cap {
+            " (at cap: slot.claim)"
+        } else {
+            ""
+        };
         lines.push(format!("  slots: {used}/{cap}{hint}"));
     }
     lines.extend(model_line(db, agent_id));
@@ -410,7 +412,10 @@ pub fn desk_state_render_excluding(
         if snoozes.len() > DESK_STATE_SNOOZES {
             parts.push(format!("+{} more", snoozes.len() - DESK_STATE_SNOOZES));
         }
-        lines.push(format!("  snoozes (group.snooze off=true ends one): {}", parts.join(", ")));
+        lines.push(format!(
+            "  snoozes (group.snooze off=true ends one): {}",
+            parts.join(", ")
+        ));
     }
     if events.is_empty() {
         if exclude_event_ids.is_empty() {
@@ -434,11 +439,7 @@ pub fn desk_state_render_excluding(
             if let Some(due) = e.deadline_at.as_deref() {
                 line.push_str(&format!(" due={due}"));
             }
-            let summary: String = e
-                .summary
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let summary: String = e.summary.split_whitespace().collect::<Vec<_>>().join(" ");
             let summary = match summary.char_indices().nth(DESK_STATE_SUMMARY_CHARS) {
                 Some((cut, _)) => format!("{}…", &summary[..cut]),
                 None => summary,
@@ -485,7 +486,9 @@ pub fn desk_state_render_excluding(
         }
     }
     if !recent.is_empty() {
-        lines.push("  active_sessions (inspect unfamiliar recent ones with read.session):".to_string());
+        lines.push(
+            "  active_sessions (inspect unfamiliar recent ones with read.session):".to_string(),
+        );
         for r in &recent {
             lines.push(format!("  - {r}"));
         }
@@ -530,14 +533,30 @@ mod desk_state_tests {
             )
             .unwrap();
         let reminder = store
-            .create_self_desk_event("a", "follow up on CI", Some("2026-11-26T12:00:00Z"), None, 2, now)
+            .create_self_desk_event(
+                "a",
+                "follow up on CI",
+                Some("2026-11-26T12:00:00Z"),
+                None,
+                2,
+                now,
+            )
             .unwrap();
         let out = desk_state_render(&store, "a");
         assert!(out.starts_with("now:"), "{out}");
         assert!(out.contains("  slots: 0/"), "{out}");
-        assert!(out.contains("dm p0 @ reply=direct:a:human: can you check the deploy?"), "{out}");
-        assert!(out.contains(&format!("{} self p2 due=2026-11-26T12:00:00Z", reminder.id)), "{out}");
-        assert!(out.contains(&format!("deadlines: {}@2026-11-26T12:00:00Z", reminder.id)), "{out}");
+        assert!(
+            out.contains("dm p0 @ reply=direct:a:human: can you check the deploy?"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{} self p2 due=2026-11-26T12:00:00Z", reminder.id)),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("deadlines: {}@2026-11-26T12:00:00Z", reminder.id)),
+            "{out}"
+        );
 
         for i in 0..20 {
             store
@@ -545,7 +564,10 @@ mod desk_state_tests {
                     &NewDeskEvent {
                         agent_id: "a".into(),
                         kind: "progress".into(),
-                        reply_thread: Some(format!("task-thread-with-a-long-name-{i}-{}", "x".repeat(60))),
+                        reply_thread: Some(format!(
+                            "task-thread-with-a-long-name-{i}-{}",
+                            "x".repeat(60)
+                        )),
                         deadline_at: Some("2026-11-26T13:00:00Z".into()),
                         summary: "y".repeat(400),
                         wake: true,

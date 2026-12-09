@@ -991,8 +991,6 @@ async fn open(State(d): State<Shared>, Json(req): Json<MissionOpenReq>) -> Respo
     }
 }
 
-
-
 pub(super) const WORKFLOW_REPORT: &str = "Task report from a worker. tasks.update (revise) sends a task back; for in_review or review_escalated, tasks.review gives the verdict.";
 
 pub(super) async fn open_lead(
@@ -1139,8 +1137,15 @@ pub async fn dispatch_loop(daemon: Shared) {
         if start_check.timestamp() - START_CHECK_AT.load(std::sync::atomic::Ordering::Relaxed)
             >= START_CHECK_EVERY_SECS
         {
-            START_CHECK_AT.store(start_check.timestamp(), std::sync::atomic::Ordering::Relaxed);
-            super::stall::not_started_sweep(&daemon.store, start_check, super::stall::probe_session);
+            START_CHECK_AT.store(
+                start_check.timestamp(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            super::stall::not_started_sweep(
+                &daemon.store,
+                start_check,
+                super::stall::probe_session,
+            );
         }
         if start_check.timestamp() - INVISIBLE_ASK_AT.load(std::sync::atomic::Ordering::Relaxed)
             >= INVISIBLE_ASK_EVERY_SECS
@@ -1388,7 +1393,10 @@ async fn deliver_lead_reports(daemon: &Shared) {
                     source_ref: Some(format!("task-report:{}:{}", task.id, marker.kind)),
                     priority: 30,
                     is_mention: false,
-                    summary: format!("Task {} ({}) {}: {}", task.id, task.title, marker.kind, text),
+                    summary: format!(
+                        "Task {} ({}) {}: {}",
+                        task.id, task.title, marker.kind, text
+                    ),
                     payload: Some(serde_json::json!({
                         "task_id": task.id,
                         "kind": marker.kind,

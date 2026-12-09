@@ -313,8 +313,8 @@ pub fn shell_writes(command: &str) -> Option<Vec<String>> {
         let Some(verb) = toks.first().map(String::as_str) else {
             continue;
         };
-        let git_write = verb == "git"
-            && git_subcommand(&toks).is_some_and(|sub| WRITE_GIT.contains(&sub));
+        let git_write =
+            verb == "git" && git_subcommand(&toks).is_some_and(|sub| WRITE_GIT.contains(&sub));
         if git_write {
             writes = true;
         } else if is_sed_inplace(&toks) {

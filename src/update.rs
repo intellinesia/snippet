@@ -99,7 +99,10 @@ pub async fn download_and_replace(client: &reqwest::Client, version: &str) -> Re
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
-    if resp.content_length().is_some_and(|n| n > MAX_ARCHIVE_BYTES as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_ARCHIVE_BYTES as u64)
+    {
         return Err("release archive exceeds size limit".to_string());
     }
     let mut bytes = Vec::new();

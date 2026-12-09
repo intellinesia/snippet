@@ -930,7 +930,6 @@ impl CodingHarness {
 
     /// Start (or replace) an autonomous goal and prompt the agent toward it now.
 
-
     /// Fold a file-watch wake into history: advance the persisted tail offset and
     /// inject a `<file_watch>` envelope carrying the appended text, mirroring how
     /// lane reports arrive. The follow-up id is demoted to an internal handle so
@@ -998,8 +997,6 @@ impl CodingHarness {
         });
     }
 }
-
-
 
 pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> String {
     let status = match result.status {

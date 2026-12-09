@@ -320,7 +320,11 @@ pub fn insert_first_child(text: &str, xml: &str) -> String {
     match open_tag(text) {
         Some(tag) if !tag.ends_with('/') => {
             let after = lead + tag.len() + 1;
-            let sep = if text[after..].starts_with('\n') { 1 } else { 0 };
+            let sep = if text[after..].starts_with('\n') {
+                1
+            } else {
+                0
+            };
             format!("{}\n{xml}\n{}", &text[..after], &text[after + sep..])
         }
         Some(_) => insert_before_child(text, "body", xml),

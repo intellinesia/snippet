@@ -420,7 +420,8 @@ pub async fn auth_status() -> (bool, Option<String>) {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let temp = if let Some(token) = account.as_deref().and_then(account_token) {
-        let dir = crate::config::snippet_home().join(format!("devin/probe-{}", uuid::Uuid::new_v4()));
+        let dir =
+            crate::config::snippet_home().join(format!("devin/probe-{}", uuid::Uuid::new_v4()));
         let devin_dir = dir.join("devin");
         let _ = std::fs::create_dir_all(&devin_dir);
         let _ = write_credentials_file(&devin_dir.join("credentials.toml"), &token);

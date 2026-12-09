@@ -154,8 +154,6 @@ fn sections(
 
     out.push(("tasks", tasks, Some("You have no open task now.")));
 
-
-
     out.push((
         "lanes",
         render_lanes(state),
@@ -180,8 +178,6 @@ fn sections(
     out.push(("watches", watches, Some("No file watches are active now.")));
     out
 }
-
-
 
 fn render_lanes(state: &HarnessState) -> String {
     let running: Vec<&LaneRecord> = state
