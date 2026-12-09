@@ -1954,6 +1954,23 @@ impl CodingHarness {
         Some((store, key))
     }
 
+    fn mark_desk_cap_pressure(&self, session_key: &str, on: bool) {
+        let Some(path) = self.context.store_path() else {
+            return;
+        };
+        let agent = self
+            .context
+            .agent_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| session_key.trim_start_matches("inbox-").to_string());
+        if let Ok(store) = crate::store::Store::open_cached(path) {
+            let now = chrono::Utc::now().to_rfc3339();
+            if let Err(error) = store.set_desk_cap_pressure(&agent, on, &now) {
+                eprintln!("[desk cap] pressure for {agent}: {error}");
+            }
+        }
+    }
+
     pub(super) fn note_turn_start(&self) {
         if let Some((store, key)) = self.progress_store() {
             let _ = store.mark_session_turn_start(
@@ -2689,6 +2706,9 @@ impl CodingHarness {
         let mut stall_restarts = 0u8;
         let is_desk_inbox = crate::session::is_inbox_session_id(&session_key);
         let mut desk_cap = super::desk_cap::DeskCap::default();
+        if is_desk_inbox {
+            self.mark_desk_cap_pressure(&session_key, false);
+        }
 
         if state.status == HarnessStatus::Running
             && let Some(text) = state.messages.iter().rev().find_map(|m| match m {
@@ -3004,6 +3024,9 @@ impl CodingHarness {
                         );
                     }
                     last_heard = tokio::time::Instant::now();
+                    if desk_cap.under_pressure() {
+                        self.mark_desk_cap_pressure(&session_key, false);
+                    }
                     desk_cap.reset();
                     let mut write_ok = true;
                     if kind.is_acp() {
@@ -3691,6 +3714,7 @@ impl CodingHarness {
                         match desk_cap.on_call(&call.name, &call.arguments) {
                             super::desk_cap::CapStep::Run => {}
                             super::desk_cap::CapStep::RunWithWarning => {
+                                self.mark_desk_cap_pressure(&session_key, true);
                                 let warn = super::desk_cap::SOFT_WARNING.to_string();
                                 state.messages.push(HarnessMessage::User { content: warn.clone() });
                                 if kind.is_acp() && process.is_some() {

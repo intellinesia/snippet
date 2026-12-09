@@ -491,6 +491,11 @@ const DESK: Surface = Surface {
             "slots used/cap; max_parallel (1 to 6) pins the cap, auto: true resets it.",
         ),
         act(
+            "overflow",
+            "desk_overflow",
+            "what a second defer past the soft turn limit does (policy: answer, defer, delegate or lead).",
+        ),
+        act(
             "guide",
             "desk_guide",
             "the desk handbook by topic; no topic lists them.",

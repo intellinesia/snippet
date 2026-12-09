@@ -93,6 +93,26 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeskEvent> {
     })
 }
 
+pub const OVERFLOW_POLICIES: &[&str] = &["answer", "defer", "delegate", "lead"];
+pub const DEFAULT_OVERFLOW_POLICY: &str = "defer";
+
+pub fn cap_defers(event: &DeskEvent) -> i64 {
+    event
+        .payload
+        .get("cap_defers")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
+/// The route an overflowed event must take on the desk's next turn, if any.
+pub fn overflow_route(event: &DeskEvent) -> Option<&str> {
+    event
+        .payload
+        .get("overflow")
+        .and_then(Value::as_str)
+        .filter(|r| matches!(*r, "answer" | "delegate"))
+}
+
 pub fn is_chat_kind(kind: &str) -> bool {
     matches!(kind, "dm" | "group")
 }
@@ -479,9 +499,9 @@ impl Store {
         resolution: &str,
         now: &str,
     ) -> Result<Vec<DeskEvent>, StoreError> {
-        if !matches!(resolution, "ack" | "noop") {
+        if !matches!(resolution, "ack" | "noop" | "escalated") {
             return Err(StoreError::InvalidInput(format!(
-                "resolution must be ack or noop (got `{resolution}`)"
+                "resolution must be ack, noop or escalated (got `{resolution}`)"
             )));
         }
         self.settle(agent_id, ids, resolution, now)
@@ -595,6 +615,121 @@ impl Store {
                 "UPDATE desk_inbox SET deadline_at = ?3, presented_at = NULL, updated_at = ?4
                  WHERE agent_id = ?1 AND id = ?2 AND resolved_at IS NULL",
                 params![agent_id, id, deadline, now],
+            )
+        })?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_desk_event(agent_id, id)
+    }
+
+    pub fn desk_overflow_policy(&self, agent_id: &str) -> Result<String, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT policy FROM desk_overflow WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .map(|p| p.unwrap_or_else(|| DEFAULT_OVERFLOW_POLICY.to_string()))
+    }
+
+    pub fn set_desk_overflow_policy(
+        &self,
+        agent_id: &str,
+        policy: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        if !OVERFLOW_POLICIES.contains(&policy) {
+            return Err(StoreError::InvalidInput(format!(
+                "overflow policy must be one of {} (got `{policy}`)",
+                OVERFLOW_POLICIES.join(", ")
+            )));
+        }
+        let now = normalize_ts(now)?;
+        self.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO desk_overflow (agent_id, policy, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(agent_id) DO UPDATE SET policy = ?2, updated_at = ?3",
+                params![agent_id, policy, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Marks (or clears) that the desk's current turn has reached the soft cap.
+    pub fn set_desk_cap_pressure(
+        &self,
+        agent_id: &str,
+        on: bool,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let now = normalize_ts(now)?;
+        let pressure = on.then_some(now.as_str());
+        self.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO desk_overflow (agent_id, cap_pressure_at, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(agent_id) DO UPDATE SET cap_pressure_at = ?2, updated_at = ?3",
+                params![agent_id, pressure, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn desk_cap_pressure(&self, agent_id: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT cap_pressure_at IS NOT NULL FROM desk_overflow WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+        })
+        .map(|p| p.unwrap_or(false))
+    }
+
+    /// Counts a defer made under cap pressure on an open event; returns the new count.
+    pub fn note_cap_defer(
+        &self,
+        agent_id: &str,
+        id: &str,
+        now: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let now = normalize_ts(now)?;
+        let changed = self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE desk_inbox
+                 SET payload_json = json_set(COALESCE(NULLIF(payload_json, ''), '{}'), '$.cap_defers',
+                     COALESCE(json_extract(payload_json, '$.cap_defers'), 0) + 1),
+                     updated_at = ?3
+                 WHERE agent_id = ?1 AND id = ?2 AND resolved_at IS NULL",
+                params![agent_id, id, now],
+            )
+        })?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(self.get_desk_event(agent_id, id)?.map(|e| cap_defers(&e)))
+    }
+
+    /// Re-queues an open event for the desk's next turn with an overflow route
+    /// (`answer` or `delegate`) it must follow instead of deferring.
+    pub fn route_desk_event(
+        &self,
+        agent_id: &str,
+        id: &str,
+        route: &str,
+        now: &str,
+    ) -> Result<Option<DeskEvent>, StoreError> {
+        let now = normalize_ts(now)?;
+        let changed = self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE desk_inbox
+                 SET payload_json = json_set(COALESCE(NULLIF(payload_json, ''), '{}'), '$.overflow', ?3),
+                     deadline_at = NULL, presented_at = NULL, wake = 1, updated_at = ?4
+                 WHERE agent_id = ?1 AND id = ?2 AND resolved_at IS NULL",
+                params![agent_id, id, route, now],
             )
         })?;
         if changed == 0 {

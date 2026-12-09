@@ -475,6 +475,12 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              basis_window INTEGER,
              updated_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS desk_overflow (
+             agent_id TEXT PRIMARY KEY,
+             policy TEXT NOT NULL DEFAULT 'defer',
+             cap_pressure_at TEXT,
+             updated_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS slot_claims (
              id TEXT PRIMARY KEY,
              agent_id TEXT NOT NULL,

@@ -873,6 +873,9 @@ pub(crate) fn desk_events_envelope(
         if let Some(deadline) = e.deadline_at.as_deref() {
             attrs.push(("deadline", deadline));
         }
+        if let Some(route) = crate::coordination::desk_inbox::overflow_route(e) {
+            attrs.push(("overflow", route));
+        }
         envelope = envelope.child_with("event", &attrs, &e.summary);
     }
     envelope
@@ -4481,6 +4484,14 @@ mod tests {
         assert!(attrs.contains(&("id".to_string(), e.id.clone())));
         assert!(attrs.contains(&("reply_thread".to_string(), "t1".to_string())));
         assert!(attrs.contains(&("mention".to_string(), "yes".to_string())));
+        assert!(!attrs.iter().any(|(k, _)| k == "overflow"));
+        let routed = store
+            .route_desk_event("a", &e.id, "answer", "2026-11-26T10:01:00Z")
+            .unwrap()
+            .unwrap();
+        let attrs =
+            crate::envelope::child_attrs(&super::desk_events_envelope(&[routed], &[]), "event");
+        assert!(attrs.contains(&("overflow".to_string(), "answer".to_string())));
     }
 
     #[test]

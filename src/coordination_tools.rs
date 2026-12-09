@@ -406,7 +406,7 @@ impl Tool for PostCoordinationMessage {
             input_schema: schema(
                 json!({
                     "thread_id":{"type":"string"},
-                    "body":{"type":"string"},
+                    "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"}
                 }),
                 &["thread_id", "body"],
@@ -644,6 +644,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
+pub(crate) const POST_BODY: &str = "Answer or verdict first. For 3+ items use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
@@ -656,7 +657,7 @@ impl Tool for SendAgentMessage {
             input_schema: schema(
                 json!({
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
-                    "body":{"type":"string"},
+                    "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"},
                     "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"]},
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
@@ -1466,7 +1467,7 @@ impl Tool for PostTaskCoordination {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID on the task board"},
-                    "body": {"type": "string", "description": "The coordination message or update"},
+                    "body": {"type": "string", "description": format!("The coordination message or update. {POST_BODY}")},
                     "to": {"type": "array", "items": {"type": "string"}, "description": "The agents this needs an answer or action from; only they are woken. Everyone on the task can still read it. Omit it to reach whoever holds the turn."},
                     "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"], "description": "optional"},
                     "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"}
@@ -2306,7 +2307,7 @@ impl Tool for GroupThread {
                     "lead": {"type": "string"},
                     "agent": {"type": "string"},
                     "thread_id": {"type": "string"},
-                    "body": {"type": "string"},
+                    "body": {"type": "string", "description": POST_BODY},
                     "mentions": {"type": "array", "items": {"type": "string"}},
                     "in_reply_to": {"type": "string"},
                     "choices": {"type": "array", "items": {"type": "string"}},
@@ -3245,6 +3246,7 @@ pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(GroupSnooze);
     registry.insert(GroupRoleTool);
     registry.insert(DeskParallelismTool);
+    registry.insert(DeskOverflowTool);
     registry.insert(SlotClaimTool);
     registry.insert(DeskGuideTool);
 }
@@ -3422,7 +3424,7 @@ impl Tool for DeskEventDefer {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_event_defer".into(),
-            description: "Push a desk event back: it stays open and is presented again at the deadline.".into(),
+            description: "Push a desk event back: it stays open and is presented again at the deadline. A second defer of the same event past the soft turn limit follows your `desk.overflow` policy instead.".into(),
             input_schema: schema(deadline_props(json!({"id": {"type": "string"}})), &["id"]),
         }
     }
@@ -3436,12 +3438,99 @@ impl Tool for DeskEventDefer {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::msg("id is required"))?;
         let deadline = deadline_from(&args, true)?.unwrap_or_default();
-        let event = db(ctx)?
-            .defer_desk_event(&agent, id, &deadline, &now_rfc3339())
+        let db = db(ctx)?;
+        let now = now_rfc3339();
+        let open = db
+            .get_desk_event(&agent, id)
+            .map_err(|e| ToolError::msg(format!("read event: {e}")))?
+            .filter(|e| e.resolved_at.is_none())
+            .ok_or_else(|| ToolError::msg(format!("no open event `{id}`")))?;
+        if let Some(route) = crate::coordination::desk_inbox::overflow_route(&open) {
+            return Err(ToolError::msg(overflow_refusal(route, id)));
+        }
+        if db.desk_cap_pressure(&agent).unwrap_or(false) {
+            let count = db
+                .note_cap_defer(&agent, id, &now)
+                .map_err(|e| ToolError::msg(format!("count defer: {e}")))?
+                .unwrap_or(0);
+            if count >= OVERFLOW_AFTER_DEFERS {
+                let policy = db
+                    .desk_overflow_policy(&agent)
+                    .map_err(|e| ToolError::msg(format!("read overflow policy: {e}")))?;
+                if policy != "defer" {
+                    return route_overflow(ctx, &db, &agent, &open, &policy, &now).await;
+                }
+            }
+        }
+        let event = db
+            .defer_desk_event(&agent, id, &deadline, &now)
             .map_err(|e| ToolError::msg(format!("defer event: {e}")))?
             .ok_or_else(|| ToolError::msg(format!("no open event `{id}`")))?;
         Ok(ToolResult::success(json!({"event": event_json(&event)})))
     }
+}
+
+const OVERFLOW_AFTER_DEFERS: i64 = 2;
+const HANDOFF_SUMMARY_CHARS: usize = 600;
+
+fn overflow_refusal(route: &str, id: &str) -> String {
+    match route {
+        "delegate" => format!(
+            "Not deferred: overflow policy `delegate` routes `{id}` to a work session. Delegate it now: `session.create` then `task.start ... re={id}`."
+        ),
+        _ => format!(
+            "Not deferred: overflow policy `answer` requires an answer to `{id}` now. Reply with re={id}, or event.noop if it needs nothing."
+        ),
+    }
+}
+
+/// Routes an event a desk keeps deferring under cap pressure, per its overflow policy.
+async fn route_overflow(
+    ctx: &ToolContext,
+    db: &Store,
+    agent: &str,
+    event: &crate::coordination::desk_inbox::DeskEvent,
+    policy: &str,
+    now: &str,
+) -> Result<ToolResult, ToolError> {
+    if policy == "lead" {
+        let thread = event.reply_thread.as_deref().or(event.thread_id.as_deref());
+        let summary: String = event.summary.chars().take(HANDOFF_SUMMARY_CHARS).collect();
+        let waiting = if event.payload.get("awaits_reply").and_then(Value::as_bool) == Some(true) {
+            " The user is waiting."
+        } else {
+            ""
+        };
+        let place = thread
+            .map(|t| format!(" in [thread](thread:{t})"))
+            .unwrap_or_default();
+        let body = format!(
+            "Overflow handoff from {agent}: its desk hit the turn cap and deferred event `{}` ({}) twice.{waiting} Please answer or route it{place}.\n\n{summary}",
+            event.id, event.kind
+        );
+        SendAgentMessage
+            .execute(
+                ctx,
+                json!({"to": crate::lead::SESSION_ID, "kind": "handoff_note", "body": body}),
+            )
+            .await?;
+        db.resolve_desk_events(agent, std::slice::from_ref(&event.id), "escalated", now)
+            .map_err(|e| ToolError::msg(format!("settle event: {e}")))?;
+        return Ok(ToolResult::success(json!({
+            "routed": "lead",
+            "event_id": event.id,
+            "note": "Handed to Lead with the event context; it is settled on your desk.",
+        })));
+    }
+    let routed = db
+        .route_desk_event(agent, &event.id, policy, now)
+        .map_err(|e| ToolError::msg(format!("route event: {e}")))?
+        .ok_or_else(|| ToolError::msg(format!("no open event `{}`", event.id)))?;
+    Ok(ToolResult::success(json!({
+        "routed": policy,
+        "event": event_json(&routed),
+        "note": format!("Not deferred: it returns at the start of your next turn marked overflow={policy}, and further defers are refused. End this turn now."),
+    })))
 }
 
 pub struct DeskEventCreate;
@@ -4020,6 +4109,44 @@ impl Tool for DeskParallelismTool {
             "basis_profile": p.basis_profile.or(profile),
             "basis_window": p.basis_window,
             "slots": format!("{used}/{cap}"),
+        })))
+    }
+}
+
+pub struct DeskOverflowTool;
+#[async_trait]
+impl Tool for DeskOverflowTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_overflow".into(),
+            description: "Show or set what happens when you defer the same event twice past the soft turn limit. defer (default): it is deferred as asked. answer: it returns next turn and must be answered. delegate: it returns next turn and must go to a work session. lead: it is handed to Lead with its context and settled on your desk.".into(),
+            input_schema: schema(
+                json!({
+                    "policy": {"type": "string", "enum": crate::coordination::desk_inbox::OVERFLOW_POLICIES}
+                }),
+                &[],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = desk_agent(ctx)?;
+        let db = db(ctx)?;
+        if let Some(policy) = args
+            .get("policy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            db.set_desk_overflow_policy(&agent, policy, &now_rfc3339())
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+        }
+        let policy = db
+            .desk_overflow_policy(&agent)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        Ok(ToolResult::success(json!({
+            "policy": policy,
+            "options": crate::coordination::desk_inbox::OVERFLOW_POLICIES,
         })))
     }
 }
@@ -6150,6 +6277,113 @@ mod group_round_tool_tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn repeat_defers_under_cap_pressure_follow_the_overflow_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        let ctx = desk(dir.path(), "a");
+        let now = now_rfc3339();
+        let open = |summary: &str| {
+            db.create_self_desk_event("a", summary, None, Some("dm:a"), 0, &now)
+                .unwrap()
+                .id
+        };
+        let defer = |id: String| {
+            let ctx = ctx.clone();
+            async move {
+                DeskEventDefer
+                    .execute(&ctx, json!({"id": id, "in_minutes": 5}))
+                    .await
+            }
+        };
+
+        let out = DeskOverflowTool.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(out.value["data"]["policy"], "defer");
+        assert!(
+            DeskOverflowTool
+                .execute(&ctx, json!({"policy": "ignore"}))
+                .await
+                .is_err()
+        );
+
+        let calm = open("calm");
+        for _ in 0..3 {
+            defer(calm.clone()).await.unwrap();
+        }
+        assert_eq!(
+            crate::coordination::desk_inbox::cap_defers(
+                &db.get_desk_event("a", &calm).unwrap().unwrap()
+            ),
+            0,
+            "defers without cap pressure are not counted"
+        );
+
+        db.set_desk_cap_pressure("a", true, &now).unwrap();
+        let kept = open("kept");
+        for _ in 0..3 {
+            let out = defer(kept.clone()).await.unwrap();
+            assert!(out.value["data"]["event"]["deadline_at"].is_string());
+        }
+
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "answer"}))
+            .await
+            .unwrap();
+        let answer = open("answer me");
+        defer(answer.clone()).await.unwrap();
+        let out = defer(answer.clone()).await.unwrap();
+        assert_eq!(out.value["data"]["routed"], "answer");
+        let routed = db.get_desk_event("a", &answer).unwrap().unwrap();
+        assert!(
+            routed.resolved_at.is_none()
+                && routed.presented_at.is_none()
+                && routed.deadline_at.is_none()
+        );
+        assert_eq!(
+            crate::coordination::desk_inbox::overflow_route(&routed),
+            Some("answer")
+        );
+        db.set_desk_cap_pressure("a", false, &now).unwrap();
+        let err = defer(answer.clone()).await.unwrap_err().to_string();
+        assert!(err.contains("requires an answer"), "{err}");
+
+        db.set_desk_cap_pressure("a", true, &now).unwrap();
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "delegate"}))
+            .await
+            .unwrap();
+        let work = open("needs a session");
+        defer(work.clone()).await.unwrap();
+        assert_eq!(
+            defer(work.clone()).await.unwrap().value["data"]["routed"],
+            "delegate"
+        );
+        let err = defer(work).await.unwrap_err().to_string();
+        assert!(err.contains("task.start"), "{err}");
+
+        db.create_agent(&agent(crate::lead::SESSION_ID)).unwrap();
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "lead"}))
+            .await
+            .unwrap();
+        let up = open("route this upstairs");
+        defer(up.clone()).await.unwrap();
+        let out = defer(up.clone()).await.unwrap();
+        assert_eq!(out.value["data"]["routed"], "lead");
+        let settled = db.get_desk_event("a", &up).unwrap().unwrap();
+        assert_eq!(settled.resolution.as_deref(), Some("escalated"));
+        let handed: i64 = db
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM board_events WHERE payload_json LIKE '%Overflow handoff from a%route this upstairs%'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(handed, 1);
+    }
+
     #[tokio::test]
     async fn desk_guide_lists_topics_and_returns_one_section() {
         let dir = tempfile::tempdir().unwrap();
