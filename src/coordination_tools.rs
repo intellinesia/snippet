@@ -322,6 +322,23 @@ pub(crate) fn check_body_newlines(body: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
+const MAX_SINGLE_LINE_CHARS: usize = 600;
+
+/// Rejects a body that is one long line; multi-line bodies are left to prompt guidance.
+pub(crate) fn check_body_line_length(body: &str) -> Result<(), ToolError> {
+    if body.contains('\n') {
+        return Ok(());
+    }
+    let prose: String = body.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    if prose.chars().count() > MAX_SINGLE_LINE_CHARS {
+        return Err(ToolError::msg(format!(
+            "body is a single line over {} chars; split it into short lines for readability",
+            MAX_SINGLE_LINE_CHARS
+        )));
+    }
+    Ok(())
+}
+
 fn sanitize_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -437,6 +454,7 @@ impl Tool for PostCoordinationMessage {
             return Err(ToolError::msg("body must not be empty"));
         }
         check_body_newlines(&args.body)?;
+        check_body_line_length(&args.body)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &args.thread_id)?;
@@ -659,7 +677,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences. Real newlines, not `\\n` escapes.";
+pub(crate) const POST_BODY: &str = "Answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences. Real newlines, not `\\n` escapes. Keep lines short: break prose before ~120 chars; never send one long line.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
@@ -707,6 +725,7 @@ impl Tool for SendAgentMessage {
             return Err(ToolError::msg("body must not be empty"));
         }
         check_body_newlines(&args.body)?;
+        check_body_line_length(&args.body)?;
         // `human` (or `local`) addresses the operator who is talking to this
         // agent. `session:<id>` answers a message in the session it was asked
         // from, which is where the asker is reading. Without these an agent could
@@ -1500,6 +1519,7 @@ impl Tool for PostTaskCoordination {
             return Err(ToolError::msg("task_id and body must not be empty"));
         }
         check_body_newlines(body)?;
+        check_body_line_length(body)?;
         let db = db(ctx)?;
         let task = db
             .get_task(task_id)
@@ -2473,6 +2493,7 @@ impl Tool for GroupThread {
                     .ok_or_else(|| ToolError::msg("`body` is required"))?;
                 check_group_post_chatter(body).map_err(ToolError::msg)?;
                 check_body_newlines(body)?;
+                check_body_line_length(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
                 let extra = choices.map(|c| json!({ "choices": c }));
@@ -6102,6 +6123,18 @@ mod tests {
         assert!(check_body_newlines("Split on `\\n` before parsing.").is_ok());
         assert!(check_body_newlines("Split on `\\n` then\\nship.").is_err());
         assert!(check_body_newlines("Mixed:\nreal line, plus a stray \\n escape.").is_ok());
+    }
+
+    #[test]
+    fn chat_bodies_reject_single_line_walls() {
+        assert!(check_body_line_length("Done.").is_ok());
+        let long = "word ".repeat(200);
+        let err = check_body_line_length(long.as_str())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("single line") && err.contains("short lines"));
+        let multi = format!("{}\nsecond", "x".repeat(700));
+        assert!(check_body_line_length(multi.as_str()).is_ok());
     }
 
     #[tokio::test]
