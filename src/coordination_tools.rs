@@ -323,18 +323,42 @@ pub(crate) fn check_body_newlines(body: &str) -> Result<(), ToolError> {
 }
 
 const MAX_SINGLE_LINE_CHARS: usize = 600;
+const MAX_LINE_WORDS: usize = 30;
 
-/// Rejects a body that is one long line; multi-line bodies are left to prompt guidance.
+fn prose_outside_code(text: &str) -> String {
+    text.split('`').step_by(2).collect::<Vec<_>>().join(" ")
+}
+
+/// Rejects single-line walls over 600 chars and prose lines over 30 words outside code spans and fenced blocks.
 pub(crate) fn check_body_line_length(body: &str) -> Result<(), ToolError> {
-    if body.contains('\n') {
-        return Ok(());
+    if !body.contains('\n') {
+        let prose = prose_outside_code(body);
+        if prose.chars().count() > MAX_SINGLE_LINE_CHARS {
+            return Err(ToolError::msg(format!(
+                "body is a single line over {} chars; split it into short lines for readability",
+                MAX_SINGLE_LINE_CHARS
+            )));
+        }
     }
-    let prose: String = body.split('`').step_by(2).collect::<Vec<_>>().join(" ");
-    if prose.chars().count() > MAX_SINGLE_LINE_CHARS {
-        return Err(ToolError::msg(format!(
-            "body is a single line over {} chars; split it into short lines for readability",
-            MAX_SINGLE_LINE_CHARS
-        )));
+    let mut in_fence = false;
+    for (index, line) in body.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let words = prose_outside_code(line).split_whitespace().count();
+        if words > MAX_LINE_WORDS {
+            return Err(ToolError::msg(format!(
+                "line {} has {} words; keep prose lines under {} words — split it into shorter lines",
+                index + 1,
+                words,
+                MAX_LINE_WORDS
+            )));
+        }
     }
     Ok(())
 }
@@ -677,7 +701,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer or verdict first; 2+ item lists use a markdown list, one item per line with blank lines around it; never inline `1) ... 2)`. Ids and commits in code spans. Progress posts stay one or two sentences. Real newlines, not `\\n` escapes. Keep lines short: break prose before ~120 chars; never send one long line.";
+pub(crate) const POST_BODY: &str = "Verdict first; lists use a markdown list, one per line with blank lines around it; never inline `1) ... 2)`. Ids/commits in code spans. Progress: one or two sentences. Real newlines, not `\n` escapes. Keep lines under ~30 words.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
@@ -6135,6 +6159,15 @@ mod tests {
         assert!(err.contains("single line") && err.contains("short lines"));
         let multi = format!("{}\nsecond", "x".repeat(700));
         assert!(check_body_line_length(multi.as_str()).is_ok());
+        let wordy = format!("{}\nshort", "word ".repeat(40));
+        let err = check_body_line_length(wordy.as_str())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 1") && err.contains("40 words") && err.contains("30 words"));
+        let coded = format!("`{}`", "word ".repeat(60));
+        assert!(check_body_line_length(coded.as_str()).is_ok());
+        let fenced = format!("intro\n```\n{}\n```\noutro", "word ".repeat(60));
+        assert!(check_body_line_length(fenced.as_str()).is_ok());
     }
 
     #[tokio::test]
