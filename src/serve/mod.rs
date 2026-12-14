@@ -755,8 +755,8 @@ impl Daemon {
         known.then_some(profile)
     }
 
-    /// The profile a task runs on: its own override first, then the profile of
-    /// the agent doing the work.
+    /// The profile a task runs on: its own override first, then the session's
+    /// pin, then the profile of the agent doing the work.
     pub(crate) fn task_profile(&self, task: &crate::coordination::Task) -> Option<String> {
         if let Some(profile) = task
             .profile
@@ -765,6 +765,11 @@ impl Daemon {
             .filter(|p| !p.is_empty())
         {
             return Some(profile.to_string());
+        }
+        if let Some(pin) = crate::session::state_path_for_id(&task.session_id)
+            .and_then(|sp| self.pinned_session_profile(&task.session_id, &sp))
+        {
+            return Some(pin);
         }
         let roster = self.store.list_task_agents(&task.id).ok()?;
         let worker = roster
