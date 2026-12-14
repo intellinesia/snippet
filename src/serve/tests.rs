@@ -1550,9 +1550,10 @@ fn profile_precedence_task_over_pin_over_agent_over_default() {
         .unwrap();
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
 
-    // 1. In-progress task overrides session pin.
-    let mut task = crate::coordination::Task::dispatched_to(
-        "t-prec".into(),
+    // 1. In-progress task overrides session pin; a task without its own profile
+    // keeps the pin rather than the worker agent's profile.
+    let mut unpinned = crate::coordination::Task::dispatched_to(
+        "t-agent".into(),
         "s-prec".into(),
         "Task".into(),
         "scope".into(),
@@ -1562,9 +1563,26 @@ fn profile_precedence_task_over_pin_over_agent_over_default() {
         "human",
         "2026-01-01T00:00:00Z".into(),
     );
-    task.status = crate::coordination::TaskStatus::InProgress;
-    task.profile = Some("p_task".into());
-    d.store.create_task(&task).unwrap();
+    unpinned.status = crate::coordination::TaskStatus::InProgress;
+    d.store.create_task(&unpinned).unwrap();
+    d.store
+        .add_task_agent_full(
+            "t-agent",
+            "rook",
+            "implementer",
+            None,
+            "",
+            "active",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(d.task_profile(&unpinned).as_deref(), Some("p_pin"));
+    assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
+    d.store
+        .update_task_in("t-agent", "2026-01-01T00:01:00Z", |t| {
+            t.profile = Some("p_task".into())
+        })
+        .unwrap();
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_task"));
 }
 
