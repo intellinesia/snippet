@@ -493,6 +493,8 @@ struct CliParse {
     envelope_marker: Option<PathBuf>,
     prev_prompt_tokens: u64,
     silent_compaction: bool,
+    retry_pending: bool,
+    retried: bool,
 }
 
 const SILENT_COMPACTION_FLOOR: u64 = 50_000;
@@ -3657,6 +3659,10 @@ impl CodingHarness {
                                     outbox.push(leftover.join("\n\n"));
                                     state.status = HarnessStatus::Running;
                                 }
+                                if std::mem::take(&mut parse.retry_pending) && state.pending_question.is_none() {
+                                    outbox.push("Your last turn ended with no response. Carry on from where you left off.".to_string());
+                                    state.status = HarnessStatus::Running;
+                                }
                             }
                             if !parse.calls.is_empty() {
                                 let model = if profile.model.trim().is_empty() { "default" } else { profile.model.trim() };
@@ -4327,12 +4333,18 @@ impl CodingHarness {
                     .and_then(Value::as_str)
                     .unwrap_or("Devin reported an error");
                 let cancelled = msg.to_ascii_lowercase().contains("cancel");
-                if !cancelled {
+                let retryable = err.pointer("/data/cognition.ai~1retryable").and_then(Value::as_bool) == Some(true);
+                if retryable && !cancelled && !parse.retried {
+                    parse.retried = true;
+                    parse.retry_pending = true;
+                } else if !cancelled {
+                    parse.retried = false;
                     state.events.push(HarnessEvent::ModelError {
                         message: msg.to_string(),
                     });
                 }
             } else if let Some(result) = event.get("result") {
+                parse.retried = false;
                 if parse.calls.is_empty()
                     && let Some(usage) = result.get("usage")
                 {
@@ -5641,6 +5653,34 @@ done
         assert!(
             matches!(state.events.last(), Some(HarnessEvent::ModelError { message }) if message == "Quota exhausted.")
         );
+    }
+
+    #[test]
+    fn apply_devin_event_retries_retryable_empty_response_once() {
+        let harness = test_harness();
+        let mut state = HarnessState {
+            status: HarnessStatus::Running,
+            ..Default::default()
+        };
+        let mut parse = CliParse::default();
+        let empty = |id: u64| json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32021,
+                "message": "The model ended its turn without a response. Send a message to continue.",
+                "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": true}
+            }
+        });
+        let (_, finished) = harness.apply_devin_event(&mut state, &empty(10), None, &mut parse);
+        assert!(finished && parse.retry_pending);
+        assert!(!state.events.iter().any(|e| matches!(e, HarnessEvent::ModelError { .. })));
+        parse.retry_pending = false;
+        harness.apply_devin_event(&mut state, &empty(11), None, &mut parse);
+        assert!(!parse.retry_pending);
+        assert!(matches!(state.events.last(), Some(HarnessEvent::ModelError { .. })));
+        harness.apply_devin_event(&mut state, &empty(12), None, &mut parse);
+        assert!(parse.retry_pending);
     }
 
     #[tokio::test]
