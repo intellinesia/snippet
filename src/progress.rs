@@ -261,10 +261,20 @@ const DESK_STATE_SUMMARY_CHARS: usize = 90;
 pub const DESK_STATE_MAX_BYTES: usize = 1500;
 
 /// Compact 1-line summary of running or recently active (last 24h, unsettled)
-/// non-lane, non-inbox sessions so a desk sees what work is live in each workspace.
-fn recent_active_sessions(db: &Store) -> Vec<String> {
+/// non-lane, non-inbox sessions. Leads keep the device-wide view; other desks
+/// only see sessions they own.
+fn recent_active_sessions(db: &Store, agent_id: &str) -> Vec<String> {
     let now_s = chrono::Utc::now().timestamp();
     let cutoff = now_s - 24 * 3600;
+    let device_wide = agent_id == crate::lead::SESSION_ID
+        || db
+            .with_connection(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT lead_agent FROM group_meta WHERE lead_agent = ?1 LIMIT 1")?;
+                stmt.exists(rusqlite::params![agent_id])
+            })
+            .unwrap_or(false);
+    let scope = if device_wide { "" } else { agent_id };
     let rows: Vec<(String, String, String, String, String, Option<i64>, Option<String>)> = db
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
@@ -275,13 +285,14 @@ fn recent_active_sessions(db: &Store) -> Vec<String> {
                    AND id NOT LIKE '%/lanes/%'
                    AND id NOT LIKE 'inbox-%'
                    AND id != 'lead'
+                   AND (?2 = '' OR agent_id = ?2)
                    AND (status IN ('running', 'waiting_for_input') OR (last_active IS NOT NULL AND last_active >= ?1))
                  ORDER BY CASE WHEN status IN ('running', 'waiting_for_input') THEN 0 ELSE 1 END,
                           COALESCE(last_active, 0) DESC
                  LIMIT 6",
             )?;
             let out = stmt
-                .query_map(rusqlite::params![cutoff], |r| {
+                .query_map(rusqlite::params![cutoff, scope], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -384,7 +395,7 @@ pub fn desk_state_render_excluding(
     let snoozes = db
         .list_active_group_snoozes(agent_id, &chrono::Utc::now().to_rfc3339())
         .unwrap_or_default();
-    let recent = recent_active_sessions(db);
+    let recent = recent_active_sessions(db, agent_id);
     if events.is_empty() && sessions.is_empty() && snoozes.is_empty() && recent.is_empty() {
         return String::new();
     }
@@ -580,5 +591,28 @@ mod desk_state_tests {
         let out = desk_state_render(&store, "a");
         assert!(out.len() <= DESK_STATE_MAX_BYTES, "{}", out.len());
         assert!(out.ends_with('…'), "{out}");
+    }
+
+    #[test]
+    fn active_sessions_are_scoped_to_the_desk_agent() {
+        let store = Store::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (id, agent) in [("sess-a", "a"), ("sess-b", "b")] {
+            store
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by, last_active, title)
+                         VALUES (?1, 'wk', '/tmp/wk', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?2, 'conversation', 'agent', ?3, ?1)",
+                        rusqlite::params![id, agent, now],
+                    )
+                })
+                .unwrap();
+        }
+        let state = desk_state_render(&store, "a");
+        assert!(state.contains("active_sessions"), "{state}");
+        assert!(state.contains("sess-a"), "{state}");
+        assert!(!state.contains("sess-b"), "{state}");
+        let lead = desk_state_render(&store, crate::lead::SESSION_ID);
+        assert!(lead.contains("sess-a") && lead.contains("sess-b"), "{lead}");
     }
 }
