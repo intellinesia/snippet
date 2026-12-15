@@ -301,6 +301,12 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         Ok(None) => (tool_name.to_string(), arguments),
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
+    if !re_ids.is_empty() && exec_name.starts_with("loose_") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "re= coupling for loose_* tools is deferred to PR2; call the loose tool first, then settle the event explicitly",
+        );
+    }
     let is_allowed = if resolved.seat == Seat::Desk {
         !matches!(exec_name.as_str(), "bash" | "change_files" | "view_image")
             && resolved
@@ -456,6 +462,46 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(d.store.list_open_desk_events("scout", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn loose_tools_reject_re_coupling_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let state = crate::harness::HarnessState::blank(workspace.display().to_string(), None);
+        d.store
+            .import_session(
+                "inbox-scout",
+                "project",
+                &state,
+                &crate::conversations::SessionExtras {
+                    agent_id: Some("scout".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let response = app
+            .oneshot(
+                Request::post("/api/tools/run?token=secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"session_id":"inbox-scout","tool":"loose.track","arguments":{"title":"follow up","request_key":"rk","re":"de-1"}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            d.store
+                .list_open_threads(Some("scout"), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

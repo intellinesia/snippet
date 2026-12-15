@@ -27,7 +27,7 @@ impl Tool for OpenThreadTrack {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_track".into(),
-            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only.".into(),
+            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding; re= coupling is deferred to PR2.".into(),
             input_schema: schema(
                 json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"}}),
                 &["title"],
@@ -50,40 +50,29 @@ impl Tool for OpenThreadTrack {
             ));
         }
         let key = a.request_key.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = chrono::Utc::now().to_rfc3339();
         match ctx.store().and_then(|s| {
-            let item = if let Some(message_id) = a.message_id.as_deref() {
-                s.track_open_thread_origin(
+            if let Some(message_id) = a.message_id.as_deref() {
+                s.track_open_thread_origin_with_check(
                     owner,
                     &a.title,
                     a.detail.as_deref(),
                     message_id,
                     &key,
-                    &chrono::Utc::now().to_rfc3339(),
+                    &now,
+                    a.check_in.as_deref(),
                 )
             } else {
-                s.track_open_thread(
+                s.track_open_thread_with_check(
                     owner,
                     &a.title,
                     a.detail.as_deref(),
                     None,
                     None,
-                    &chrono::Utc::now().to_rfc3339(),
+                    &now,
                     &key,
+                    a.check_in.as_deref(),
                 )
-            }?;
-            if let Some(check_in) = a.check_in.as_deref() {
-                s.snooze_open_thread(
-                    &item.id,
-                    owner,
-                    item.version,
-                    check_in,
-                    &chrono::Utc::now().to_rfc3339(),
-                )?
-                .ok_or_else(|| {
-                    StoreError::InvalidInput("Open Thread changed during initial scheduling".into())
-                })
-            } else {
-                Ok(item)
             }
         }) {
             Ok(item) => Ok(ToolResult::success(json!(item))),
@@ -95,6 +84,12 @@ impl Tool for OpenThreadTrack {
 struct OpenThreadListArgs {
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 pub struct OpenThreadList;
 #[async_trait]
@@ -103,7 +98,10 @@ impl Tool for OpenThreadList {
         NativeToolDefinition {
             name: "loose_list".into(),
             description: "List Open Threads owned by your desk.".into(),
-            input_schema: schema(json!({"state":{"type":"string"}}), &[]),
+            input_schema: schema(
+                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100}}),
+                &[],
+            ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
@@ -113,11 +111,16 @@ impl Tool for OpenThreadList {
                 "Open Threads require an owning agent desk",
             ));
         };
-        match ctx
-            .store()
-            .and_then(|s| s.list_open_threads(Some(owner), a.state.as_deref()))
-        {
-            Ok(rows) => Ok(ToolResult::success(json!({"items":rows}))),
+        match ctx.store().and_then(|s| {
+            s.list_open_threads_page(
+                owner,
+                a.state.as_deref(),
+                a.thread_id.as_deref(),
+                a.cursor.as_deref(),
+                a.limit.unwrap_or(50),
+            )
+        }) {
+            Ok(page) => Ok(ToolResult::success(json!(page))),
             Err(e) => Ok(ToolResult::error(e.to_string())),
         }
     }
@@ -154,7 +157,7 @@ struct OpenThreadChaseArgs {
 #[async_trait]
 impl Tool for OpenThreadChase {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name:"loose_chase".into(), description:"Queue a due Open Thread follow-up for the future dispatcher; this tool never sends a message.".into(), input_schema:schema(json!({"id":{"type":"string"},"version":{"type":"integer"},"action":{"type":"string","enum":["do","later","drop"]}}), &["id","version"]) }
+        NativeToolDefinition { name:"loose_chase".into(), description:"Queue a due Open Thread follow-up for the future dispatcher; this tool never sends a message. User do/later/drop decisions are deferred to PR2.".into(), input_schema:schema(json!({"id":{"type":"string"},"version":{"type":"integer"}}), &["id","version"]) }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let a: OpenThreadChaseArgs = serde_json::from_value(args)?;
@@ -166,39 +169,10 @@ impl Tool for OpenThreadChase {
         if ctx.lane_origin().is_some() {
             return Ok(ToolResult::error("lanes cannot manage Open Threads"));
         }
-        if let Some(action) = a.action.as_deref() {
-            let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
-            let now = chrono::Utc::now().to_rfc3339();
-            let result = match action {
-                "do" => store.mark_open_thread_action_requested(&a.id, owner, a.version, &now),
-                "later" => store.snooze_open_thread(
-                    &a.id,
-                    owner,
-                    a.version,
-                    &(chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
-                    &now,
-                ),
-                "drop" => store.update_open_thread(
-                    &a.id,
-                    owner,
-                    a.version,
-                    Some("dropped"),
-                    None,
-                    None,
-                    Some("user dropped"),
-                    owner,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &now,
-                ),
-                _ => return Ok(ToolResult::error("action must be do, later or drop")),
-            };
-            return match result {
-                Ok(Some(item)) => Ok(ToolResult::success(json!({"item":item,"outbound":false}))),
-                Ok(None) => Ok(ToolResult::error(
-                    "Open Thread not found, stale version or invalid phase",
-                )),
-                Err(e) => Ok(ToolResult::error(e.to_string())),
-            };
+        if a.action.is_some() {
+            return Ok(ToolResult::error(
+                "do, later and drop are user decisions; agents cannot apply them in PR1",
+            ));
         }
         match ctx.store().and_then(|s| {
             s.queue_open_thread_chase(&a.id, owner, a.version, &chrono::Utc::now().to_rfc3339())
@@ -221,16 +195,18 @@ impl Tool for OpenThreadUpdate {
             name: "loose_update".into(),
             description: "Update an Open Thread using its current version.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"owner":{"type":"string"},"reason":{"type":"string"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"}}),
                 &["id", "version"],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let a: OpenThreadUpdateArgs = serde_json::from_value(args)?;
-        if a.state.as_deref() == Some("dormant") {
+        if let Some(state) = a.state.as_deref()
+            && state != "done"
+        {
             return Ok(ToolResult::error(
-                "only the user can revive a dormant Open Thread",
+                "agents can only mark an Open Thread done; open, asked, tasked, dropped and dormant transitions are reserved for the system or user",
             ));
         }
         let Some(owner) = ctx.agent_id() else {
@@ -265,12 +241,16 @@ impl Tool for OpenThreadUpdate {
                 return Ok(ToolResult::error("task is not accessible to this owner"));
             }
         }
+        if a.owner.is_some() {
+            return Ok(ToolResult::error(
+                "passing an Open Thread to another owner is deferred to PR2",
+            ));
+        }
         let operations = [
             a.state.is_some(),
             a.check_in.is_some(),
             a.task_id.is_some(),
             a.title.is_some() || a.detail.is_some(),
-            a.owner.is_some(),
         ]
         .into_iter()
         .filter(|v| *v)
@@ -282,18 +262,14 @@ impl Tool for OpenThreadUpdate {
                 "loose.update requires exactly one operation; done requires reason, Drop is user-only",
             ));
         }
-        if a.state.as_deref() == Some("dropped") {
-            return Ok(ToolResult::error("only the user can drop an Open Thread"));
-        }
         match ctx.store().and_then(|s| {
-            if a.title.is_some() || a.detail.is_some() || a.owner.is_some() {
+            if a.title.is_some() || a.detail.is_some() {
                 return s.edit_open_thread(
                     &a.id,
                     owner,
                     a.version,
                     a.title.as_deref(),
                     a.detail.as_deref(),
-                    a.owner.as_deref(),
                     &key,
                     &chrono::Utc::now().to_rfc3339(),
                 );
@@ -981,8 +957,6 @@ struct SendAgentMessageArgs {
     #[serde(default)]
     idempotency_key: Option<String>,
     #[serde(default)]
-    request_key: Option<String>,
-    #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
     urgency: Option<String>,
@@ -1054,7 +1028,6 @@ impl Tool for SendAgentMessage {
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
                     "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"},
-                    "request_key":{"type":"string","description":"stable side-effect key for replaying a pending desk intent"},
                     "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"]},
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
@@ -1356,8 +1329,7 @@ impl Tool for SendAgentMessage {
             }
         }
         let key = args
-            .request_key
-            .or(args.idempotency_key)
+            .idempotency_key
             .filter(|k| !k.trim().is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         // The session this message is asked FROM, taken from the context rather

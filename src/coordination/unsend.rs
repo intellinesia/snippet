@@ -189,7 +189,43 @@ impl Store {
             settle_round(&tx, &event)?;
             super::desk_inbox::scrub_unsent(&tx, &event.event_id, &desk_now)?;
             tx.execute("DELETE FROM loose_origins WHERE message_id=?1",params![event.event_id])?;
-            tx.execute("UPDATE open_threads SET state='dropped',phase='off',version=version+1,updated_at=?2 WHERE origin_message=?1 AND state NOT IN ('done','dropped')",params![event.event_id,desk_now])?;
+            let open_rows = {
+                let mut q = tx.prepare("SELECT id,check_inbox_id,version,cycle FROM open_threads WHERE origin_message=?1 AND state NOT IN ('done','dropped','dormant')")?;
+                q.query_map(params![event.event_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (item_id, check_row, version, cycle) in open_rows {
+                let changed = tx.execute(
+                    "UPDATE open_threads SET state='dropped',phase='off',check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?2 WHERE id=?1 AND version=?3 AND state NOT IN ('done','dropped','dormant')",
+                    params![item_id, desk_now, version],
+                )?;
+                if changed != 1 {
+                    continue;
+                }
+                if let Some(check_row) = check_row {
+                    tx.execute(
+                        "UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",
+                        params![check_row, desk_now],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','origin_unsent',?4,?5)",
+                    params![
+                        item_id,
+                        version + 1,
+                        cycle,
+                        desk_now,
+                        format!("unsend:{}:{}:{}", event.event_id, item_id, version)
+                    ],
+                )?;
+            }
             if let Some(at_ms) = millis(&event.created_at) {
                 let peer = event.payload["recipient"]
                     .as_str()

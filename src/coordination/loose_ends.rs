@@ -32,6 +32,12 @@ pub struct OpenThread {
     pub settled_link: Option<String>,
     pub completion_note: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenThreadPage {
+    pub items: Vec<OpenThread>,
+    pub next_cursor: Option<String>,
+}
 fn norm(ts: &str) -> Result<String, StoreError> {
     DateTime::parse_from_rfc3339(ts.trim())
         .map(|v| {
@@ -68,6 +74,38 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
     })
 }
 const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note FROM open_threads";
+
+fn retire_open_thread_check_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &OpenThread,
+    now: &str,
+) -> rusqlite::Result<()> {
+    if let Some(row_id) = item.check_inbox_id.as_deref() {
+        tx.execute(
+            "UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",
+            params![row_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_open_thread_note_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &OpenThread,
+    source_suffix: &str,
+    summary: String,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let inbox_id = format!("de-{}", Uuid::new_v4());
+    let source = format!("loose-note:{}:{source_suffix}", item.id);
+    let payload = serde_json::json!({"open_thread_id": item.id, "cycle": item.cycle});
+    tx.execute(
+        "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'loose_end_note',?3,?3,?4,0,0,?5,?6,NULL,0,?7,?7,0)",
+        params![inbox_id, item.owner, item.thread_id, source, summary, payload.to_string(), now],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn track_open_thread(
         &self,
@@ -79,27 +117,104 @@ impl Store {
         now: &str,
         key: &str,
     ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_with_check(owner, title, detail, origin, thread, now, key, None)
+    }
+
+    pub fn track_open_thread_with_check(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        origin: Option<&str>,
+        thread: Option<&str>,
+        now: &str,
+        key: &str,
+        check_in: Option<&str>,
+    ) -> Result<OpenThread, StoreError> {
         let now = norm(now)?;
+        let check_in = check_in.map(norm).transpose()?;
         if title.trim().is_empty() || owner.trim().is_empty() || key.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "owner, title and request_key are required".into(),
             ));
         }
         let id = format!("le-{}", Uuid::new_v4());
-        let due = norm(
+        let default_due = norm(
             &(DateTime::parse_from_rfc3339(&now).unwrap().to_utc() + Duration::hours(24))
                 .to_rfc3339(),
         )?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;
-   let payload_hash=format!("{:x}",sha2::Sha256::digest(format!("{}\0{}\0{}",title.trim(),detail.unwrap_or(""),origin.unwrap_or("")).as_bytes()));
-   let replay:Option<(String,String,String,Option<String>)>=tx.query_row("SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-   if let Some((existing,actor,action,saved_hash))=replay { let item:OpenThread=tx.query_row(&format!("{SELECT} WHERE id=?1"),[existing],row)?; if actor==owner && action=="track" && saved_hash.as_deref()==Some(payload_hash.as_str()) { tx.commit()?; return Ok(item); } return Err(rusqlite::Error::InvalidQuery); }
-   let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE origin_message=?1"),[origin],row).optional()?;
-   if let Some(item)=old { if item.owner==owner { tx.commit()?; return Ok(item); } return Err(rusqlite::Error::InvalidQuery); }
-   tx.execute("INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,created_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8)",params![id,owner,title.trim(),detail,origin,thread,due,now])?;
-   tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",params![id,owner,now,key,payload_hash])?;
-   let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(item)
-  }).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("origin is already tracked by another owner; pass the existing Open Thread instead".into()),other=>other})
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let payload_hash = format!(
+                "{:x}",
+                sha2::Sha256::digest(
+                    format!(
+                        "{}\0{}\0{}\0{}",
+                        title.trim(),
+                        detail.unwrap_or(""),
+                        origin.unwrap_or(""),
+                        check_in.as_deref().unwrap_or("")
+                    )
+                    .as_bytes(),
+                )
+            );
+            let replay: Option<(String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing, actor, action, saved_hash)) = replay {
+                let item: OpenThread =
+                    tx.query_row(&format!("{SELECT} WHERE id=?1"), [existing], row)?;
+                if actor == owner
+                    && item.owner == owner
+                    && action == "track"
+                    && saved_hash.as_deref() == Some(payload_hash.as_str())
+                {
+                    tx.commit()?;
+                    return Ok(item);
+                }
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if let Some(origin) = origin {
+                let old: Option<OpenThread> = tx
+                    .query_row(&format!("{SELECT} WHERE origin_message=?1"), [origin], row)
+                    .optional()?;
+                if let Some(item) = old {
+                    if item.owner == owner {
+                        tx.commit()?;
+                        return Ok(item);
+                    }
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            if let Some(due) = check_in.as_deref() {
+                if due <= now.as_str() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            let due = check_in.clone().unwrap_or(default_due);
+            let initial_snoozes = i64::from(check_in.is_some());
+            tx.execute(
+                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
+                params![id, owner, title.trim(), detail, origin, thread, due, initial_snoozes, now],
+            )?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
+                params![id, owner, now, key, payload_hash],
+            )?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            tx.commit()?;
+            Ok(item)
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
+                "origin or request_key conflicts with an existing Open Thread, or check_in is not in the future".into(),
+            ),
+            other => other,
+        })
     }
     pub fn list_open_threads(
         &self,
@@ -111,6 +226,62 @@ impl Store {
         }
         self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE (?1 IS NULL OR owner=?1) AND (?2 IS NULL OR state=?2) ORDER BY next_check_at,id"))?;let rows=q.query_map(params![owner,state],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
+    pub fn list_open_threads_page(
+        &self,
+        owner: &str,
+        state: Option<&str>,
+        thread_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<OpenThreadPage, StoreError> {
+        if let Some(s) = state.filter(|s| !STATES.contains(s)) {
+            return Err(StoreError::InvalidInput(format!("invalid state {s}")));
+        }
+        if owner.trim().is_empty() {
+            return Err(StoreError::InvalidInput("owner is required".into()));
+        }
+        let (cursor_at, cursor_id) = match cursor {
+            Some(raw) => {
+                let Some((at, id)) = raw.split_once('|') else {
+                    return Err(StoreError::InvalidInput("invalid cursor".into()));
+                };
+                if id.is_empty() {
+                    return Err(StoreError::InvalidInput("invalid cursor".into()));
+                }
+                (Some(norm(at)?), Some(id.to_string()))
+            }
+            None => (None, None),
+        };
+        let limit = limit.clamp(1, 100);
+        self.with_connection(|c| {
+            let mut q = c.prepare(&format!(
+                "{SELECT} WHERE owner=?1 AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR thread_id=?3)
+                   AND (?4 IS NULL OR next_check_at > ?4 OR (next_check_at = ?4 AND id > ?5))
+                 ORDER BY next_check_at,id LIMIT ?6"
+            ))?;
+            let rows = q.query_map(
+                params![
+                    owner,
+                    state,
+                    thread_id,
+                    cursor_at,
+                    cursor_id,
+                    limit as i64 + 1
+                ],
+                row,
+            )?;
+            let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+            let next_cursor = if items.len() > limit {
+                items.truncate(limit);
+                items.last()
+                    .map(|item| format!("{}|{}", item.next_check_at, item.id))
+            } else {
+                None
+            };
+            Ok(OpenThreadPage { items, next_cursor })
+        })
+    }
+
     pub fn settle_desk_events_with_provenance(
         &self,
         agent: &str,
@@ -149,9 +320,62 @@ impl Store {
         }
         let due = check_in.map(norm).transpose()?;
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let state=state.unwrap_or(&old.state);
-   let n=tx.execute("UPDATE open_threads SET state=?4,next_check_at=COALESCE(?5,next_check_at),task_id=COALESCE(?6,task_id),version=version+1,phase=CASE WHEN ?4='open' THEN 'scheduled' ELSE phase END,updated_at=?7 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,state,due,task_id,now])?;if n!=1{tx.commit()?;return Ok(None)}
-   tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,version+1,old.cycle,actor,reason.unwrap_or("update"),now,key])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<OpenThread> = tx
+                .query_row(
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),
+                    params![id, owner, version],
+                    row,
+                )
+                .optional()?;
+            let Some(old) = old else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let state = state.unwrap_or(&old.state);
+            let closing = matches!(state, "tasked" | "done" | "dropped" | "dormant");
+            let phase = if closing {
+                "off"
+            } else if state == "open" {
+                "scheduled"
+            } else {
+                old.phase.as_str()
+            };
+            let completion = (state == "done").then(|| reason.unwrap_or("done").to_string());
+            let n = tx.execute(
+                "UPDATE open_threads SET state=?4,next_check_at=COALESCE(?5,next_check_at),task_id=COALESCE(?6,task_id),version=version+1,
+                   phase=?7,completion_note=COALESCE(?8,completion_note),
+                   check_event=CASE WHEN ?9 THEN NULL ELSE check_event END,
+                   check_inbox_id=CASE WHEN ?9 THEN NULL ELSE check_inbox_id END,
+                   check_version=CASE WHEN ?9 THEN NULL ELSE check_version END,
+                   updated_at=?10
+                 WHERE id=?1 AND owner=?2 AND version=?3",
+                params![id, owner, version, state, due, task_id, phase, completion, closing, now],
+            )?;
+            if n != 1 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            if closing {
+                retire_open_thread_check_tx(&tx, &old, &now)?;
+            }
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    version + 1,
+                    old.cycle,
+                    actor,
+                    if state == old.state { "update" } else { state },
+                    now,
+                    key
+                ],
+            )?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            tx.commit()?;
+            Ok(Some(item))
+        })
     }
     pub fn edit_open_thread(
         &self,
@@ -160,7 +384,6 @@ impl Store {
         version: i64,
         title: Option<&str>,
         detail: Option<&str>,
-        new_owner: Option<&str>,
         key: &str,
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
@@ -168,12 +391,35 @@ impl Store {
         if title.is_some_and(|t| t.trim().is_empty()) {
             return Err(StoreError::InvalidInput("title must not be empty".into()));
         }
-        if let Some(dest) = new_owner {
-            if self.get_agent(dest)?.is_none() {
-                return Err(StoreError::InvalidInput("new owner does not exist".into()));
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<OpenThread> = tx
+                .query_row(
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),
+                    params![id, owner, version],
+                    row,
+                )
+                .optional()?;
+            let Some(old) = old else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let n = tx.execute(
+                "UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),version=version+1,updated_at=?6 WHERE id=?1 AND owner=?2 AND version=?3",
+                params![id, owner, version, title.map(str::trim), detail, now],
+            )?;
+            if n != 1 {
+                tx.commit()?;
+                return Ok(None);
             }
-        }
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if new_owner.is_some_and(|n|n!=owner) && old.origin_message.is_some() && old.thread_id.as_deref().is_some_and(|t|t.starts_with("direct:")){return Err(rusqlite::Error::InvalidQuery)}let n=tx.execute("UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),owner=COALESCE(?6,owner),cycle=cycle+CASE WHEN ?6 IS NOT NULL AND ?6!=owner THEN 1 ELSE 0 END,version=version+1,updated_at=?7 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,title.map(str::trim),detail,new_owner,now])?;if n!=1{return Err(rusqlite::Error::QueryReturnedNoRows)}if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'edit_or_pass',?5,?6)",params![id,version+1,old.cycle,owner,now,key])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(out))})
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'edit',?5,?6)",
+                params![id, version + 1, old.cycle, owner, now, key],
+            )?;
+            let out = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            tx.commit()?;
+            Ok(Some(out))
+        })
     }
     pub fn track_open_thread_origin(
         &self,
@@ -184,32 +430,135 @@ impl Store {
         request_key: &str,
         now: &str,
     ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_origin_with_check(
+            owner,
+            title,
+            detail,
+            message_id,
+            request_key,
+            now,
+            None,
+        )
+    }
+
+    pub fn track_open_thread_origin_with_check(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        message_id: &str,
+        request_key: &str,
+        now: &str,
+        check_in: Option<&str>,
+    ) -> Result<OpenThread, StoreError> {
         let now = norm(now)?;
+        let check_in = check_in.map(norm).transpose()?;
         if title.trim().is_empty() || owner.trim().is_empty() || request_key.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "owner, title and request_key are required".into(),
             ));
         }
         let id = format!("le-{}", Uuid::new_v4());
-        let due = norm(
+        let default_due = norm(
             &(DateTime::parse_from_rfc3339(&now).unwrap().to_utc() + Duration::hours(24))
                 .to_rfc3339(),
         )?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;
-            let origin:Option<(Option<String>,i64)>=tx.query_row("SELECT thread_id,eligible FROM loose_origins WHERE message_id=?1 AND owner=?2",params![message_id,owner],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let Some((thread,eligible))=origin else{return Err(rusqlite::Error::QueryReturnedNoRows)};
-            if eligible==0{return Err(rusqlite::Error::InvalidQuery)}
-            let thread=thread.unwrap_or_default();
-            let visible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",params![thread,owner],|r|r.get(0))?;
-            if !visible{return Err(rusqlite::Error::InvalidQuery)}
-            if let Some(existing)=tx.query_row(&format!("{SELECT} WHERE origin_message=?1"),[message_id],row).optional()? {if existing.owner==owner{tx.commit()?;return Ok(existing)}return Err(rusqlite::Error::InvalidQuery)}
-            let payload_hash=format!("{:x}",sha2::Sha256::digest(format!("{}\0{}\0{}",title.trim(),detail.unwrap_or(""),message_id).as_bytes()));
-            let replay:Option<(String,String,String,Option<String>)>=tx.query_row("SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",[request_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            if let Some((existing,actor,action,saved_hash))=replay { let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[existing],row)?; if actor==owner&&action=="track"&&saved_hash.as_deref()==Some(payload_hash.as_str()){tx.commit()?;return Ok(item)} return Err(rusqlite::Error::InvalidQuery); }
-            tx.execute("INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,created_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8)",params![id,owner,title.trim(),detail,message_id,thread,due,now])?;
-            tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",params![id,owner,now,request_key,payload_hash])?;
-            let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(item)
-        }).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery|rusqlite::Error::QueryReturnedNoRows)=>StoreError::InvalidInput("origin is unavailable, ineligible, or already owned by another desk".into()),other=>other})
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let origin: Option<(Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT thread_id,eligible FROM loose_origins WHERE message_id=?1 AND owner=?2",
+                    params![message_id, owner],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((thread, eligible)) = origin else {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            };
+            if eligible == 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let thread = thread.filter(|thread| !thread.is_empty());
+            if let Some(thread) = thread.as_deref() {
+                let visible: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",
+                    params![thread, owner],
+                    |r| r.get(0),
+                )?;
+                if !visible {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            if let Some(existing) = tx
+                .query_row(&format!("{SELECT} WHERE origin_message=?1"), [message_id], row)
+                .optional()?
+            {
+                if existing.owner == owner {
+                    tx.commit()?;
+                    return Ok(existing);
+                }
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let payload_hash = format!(
+                "{:x}",
+                sha2::Sha256::digest(
+                    format!(
+                        "{}\0{}\0{}\0{}",
+                        title.trim(),
+                        detail.unwrap_or(""),
+                        message_id,
+                        check_in.as_deref().unwrap_or("")
+                    )
+                    .as_bytes(),
+                )
+            );
+            let replay: Option<(String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",
+                    [request_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing, actor, action, saved_hash)) = replay {
+                let item: OpenThread =
+                    tx.query_row(&format!("{SELECT} WHERE id=?1"), [existing], row)?;
+                if actor == owner
+                    && item.owner == owner
+                    && action == "track"
+                    && saved_hash.as_deref() == Some(payload_hash.as_str())
+                {
+                    tx.commit()?;
+                    return Ok(item);
+                }
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if let Some(due) = check_in.as_deref() {
+                if due <= now.as_str() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            let due = check_in.clone().unwrap_or(default_due);
+            let initial_snoozes = i64::from(check_in.is_some());
+            tx.execute(
+                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
+                params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now],
+            )?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
+                params![id, owner, now, request_key, payload_hash],
+            )?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            tx.commit()?;
+            Ok(item)
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
+                StoreError::InvalidInput(
+                    "origin is unavailable, ineligible, already owned by another desk, or check_in is not in the future".into(),
+                )
+            }
+            other => other,
+        })
     }
     pub fn begin_tool_intent(
         &self,
@@ -311,30 +660,157 @@ impl Store {
         limit: usize,
     ) -> Result<usize, StoreError> {
         let now = norm(now)?;
-        let ids=self.with_connection(|c|{let mut q=c.prepare("SELECT id,task_id FROM open_threads WHERE task_id IS NOT NULL AND state NOT IN ('done','dropped','dormant') ORDER BY id")?;let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;rows.collect::<Result<Vec<_>,_>>()})?;
-        let ids: Vec<_> = if limit == 0 {
-            Vec::new()
-        } else {
-            ids.into_iter().take(limit).collect()
-        };
+        if limit == 0 {
+            return Ok(0);
+        }
+        let candidates = self.with_connection(|c| {
+            let mut q = c.prepare(
+                "SELECT id,task_id FROM open_threads WHERE task_id IS NOT NULL AND state NOT IN ('done','dropped','dormant') ORDER BY id",
+            )?;
+            let linked = q
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut actionable = Vec::new();
+            for (id, task_id) in linked {
+                let status: Option<String> = c
+                    .query_row(
+                        "SELECT status FROM tasks WHERE id=?1",
+                        [task_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let terminal_or_missing = status.as_deref().is_none_or(|status| {
+                    matches!(status, "done" | "failed" | "cancelled")
+                });
+                if terminal_or_missing {
+                    actionable.push((id, task_id));
+                    if actionable.len() >= limit.min(100) {
+                        break;
+                    }
+                }
+            }
+            Ok(actionable)
+        })?;
         let mut changed = 0;
-        for (id, task_id) in ids {
-            let task = self.get_task(&task_id)?;
-            let state = match task.as_ref().map(|t| &t.status) {
-                Some(super::TaskStatus::Done) => Some("done"),
-                Some(super::TaskStatus::Failed | super::TaskStatus::Cancelled) | None => {
-                    Some("open")
+        for (id, task_id) in candidates {
+            let did_change = self.with_connection(|c| {
+                let tx = c.unchecked_transaction()?;
+                let Some(item) = tx
+                    .query_row(
+                        &format!("{SELECT} WHERE id=?1 AND task_id=?2 AND state NOT IN ('done','dropped','dormant')"),
+                        params![id, task_id],
+                        row,
+                    )
+                    .optional()?
+                else {
+                    tx.commit()?;
+                    return Ok(false);
+                };
+                let task_row: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status,result_json FROM tasks WHERE id=?1",
+                        [task_id.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let summary = task_row.as_ref().and_then(|(_, result)| {
+                    result.as_deref().and_then(|raw| {
+                        serde_json::from_str::<serde_json::Value>(raw).ok()?["summary"]
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                });
+                let (state, detach, completion, note, action) = match task_row.as_ref().map(|(status, _)| status.as_str()) {
+                    Some("done") => (
+                        "done",
+                        false,
+                        summary.clone(),
+                        Some(format!(
+                            "Open Thread {} finished with linked task {}: {}",
+                            item.id,
+                            task_id,
+                            summary.clone().unwrap_or_else(|| "done".into())
+                        )),
+                        "task_reconciled",
+                    ),
+                    Some(status @ ("failed" | "cancelled")) => (
+                        "open",
+                        true,
+                        None,
+                        Some(format!(
+                            "Open Thread {} returned to you because linked task {} finished as {}.",
+                            item.id, task_id, status
+                        )),
+                        "task_reconciled",
+                    ),
+                    None => (
+                        "open",
+                        true,
+                        None,
+                        Some(format!(
+                            "Open Thread {} returned to you because linked task {} is missing.",
+                            item.id, task_id
+                        )),
+                        "task_missing",
+                    ),
+                    _ => {
+                        tx.commit()?;
+                        return Ok(false);
+                    }
+                };
+                let new_cycle = if detach { item.cycle + 1 } else { item.cycle };
+                let next_check = if detach { now.as_str() } else { item.next_check_at.as_str() };
+                let phase = if detach { "scheduled" } else { "off" };
+                let rows = tx.execute(
+                    "UPDATE open_threads SET state=?4,phase=?5,task_id=CASE WHEN ?6 THEN NULL ELSE task_id END,
+                       completion_note=COALESCE(?7,completion_note),next_check_at=?8,cycle=?9,
+                       checks=CASE WHEN ?6 THEN 0 ELSE checks END,snoozes=CASE WHEN ?6 THEN 0 ELSE snoozes END,
+                       check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?10
+                     WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state NOT IN ('done','dropped','dormant')",
+                    params![
+                        item.id,
+                        item.owner,
+                        item.version,
+                        state,
+                        phase,
+                        detach,
+                        completion,
+                        next_check,
+                        new_cycle,
+                        now,
+                        task_id
+                    ],
+                )?;
+                if rows != 1 {
+                    tx.commit()?;
+                    return Ok(false);
                 }
-                _ => None,
-            };
-            if let Some(state) = state {
-                let items = self.list_open_threads(None, None)?;
-                if let Some(item) = items.into_iter().find(|i| i.id == id) {
-                    let due = (state == "open").then_some(now.as_str());
-                    let new_cycle = item.cycle + 1;
-                    if self.with_connection(|c|{let tx=c.unchecked_transaction()?;            let note=task.as_ref().and_then(|t|(state=="done").then(||t.result.as_ref().map(|r|r.summary.clone())).flatten());
-                    let changed = tx.execute("UPDATE open_threads SET state=?4,phase='scheduled',task_id=CASE WHEN ?4='open' THEN NULL ELSE task_id END,completion_note=COALESCE(?8,completion_note),next_check_at=COALESCE(?5,next_check_at),cycle=?6,checks=0,snoozes=0,check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?7 WHERE id=?1 AND owner=?2 AND version=?3",params![id,item.owner,item.version,state,due,new_cycle,now,note])?;if changed==1 {if let Some(row_id)=item.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;} let action=if task.is_some(){"task_reconciled"}else{"task_missing"};tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system',?4,?5,?6)",params![id,item.version+1,new_cycle,action,now,format!("task-reconcile:{id}:{new_cycle}")])?;}tx.commit()?;Ok(changed==1)})? { changed+=1; }
+                retire_open_thread_check_tx(&tx, &item, &now)?;
+                tx.execute(
+                    "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system',?4,?5,?6)",
+                    params![
+                        item.id,
+                        item.version + 1,
+                        new_cycle,
+                        action,
+                        now,
+                        format!("task-reconcile:{}:{}:{}", item.id, task_id, item.version)
+                    ],
+                )?;
+                if let Some(note) = note {
+                    insert_open_thread_note_tx(
+                        &tx,
+                        &item,
+                        &format!("task:{task_id}:{}", item.version + 1),
+                        note,
+                        &now,
+                    )?;
                 }
+                tx.commit()?;
+                Ok(true)
+            })?;
+            if did_change {
+                changed += 1;
             }
         }
         Ok(changed)
@@ -348,15 +824,138 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        let status = self
-            .get_task(task_id)?
-            .ok_or_else(|| StoreError::InvalidInput("task not found".into()))?;
-        let state = match status.status {
-            super::TaskStatus::Done => "done",
-            super::TaskStatus::Failed | super::TaskStatus::Cancelled => "open",
-            _ => "tasked",
-        };
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let next=if state=="open"{now.clone()}else{old.next_check_at.clone()};tx.execute("UPDATE open_threads SET state=?4,phase=CASE WHEN ?4='open' THEN 'scheduled' ELSE 'off' END,task_id=?5,next_check_at=?6,check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?7 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,state,task_id,next,now])?;tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'task_link',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("task-link:{id}:{task_id}:{version}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<OpenThread> = tx
+                .query_row(
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),
+                    params![id, owner, version],
+                    row,
+                )
+                .optional()?;
+            let Some(old) = old else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if !matches!(old.state.as_str(), "open" | "asked") {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let task_row: Option<(String, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT status,result_json,title FROM tasks WHERE id=?1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((status, result_json, task_title)) = task_row else {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            };
+            let summary = result_json.as_deref().and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw).ok()?["summary"]
+                    .as_str()
+                    .map(str::to_string)
+            });
+            let (state, linked_task, phase, next, cycle, checks, snoozes, completion, note) =
+                match status.as_str() {
+                    "done" => (
+                        "done",
+                        Some(task_id),
+                        "off",
+                        old.next_check_at.clone(),
+                        old.cycle,
+                        old.checks,
+                        old.snoozes,
+                        summary.clone(),
+                        Some(format!(
+                            "Open Thread {} finished with linked task {}: {}",
+                            old.id,
+                            task_id,
+                            summary.unwrap_or_else(|| task_title.clone())
+                        )),
+                    ),
+                    "failed" | "cancelled" => (
+                        "open",
+                        None,
+                        "scheduled",
+                        now.clone(),
+                        old.cycle + 1,
+                        0,
+                        0,
+                        None,
+                        Some(format!(
+                            "Open Thread {} returned to you because linked task {} finished as {}.",
+                            old.id, task_id, status
+                        )),
+                    ),
+                    _ => (
+                        "tasked",
+                        Some(task_id),
+                        "off",
+                        old.next_check_at.clone(),
+                        old.cycle,
+                        old.checks,
+                        old.snoozes,
+                        None,
+                        None,
+                    ),
+                };
+            let changed = tx.execute(
+                "UPDATE open_threads SET state=?4,phase=?5,task_id=?6,next_check_at=?7,cycle=?8,checks=?9,snoozes=?10,
+                   completion_note=COALESCE(?11,completion_note),check_event=NULL,check_inbox_id=NULL,check_version=NULL,
+                   version=version+1,updated_at=?12
+                 WHERE id=?1 AND owner=?2 AND version=?3 AND state IN ('open','asked')",
+                params![
+                    id,
+                    owner,
+                    version,
+                    state,
+                    phase,
+                    linked_task,
+                    next,
+                    cycle,
+                    checks,
+                    snoozes,
+                    completion,
+                    now
+                ],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            retire_open_thread_check_tx(&tx, &old, &now)?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'task_link',?5,?6)",
+                params![
+                    id,
+                    version + 1,
+                    cycle,
+                    owner,
+                    now,
+                    format!("task-link:{id}:{task_id}:{version}")
+                ],
+            )?;
+            if let Some(note) = note {
+                insert_open_thread_note_tx(
+                    &tx,
+                    &old,
+                    &format!("link:{task_id}:{}", version + 1),
+                    note,
+                    &now,
+                )?;
+            }
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            tx.commit()?;
+            Ok(Some(item))
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
+                "only an open or asked Open Thread can be linked to a task".into(),
+            ),
+            StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                StoreError::InvalidInput("task not found or Open Thread changed".into())
+            }
+            other => other,
+        })
     }
     pub fn snooze_open_thread(
         &self,
@@ -373,7 +972,7 @@ impl Store {
                 "check_in must be in the future".into(),
             ));
         }
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if old.snoozes>=2{return Err(rusqlite::Error::InvalidQuery)}tx.execute("UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?4,snoozes=snoozes+1,version=version+1,updated_at=?5 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,due,now])?;if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'snooze',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("snooze:{id}:{version}")])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(out))}).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("Open Thread has reached the two-snooze limit".into()),other=>other})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if old.snoozes>=2{return Err(rusqlite::Error::InvalidQuery)}let changed=tx.execute("UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?4,snoozes=snoozes+1,version=version+1,updated_at=?5 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,due,now])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'snooze',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("snooze:{id}:{version}")])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(out))}).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("Open Thread has reached the two-snooze limit".into()),other=>other})
     }
     pub fn expire_open_thread_check(
         &self,
@@ -382,7 +981,7 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let phase=if old.checks>=3{"queued"}else{"scheduled"};let due=if phase=="queued"{now.clone()}else{(DateTime::parse_from_rfc3339(&now).unwrap().to_utc()+Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true)};tx.execute("UPDATE open_threads SET phase=?2,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1 AND version=?5",params![id,phase,due,now,old.version])?;if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let phase=if old.checks>=3{"queued"}else{"scheduled"};let due=now.clone();let changed=tx.execute("UPDATE open_threads SET phase=?2,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1 AND version=?5",params![id,phase,due,now,old.version])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
     }
 }
 
@@ -476,19 +1075,14 @@ mod tests {
         let item = store
             .track_open_thread("a", "linked", None, None, None, now, "linked-key")
             .unwrap();
-        store
+        let linked = store
             .link_open_thread_task(&item.id, "a", item.version, "task-1", now)
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            store
-                .reconcile_open_thread_tasks("2026-12-16T00:00:00Z", 100)
-                .unwrap(),
-            1
-        );
-        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
-        assert_eq!(after.state, "open");
-        assert!(after.task_id.is_none());
-        assert_eq!(after.cycle, item.cycle + 1);
+        assert_eq!(linked.state, "open");
+        assert!(linked.task_id.is_none());
+        assert_eq!(linked.cycle, item.cycle + 1);
+        assert_eq!(linked.next_check_at, now);
         assert_eq!(
             store
                 .reconcile_open_thread_tasks("2026-12-16T00:00:00Z", 100)
@@ -547,11 +1141,315 @@ mod tests {
             .unwrap();
         assert_eq!(expired.phase, "scheduled");
         assert_eq!(expired.checks, 1);
+        assert_eq!(expired.next_check_at, "2026-12-16T10:00:00Z");
         assert!(
             store
                 .expire_open_thread_check(&item.id, check_row_id, "2026-12-17T10:00:00Z")
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn reconcile_detaches_a_task_that_fails_after_linking() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let task = Task::dispatched_to(
+            "task-race".into(),
+            "session-1".into(),
+            "t".into(),
+            "d".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "a",
+            now.into(),
+        );
+        store.create_task(&task).unwrap();
+        let item = store
+            .track_open_thread("a", "race", None, None, None, now, "race-key")
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "task-race", now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "tasked");
+        assert_eq!(linked.task_id.as_deref(), Some("task-race"));
+        store
+            .with_connection(|c| {
+                c.execute("UPDATE tasks SET status='failed' WHERE id='task-race'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .reconcile_open_thread_tasks("2026-12-16T00:00:00Z", 100)
+                .unwrap(),
+            1
+        );
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert_eq!(after.cycle, item.cycle + 1);
+        assert_eq!(
+            store
+                .reconcile_open_thread_tasks("2026-12-16T00:00:00Z", 100)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn initial_check_in_is_atomic_and_replay_does_not_spend_snooze_budget() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        assert!(
+            store
+                .track_open_thread_with_check(
+                    "a",
+                    "bad",
+                    None,
+                    None,
+                    None,
+                    now,
+                    "bad-key",
+                    Some(now),
+                )
+                .is_err()
+        );
+        assert!(store.list_open_threads(Some("a"), None).unwrap().is_empty());
+        let first = store
+            .track_open_thread_with_check(
+                "a",
+                "later",
+                None,
+                None,
+                None,
+                now,
+                "atomic-key",
+                Some("2026-12-15T12:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(first.next_check_at, "2026-12-15T12:00:00Z");
+        assert_eq!(first.snoozes, 1);
+        let replay = store
+            .track_open_thread_with_check(
+                "a",
+                "later",
+                None,
+                None,
+                None,
+                now,
+                "atomic-key",
+                Some("2026-12-15T12:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(replay.id, first.id);
+        assert_eq!(replay.snoozes, 1);
+    }
+
+    #[test]
+    fn list_page_uses_a_stable_cursor() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let mut ids = Vec::new();
+        for (title, hour) in [("one", 11), ("two", 12), ("three", 13)] {
+            ids.push(
+                store
+                    .track_open_thread_with_check(
+                        "a",
+                        title,
+                        None,
+                        None,
+                        None,
+                        now,
+                        &format!("page-{title}"),
+                        Some(&format!("2026-12-15T{hour}:00:00Z")),
+                    )
+                    .unwrap()
+                    .id,
+            );
+        }
+        let first = store
+            .list_open_threads_page("a", None, None, None, 2)
+            .unwrap();
+        assert_eq!(first.items.len(), 2);
+        let cursor = first.next_cursor.clone().unwrap();
+        let second = store
+            .list_open_threads_page("a", None, None, Some(&cursor), 2)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert!(second.next_cursor.is_none());
+        let seen: Vec<_> = first
+            .items
+            .iter()
+            .chain(&second.items)
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn done_and_link_retire_the_exact_waking_check() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let event_for = |item_id: &str| super::super::desk_inbox::NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "loose_end".into(),
+            summary: "check".into(),
+            payload: Some(serde_json::json!({"open_thread_id": item_id})),
+            deadline_at: Some("2026-12-16T10:00:00Z".into()),
+            wake: true,
+            priority: 10,
+            ..Default::default()
+        };
+        let done = store
+            .track_open_thread("a", "done", None, None, None, now, "done-key")
+            .unwrap();
+        assert!(
+            store
+                .issue_open_thread_check_with_event(
+                    &done.id,
+                    done.version,
+                    &event_for(&done.id),
+                    "2026-12-16T10:00:00Z",
+                    now,
+                )
+                .unwrap()
+        );
+        let checking = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == done.id)
+            .unwrap();
+        let check_id = checking.check_inbox_id.clone().unwrap();
+        let finished = store
+            .update_open_thread(
+                &done.id,
+                "a",
+                checking.version,
+                Some("done"),
+                None,
+                None,
+                Some("finished"),
+                "a",
+                "done-change",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.state, "done");
+        let row = store.get_desk_event("a", &check_id).unwrap().unwrap();
+        assert!(row.resolved_at.is_some());
+        assert_eq!(row.resolution.as_deref(), Some("superseded"));
+
+        let task = Task::dispatched_to(
+            "task-link-check".into(),
+            "session-1".into(),
+            "t".into(),
+            "d".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "a",
+            now.into(),
+        );
+        store.create_task(&task).unwrap();
+        let linked_item = store
+            .track_open_thread("a", "link", None, None, None, now, "link-key")
+            .unwrap();
+        assert!(
+            store
+                .issue_open_thread_check_with_event(
+                    &linked_item.id,
+                    linked_item.version,
+                    &event_for(&linked_item.id),
+                    "2026-12-16T10:00:00Z",
+                    now,
+                )
+                .unwrap()
+        );
+        let checking = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == linked_item.id)
+            .unwrap();
+        let check_id = checking.check_inbox_id.clone().unwrap();
+        let linked = store
+            .link_open_thread_task(
+                &linked_item.id,
+                "a",
+                checking.version,
+                "task-link-check",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "tasked");
+        let row = store.get_desk_event("a", &check_id).unwrap().unwrap();
+        assert!(row.resolved_at.is_some());
+        assert_eq!(row.resolution.as_deref(), Some("superseded"));
+    }
+    #[test]
+    fn unsend_drops_origin_threads_and_retires_the_exact_waking_check() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let dm = store
+            .send_direct_message(("agent", "a"), ("human", "local"), "origin", "dm-key", now)
+            .unwrap();
+        let item = store
+            .track_open_thread(
+                "a",
+                "unsent origin",
+                None,
+                Some(&dm.event_id),
+                Some(&dm.thread_id),
+                now,
+                "unsend-track",
+            )
+            .unwrap();
+        let event = super::super::desk_inbox::NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "loose_end".into(),
+            summary: "check".into(),
+            payload: Some(serde_json::json!({"open_thread_id": item.id})),
+            deadline_at: Some("2026-12-16T10:00:00Z".into()),
+            wake: true,
+            priority: 10,
+            ..Default::default()
+        };
+        assert!(
+            store
+                .issue_open_thread_check_with_event(
+                    &item.id,
+                    item.version,
+                    &event,
+                    "2026-12-16T10:00:00Z",
+                    now,
+                )
+                .unwrap()
+        );
+        let checking = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == item.id)
+            .unwrap();
+        let check_id = checking.check_inbox_id.clone().unwrap();
+        store
+            .unsend_message(&dm.event_id, Some(&dm.thread_id), ("agent", "a"), now)
+            .unwrap();
+        let after = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == item.id)
+            .unwrap();
+        assert_eq!(after.state, "dropped");
+        assert!(after.check_inbox_id.is_none());
+        let row = store.get_desk_event("a", &check_id).unwrap().unwrap();
+        assert!(row.resolved_at.is_some());
+        assert_eq!(row.resolution.as_deref(), Some("superseded"));
     }
 }

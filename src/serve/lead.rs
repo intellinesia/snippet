@@ -1111,6 +1111,8 @@ static START_CHECK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI
 const START_CHECK_EVERY_SECS: i64 = 30;
 static INVISIBLE_ASK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 const INVISIBLE_ASK_EVERY_SECS: i64 = 60;
+static OPEN_THREAD_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const OPEN_THREAD_SWEEP_EVERY_SECS: i64 = 60;
 
 pub async fn dispatch_loop(daemon: Shared) {
     loop {
@@ -1163,7 +1165,17 @@ pub async fn dispatch_loop(daemon: Shared) {
         if last_sweep == 0 || sweep_now.timestamp() - last_sweep >= 60 {
             SEAT_SWEEP_AT.store(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);
             super::stall::seat_sweep(&daemon.store, sweep_now);
-            super::stall::open_thread_sweep(&daemon.store, sweep_now);
+        }
+        let open_thread_now = chrono::Utc::now();
+        if open_thread_now.timestamp()
+            - OPEN_THREAD_SWEEP_AT.load(std::sync::atomic::Ordering::Relaxed)
+            >= OPEN_THREAD_SWEEP_EVERY_SECS
+        {
+            OPEN_THREAD_SWEEP_AT.store(
+                open_thread_now.timestamp(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            super::stall::open_thread_sweep(&daemon.store, open_thread_now);
         }
         for (session, notice) in super::stall::owed_sweep(&daemon.store, chrono::Utc::now()) {
             daemon
