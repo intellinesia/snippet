@@ -302,7 +302,8 @@ impl Store {
             let reply = event.reply_thread.clone().or(open.reply_thread.clone());
             let deadline = deadline.clone().or(open.deadline_at.clone());
             let merged = self.with_connection(|conn| {
-                conn.execute(
+                let tx = conn.unchecked_transaction()?;
+                let changed = tx.execute(
                     "UPDATE desk_inbox SET summary = ?2, payload_json = ?3, is_mention = MAX(is_mention, ?4),
                          priority = MAX(priority, ?5), updated_at = ?6, created_at = ?7,
                          reply_thread = ?8, deadline_at = ?9, wake = MAX(wake, ?10)
@@ -319,7 +320,14 @@ impl Store {
                         deadline,
                         event.wake as i64
                     ],
-                )
+                )?;
+                if changed > 0 {
+                    if let Some(origin) = event.payload.as_ref().and_then(|p| p.get("origin_message_id")).and_then(Value::as_str) {
+                        tx.execute("INSERT OR IGNORE INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible) VALUES(?1,?2,?3,?4,?5)", params![open.id,origin,agent,event.thread_id,event.payload.as_ref().and_then(|p|p.get("open_thread_eligible")).and_then(Value::as_bool).unwrap_or(false) as i64])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(changed)
             })?;
             if merged > 0 {
                 return self
@@ -337,7 +345,8 @@ impl Store {
         }
         let id = new_id();
         self.with_connection(|conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 &format!(
                     "INSERT INTO desk_inbox ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, NULL, NULL, NULL, 0)"
                 ),
@@ -356,7 +365,11 @@ impl Store {
                     event.wake as i64,
                     now
                 ],
-            )
+            )?;
+            if let Some(origin) = event.payload.as_ref().and_then(|p| p.get("origin_message_id")).and_then(Value::as_str) {
+                tx.execute("INSERT OR IGNORE INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible) VALUES(?1,?2,?3,?4,?5)", params![id,origin,agent,event.thread_id,event.payload.as_ref().and_then(|p|p.get("open_thread_eligible")).and_then(Value::as_bool).unwrap_or(false) as i64])?;
+            }
+            tx.commit()
         })?;
         self.get_desk_event(agent, &id)?
             .ok_or_else(|| StoreError::InvalidInput("inserted event vanished".into()))
@@ -467,6 +480,9 @@ impl Store {
             for id in ids {
                 conn.execute(
                     "UPDATE desk_inbox SET presented_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
+                         resolved_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE resolved_at END,
+                         resolution = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN 'fyi' ELSE resolution END,
+                         updated_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE updated_at END,
                          attempts = attempts + 1
                      WHERE id = ?1",
                     params![id, now],
@@ -1060,6 +1076,49 @@ mod tests {
             ids.contains(&loud.id.as_str()) && ids.contains(&quiet.id.as_str()),
             "{ids:?}"
         );
+    }
+
+    #[test]
+    fn loose_end_notes_settle_as_fyi_when_presented() {
+        let store = Store::open_in_memory().unwrap();
+        let note = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "loose_end_note".into(),
+                    summary: "linked task finished".into(),
+                    wake: false,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        let quiet_actionable = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "progress".into(),
+                    summary: "still open".into(),
+                    wake: false,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        store
+            .mark_desk_events_presented(
+                &[note.id.clone(), quiet_actionable.id.clone()],
+                "2026-11-26T10:00:30Z",
+            )
+            .unwrap();
+        let note = store.get_desk_event("a", &note.id).unwrap().unwrap();
+        assert!(note.resolved_at.is_some());
+        assert_eq!(note.resolution.as_deref(), Some("fyi"));
+        let quiet_actionable = store
+            .get_desk_event("a", &quiet_actionable.id)
+            .unwrap()
+            .unwrap();
+        assert!(quiet_actionable.resolved_at.is_none());
     }
 
     #[test]

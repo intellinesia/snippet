@@ -933,6 +933,34 @@ mod tests {
         assert_eq!(hidden, vec!["s-hidden".to_string()]);
     }
 
+    #[test]
+    fn unposted_open_thread_asks_do_not_count_as_needs_you() {
+        let store = Store::open_in_memory().unwrap();
+        make_agent(&store, "w");
+        let item = store
+            .track_open_thread(
+                "w",
+                "unposted",
+                None,
+                None,
+                None,
+                "2026-12-08T09:00:00Z",
+                "unposted-key",
+            )
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET state='asked' WHERE id=?1",
+                    [item.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (_, needs_you) = agent_presence_and_needs(&store, "w");
+        assert_eq!(needs_you, 0);
+    }
+
     #[tokio::test]
     async fn lead_review_after_send_back_is_not_needs_you() {
         crate::harness::presence::clear_presence_for_test();

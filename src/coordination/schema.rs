@@ -428,7 +428,9 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              presented_at TEXT,
              resolved_at TEXT,
              resolution TEXT,
-             attempts INTEGER NOT NULL DEFAULT 0
+             attempts INTEGER NOT NULL DEFAULT 0,
+             settled_via TEXT,
+             settled_link TEXT
          );
          CREATE INDEX IF NOT EXISTS desk_inbox_open
              ON desk_inbox(agent_id, resolved_at);
@@ -438,6 +440,72 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              ON desk_inbox(agent_id, source_ref);
          CREATE INDEX IF NOT EXISTS desk_inbox_pending
              ON desk_inbox(resolved_at, presented_at, created_at);
+         CREATE TABLE IF NOT EXISTS open_threads (
+             id TEXT PRIMARY KEY NOT NULL,
+             owner TEXT NOT NULL,
+             title TEXT NOT NULL,
+             origin_message TEXT,
+             thread_id TEXT,
+             state TEXT NOT NULL CHECK(state IN ('open','tasked','asked','done','dropped','dormant')),
+             next_check_at TEXT NOT NULL,
+             checks INTEGER NOT NULL DEFAULT 0,
+             chases INTEGER NOT NULL DEFAULT 0,
+             task_id TEXT,
+             settled_via TEXT,
+             settled_link TEXT,
+             version INTEGER NOT NULL DEFAULT 1,
+             cycle INTEGER NOT NULL DEFAULT 1,
+             phase TEXT NOT NULL DEFAULT 'scheduled',
+             snoozes INTEGER NOT NULL DEFAULT 0,
+             check_event TEXT,
+             check_inbox_id TEXT,
+             check_version INTEGER,
+             asked_message TEXT,
+             chase_due_at TEXT,
+             action_requested INTEGER NOT NULL DEFAULT 0,
+             detail TEXT,
+             completion_note TEXT,
+             created_at TEXT NOT NULL,
+             updated_at TEXT
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS open_threads_origin ON open_threads(origin_message) WHERE origin_message IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS open_threads_due ON open_threads(state, next_check_at);
+         CREATE INDEX IF NOT EXISTS open_threads_task ON open_threads(task_id);
+         CREATE INDEX IF NOT EXISTS open_threads_owner_state ON open_threads(owner,state);
+         CREATE INDEX IF NOT EXISTS open_threads_asked ON open_threads(asked_message);
+         CREATE TABLE IF NOT EXISTS tool_intents (
+             request_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, inbox_ids TEXT NOT NULL,
+             exec_name TEXT NOT NULL, destination TEXT, status TEXT NOT NULL,
+             result_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS loose_changes (
+             item_id TEXT NOT NULL, version INTEGER NOT NULL, cycle INTEGER NOT NULL,
+             actor TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL,
+             request_key TEXT NOT NULL UNIQUE, payload_hash TEXT, PRIMARY KEY(item_id,version)
+         );
+         CREATE TABLE IF NOT EXISTS loose_origins (
+             inbox_id TEXT NOT NULL, message_id TEXT NOT NULL, owner TEXT NOT NULL,
+             thread_id TEXT, eligible INTEGER NOT NULL, PRIMARY KEY(inbox_id,message_id)
+         );
+         CREATE TABLE IF NOT EXISTS loose_reviews (
+             owner TEXT NOT NULL, local_day TEXT NOT NULL, cutoff TEXT NOT NULL,
+             event_id TEXT NOT NULL, candidates_json TEXT NOT NULL,
+             PRIMARY KEY(owner,local_day)
+         );
+         CREATE TABLE IF NOT EXISTS attention_posts (
+             post_key TEXT PRIMARY KEY, local_day TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
+             owner TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL,
+             event_id TEXT UNIQUE, created_at TEXT NOT NULL, sent_at TEXT,
+             UNIQUE(local_day,owner), UNIQUE(local_day,slot)
+         );
+         CREATE TABLE IF NOT EXISTS attention_items (
+             post_key TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
+             cycle INTEGER NOT NULL, rung TEXT NOT NULL,
+             PRIMARY KEY(post_key,kind,item_id), UNIQUE(kind,item_id,cycle,rung)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS desk_inbox_open_thread_source
+             ON desk_inbox(agent_id,source_ref) WHERE source_ref IS NOT NULL AND kind LIKE 'loose_%';
+
          CREATE TABLE IF NOT EXISTS group_rounds (
              round_id TEXT PRIMARY KEY,
              thread_id TEXT NOT NULL,

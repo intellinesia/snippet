@@ -2211,7 +2211,7 @@ impl Tool for StartTask {
                     "expected_minutes": {"type": "integer"},
                     "verify_mode": {"type": "string", "enum": ["self", "reviewer", "lead", "user"], "description": "default self"},
                     "profile": {"type": "string", "description": "inference profile for the work: strong for hard or open work, cheap for mechanical chores"},
-                    "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"}
+                    "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"},
                 }),
                 &["title", "description"],
             ),
@@ -3355,8 +3355,8 @@ impl Tool for UpdateMissionTask {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
-                    "title": {"type": "string"},
-                    "description": {"type": "string"},
+                                    "title": {"type": "string"},
+                "description": {"type": "string"},
                     "plan": {"type": "string"},
                     "status": {"type": "string", "enum": ["todo", "blocked", "done"]},
                     "profile": {"type": "string"},

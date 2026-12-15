@@ -42,6 +42,9 @@ impl Seat {
                 "wake_schedule",
                 "watch",
                 "progress_report",
+                "loose_track",
+                "loose_list",
+                "loose_update",
             ],
             Self::Desk => &[
                 "record_coordination_note",
@@ -57,6 +60,9 @@ impl Seat {
                 "reach_policy",
                 "register_agent",
                 "desk_overflow",
+                "loose_track",
+                "loose_list",
+                "loose_update",
             ],
         }
     }
@@ -268,10 +274,16 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
     let arguments = match req.arguments {
         Value::Null => json!({}),
         Value::Object(mut map) => {
-            if resolved.seat == Seat::Desk
-                && let Some(re) = map.remove("re")
-            {
-                re_ids = crate::coordination_tools::parse_event_ids(&re);
+            if resolved.seat == Seat::Desk {
+                if let Some(re) = map.remove("re") {
+                    re_ids = crate::coordination_tools::parse_event_ids(&re);
+                }
+                if map.contains_key("track") || map.contains_key("track_message_id") {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "track= shorthand is disabled until replay-safe capture is implemented",
+                    );
+                }
             }
             Value::Object(map)
         }
@@ -287,6 +299,12 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         Ok(None) => (tool_name.to_string(), arguments),
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
+    if !re_ids.is_empty() && exec_name.starts_with("loose_") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "re= coupling for loose_* tools is deferred to PR2; call the loose tool first, then settle the event explicitly",
+        );
+    }
     let is_allowed = if resolved.seat == Seat::Desk {
         !matches!(exec_name.as_str(), "bash" | "change_files" | "view_image")
             && resolved
@@ -326,18 +344,18 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
                 return api_error(StatusCode::BAD_REQUEST, message);
             }
             let mut value = result.value;
-            if !re_ids.is_empty()
-                && let Some(agent) = resolved.context.agent_id()
-            {
+            if let Some(agent) = resolved.context.agent_id() {
                 let now = chrono::Utc::now().to_rfc3339();
-                match d.store.ack_desk_events(agent, &re_ids, &now) {
-                    Ok(settled) => {
-                        let acked: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
-                        if let Some(map) = value.as_object_mut() {
-                            map.insert("re_acked".into(), json!(acked));
+                if !re_ids.is_empty() {
+                    match d.store.ack_desk_events(agent, &re_ids, &now) {
+                        Ok(settled) => {
+                            let acked: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
+                            if let Some(map) = value.as_object_mut() {
+                                map.insert("re_acked".into(), json!(acked));
+                            }
                         }
+                        Err(error) => eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}"),
                     }
-                    Err(error) => eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}"),
                 }
             }
             (StatusCode::OK, Json(value)).into_response()
@@ -399,6 +417,89 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn track_shorthand_is_rejected_before_tool_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let state = crate::harness::HarnessState::blank(workspace.display().to_string(), None);
+        d.store
+            .import_session(
+                "inbox-scout",
+                "project",
+                &state,
+                &crate::conversations::SessionExtras {
+                    agent_id: Some("scout".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let event = d
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "scout".into(),
+                    kind: "dm".into(),
+                    summary: "human [msg:m1]: track".into(),
+                    payload: Some(json!({"origin_message_id":"m1","open_thread_eligible":true})),
+                    ..Default::default()
+                },
+                "2026-12-15T10:00:00Z",
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let response=app.oneshot(Request::post("/api/tools/run?token=secret-token").header("content-type","application/json").body(Body::from(json!({"session_id":"inbox-scout","tool":"event.create","arguments":{"summary":"reminder","track":"line","re":event.id}}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            d.store
+                .list_open_threads(Some("scout"), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(d.store.list_open_desk_events("scout", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn loose_tools_reject_re_coupling_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let state = crate::harness::HarnessState::blank(workspace.display().to_string(), None);
+        d.store
+            .import_session(
+                "inbox-scout",
+                "project",
+                &state,
+                &crate::conversations::SessionExtras {
+                    agent_id: Some("scout".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let response = app
+            .oneshot(
+                Request::post("/api/tools/run?token=secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"session_id":"inbox-scout","tool":"loose.track","arguments":{"title":"follow up","request_key":"rk","re":"de-1"}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            d.store
+                .list_open_threads(Some("scout"), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

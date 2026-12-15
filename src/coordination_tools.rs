@@ -9,6 +9,274 @@ use crate::coordination::{
 use crate::llm::NativeToolDefinition;
 use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
 
+#[derive(Deserialize)]
+struct OpenThreadTrackArgs {
+    title: String,
+    #[serde(default)]
+    check_in: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    request_key: Option<String>,
+}
+pub struct OpenThreadTrack;
+#[async_trait]
+impl Tool for OpenThreadTrack {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_track".into(),
+            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding; re= coupling is deferred to PR2.".into(),
+            input_schema: schema(
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"}}),
+                &["title"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadTrackArgs = serde_json::from_value(args)?;
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        if ctx.lane_origin().is_some() {
+            return Ok(ToolResult::error("lanes cannot manage Open Threads"));
+        }
+        if a.message_id.is_none() && a.request_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+            return Ok(ToolResult::error(
+                "originless Open Threads require a stable request_key",
+            ));
+        }
+        let key = a.request_key.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = chrono::Utc::now().to_rfc3339();
+        match ctx.store().and_then(|s| {
+            if let Some(message_id) = a.message_id.as_deref() {
+                s.track_open_thread_origin_with_check(
+                    owner,
+                    &a.title,
+                    a.detail.as_deref(),
+                    message_id,
+                    &key,
+                    &now,
+                    a.check_in.as_deref(),
+                )
+            } else {
+                s.track_open_thread_with_check(
+                    owner,
+                    &a.title,
+                    a.detail.as_deref(),
+                    None,
+                    None,
+                    &now,
+                    &key,
+                    a.check_in.as_deref(),
+                )
+            }
+        }) {
+            Ok(item) => Ok(ToolResult::success(json!(item))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct OpenThreadListArgs {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+pub struct OpenThreadList;
+#[async_trait]
+impl Tool for OpenThreadList {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_list".into(),
+            description: "List Open Threads owned by your desk.".into(),
+            input_schema: schema(
+                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100}}),
+                &[],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadListArgs = serde_json::from_value(args)?;
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        match ctx.store().and_then(|s| {
+            s.list_open_threads_page(
+                owner,
+                a.state.as_deref(),
+                a.thread_id.as_deref(),
+                a.cursor.as_deref(),
+                a.limit.unwrap_or(50),
+            )
+        }) {
+            Ok(page) => Ok(ToolResult::success(json!(page))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct OpenThreadUpdateArgs {
+    id: String,
+    version: i64,
+    #[serde(default)]
+    request_key: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    check_in: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+}
+pub struct OpenThreadUpdate;
+#[async_trait]
+impl Tool for OpenThreadUpdate {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_update".into(),
+            description: "Update an Open Thread using its current version.".into(),
+            input_schema: schema(
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"}}),
+                &["id", "version"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadUpdateArgs = serde_json::from_value(args)?;
+        if let Some(state) = a.state.as_deref()
+            && state != "done"
+        {
+            return Ok(ToolResult::error(
+                "agents can only mark an Open Thread done; open, asked, tasked, dropped and dormant transitions are reserved for the system or user",
+            ));
+        }
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        if ctx.lane_origin().is_some() {
+            return Ok(ToolResult::error("lanes cannot manage Open Threads"));
+        }
+        let key = a
+            .request_key
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if let Some(task_id) = a.task_id.as_deref() {
+            let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+            let task = store
+                .get_task(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            let Some(task) = task else {
+                return Ok(ToolResult::error("task not found"));
+            };
+            let member = store
+                .list_task_agents(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .iter()
+                .any(|m| m.agent_id == owner && m.removed_at.is_none());
+            let owns_session = ctx
+                .durable_session_id()
+                .is_some_and(|s| s == task.session_id);
+            if task.created_by_id != owner && !member && !owns_session && !ctx.is_lead() {
+                return Ok(ToolResult::error("task is not accessible to this owner"));
+            }
+        }
+        if a.owner.is_some() {
+            return Ok(ToolResult::error(
+                "passing an Open Thread to another owner is deferred to PR2",
+            ));
+        }
+        let operations = [
+            a.state.is_some(),
+            a.check_in.is_some(),
+            a.task_id.is_some(),
+            a.title.is_some() || a.detail.is_some(),
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
+        if operations != 1
+            || (a.state.is_some() && a.reason.as_deref().is_none_or(|r| r.trim().is_empty()))
+        {
+            return Ok(ToolResult::error(
+                "loose.update requires exactly one operation; done requires reason, Drop is user-only",
+            ));
+        }
+        match ctx.store().and_then(|s| {
+            if a.title.is_some() || a.detail.is_some() {
+                return s.edit_open_thread(
+                    &a.id,
+                    owner,
+                    a.version,
+                    a.title.as_deref(),
+                    a.detail.as_deref(),
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
+            }
+            if let Some(task) = a.task_id.as_deref() {
+                return s
+                    .link_open_thread_task(
+                        &a.id,
+                        owner,
+                        a.version,
+                        task,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
+            if let Some(check_in) = a.check_in.as_deref() {
+                return s
+                    .snooze_open_thread(
+                        &a.id,
+                        owner,
+                        a.version,
+                        check_in,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
+            s.update_open_thread(
+                &a.id,
+                owner,
+                a.version,
+                a.state.as_deref(),
+                a.check_in.as_deref(),
+                a.task_id.as_deref(),
+                a.reason.as_deref(),
+                owner,
+                &key,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+        }) {
+            Ok(Some(item)) => Ok(ToolResult::success(json!(item))),
+            Ok(None) => Ok(ToolResult::error(
+                "Open Thread not found, not owned, or stale version",
+            )),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
@@ -16,6 +284,9 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 /// Tools every coordination-aware session (Lead and workers) can use
 /// to discover peers and post to the board.
 pub fn add_coordination_tools(registry: &mut ToolRegistry) {
+    registry.insert(OpenThreadTrack);
+    registry.insert(OpenThreadList);
+    registry.insert(OpenThreadUpdate);
     registry.insert(ListCoordinationAgents);
     registry.insert(PostCoordinationMessage);
     registry.insert(ReadCoordinationThread);

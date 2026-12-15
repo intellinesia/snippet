@@ -821,7 +821,15 @@ async fn deliver_group(
             "from": format!("{}:{}", event.actor_kind, event.actor_id),
             "group_id": event.thread_id,
             "is_lead": is_lead,
+            "open_thread_owner": agent_id,
         });
+        payload["origin_message_id"] = serde_json::json!(event.event_id);
+        payload["open_thread_eligible"] = serde_json::json!(
+            wake == GroupWakeKind::Asked
+                && event.actor_kind == "human"
+                && event.payload.get("reaction").is_none_or(|r| r.is_null())
+                && !crate::coordination::unsend::is_unsent(&event.payload)
+        );
         if wake == GroupWakeKind::Asked
             && event.actor_kind == "human"
             && event.payload.get("reaction").is_none_or(|r| r.is_null())
