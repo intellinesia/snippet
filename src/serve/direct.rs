@@ -769,10 +769,10 @@ fn run_desk_fallbacks(
     }
 }
 
-const DESK_QUIET_SECS: i64 = 10;
-const DESK_MAX_WAIT_SECS: i64 = 30;
-const DESK_SWEEP_SECS: u64 = 5;
-const DESK_FALLBACK_EVERY_SWEEPS: u64 = 3;
+const DESK_HOLD_MAX_SECS: i64 = 60;
+const DESK_SWEEP_SECS: u64 = 1;
+const DESK_SLOTS_EVERY_SWEEPS: u64 = 5;
+const DESK_FALLBACK_EVERY_SWEEPS: u64 = 15;
 
 const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that exchange, reading the last few messages first only if it needs earlier context: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
 
@@ -894,11 +894,40 @@ pub(crate) fn desk_events_envelope(
         .render()
 }
 
+fn desk_mid_turn(d: &Shared, session_id: &str) -> bool {
+    d.store
+        .get_session_row(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.status == "running")
+}
+
+/// A batch for a desk that is mid-turn waits for the turn to end, so what
+/// arrives meanwhile lands as one next turn; a waiting user never waits, and
+/// nothing waits past [`DESK_HOLD_MAX_SECS`].
+fn hold_for_turn_end(
+    mid_turn: bool,
+    events: &[crate::coordination::desk_inbox::DeskEvent],
+    now: &str,
+) -> bool {
+    if !mid_turn || events.iter().any(awaits_user_reply) {
+        return false;
+    }
+    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now) else {
+        return false;
+    };
+    events
+        .iter()
+        .filter(|e| e.wake)
+        .filter_map(|e| {
+            chrono::DateTime::parse_from_rfc3339(e.deadline_at.as_deref().unwrap_or(&e.created_at))
+                .ok()
+        })
+        .all(|due| (now - due).num_seconds() < DESK_HOLD_MAX_SECS)
+}
+
 async fn present_desk_batches(d: &Shared, now: &str) {
-    let due = match d
-        .store
-        .due_desk_batches(now, DESK_QUIET_SECS, DESK_MAX_WAIT_SECS)
-    {
+    let due = match d.store.due_desk_batches(now) {
         Ok(due) => due,
         Err(error) => {
             eprintln!("[desk events] due query failed: {error}");
@@ -907,6 +936,10 @@ async fn present_desk_batches(d: &Shared, now: &str) {
     };
     for batch in due {
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
+            continue;
+        }
+        let mid_turn = desk_mid_turn(d, &crate::session::inbox_session_id(&batch.agent_id));
+        if hold_for_turn_end(mid_turn, &batch.events, now) {
             continue;
         }
         let batch = match d.store.claim_desk_batch(&batch, now) {
@@ -1029,17 +1062,19 @@ pub(crate) async fn desk_fallback_loop(d: Shared) {
     loop {
         tick.tick().await;
         let now = chrono::Utc::now().to_rfc3339();
-        match d.store.run_slots_paused_safety_net(&now) {
-            Ok(claims) if !claims.is_empty() => {
-                eprintln!(
-                    "[slots] safety net queued {} claim(s) for unacked pauses",
-                    claims.len()
-                )
+        if sweeps % DESK_SLOTS_EVERY_SWEEPS == 0 {
+            match d.store.run_slots_paused_safety_net(&now) {
+                Ok(claims) if !claims.is_empty() => {
+                    eprintln!(
+                        "[slots] safety net queued {} claim(s) for unacked pauses",
+                        claims.len()
+                    )
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("[slots] paused safety net: {error}"),
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("[slots] paused safety net: {error}"),
+            crate::coordination_tools::grant_free_slots(&d.store, &now);
         }
-        crate::coordination_tools::grant_free_slots(&d.store, &now);
         present_desk_batches(&d, &now).await;
         if sweeps % DESK_FALLBACK_EVERY_SWEEPS == 0 {
             run_desk_fallbacks(&d.store, &now, fallback_still_pending);
@@ -2062,7 +2097,7 @@ fn enqueue_direct_for_desk(
         summary,
         payload: Some(payload),
         deadline_at: None,
-        wake: true,
+        wake: !(auto == Some("session_stopped") && body.contains("<held_for_user>")),
     };
     store
         .enqueue_desk_event(&desk_event, &now)
@@ -2792,6 +2827,53 @@ pub(super) async fn direct_answer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mid_turn_desk_holds_a_batch_until_its_turn_ends_unless_the_user_waits() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let at = "2026-11-26T10:00:00Z";
+        let enqueue = |thread: &str, awaits: bool| {
+            let mut payload = serde_json::json!({});
+            if awaits {
+                payload["awaits_reply"] = serde_json::json!(true);
+            }
+            store
+                .enqueue_desk_event(
+                    &crate::coordination::desk_inbox::NewDeskEvent {
+                        agent_id: "a".into(),
+                        kind: "dm".into(),
+                        thread_id: Some(thread.into()),
+                        summary: "m".into(),
+                        payload: Some(payload),
+                        wake: true,
+                        ..Default::default()
+                    },
+                    at,
+                )
+                .unwrap()
+        };
+        let peer = vec![enqueue("t1", false)];
+        assert!(super::hold_for_turn_end(
+            true,
+            &peer,
+            "2026-11-26T10:00:05Z"
+        ));
+        assert!(!super::hold_for_turn_end(
+            false,
+            &peer,
+            "2026-11-26T10:00:05Z"
+        ));
+        assert!(
+            !super::hold_for_turn_end(true, &peer, "2026-11-26T10:02:00Z"),
+            "a hold has an exit"
+        );
+        let user = vec![peer[0].clone(), enqueue("t2", true)];
+        assert!(!super::hold_for_turn_end(
+            true,
+            &user,
+            "2026-11-26T10:00:05Z"
+        ));
+    }
+
     use crate::harness::HarnessEvent as E;
 
     fn dm(reply_to: &str) -> E {
@@ -3340,17 +3422,17 @@ mod tests {
         );
         assert!(
             desk_rx.try_recv().is_err(),
-            "desk DM is debounced in desk_inbox until the thread goes quiet"
+            "desk DM waits in desk_inbox for the next sweep"
         );
         let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
         super::present_desk_batches(&d, &after).await;
-        match desk_rx.try_recv().expect("desk got the debounced batch") {
+        match desk_rx.try_recv().expect("desk got the batch") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<desk_events"), "{text}");
                 assert!(text.contains("how is it going"), "{text}");
                 assert!(text.contains("reply_thread=\"human\""), "{text}");
             }
-            other => panic!("expected the debounced batch on the desk, got {other:?}"),
+            other => panic!("expected the batch on the desk, got {other:?}"),
         }
     }
 
@@ -3374,10 +3456,13 @@ mod tests {
         .await
         .unwrap();
         assert!(rx.try_recv().is_err());
-        assert!(desk_rx.try_recv().is_err(), "debounced in desk_inbox");
+        assert!(
+            desk_rx.try_recv().is_err(),
+            "waits in desk_inbox for the next sweep"
+        );
         let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
         super::present_desk_batches(&d, &after).await;
-        match desk_rx.try_recv().expect("desk got the debounced batch") {
+        match desk_rx.try_recv().expect("desk got the batch") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<desk_events"), "{text}");
                 assert!(text.contains("hello"), "{text}");
@@ -3515,10 +3600,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(desk_rx.try_recv().is_err(), "debounced in desk_inbox");
+        assert!(
+            desk_rx.try_recv().is_err(),
+            "waits in desk_inbox for the next sweep"
+        );
         let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
         super::present_desk_batches(&d, &after).await;
-        match desk_rx.try_recv().expect("desk got the debounced batch") {
+        match desk_rx.try_recv().expect("desk got the batch") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<desk_events"), "{text}");
                 assert_eq!(text.matches("anyone there?").count(), 1, "{text}");

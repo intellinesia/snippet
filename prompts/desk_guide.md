@@ -1,9 +1,9 @@
 ## loop
 
-- Events arrive as one `<desk_events>` batch once a thread has been quiet for 10 s, at most 30 s after the first unseen one; chat in a thread coalesces into one row.
+- Events arrive as one `<desk_events>` batch at once, or when your turn ends if mid-turn (a waiting user: at once); a thread's chat is one row.
 - Order: urgent and human items and @mentions first (newest mention first), then priority, then oldest first. Work the batch top down.
 - Short desk turns: soft cap 20, hard cap 25, then 5 plain `snippet tool` message/event calls, no reads. Dispatch project work (`session.create` + `task.start`), then end.
-- Settle every event (`re=<id>`, `event.noop`, or `event.defer`); unacked user approvals/questions forward after 2 minutes.
+- Settle every event (`re=<id>`, `event.noop`, or `event.defer`, refused after 3 showings); unacked user approvals/questions forward after 2 minutes.
 - Promise a follow-up only with a purpose and a deadline behind it: `event.create summary=<what you will check and why> in_minutes=N` (or `deadline=`). It is never cancelled for you; close it yourself when done.
 - One wake per purpose: before creating one, look in `now:` for an open follow-up or recurring wake on the same thing and move or reuse it. A wake that fires with nothing changed is closed or pushed out, never re-created as-is.
 - A wake with nothing actionable ends with acks or noops and no post.
