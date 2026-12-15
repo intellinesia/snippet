@@ -2697,6 +2697,7 @@ impl CodingHarness {
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<CliLine>();
         let mut process: Option<CliProcess> = None;
         let mut account_limit: Option<i64> = None;
+        let mut error_class: Option<crate::routing::ErrorClass> = None;
         let mut generation = 0u64;
         let session_key = self.session_id().unwrap_or_else(|| "main".to_string());
         let mut session = CliSession::open(kind, &session_key, self.config.resume);
@@ -3544,8 +3545,20 @@ impl CodingHarness {
                                     crate::accounts::record_usage("claude-code", account, snapshot);
                                 }
                                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
-                                    account_limit = Some(info.and_then(|i| i.get("resetsAt")).and_then(Value::as_i64).unwrap_or(0));
+                                    let code = info.and_then(|i| i.get("errorCode")).and_then(Value::as_str);
+                                    match crate::routing::classify(Some(429), code, false, "") {
+                                        crate::routing::ErrorClass::Billing => error_class = Some(crate::routing::ErrorClass::Billing),
+                                        _ => account_limit = Some(info.and_then(|i| i.get("resetsAt")).and_then(Value::as_i64).unwrap_or(0)),
+                                    }
                                 }
+                            }
+                            if kind == CliKind::ClaudeCode
+                                && event.get("type").and_then(Value::as_str) == Some("assistant")
+                                && let Some(code) = event.get("error").and_then(Value::as_str)
+                                && let class @ (crate::routing::ErrorClass::Billing | crate::routing::ErrorClass::Auth) =
+                                    crate::routing::classify(None, Some(code), false, "")
+                            {
+                                error_class = Some(class);
                             }
                             if kind == CliKind::Devin
                                 && let Some(hint) = crate::devin::quota_exhausted_hint(&event)
@@ -3555,10 +3568,15 @@ impl CodingHarness {
                             if finished
                                 && kind == CliKind::ClaudeCode
                                 && event.get("is_error").and_then(Value::as_bool) == Some(true)
-                                && event.get("api_error_status").and_then(Value::as_u64) == Some(429)
-                                && account_limit.is_none()
+                                && error_class.is_none()
+                                && let Some(status) = event.get("api_error_status").and_then(Value::as_u64)
                             {
-                                account_limit = Some(0);
+                                let code = event.get("error").and_then(Value::as_str);
+                                match crate::routing::classify(Some(status as u16), code, false, "") {
+                                    crate::routing::ErrorClass::Limit if account_limit.is_none() => account_limit = Some(0),
+                                    crate::routing::ErrorClass::Limit => {}
+                                    class => error_class = Some(class),
+                                }
                             }
                             let turn_errored = match kind {
                                 CliKind::ClaudeCode => event.get("is_error").and_then(Value::as_bool) == Some(true),
@@ -3566,6 +3584,7 @@ impl CodingHarness {
                             };
                             if finished
                                 && turn_errored
+                                && error_class.is_none()
                                 && let Some(prov) = kind.pooled_provider()
                                 && let Some(hint) = account_limit.take()
                                 && let Some(from) = process.as_ref().and_then(|p| p.account.clone())
@@ -3596,7 +3615,20 @@ impl CodingHarness {
                                     continue;
                                 }
                             }
+                            if finished && turn_errored {
+                                let why = match (error_class.take(), account_limit) {
+                                    (Some(class @ (crate::routing::ErrorClass::Billing | crate::routing::ErrorClass::Auth)), _) => Some(class.why(None)),
+                                    (_, Some(hint)) => Some(StatusWhy::Limit { resets_at: (hint > 0).then_some(hint) }),
+                                    _ => None,
+                                };
+                                if let Some(why) = why
+                                    && state.status == HarnessStatus::Idle
+                                {
+                                    transition(&mut state, why.status(), Some(why));
+                                }
+                            }
                             if finished {
+                                error_class = None;
                                 account_limit = None;
                                 if let Some(usage) = event.get("modelUsage").and_then(Value::as_object) {
                                     cli_window = usage

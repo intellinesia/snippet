@@ -2055,19 +2055,58 @@ impl Store {
     /// place that notices, so the board does not quietly accumulate work that
     /// nothing is doing. The notification marker is deliberately left
     /// undelivered: it is what surfaces the failure to Lead.
-    pub fn block_tasks_for_failed_session(
+    /// Whether `session_id` reported a task (to done, review, blocked or failed)
+    /// at or after `since`: such a turn ended with its report, not a stop.
+    pub fn reported_since(&self, session_id: &str, since: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_transitions tt JOIN tasks t ON t.id = tt.task_id
+                 WHERE tt.at >= ?2 AND tt.actor IN ('complete', 'report', 'review')
+                   AND (t.session_id = ?1 OR EXISTS(SELECT 1 FROM task_agents ta
+                        WHERE ta.task_id = t.id AND ta.work_session_id = ?1)))",
+                params![session_id, since],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Tasks a usage limit blocked resume when their session runs again.
+    pub fn resume_limit_blocked(&self, session_id: &str, now: &str) -> Result<usize, StoreError> {
+        let mut resumed = 0;
+        for task in self.list_tasks(Some(session_id), Some(&TaskStatus::Blocked))? {
+            if !matches!(task.blocked_reason, Some(BlockedReason::Limit { .. })) {
+                continue;
+            }
+            let mv = TaskMove::new(&[TaskStatus::Blocked], TaskStatus::InProgress, "system");
+            let (_, _, moved) = self.transition_task(&task.id, now, mv, |t| {
+                t.reporting_session = Some(session_id.to_string());
+            })?;
+            resumed += usize::from(moved);
+        }
+        Ok(resumed)
+    }
+
+    pub fn block_tasks_for_session(
         &self,
         session_id: &str,
         detail: &str,
+        reason: BlockedReason,
         now: &str,
     ) -> Result<usize, StoreError> {
         if session_id.is_empty() {
             return Ok(0);
         }
+        let stopped = match &reason {
+            BlockedReason::Limit { .. } => "worker session hit a usage limit".to_string(),
+            BlockedReason::SessionFailed { class: Some(class) } => {
+                format!("worker session failed ({class})")
+            }
+            _ => "worker session failed".to_string(),
+        };
         let message = if detail.trim().is_empty() {
-            "worker session failed without reporting; retry or reassign".to_string()
+            format!("{stopped} without reporting; retry or reassign")
         } else {
-            format!("worker session failed: {detail}")
+            format!("{stopped}: {detail}")
         };
         let tasks = self.list_tasks(Some(session_id), Some(&TaskStatus::InProgress))?;
         let mut parked = 0usize;
@@ -2079,7 +2118,7 @@ impl Store {
             }
             let id = task.id.clone();
             let mv = TaskMove::new(&[TaskStatus::InProgress], TaskStatus::Blocked, "system")
-                .because(BlockedReason::SessionFailed { class: None });
+                .because(reason.clone());
             if self
                 .transition_task(&id, now, mv, |t| {
                     t.reporting_session = None;

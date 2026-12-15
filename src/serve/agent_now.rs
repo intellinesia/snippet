@@ -321,14 +321,28 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
         // still record the persisted status so a cold start after restart sees it.
         let persisted_state = match status.as_str() {
             "running" => "working",
-            "idle" | "completed" | "failed" => "idle",
+            "failed" => "blocked",
+            "idle" | "completed" => "idle",
             _ => continue,
         };
-        let detail = live
-            .get(&session_id)
-            .filter(|p| p.state != "idle")
-            .map(|p| p.detail.clone())
-            .unwrap_or_default();
+        let detail = if status == "failed" {
+            let why = serde_json::from_str::<Value>(&state_json)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/why/kind")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            match why {
+                Some(why) => format!("session failed: {why}"),
+                None => "session failed".to_string(),
+            }
+        } else {
+            live.get(&session_id)
+                .filter(|p| p.state != "idle")
+                .map(|p| p.detail.clone())
+                .unwrap_or_default()
+        };
         push_candidate(
             &mut best,
             Candidate {

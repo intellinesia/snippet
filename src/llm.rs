@@ -98,6 +98,45 @@ pub(crate) fn humanize_transport_error(error: &reqwest::Error) -> String {
     }
 }
 
+fn code_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+}
+
+/// Provider error code from an already-parsed JSON `error` object, in
+/// preference order `code` → `type` → `status` (Gemini's RESOURCE_EXHAUSTED).
+pub(crate) fn provider_error_code_value(error: &Value) -> Option<String> {
+    ["code", "type", "status"]
+        .iter()
+        .find_map(|key| code_field(error, key))
+}
+
+/// Provider error code from a streaming SSE chunk: the nested `error` /
+/// `response.error` object first, then a top-level `code` string.
+pub(crate) fn sse_error_code(chunk: &Value) -> Option<String> {
+    chunk
+        .pointer("/response/error")
+        .or_else(|| chunk.pointer("/error"))
+        .and_then(provider_error_code_value)
+        .or_else(|| code_field(chunk, "code"))
+}
+
+/// Provider error code out of a raw HTTP error body: `error.code`, then
+/// `error.type`, then `error.status` (Gemini), then top-level `code`/`type`
+/// strings. None when the body is not JSON.
+pub(crate) fn provider_error_code(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    if let Some(err) = v.get("error")
+        && let Some(code) = provider_error_code_value(err)
+    {
+        return Some(code);
+    }
+    code_field(&v, "code").or_else(|| code_field(&v, "type"))
+}
+
 /// Compose the final user-facing model error. `last_error` is already a friendly
 /// sentence; we only tack on the retry count when we actually retried, so a
 /// first-try failure (e.g. a rate limit surfaced immediately) reads cleanly.

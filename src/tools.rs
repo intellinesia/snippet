@@ -30,7 +30,12 @@ pub enum ToolError {
     /// help. Fatal (`retryable: false`) covers auth/permission/not-found/bad-
     /// request — retrying those just floods the screen and never succeeds.
     #[error("{message}")]
-    ModelRequest { message: String, retryable: bool },
+    ModelRequest {
+        message: String,
+        retryable: bool,
+        status: Option<u16>,
+        code: Option<String>,
+    },
 }
 
 impl ToolError {
@@ -42,6 +47,38 @@ impl ToolError {
         Self::ModelRequest {
             message: message.into(),
             retryable,
+            status: None,
+            code: None,
+        }
+    }
+
+    pub fn model_http(
+        status: u16,
+        code: Option<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::ModelRequest {
+            message: message.into(),
+            retryable,
+            status: Some(status),
+            code,
+        }
+    }
+
+    /// HTTP status / provider error code when this is a `ModelRequest` that saw
+    /// a provider response; `None` for other variants and transport failures.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::ModelRequest { status, .. } => *status,
+            _ => None,
+        }
+    }
+
+    pub fn provider_code(&self) -> Option<&str> {
+        match self {
+            Self::ModelRequest { code, .. } => code.as_deref(),
+            _ => None,
         }
     }
 

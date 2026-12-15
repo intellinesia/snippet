@@ -1132,11 +1132,18 @@ pub async fn dispatch_loop(daemon: Shared) {
         super::review::drive_reviews(&daemon).await;
         drive_lane_offers(&daemon).await;
         drive_reflection(&daemon).await;
-        super::stall::sweep(
-            &daemon.store,
-            chrono::Utc::now(),
-            super::stall::probe_session,
-        );
+        let obligation_chase = daemon
+            .store
+            .load_control_settings()
+            .map(|s| s.obligation_chase)
+            .unwrap_or(false);
+        if !obligation_chase {
+            super::stall::sweep(
+                &daemon.store,
+                chrono::Utc::now(),
+                super::stall::probe_session,
+            );
+        }
         let start_check = chrono::Utc::now();
         if start_check.timestamp() - START_CHECK_AT.load(std::sync::atomic::Ordering::Relaxed)
             >= START_CHECK_EVERY_SECS
@@ -1183,6 +1190,13 @@ pub async fn dispatch_loop(daemon: Shared) {
                 .project_obligations(&open_thread_now.to_rfc3339())
             {
                 eprintln!("[lead] obligation projection failed: {error}");
+            }
+            if obligation_chase
+                && let Err(error) = daemon
+                    .store
+                    .obligation_sweep(&open_thread_now.to_rfc3339(), 100)
+            {
+                eprintln!("[lead] obligation sweep failed: {error}");
             }
         }
         for (session, notice) in super::stall::owed_sweep(&daemon.store, chrono::Utc::now()) {
@@ -1383,6 +1397,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
             if marker.delivered || marker.target.starts_with("offer:") {
                 continue;
             }
+            let mut enqueued = true;
             if marker.target == lead::SESSION_ID {
                 if awaiting && !is_outcome_report(&marker.kind) {
                     continue;
@@ -1431,21 +1446,25 @@ async fn deliver_lead_reports(daemon: &Shared) {
                         "[lead] enqueue task_report for {} on {}: {error}",
                         marker.target, task.id
                     );
+                    enqueued = false;
                 }
             }
-            let _ = daemon
-                .store
-                .update_task_in(&task.id, &chrono::Utc::now().to_rfc3339(), |t| {
-                    // Matched by content, not position: the list can change
-                    // between this read and the write.
-                    if let Some(n) = t
-                        .notifications
-                        .iter_mut()
-                        .find(|n| !n.delivered && **n == *marker)
-                    {
-                        n.delivered = true;
-                    }
-                });
+            if enqueued {
+                let _ =
+                    daemon
+                        .store
+                        .update_task_in(&task.id, &chrono::Utc::now().to_rfc3339(), |t| {
+                            // Matched by content, not position: the list can change
+                            // between this read and the write.
+                            if let Some(n) = t
+                                .notifications
+                                .iter_mut()
+                                .find(|n| !n.delivered && **n == *marker)
+                            {
+                                n.delivered = true;
+                            }
+                        });
+            }
         }
     }
     if !digest.is_empty() {

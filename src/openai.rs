@@ -276,6 +276,8 @@ impl OpenAiCompatibleModel {
     async fn send_with_retries(&self, url: &str, body: &ChatRequest) -> Result<Vec<u8>, ToolError> {
         let max_attempts = self.config.max_retries.saturating_add(1).max(1);
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut fatal = false;
         let mut attempts = 0u32;
 
@@ -310,6 +312,8 @@ impl OpenAiCompatibleModel {
 
                     let response_body = String::from_utf8_lossy(&bytes).to_string();
                     last_error = crate::llm::humanize_http_error(status, &response_body);
+                    last_status = Some(status.as_u16());
+                    last_code = crate::llm::provider_error_code(&response_body);
                     if !is_retryable_status(status) {
                         fatal = true;
                         break;
@@ -328,6 +332,8 @@ impl OpenAiCompatibleModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     if !is_retryable_transport_error(&error) {
                         fatal = true;
                         break;
@@ -346,10 +352,16 @@ impl OpenAiCompatibleModel {
             }
         }
 
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 }
 
@@ -404,6 +416,8 @@ async fn stream_chat_with_retries(
 ) -> Result<ModelOutput, ToolError> {
     let max_attempts = max_retries.saturating_add(1).max(1);
     let mut last_error = String::new();
+    let mut last_status: Option<u16> = None;
+    let mut last_code: Option<String> = None;
     let mut fatal = false;
     let mut attempts = 0u32;
 
@@ -431,6 +445,8 @@ async fn stream_chat_with_retries(
                             if !e.retryable() {
                                 return Err(e);
                             }
+                            last_status = e.http_status();
+                            last_code = e.provider_code().map(str::to_string);
                             last_error = e.to_string();
                             if attempt == max_attempts {
                                 break;
@@ -443,6 +459,8 @@ async fn stream_chat_with_retries(
                 let retry_after = retry_after_delay(response.headers().get(RETRY_AFTER));
                 let response_body = response.text().await.unwrap_or_default();
                 last_error = crate::llm::humanize_http_error(status, &response_body);
+                last_status = Some(status.as_u16());
+                last_code = crate::llm::provider_error_code(&response_body);
                 if !is_retryable_status(status) {
                     fatal = true;
                     break;
@@ -454,6 +472,8 @@ async fn stream_chat_with_retries(
             }
             Err(error) => {
                 last_error = crate::llm::humanize_transport_error(&error);
+                last_status = None;
+                last_code = None;
                 if !is_retryable_transport_error(&error) {
                     fatal = true;
                     break;
@@ -467,10 +487,16 @@ async fn stream_chat_with_retries(
     }
 
     StreamBuffer::clear(sink);
-    Err(ToolError::model_request(
-        crate::llm::final_model_error(&last_error, attempts),
-        !fatal,
-    ))
+    let message = crate::llm::final_model_error(&last_error, attempts);
+    Err(match last_status {
+        Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+        None => ToolError::ModelRequest {
+            message,
+            retryable: !fatal,
+            status: None,
+            code: last_code,
+        },
+    })
 }
 
 /// Consume an OpenAI-style `chat.completions` SSE stream and assemble a
@@ -571,6 +597,7 @@ async fn parse_openai_sse(
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<TokenUsage> = None;
     let mut stream_error: Option<String> = None;
+    let mut stream_code: Option<String> = None;
 
     crate::sse::for_each_event(response, |data| {
         if data == "[DONE]" {
@@ -587,6 +614,9 @@ async fn parse_openai_sse(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| err.to_string());
+            if stream_error.is_none() {
+                stream_code = crate::llm::sse_error_code(&chunk);
+            }
             stream_error.get_or_insert(msg);
             return;
         }
@@ -709,10 +739,12 @@ async fn parse_openai_sse(
         );
     }
     if let Some(err) = stream_error {
-        return Err(ToolError::model_request(
-            format!("model mid-stream error: {err}"),
-            true,
-        ));
+        return Err(ToolError::ModelRequest {
+            message: format!("model mid-stream error: {err}"),
+            retryable: true,
+            status: None,
+            code: stream_code,
+        });
     }
 
     // Emit any tag-fragment held back at the final chunk boundary.

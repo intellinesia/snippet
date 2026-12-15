@@ -610,6 +610,19 @@ impl Store {
         })
     }
 
+    /// When the session last moved into `status`, from the recorded transitions.
+    pub fn last_entered(&self, id: &str, status: &str) -> Result<Option<String>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT at FROM session_transitions WHERE session_id = ?1 AND to_status = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![id, status],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
     /// `(from, to, why_json, at)`, oldest first.
     pub fn session_transitions(
         &self,

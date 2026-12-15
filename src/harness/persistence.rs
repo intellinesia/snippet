@@ -280,6 +280,25 @@ impl CodingHarness {
         let workspace = self.context.workspace_root().display().to_string();
         let key = crate::config::workspace_key(self.context.workspace_root());
         let title = state.title.clone();
+        if state.why == Some(StatusWhy::TurnEnd)
+            && state
+                .transitions
+                .iter()
+                .any(|c| c.from == HarnessStatus::Running)
+        {
+            let since = match state
+                .transitions
+                .iter()
+                .rev()
+                .find(|c| c.to == HarnessStatus::Running)
+            {
+                Some(change) => Some(change.at.clone()),
+                None => store.last_entered(&id, "running").ok().flatten(),
+            };
+            if since.is_some_and(|since| store.reported_since(&id, &since).unwrap_or(false)) {
+                transition(state, HarnessStatus::Idle, Some(StatusWhy::Reported));
+            }
+        }
         let status = crate::session::status_str(state.status);
         let scalar = scalar_json_in_place(state).map_err(ToolError::msg)?;
         let now = state.updated_at.clone();
@@ -404,6 +423,9 @@ impl CodingHarness {
                 // Park any work a dead session was doing. Done AFTER the write,
                 // so the parked state never contradicts what the store holds.
                 crate::session::park_failed_session_work(&id, &prev_status, state);
+                if prev_status != "running" && status == "running" {
+                    let _ = store.resume_limit_blocked(&id, &now);
+                }
                 if prev_status == "running" && status != "running" {
                     let had_waiting = !state.human_waiting.is_empty();
                     crate::serve::relay_desk_reply(&store, &id, state);

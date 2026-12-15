@@ -76,8 +76,8 @@ pub use lead::{mission_error, validated_owned_paths};
 mod agent_wakes;
 mod followups;
 mod groups;
-mod loose_ends;
 pub(crate) mod handoff;
+mod loose_ends;
 mod recurring;
 mod review;
 mod routing_routes;
@@ -1372,6 +1372,7 @@ pub async fn run_serve(
         .route("/sessions", get(list_sessions).post(open_session))
         .route("/usage", get(usage_summary))
         .route("/notifications", get(notification_replay))
+        .route("/obligations/health", get(obligations_health))
         .merge(agent_wakes::router())
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
@@ -1611,6 +1612,30 @@ pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> 
         Json(serde_json::json!({ "error": message.to_string() })),
     )
         .into_response()
+}
+
+async fn obligations_health(State(d): State<Shared>) -> Response {
+    let gaps = match d.store.obligation_gaps() {
+        Ok(gaps) => gaps,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let healthy = gaps.is_healthy();
+    let mut rungs = serde_json::Map::new();
+    for (kind, phase, count) in d.store.obligation_phase_counts().unwrap_or_default() {
+        if let Some(kinds) = rungs
+            .entry(kind)
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            kinds.insert(phase, serde_json::json!(count));
+        }
+    }
+    Json(serde_json::json!({
+        "gaps": gaps,
+        "healthy": healthy,
+        "rungs": rungs,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

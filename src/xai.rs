@@ -251,6 +251,8 @@ impl XaiModel {
         let url = self.responses_url();
         let max_attempts = self.config.inner.max_retries.saturating_add(1).max(1);
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut fatal = false;
         let mut refreshed = false;
         let mut attempts = 0u32;
@@ -303,6 +305,8 @@ impl XaiModel {
                                 if !e.retryable() {
                                     return Err(e);
                                 }
+                                last_status = e.http_status();
+                                last_code = e.provider_code().map(str::to_string);
                                 last_error = e.to_string();
                                 if attempt == max_attempts {
                                     break;
@@ -346,6 +350,8 @@ impl XaiModel {
                     let retry_after = retry_after_delay(response.headers().get(RETRY_AFTER));
                     let text = response.text().await.unwrap_or_default();
                     last_error = crate::llm::humanize_http_error(status, &text);
+                    last_status = Some(status.as_u16());
+                    last_code = crate::llm::provider_error_code(&text);
                     if self.config.inner.oauth_xai
                         && crate::accounts::is_limit_response(status, &text, None, retry_after)
                         && let Some(from) = self.account.clone()
@@ -380,6 +386,8 @@ impl XaiModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     if !is_retryable_transport_error(&error) {
                         fatal = true;
                         break;
@@ -401,10 +409,16 @@ impl XaiModel {
         if let Some(sink) = sink.as_ref() {
             StreamBuffer::clear(sink);
         }
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 }
 
@@ -804,7 +818,14 @@ fn parse_responses_value(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        return Err(ToolError::model_request(format!("xAI: {err}"), false));
+        return Err(ToolError::ModelRequest {
+            message: format!("xAI: {err}"),
+            retryable: false,
+            status: None,
+            code: value
+                .pointer("/error")
+                .and_then(crate::llm::provider_error_code_value),
+        });
     }
 
     let mut text = String::new();
@@ -930,6 +951,7 @@ async fn parse_responses_sse(
         std::collections::HashMap::new();
     let mut usage: Option<TokenUsage> = None;
     let mut failure: Option<String> = None;
+    let mut failure_code: Option<String> = None;
     let mut incomplete = false;
     let mut citations: Option<Value> = None;
     let mut used_server_tools = false;
@@ -952,6 +974,7 @@ async fn parse_responses_sse(
             })
             .and_then(Value::as_str)
         {
+            failure_code = crate::llm::sse_error_code(&chunk);
             failure = Some(err.to_string());
             return;
         }
@@ -1200,6 +1223,7 @@ async fn parse_responses_sse(
                 if chunk.get("type").and_then(Value::as_str) == Some("response.incomplete") {
                     incomplete = true;
                 }
+                failure_code = crate::llm::sse_error_code(&chunk);
                 failure = chunk
                     .pointer("/response/error/message")
                     .and_then(Value::as_str)
@@ -1269,7 +1293,12 @@ async fn parse_responses_sse(
     if let Some(err) = failure
         && (!incomplete || (text.is_empty() && calls.is_empty()))
     {
-        return Err(ToolError::model_request(format!("xAI: {err}"), false));
+        return Err(ToolError::ModelRequest {
+            message: format!("xAI: {err}"),
+            retryable: false,
+            status: None,
+            code: failure_code,
+        });
     }
 
     Ok(ModelOutput {
