@@ -31,6 +31,11 @@ pub struct OpenThread {
     pub settled_via: Option<String>,
     pub settled_link: Option<String>,
     pub completion_note: Option<String>,
+    pub queued_at: Option<String>,
+    pub asked_at: Option<String>,
+    pub reply_message: Option<String>,
+    pub park_reason: Option<String>,
+    pub next_attempt_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,9 +76,14 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
         settled_via: r.get(20)?,
         settled_link: r.get(21)?,
         completion_note: r.get(22)?,
+        queued_at: r.get(23)?,
+        asked_at: r.get(24)?,
+        reply_message: r.get(25)?,
+        park_reason: r.get(26)?,
+        next_attempt_at: r.get(27)?,
     })
 }
-const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note FROM open_threads";
+const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at FROM open_threads";
 
 fn retire_open_thread_check_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -663,7 +673,7 @@ impl Store {
         self.with_connection(|c| {
             let tx=c.unchecked_transaction()?;
             let id=event.payload.as_ref().and_then(|p|p.get("open_thread_id")).and_then(serde_json::Value::as_str).unwrap_or("");
-            let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled' AND kind='thread'"),params![id,version],row).optional()?;
+            let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND version=?2 AND state='open' AND phase IN ('scheduled','action_requested') AND kind='thread'"),params![id,version],row).optional()?;
             let Some(old)=old else { tx.commit()?; return Ok(false) };
             let ordinal=old.checks+1;
             let source=format!("loose:{}:{}:{}",old.id,old.cycle,ordinal);
@@ -673,7 +683,7 @@ impl Store {
             payload["version"]=serde_json::json!(old.version+1);
             payload["check"]=serde_json::json!(ordinal);
             tx.execute("INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,?7,1,?8,?8,0)",params![inbox_id,old.owner,old.thread_id,source,event.summary,payload.to_string(),event.deadline_at,now])?;
-            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase='scheduled' AND kind='thread'",params![id,ordinal,source,inbox_id,old.version+1,deadline,now,old.version])?;
+            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase IN ('scheduled','action_requested') AND kind='thread'",params![id,ordinal,source,inbox_id,old.version+1,deadline,now,old.version])?;
             if changed!=1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
             tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_issued',?4,?5)",params![id,old.version+1,old.cycle,now,format!("check:{id}:{}:{ordinal}",old.cycle)])?;
             tx.commit()?;
@@ -682,19 +692,7 @@ impl Store {
     }
     pub fn due_open_threads(&self, now: &str, limit: usize) -> Result<Vec<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase='scheduled' AND next_check_at<=?1) OR (phase='checking' AND check_event IS NOT NULL AND next_check_at<=?1)) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
-    }
-    pub fn issue_open_thread_check(
-        &self,
-        id: &str,
-        version: i64,
-        event_id: &str,
-        deadline: &str,
-        now: &str,
-    ) -> Result<bool, StoreError> {
-        let deadline = norm(deadline)?;
-        let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=checks+1,check_event=?3,next_check_at=?4,version=version+1,updated_at=?5 WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled' AND kind='thread'",params![id,version,event_id,deadline,now])?;if changed==1{tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) SELECT id,version,cycle,owner,'check_issued',?2,?3 FROM open_threads WHERE id=?1 AND kind='thread'",params![id,now,format!("check:{id}:{event_id}")])?;}tx.commit()?;Ok(changed==1)})
+        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1) OR (phase='checking' AND check_event IS NOT NULL AND next_check_at<=?1)) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
     pub fn reconcile_open_thread_tasks(
         &self,
@@ -1009,13 +1007,582 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let phase=if old.checks>=3{"queued"}else{"scheduled"};let due=now.clone();let changed=tx.execute("UPDATE open_threads SET phase=?2,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1 AND version=?5 AND kind='thread'",params![id,phase,due,now,old.version])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
+            let exhausted = old.checks>=3;
+            let (state,phase,park) = if exhausted && old.action_requested {("dormant","off",Some("owner_missed"))} else if exhausted {("open","queued",None)} else {("open","scheduled",None)};
+            let due=now.clone();
+            let changed=tx.execute("UPDATE open_threads SET state=?2,phase=?3,park_reason=?4,queued_at=CASE WHEN ?3='queued' THEN ?5 ELSE NULL END,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND kind='thread'",
+                params![id,state,phase,park,due,due,now,old.version])?;
+            if changed!=1{tx.commit()?;return Ok(None)}
+            if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}
+            tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;
+            let item=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(item))})
+    }
+}
+
+/// Actions the human may take on an Open Thread, computed server-side so the
+/// client never encodes the state machine.
+pub fn allowed_open_thread_actions(item: &OpenThread) -> Vec<&'static str> {
+    match item.state.as_str() {
+        "open" | "asked" => vec!["do", "later", "drop", "edit"],
+        "tasked" => vec!["drop"],
+        "dropped" | "dormant" => vec!["revive"],
+        _ => vec![],
+    }
+}
+
+#[derive(Debug)]
+pub enum DecideError {
+    NotFound,
+    Conflict(Box<OpenThread>),
+    Invalid(String),
+}
+
+impl From<StoreError> for DecideError {
+    fn from(e: StoreError) -> Self {
+        DecideError::Invalid(e.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub enum DecideOutcome {
+    Applied(OpenThread),
+    Replayed(OpenThread),
+}
+
+/// One human decision against an Open Thread. `card` marks a decision tapped on
+/// a chase post, which must prove it saw the exact ask that was posted.
+pub struct OpenThreadDecision<'a> {
+    pub id: &'a str,
+    pub action: &'a str,
+    pub version: i64,
+    pub cycle: i64,
+    pub asked_message: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub posted_version: Option<i64>,
+    pub card: bool,
+    pub until: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub detail: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub request_key: &'a str,
+    pub now: &'a str,
+}
+
+fn decision_hash(d: &OpenThreadDecision<'_>) -> String {
+    format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            format!(
+                "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                d.action,
+                d.id,
+                d.version,
+                d.cycle,
+                d.asked_message.unwrap_or(""),
+                d.thread_id.unwrap_or(""),
+                d.posted_version.map(|v| v.to_string()).unwrap_or_default(),
+                d.until.unwrap_or(""),
+                d.title.unwrap_or(""),
+                d.detail.unwrap_or(""),
+                d.reason.unwrap_or(""),
+            )
+            .as_bytes(),
+        )
+    )
+}
+
+fn open_thread_visible_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &OpenThread,
+) -> rusqlite::Result<bool> {
+    let Some(thread) = item.thread_id.as_deref() else {
+        return Ok(false);
+    };
+    if thread.ends_with("|human:local") || thread.starts_with("direct:human:local|") {
+        return Ok(true);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_kind='human')",
+        [thread],
+        |r| r.get(0),
+    )
+}
+
+fn parse_until(until: Option<&str>, now: &str) -> Result<String, DecideError> {
+    let base = DateTime::parse_from_rfc3339(now)
+        .map_err(|_| DecideError::Invalid("invalid clock".into()))?
+        .to_utc();
+    let due = match until.map(str::trim).filter(|u| !u.is_empty()) {
+        None | Some("1d") => base + Duration::hours(24),
+        Some("1w") => base + Duration::days(7),
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .map_err(|_| DecideError::Invalid("until must be 1d, 1w or an RFC3339 timestamp".into()))?
+            .to_utc(),
+    };
+    if due <= base {
+        return Err(DecideError::Invalid("until must be in the future".into()));
+    }
+    Ok(due.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+impl Store {
+    /// Apply a human decision (`do`, `later`, `drop`, `revive`, `edit`) to an
+    /// Open Thread in one transaction: version/cycle/card identity checks,
+    /// request-key idempotency, the state transition, stale check retirement
+    /// and at most one owner FYI.
+    pub fn decide_open_thread(
+        &self,
+        d: &OpenThreadDecision<'_>,
+    ) -> Result<DecideOutcome, DecideError> {
+        if !matches!(d.action, "do" | "later" | "drop" | "revive" | "edit") {
+            return Err(DecideError::Invalid(format!("unknown action {}", d.action)));
+        }
+        if d.request_key.trim().is_empty() {
+            return Err(DecideError::Invalid("request_key is required".into()));
+        }
+        let now = norm(d.now)?;
+        let until = if d.action == "later" {
+            Some(parse_until(d.until, &now)?)
+        } else {
+            None
+        };
+        let hash = decision_hash(d);
+        match self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let replay: Option<(String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",
+                    [d.request_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((item_id, actor, action, saved)) = replay {
+                let item: OpenThread =
+                    tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [item_id], row)?;
+                if actor == "human"
+                    && item.id == d.id
+                    && action == d.action
+                    && saved.as_deref() == Some(hash.as_str())
+                {
+                    tx.commit()?;
+                    return Ok(Ok(DecideOutcome::Replayed(item)));
+                }
+                return Ok(Err(DecideError::Conflict(Box::new(item))));
+            }
+            let Some(old) = tx
+                .query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [d.id], row)
+                .optional()?
+            else {
+                return Ok(Err(DecideError::NotFound));
+            };
+            if !open_thread_visible_tx(&tx, &old)? {
+                return Ok(Err(DecideError::NotFound));
+            }
+            if old.version != d.version || old.cycle != d.cycle {
+                return Ok(Err(DecideError::Conflict(Box::new(old))));
+            }
+            if d.card {
+                let ask_ok = d.asked_message.is_some()
+                    && d.asked_message == old.asked_message.as_deref()
+                    && d.thread_id.is_some()
+                    && d.thread_id == old.thread_id.as_deref();
+                let posted = tx
+                    .query_row(
+                        "SELECT posted_version FROM attention_items WHERE kind='open_thread' AND item_id=?1 AND cycle=?2 ORDER BY rowid DESC LIMIT 1",
+                        params![old.id, old.cycle],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if !ask_ok || posted.is_none() || posted != d.posted_version {
+                    return Ok(Err(DecideError::Conflict(Box::new(old))));
+                }
+            }
+            if !allowed_open_thread_actions(&old).contains(&d.action) {
+                return Ok(Err(DecideError::Invalid(format!(
+                    "action {} is not allowed while the Open Thread is {}/{}",
+                    d.action, old.state, old.phase
+                ))));
+            }
+            if d.action == "drop" && d.reason.is_none_or(|r| r.trim().is_empty()) {
+                return Ok(Err(DecideError::Invalid("drop requires a reason".into())));
+            }
+            if d.action == "edit" && d.title.is_none() && d.detail.is_none() {
+                return Ok(Err(DecideError::Invalid("edit requires title or detail".into())));
+            }
+            if d.action == "edit" && d.title.is_some_and(|t| t.trim().is_empty()) {
+                return Ok(Err(DecideError::Invalid("title must not be empty".into())));
+            }
+            if d.action == "revive" {
+                if let Some(origin) = old.origin_message.as_deref() {
+                    let eligible: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM loose_origins WHERE message_id=?1 AND owner=?2 AND eligible=1)",
+                        params![origin, old.owner],
+                        |r| r.get(0),
+                    )?;
+                    if !eligible {
+                        return Ok(Err(DecideError::Invalid(
+                            "origin is no longer eligible; this Open Thread cannot be revived".into(),
+                        )));
+                    }
+                }
+                if let Some(thread) = old.thread_id.as_deref()
+                    && thread.starts_with("group:")
+                {
+                    let member: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",
+                        params![thread, old.owner],
+                        |r| r.get(0),
+                    )?;
+                    if !member {
+                        return Ok(Err(DecideError::Invalid(
+                            "the owner is no longer a member of the origin group".into(),
+                        )));
+                    }
+                }
+            }
+            let (state, phase, cycle, next_check, action_requested, checks, snoozes, chases) =
+                match d.action {
+                    "do" => (
+                        "open",
+                        "action_requested",
+                        old.cycle,
+                        now.clone(),
+                        1i64,
+                        0i64,
+                        old.snoozes as i64,
+                        old.chases as i64,
+                    ),
+                    "later" => (
+                        "open",
+                        "scheduled",
+                        old.cycle + 1,
+                        until.clone().unwrap(),
+                        0i64,
+                        0i64,
+                        0i64,
+                        0i64,
+                    ),
+                    "drop" => ("dropped", "off", old.cycle, old.next_check_at.clone(), 0i64, old.checks as i64, old.snoozes as i64, old.chases as i64),
+                    "revive" => ("open", "scheduled", old.cycle + 1, now.clone(), 0i64, 0i64, 0i64, 0i64),
+                    _ => (old.state.as_str(), old.phase.as_str(), old.cycle, old.next_check_at.clone(), old.action_requested as i64, old.checks as i64, old.snoozes as i64, old.chases as i64),
+                };
+            let clear_ask = matches!(d.action, "do" | "later" | "drop" | "revive")
+                || (d.action == "edit" && old.state == "asked");
+            let edit_state = if d.action == "edit" && old.state == "asked" {
+                "open"
+            } else {
+                state
+            };
+            let edit_phase = if d.action == "edit" && old.state == "asked" {
+                "queued"
+            } else {
+                phase
+            };
+            let edit_cycle = if d.action == "edit" && old.state == "asked" {
+                old.cycle + 1
+            } else {
+                cycle
+            };
+            let edit_next = if d.action == "edit" && old.state == "asked" {
+                now.clone()
+            } else {
+                next_check
+            };
+            let new_version = old.version + 1;
+            let n = tx.execute(
+                "UPDATE open_threads SET state=?3,phase=?4,cycle=?5,next_check_at=?6,action_requested=?7,checks=?8,snoozes=?9,chases=?10,
+                   asked_message=CASE WHEN ?11 THEN NULL ELSE asked_message END,
+                   asked_at=CASE WHEN ?11 THEN NULL ELSE asked_at END,
+                   chase_due_at=CASE WHEN ?11 THEN NULL ELSE chase_due_at END,
+                   reply_message=CASE WHEN ?11 THEN NULL ELSE reply_message END,
+                   queued_at=CASE WHEN ?12='queued' THEN ?13 ELSE queued_at END,
+                   park_reason=NULL,
+                   completion_note=CASE WHEN ?3='dropped' THEN ?14 ELSE completion_note END,
+                   title=COALESCE(?15,title),detail=COALESCE(?16,detail),
+                   check_event=NULL,check_inbox_id=NULL,check_version=NULL,
+                   version=?17,updated_at=?18
+                 WHERE id=?1 AND version=?2 AND kind='thread'",
+                params![
+                    d.id, old.version, edit_state, edit_phase, edit_cycle, edit_next,
+                    action_requested, checks, snoozes, chases, clear_ask,
+                    edit_phase, now, d.reason.map(str::trim),
+                    d.title.map(str::trim), d.detail, new_version, now
+                ],
+            )?;
+            if n != 1 {
+                let fresh = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [d.id], row)?;
+                return Ok(Err(DecideError::Conflict(Box::new(fresh))));
+            }
+            retire_open_thread_check_tx(&tx, &old, &now)?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,?2,?3,'human',?4,?5,?6,?7)",
+                params![d.id, new_version, edit_cycle, d.action, now, d.request_key, hash],
+            )?;
+            if d.action == "drop" {
+                let summary = format!(
+                    "Open Thread {} was dropped by the user: {}",
+                    old.id,
+                    d.reason.unwrap_or("").trim()
+                );
+                insert_open_thread_note_tx(&tx, &old, &format!("drop:{}", new_version), summary, &now)?;
+            }
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [d.id], row)?;
+            tx.commit()?;
+            Ok(Ok(DecideOutcome::Applied(item)))
+        }) {
+            Ok(inner) => inner,
+            Err(e) => Err(DecideError::Invalid(e.to_string())),
+        }
+    }
+
+    /// Pass an Open Thread to another agent desk (`loose.update owner=`).
+    /// Strict gates: caller is the current owner, item is `open` in a checkable
+    /// phase, destination exists, and the origin kind permits the hand-off.
+    pub fn pass_open_thread_owner(
+        &self,
+        id: &str,
+        caller: &str,
+        dest: &str,
+        version: i64,
+        key: &str,
+        now: &str,
+    ) -> Result<Option<OpenThread>, StoreError> {
+        let now = norm(now)?;
+        if dest.trim().is_empty() || dest == caller {
+            return Err(StoreError::InvalidInput(
+                "owner must name a different existing agent".into(),
+            ));
+        }
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<OpenThread> = tx
+                .query_row(
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'"),
+                    params![id, caller, version],
+                    row,
+                )
+                .optional()?;
+            let Some(old) = old else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if old.state != "open"
+                || !matches!(old.phase.as_str(), "scheduled" | "checking" | "queued")
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let dest_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
+                [dest],
+                |r| r.get(0),
+            )?;
+            if !dest_exists {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let Some(_origin) = old.origin_message.as_deref() else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
+            let Some(thread) = old.thread_id.as_deref() else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
+            if thread.starts_with("group:") {
+                let member: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",
+                    params![thread, dest],
+                    |r| r.get(0),
+                )?;
+                if !member {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            } else if thread.starts_with("direct:") {
+                let agents: Vec<String> = {
+                    let mut q = tx.prepare(
+                        "SELECT actor_id FROM board_participants WHERE thread_id=?1 AND actor_kind='agent'",
+                    )?;
+                    let rows = q.query_map([thread], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if !agents.iter().any(|a| a == dest) || dest == caller {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            } else {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let new_version = old.version + 1;
+            let new_cycle = old.cycle + 1;
+            let n = tx.execute(
+                "UPDATE open_threads SET owner=?4,cycle=?5,state='open',phase='scheduled',next_check_at=?6,
+                   checks=0,snoozes=0,chases=0,action_requested=0,
+                   asked_message=NULL,asked_at=NULL,chase_due_at=NULL,reply_message=NULL,queued_at=NULL,park_reason=NULL,
+                   check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=?7,updated_at=?8
+                 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
+                params![id, caller, version, dest, new_cycle, now, new_version, now],
+            )?;
+            if n != 1 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            retire_open_thread_check_tx(&tx, &old, &now)?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'owner_pass',?5,?6)",
+                params![id, new_version, new_cycle, caller, now, key],
+            )?;
+            let summary = format!(
+                "Open Thread {} was passed to you by {}: {}. It is scheduled for an owner check now; use loose.update with the current version.",
+                old.id, caller, old.title
+            );
+            let mut note_item = old.clone();
+            note_item.owner = dest.to_string();
+            insert_open_thread_note_tx(&tx, &note_item, &format!("pass:{}", new_version), summary, &now)?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
+            tx.commit()?;
+            Ok(Some(item))
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
+                "Open Thread cannot be passed: not owned, wrong state/phase, missing origin, or destination is not permitted".into(),
+            ),
+            other => other,
+        })
+    }
+
+    /// Per-owner counts for the agent list: all `open` phases vs `asked`.
+    pub fn open_thread_state_counts(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        self.with_connection(|c| {
+            let mut q = c.prepare(
+                "SELECT owner, SUM(state='open') AS open_n, SUM(state='asked') AS asked_n FROM open_threads WHERE kind='thread' GROUP BY owner",
+            )?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    /// Human-visible Open Threads for the `/loose-ends` list: items bound to a
+    /// thread the person can see (a human DM or a group they belong to).
+    /// Originless desk-only items are excluded.
+    pub fn list_open_threads_human(
+        &self,
+        state: Option<&str>,
+        thread_id: Option<&str>,
+        owner: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<OpenThreadPage, StoreError> {
+        if let Some(s) = state.filter(|s| !STATES.contains(s)) {
+            return Err(StoreError::InvalidInput(format!("invalid state {s}")));
+        }
+        let (cursor_at, cursor_id) = match cursor {
+            Some(raw) => {
+                let Some((at, id)) = raw.split_once('|') else {
+                    return Err(StoreError::InvalidInput("invalid cursor".into()));
+                };
+                if id.is_empty() {
+                    return Err(StoreError::InvalidInput("invalid cursor".into()));
+                }
+                (Some(norm(at)?), Some(id.to_string()))
+            }
+            None => (None, None),
+        };
+        let limit = limit.clamp(1, 100);
+        self.with_connection(|c| {
+            let mut q = c.prepare(&format!(
+                "{SELECT} WHERE kind='thread' AND thread_id IS NOT NULL
+                   AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
+                        OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))
+                   AND (?1 IS NULL OR state=?1) AND (?2 IS NULL OR thread_id=?2) AND (?3 IS NULL OR owner=?3)
+                   AND (?4 IS NULL OR next_check_at > ?4 OR (next_check_at = ?4 AND id > ?5))
+                 ORDER BY next_check_at,id LIMIT ?6"
+            ))?;
+            let rows = q.query_map(
+                params![state, thread_id, owner, cursor_at, cursor_id, limit as i64 + 1],
+                row,
+            )?;
+            let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+            let next_cursor = if items.len() > limit {
+                items.truncate(limit);
+                items.last()
+                    .map(|item| format!("{}|{}", item.next_check_at, item.id))
+            } else {
+                None
+            };
+            Ok(OpenThreadPage { items, next_cursor })
+        })
+    }
+
+    /// Candidate owning desks for a human Track by origin `message_id`.
+    /// Returns the single unambiguous owner, or the candidate list when the
+    /// origin woke several agents (the caller turns that into a 400).
+    pub fn resolve_open_thread_owner_candidates(
+        &self,
+        message_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.with_connection(|c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT owner FROM loose_origins WHERE message_id=?1 AND eligible=1 ORDER BY owner",
+            )?;
+            let owners = q
+                .query_map([message_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if owners.len() <= 1 {
+                return Ok(owners);
+            }
+            let threads: Vec<String> = {
+                let mut q = c.prepare(
+                    "SELECT DISTINCT thread_id FROM loose_origins WHERE message_id=?1 AND eligible=1 AND thread_id IS NOT NULL",
+                )?;
+                q.query_map([message_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if threads.len() == 1
+                && let Some(thread) = threads.first()
+                && thread.starts_with("group:")
+            {
+                let lead: Option<String> = c
+                    .query_row(
+                        "SELECT lead_agent FROM group_meta WHERE thread_id=?1",
+                        [thread],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(lead) = lead
+                    && owners.contains(&lead)
+                {
+                    return Ok(vec![lead]);
+                }
+            }
+            Ok(owners)
+        })
+    }
+
+    /// Default Track title: the desk event summary that carried the origin,
+    /// truncated to 80 chars.
+    pub fn open_thread_origin_summary(&self, message_id: &str) -> Result<Option<String>, StoreError> {
+        self.with_connection(|c| {
+            c.query_row(
+                "SELECT summary FROM desk_inbox WHERE id=(SELECT inbox_id FROM loose_origins WHERE message_id=?1 AND eligible=1 LIMIT 1)",
+                [message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map(|o| {
+                o.map(|s| {
+                    let s = s.trim().to_string();
+                    match s.char_indices().nth(80) {
+                        Some((cut, _)) => s[..cut].to_string(),
+                        None => s,
+                    }
+                })
+            })
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordination::types::{Agent, AgentKind, AgentStatus};
     use crate::coordination::{HandoffMode, Task, TaskStatus};
     #[test]
     fn open_thread_capture_is_idempotent_and_origin_is_global() {
@@ -1626,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn unposted_chase_does_not_start_the_seventy_two_hour_clock() {
+    fn queued_phase_does_not_start_the_attention_clock() {
         let store = Store::open_in_memory().unwrap();
         let now = "2026-12-15T10:00:00Z";
         let item = store
@@ -1635,18 +2202,12 @@ mod tests {
         store
             .with_connection(|c| {
                 c.execute(
-                    "UPDATE open_threads SET phase='queued' WHERE id=?1",
-                    [item.id.as_str()],
+                    "UPDATE open_threads SET phase='queued',queued_at=?2 WHERE id=?1 AND kind='thread'",
+                    params![item.id.as_str(), now],
                 )?;
                 Ok(())
             })
             .unwrap();
-        assert!(
-            store
-                .queue_open_thread_chase(&item.id, "a", item.version, now)
-                .unwrap()
-                .is_none()
-        );
         let after = store
             .list_open_threads(Some("a"), None)
             .unwrap()
@@ -1654,6 +2215,332 @@ mod tests {
             .find(|row| row.id == item.id)
             .unwrap();
         assert!(after.chase_due_at.is_none());
+        assert!(after.asked_at.is_none());
         assert_eq!(after.version, item.version);
+        assert!(store.due_open_threads(now, 10).unwrap().is_empty());
     }
+    fn decide(
+        store: &Store,
+        item: &OpenThread,
+        action: &str,
+        key: &str,
+        now: &str,
+    ) -> Result<DecideOutcome, DecideError> {
+        store.decide_open_thread(&OpenThreadDecision {
+            id: &item.id,
+            action,
+            version: item.version,
+            cycle: item.cycle,
+            asked_message: None,
+            thread_id: None,
+            posted_version: None,
+            card: false,
+            until: None,
+            title: None,
+            detail: None,
+            reason: None,
+            request_key: key,
+            now,
+        })
+    }
+
+    fn agent(id: &str) -> Agent {
+        Agent {
+            id: id.into(),
+            display_name: id.into(),
+            handle: id.into(),
+            kind: AgentKind::Worker,
+            status: AgentStatus::Active,
+            capabilities: vec![],
+        }
+    }
+
+    #[test]
+    fn human_do_marks_action_requested_and_wakes_the_owner_check() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread("a", "ship it", None, None, None, now, "do-key")
+            .unwrap();
+        // originless items are desk-only: invisible to the human API
+        assert!(matches!(
+            decide(&store, &item, "do", "d1", now),
+            Err(DecideError::NotFound)
+        ));
+        let visible = store
+            .track_open_thread(
+                "a",
+                "visible",
+                None,
+                Some("msg-1"),
+                Some("direct:agent:a|human:local"),
+                now,
+                "vis-key",
+            )
+            .unwrap();
+        let out = decide(&store, &visible, "do", "d2", now).unwrap();
+        let DecideOutcome::Applied(done) = out else {
+            panic!("expected applied");
+        };
+        assert_eq!(done.state, "open");
+        assert_eq!(done.phase, "action_requested");
+        assert!(done.action_requested);
+        assert_eq!(done.checks, 0);
+        assert_eq!(done.next_check_at, now);
+        assert!(store.due_open_threads(now, 10).unwrap().iter().any(|i| i.id == visible.id));
+        // replay with the same key+payload returns the record, not a second change
+        let replay = decide(&store, &visible, "do", "d2", now).unwrap();
+        assert!(matches!(replay, DecideOutcome::Replayed(_)));
+        // same key, different action conflicts
+        assert!(matches!(
+            decide(&store, &visible, "later", "d2", now),
+            Err(DecideError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn later_starts_a_new_cycle_and_drop_needs_a_reason() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread(
+                "a",
+                "later",
+                None,
+                Some("msg-2"),
+                Some("direct:agent:a|human:local"),
+                now,
+                "lat-key",
+            )
+            .unwrap();
+        let out = store
+            .decide_open_thread(&OpenThreadDecision {
+                id: &item.id,
+                action: "later",
+                version: item.version,
+                cycle: item.cycle,
+                asked_message: None,
+                thread_id: None,
+                posted_version: None,
+                card: false,
+                until: Some("1w"),
+                title: None,
+                detail: None,
+                reason: None,
+                request_key: "l1",
+                now,
+            })
+            .unwrap();
+        let DecideOutcome::Applied(done) = out else {
+            panic!("expected applied");
+        };
+        assert_eq!(done.cycle, item.cycle + 1);
+        assert_eq!(done.phase, "scheduled");
+        assert_eq!(done.next_check_at, "2026-12-22T10:00:00Z");
+        assert_eq!(done.checks, 0);
+        assert!(matches!(
+            decide(&store, &done, "drop", "x", now),
+            Err(DecideError::Invalid(_))
+        ));
+        let dropped = store
+            .decide_open_thread(&OpenThreadDecision {
+                id: &done.id,
+                action: "drop",
+                version: done.version,
+                cycle: done.cycle,
+                asked_message: None,
+                thread_id: None,
+                posted_version: None,
+                card: false,
+                until: None,
+                title: None,
+                detail: None,
+                reason: Some("no longer relevant"),
+                request_key: "d1",
+                now,
+            })
+            .unwrap();
+        let DecideOutcome::Applied(dropped) = dropped else {
+            panic!("expected applied");
+        };
+        assert_eq!(dropped.state, "dropped");
+        assert_eq!(dropped.phase, "off");
+        assert_eq!(dropped.completion_note.as_deref(), Some("no longer relevant"));
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible) VALUES('inbox-1','msg-2','a','direct:agent:a|human:local',1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // revive re-opens with a new cycle and an immediate check
+        let revived = store
+            .decide_open_thread(&OpenThreadDecision {
+                id: &dropped.id,
+                action: "revive",
+                version: dropped.version,
+                cycle: dropped.cycle,
+                asked_message: None,
+                thread_id: None,
+                posted_version: None,
+                card: false,
+                until: None,
+                title: None,
+                detail: None,
+                reason: None,
+                request_key: "r1",
+                now,
+            })
+            .unwrap();
+        let DecideOutcome::Applied(revived) = revived else {
+            panic!("expected applied");
+        };
+        assert_eq!(revived.state, "open");
+        assert_eq!(revived.cycle, dropped.cycle + 1);
+        assert_eq!(revived.next_check_at, now);
+    }
+
+    #[test]
+    fn card_decisions_require_the_posted_ask_identity() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread(
+                "a",
+                "card",
+                None,
+                Some("msg-3"),
+                Some("direct:agent:a|human:local"),
+                now,
+                "card-key",
+            )
+            .unwrap();
+        // no attention_items row exists yet (posts arrive in 2c): card taps conflict
+        let out = store.decide_open_thread(&OpenThreadDecision {
+            id: &item.id,
+            action: "do",
+            version: item.version,
+            cycle: item.cycle,
+            asked_message: None,
+            thread_id: Some("direct:agent:a|human:local"),
+            posted_version: Some(1),
+            card: true,
+            until: None,
+            title: None,
+            detail: None,
+            reason: None,
+            request_key: "c1",
+            now,
+        });
+        assert!(matches!(out, Err(DecideError::Conflict(_))));
+        // list-source decisions still work with just version+cycle
+        assert!(matches!(
+            decide(&store, &item, "do", "c2", now),
+            Ok(DecideOutcome::Applied(_))
+        ));
+    }
+
+    #[test]
+    fn action_requested_check_exhaustion_parks_owner_missed() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread(
+                "a",
+                "doomed",
+                None,
+                Some("msg-4"),
+                Some("direct:agent:a|human:local"),
+                now,
+                "doom-key",
+            )
+            .unwrap();
+        let done = match decide(&store, &item, "do", "dd", now).unwrap() {
+            DecideOutcome::Applied(item) => item,
+            _ => panic!("expected applied"),
+        };
+        // simulate the third unanswered owner check
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET phase='checking',checks=3,check_inbox_id='de-x',next_check_at=?2 WHERE id=?1 AND kind='thread'",
+                    params![done.id.as_str(), "2026-12-14T00:00:00Z"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let expired = store
+            .expire_open_thread_check(&done.id, "de-x", "2026-12-15T11:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.state, "dormant");
+        assert_eq!(expired.phase, "off");
+        assert_eq!(expired.park_reason.as_deref(), Some("owner_missed"));
+    }
+
+    #[test]
+    fn owner_pass_moves_the_thread_to_a_permitted_destination() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        store.create_agent(&agent("b")).unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT INTO board_threads(id,scope,subject_id,title,created_at) VALUES('direct:agent:a|agent:b','dm',NULL,'dm',?1)",
+                    [now],
+                )?;
+                c.execute(
+                    "INSERT INTO board_participants(thread_id,actor_id,actor_kind) VALUES('direct:agent:a|agent:b','a','agent'),('direct:agent:a|agent:b','b','agent')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let item = store
+            .track_open_thread(
+                "a",
+                "pass me",
+                None,
+                Some("msg-5"),
+                Some("direct:agent:a|agent:b"),
+                now,
+                "pass-key",
+            )
+            .unwrap();
+        let passed = store
+            .pass_open_thread_owner(&item.id, "a", "b", item.version, "p1", now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(passed.owner, "b");
+        assert_eq!(passed.cycle, item.cycle + 1);
+        assert_eq!(passed.phase, "scheduled");
+        assert_eq!(passed.next_check_at, now);
+        // stale version returns None; non-owner is refused
+        assert!(
+            store
+                .pass_open_thread_owner(&item.id, "a", "b", item.version, "p2", now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .pass_open_thread_owner(&passed.id, "a", "b", passed.version, "p3", now)
+                .unwrap()
+                .is_none(),
+            "non-owner pass is a no-op"
+        );
+        // originless items cannot leave the desk
+        let desk_only = store
+            .track_open_thread("a", "mine", None, None, None, now, "desk-key")
+            .unwrap();
+        assert!(
+            store
+                .pass_open_thread_owner(&desk_only.id, "a", "b", desk_only.version, "p4", now)
+                .is_err()
+        );
+    }
+
 }

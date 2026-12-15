@@ -54,6 +54,13 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                     .or_default()
                     .insert(status, count.into());
             }
+            let loose_counts: HashMap<String, (i64, i64)> = d
+                .store
+                .open_thread_state_counts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(owner, open, asked)| (owner, (open, asked)))
+                .collect();
             let agents = agents
                 .into_iter()
                 .map(|agent| {
@@ -120,6 +127,12 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                             serde_json::to_value(presence).unwrap_or(serde_json::Value::Null),
                         );
                         object.insert("needs_you".into(), needs_you.into());
+                        let (loose_open, loose_asked) =
+                            loose_counts.get(&agent.id).copied().unwrap_or((0, 0));
+                        object.insert(
+                            "loose_ends".into(),
+                            serde_json::json!({"open": loose_open, "asked": loose_asked}),
+                        );
                         object.insert(
                             "open_ask".into(),
                             super::agent_now::open_desk_ask(&d.store, &agent.id)
