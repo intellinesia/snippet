@@ -4,8 +4,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::coordination::{
-    Goal, GoalStatus, Task, TaskStatus, progress_stamp, stall_marker_for_current_spell,
-    stalled_minutes,
+    TaskStatus, progress_stamp, stall_marker_for_current_spell, stalled_minutes,
 };
 use crate::store::Store;
 
@@ -55,6 +54,50 @@ fn last_assistant_text(session_id: &str) -> Option<String> {
     })
 }
 
+/// Deliver bounded owner checks for due Open Threads; no user-facing chase is sent here.
+pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
+    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = store.reconcile_open_thread_tasks(&stamp, 100);
+    for item in store.due_open_threads(&stamp, 100).unwrap_or_default() {
+        if item.phase == "checking" {
+            let _ = store.expire_open_thread_check(
+                &item.id,
+                item.check_inbox_id.as_deref().unwrap_or(""),
+                &stamp,
+            );
+            continue;
+        }
+        let event_id = format!("loose:{}:{}:{}", item.id, item.cycle, item.checks + 1);
+        let summary = format!(
+            "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
+            item.id, item.title
+        );
+        let event = crate::coordination::desk_inbox::NewDeskEvent {
+            agent_id: item.owner.clone(),
+            kind: "loose_end".into(),
+            thread_id: item.thread_id.clone(),
+            reply_thread: item.thread_id.clone(),
+            source_ref: Some(event_id.clone()),
+            priority: 10,
+            summary,
+            payload: Some(
+                serde_json::json!({"open_thread_id":item.id,"version":item.version+1,"cycle":item.cycle,"check":item.checks+1}),
+            ),
+            wake: true,
+            ..Default::default()
+        };
+        let deadline =
+            (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let _ = store.issue_open_thread_check_with_event(
+            &item.id,
+            item.version,
+            &event,
+            &deadline,
+            &stamp,
+        );
+    }
+}
+
 /// Raise one `stalled` notice per quiet spell for every in-progress task with no
 /// progress past its threshold. Returns the ids flagged.
 pub(super) fn sweep(
@@ -96,15 +139,15 @@ pub(super) fn sweep(
             .unwrap_or_else(|| "missing".into());
         let detail = match (question, last_said) {
             (Some(q), _) => format!(
-                "the worker is waiting on an answer:\n{q}\nanswer_worker (session_id {}) if you can settle it, otherwise ask the user.",
+                "the worker is waiting on an answer:\n{q}\nsessions.answer (session_id {}) if you can settle it, otherwise ask the user.",
                 task.session_id
             ),
             (None, Some(said)) => format!(
-                "its session went idle without reporting; its last message was:\n{said}\nIf that asks for something, answer_worker (session_id {}) if you can settle it, otherwise ask the user; if it just stopped, retry_mission_task.",
+                "its session went idle without reporting; its last message was:\n{said}\nIf that asks for something, sessions.answer (session_id {}) if you can settle it, otherwise ask the user; if it just stopped, tasks.retry.",
                 task.session_id
             ),
             (None, None) => format!(
-                "its session is {state}; check it with inspect_session, then retry_mission_task, answer it or cancel."
+                "its session is {state}; check it with read.session, then tasks.retry, answer it or cancel."
             ),
         };
         let message = format!("stalled {age} min: no progress since {stamp}; {detail}");
@@ -120,132 +163,112 @@ pub(super) fn sweep(
     flagged
 }
 
-const GOAL_STALL_HOURS: i64 = 6;
+const NOT_STARTED_FIRST_SECS: i64 = 120;
+const NOT_STARTED_AGAIN_SECS: i64 = 600;
 
-fn goal_moving(goal: &Goal, tasks: &[Task], now: DateTime<Utc>) -> bool {
-    if tasks.iter().any(|t| {
-        matches!(
-            t.status,
-            TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::InReview
-        )
-    }) {
-        return true;
-    }
-    let drive = goal.drive();
-    if !drive.waiting_on.is_empty() && !drive.nudge_due(now.timestamp()) {
-        return true;
-    }
-    let hours = goal.plan["stall_hours"]
-        .as_f64()
-        .filter(|h| *h > 0.0)
-        .unwrap_or(GOAL_STALL_HOURS as f64);
-    let latest = tasks
-        .iter()
-        .map(|t| t.updated_at.as_str())
-        .chain([goal.created_at.as_str(), drive.next_step_at.as_str()])
-        .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
-        .max();
-    latest.is_none_or(|at| ((now - at.with_timezone(&Utc)).num_seconds() as f64) < hours * 3600.0)
-}
+static SEEN_STARTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
-fn quiet_hours_of(goal: &Goal, tasks: &[Task], now: DateTime<Utc>) -> i64 {
-    let drive = goal.drive();
-    let latest = tasks
-        .iter()
-        .map(|t| t.updated_at.as_str())
-        .chain([goal.created_at.as_str(), drive.next_step_at.as_str()])
-        .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
-        .max();
-    latest.map_or(0, |at| (now - at.with_timezone(&Utc)).num_hours())
-}
-
-/// Mark each open goal with nothing moving past its threshold once per quiet
-/// spell (and clear the mark when it moves again). Returns the ids newly flagged.
-pub(super) fn goal_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
+/// Accepted tasks whose brief never reached their session: tell the owner why at 2 and 10 min, re-deliver once to an idle session, never re-file.
+pub(super) fn not_started_sweep(
+    store: &Store,
+    now: DateTime<Utc>,
+    probe: impl Fn(&str) -> Option<SessionProbe>,
+) -> Vec<String> {
     let mut flagged = Vec::new();
-    for mut goal in store.list_goals(Some(GoalStatus::Open)).unwrap_or_default() {
-        let tasks = store.goal_tasks(&goal.id).unwrap_or_default();
-        let marked = goal.plan["stall"]["stalled_at"].is_string();
-        if goal_moving(&goal, &tasks, now) {
-            if marked {
-                goal.plan.as_object_mut().map(|p| p.remove("stall"));
-                let _ = store.save_goal(&goal);
+    for task in store.list_tasks(None, None).unwrap_or_default() {
+        if !matches!(
+            task.status,
+            TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Blocked
+        ) || task.notifications.iter().any(|n| n.kind == "blocked")
+            || SEEN_STARTED
+                .lock()
+                .is_ok_and(|seen| seen.contains(&task.id))
+        {
+            continue;
+        }
+        let accepted = store
+            .list_task_agents(&task.id)
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.status == "active" && m.removed_at.is_none());
+        if !accepted {
+            continue;
+        }
+        let told = task
+            .notifications
+            .iter()
+            .filter(|n| n.kind == "not_started")
+            .count();
+        let after = match told {
+            0 => NOT_STARTED_FIRST_SECS,
+            1 => NOT_STARTED_AGAIN_SECS,
+            _ => continue,
+        };
+        let accepted_at = store.task_accepted_at(&task);
+        let Ok(at) = DateTime::parse_from_rfc3339(&accepted_at) else {
+            continue;
+        };
+        let waited = (now - at.with_timezone(&Utc)).num_seconds();
+        if waited < after {
+            continue;
+        }
+        if store
+            .session_mentions(&task.session_id, &task.created_at, &task.id, false)
+            .unwrap_or(false)
+        {
+            if let Ok(mut seen) = SEEN_STARTED.lock() {
+                seen.insert(task.id.clone());
             }
             continue;
         }
-        if marked {
-            continue;
-        }
-        let hours = quiet_hours_of(&goal, &tasks, now);
-        let stamp = now.to_rfc3339();
-        goal.plan["stall"] = serde_json::json!({ "stalled_at": stamp, "hours": hours });
-        let mut log = goal.plan["stall_log"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        log.push(serde_json::json!(format!(
-            "{stamp} stalled: nothing moving for {hours} h"
-        )));
-        let keep = log.len().saturating_sub(20);
-        goal.plan["stall_log"] = serde_json::Value::Array(log.split_off(keep));
-        if store.save_goal(&goal).is_ok() {
-            flagged.push(goal.id);
+        let state = probe(&task.session_id)
+            .map(|p| p.status)
+            .unwrap_or_else(|| "missing".into());
+        let sub = store.board_sub_status(&task);
+        let session = format!("[session](session:{})", task.session_id);
+        let mut redeliver = false;
+        let why = if !sub.waiting_on.is_empty() {
+            let on = sub
+                .waiting_on
+                .iter()
+                .map(|id| match store.get_task(id).ok().flatten() {
+                    Some(b) => format!("[{}](task:{}) ({})", b.title.trim(), b.id, b.status),
+                    None => format!("task {id}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "it waits on {on} and starts only when that finishes; if it does not really depend on it, cancel this one and start it in its own session"
+            )
+        } else if sub.status_reason.as_deref() == Some("awaiting_paths") {
+            "another in-progress task holds its owned paths".to_string()
+        } else if task.status == TaskStatus::InProgress && state == "idle" && told == 0 {
+            redeliver = true;
+            format!(
+                "its brief never reached its {session}, which is idle; the daemon is delivering it again once"
+            )
+        } else {
+            format!("its brief has not reached its {session}, which is {state}")
+        };
+        let minutes = waited / 60;
+        let message = format!(
+            "not started {minutes} min after it was accepted: {why}. Check with read.session, then keep waiting (event.noop), move the work to a free session, or cancel it; do not file a duplicate while this one is open."
+        );
+        if store
+            .update_task_in(&task.id, &now.to_rfc3339(), |t| {
+                if redeliver && t.status == TaskStatus::InProgress {
+                    t.status = TaskStatus::Todo;
+                    t.reporting_session = None;
+                }
+                t.notify_once("not_started", &message);
+            })
+            .is_ok()
+        {
+            flagged.push(task.id);
         }
     }
     flagged
-}
-
-/// One line per open goal currently marked stalled.
-pub(super) fn stalled_goal_lines(store: &Store, now: DateTime<Utc>) -> Vec<String> {
-    let _ = now;
-    store
-        .list_goals(Some(GoalStatus::Open))
-        .unwrap_or_default()
-        .iter()
-        .filter(|g| g.plan["stall"]["stalled_at"].is_string())
-        .map(|g| {
-            let hours = g.plan["stall"]["hours"].as_i64().unwrap_or(0);
-            let next = g.drive().next_step;
-            let next = if next.is_empty() {
-                "none".to_string()
-            } else {
-                next
-            };
-            format!(
-                "- {} · {} · nothing moving for {hours} h · last next_step: {next}",
-                g.title, g.id
-            )
-        })
-        .collect()
-}
-
-pub(super) fn stalled_goals_section(lines: &[String]) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    format!(
-        "\n\n## Goals stalled\nNothing is moving these. Replan, file the next task, nudge the user or park them; the daemon has filed nothing.\n{}",
-        lines.join("\n")
-    )
-}
-
-/// Runs the goal sweep; returns a wake envelope when something was newly
-/// flagged and the wake is allowed. A suppressed wake keeps the marker, so the
-/// next scheduled wake lists the goal.
-pub(super) fn goal_stall_wake(
-    store: &Store,
-    now: DateTime<Utc>,
-    suppressed: bool,
-) -> Option<String> {
-    let flagged = goal_sweep(store, now);
-    if flagged.is_empty() || suppressed {
-        return None;
-    }
-    let lines = stalled_goal_lines(store, now);
-    Some(format!(
-        "[automated_wake]\nA goal has stopped moving.{}\n[/automated_wake]\nWorkflow W4 · decide for each: move it, replan it, nudge the user or park it, then stop.",
-        stalled_goals_section(&lines)
-    ))
 }
 
 /// User turns in a seat's session since the task's last progress that mean the
@@ -315,6 +338,57 @@ pub(super) fn seat_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
     touched
 }
 
+/// How long a session may sit waiting without a visible ask before its desk
+/// hears, so a question still being written is not flagged.
+const INVISIBLE_ASK_GRACE_SECS: i64 = 60;
+
+/// Tell each desk, once per waiting spell, about a session of its parked on the
+/// user with no question or approval the user can see. Returns the sessions newly flagged.
+pub(super) fn invisible_ask_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
+    let stamp = now.to_rfc3339();
+    let mut flagged = Vec::new();
+    for ask in super::agent_now::invisible_asks(store) {
+        let waited = DateTime::parse_from_rfc3339(&ask.updated_at)
+            .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
+            .unwrap_or(i64::MAX);
+        if waited < INVISIBLE_ASK_GRACE_SECS {
+            continue;
+        }
+        let link = format!("[{}](session:{})", ask.title.trim(), ask.session_id);
+        let event = crate::coordination::desk_inbox::NewDeskEvent {
+            agent_id: ask.desk.clone(),
+            kind: "invisible_ask".into(),
+            reply_thread: Some("human".into()),
+            source_ref: Some(format!("invisible-ask:{}:{}", ask.session_id, ask.mark)),
+            priority: 15,
+            summary: format!(
+                "{link} is waiting for the user, but the user has no question or approval to see, so it would sit forever. Check it with read.session. If it needs the user, ask them yourself: message.send to human, kind question, with {link} verbatim. If it does not, tell it to carry on: message.send to session:{}. event.noop if it has already moved on.",
+                ask.session_id
+            ),
+            payload: Some(serde_json::json!({
+                "session": ask.session_id,
+                "link": link,
+                "event": "invisible_ask",
+            })),
+            wake: true,
+            ..Default::default()
+        };
+        let told: bool = store
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE agent_id = ?1 AND source_ref = ?2)",
+                    rusqlite::params![event.agent_id, event.source_ref],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or(true);
+        if !told && store.enqueue_desk_event(&event, &stamp).is_ok() {
+            flagged.push(ask.session_id);
+        }
+    }
+    flagged
+}
+
 const OWED_AFTER_MINUTES: i64 = 20;
 
 /// Notices for questions and blockers that have waited past the threshold with no
@@ -336,10 +410,12 @@ pub(super) fn owed_sweep(store: &Store, now: DateTime<Utc>) -> Vec<(String, Stri
         {
             continue;
         }
-        let notice = format!(
-            "[owed_reply]\nfrom: {}\nthread_id: {}\nwaiting_minutes: {waiting}\nnote: a question or blocker sent to you has had no reply. Answer it with send_agent_message to the thread, or say in one line why it needs no answer.\n[/owed_reply]",
-            row.sender, row.thread_id
-        );
+        let notice = crate::envelope::Envelope::new("owed_reply")
+            .attr("from", &row.sender)
+            .attr("thread_id", &row.thread_id)
+            .attr("waiting_minutes", waiting.to_string())
+            .child("note", "a question or blocker sent to you has had no reply. message.send to the thread replies.")
+            .render();
         notices.push((super::direct::recipient_session_id(&row.recipient), notice));
     }
     notices
@@ -373,6 +449,55 @@ mod tests {
         store
             .with_connection(|c| c.query_row("SELECT awaiting_reply FROM message_deliveries WHERE event_id = ?1 AND recipient_kind = 'agent' AND read_at IS NULL", [event], |r| r.get(0)))
             .unwrap()
+    }
+
+    #[test]
+    fn open_thread_sweep_issues_three_unique_rows_then_queues_without_duplicates() {
+        let store = Store::open_in_memory().unwrap();
+        let item = store
+            .track_open_thread(
+                "snippet",
+                "check me",
+                None,
+                None,
+                None,
+                "2026-12-15T00:00:00Z",
+                "ot-new",
+            )
+            .unwrap();
+        let mut now = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        for ordinal in 1..=3 {
+            open_thread_sweep(&store, now);
+            let current = store
+                .list_open_threads(Some("snippet"), Some("open"))
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == item.id)
+                .unwrap();
+            assert_eq!(current.checks, ordinal);
+            let id = current.check_inbox_id.as_ref().unwrap();
+            let event = store.get_desk_event("snippet", id).unwrap().unwrap();
+            assert_eq!(
+                event.source_ref.as_deref(),
+                Some(format!("loose:{}:{}:{}", item.id, item.cycle, ordinal).as_str())
+            );
+            now += chrono::Duration::hours(25);
+            open_thread_sweep(&store, now);
+            if ordinal < 3 {
+                now += chrono::Duration::hours(24);
+            }
+        }
+        open_thread_sweep(&store, now);
+        let current = store
+            .list_open_threads(Some("snippet"), Some("open"))
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == item.id)
+            .unwrap();
+        assert_eq!(current.phase, "queued");
+        assert_eq!(current.checks, 3);
     }
 
     #[test]
@@ -419,7 +544,7 @@ mod tests {
         ask(
             &store,
             "w",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "question",
             "k1",
             &t0.to_rfc3339(),
@@ -427,7 +552,7 @@ mod tests {
         let fresh = ask(
             &store,
             "w",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "blocker",
             "k2",
             &Utc::now().to_rfc3339(),
@@ -435,11 +560,11 @@ mod tests {
         let first = owed_sweep(&store, Utc::now());
         assert_eq!(first.len(), 1, "only the stale one");
         assert!(
-            first[0].1.contains("[owed_reply]")
-                && first[0].1.contains("from: w")
-                && first[0].1.contains("waiting_minutes: 30")
+            crate::envelope::is(&first[0].1, "owed_reply")
+                && crate::envelope::attr(&first[0].1, "from").as_deref() == Some("w")
+                && crate::envelope::attr(&first[0].1, "waiting_minutes").as_deref() == Some("30")
         );
-        assert_eq!(first[0].0, crate::mission_control::SESSION_ID);
+        assert_eq!(first[0].0, crate::lead::SESSION_ID);
         assert!(
             owed_sweep(&store, Utc::now()).is_empty(),
             "not again within the spell"
@@ -624,80 +749,6 @@ mod tests {
         );
     }
 
-    fn goal_at(store: &Store, id: &str, hours_ago: i64, stall_hours: Option<f64>) -> Goal {
-        let at = (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339();
-        let mut g = Goal::new(id.into(), id.into(), "o".into(), vec![], "u".into(), at);
-        if let Some(h) = stall_hours {
-            g.plan["stall_hours"] = serde_json::json!(h);
-        }
-        store.create_goal(&g).unwrap();
-        g
-    }
-
-    #[test]
-    fn goal_with_a_running_task_is_not_flagged() {
-        let store = Store::open_in_memory().unwrap();
-        goal_at(&store, "g", 9, None);
-        running_task(&store, "t", 1, None);
-        store
-            .update_task_in("t", &Utc::now().to_rfc3339(), |x| {
-                x.goal_id = Some("g".into())
-            })
-            .unwrap();
-        assert!(goal_sweep(&store, Utc::now()).is_empty());
-    }
-
-    #[test]
-    fn quiet_goal_is_flagged_once_until_it_moves() {
-        let store = Store::open_in_memory().unwrap();
-        goal_at(&store, "g", 7, None);
-        assert_eq!(goal_sweep(&store, Utc::now()), vec!["g".to_string()]);
-        assert!(goal_sweep(&store, Utc::now()).is_empty());
-        let g = store.get_goal("g").unwrap().unwrap();
-        assert_eq!(g.plan["stall_log"].as_array().unwrap().len(), 1);
-        assert!(stalled_goal_lines(&store, Utc::now())[0].contains("nothing moving for 7 h"));
-
-        let mut g = g;
-        let mut d = g.drive();
-        d.next_step = "do it".into();
-        d.next_step_at = Utc::now().to_rfc3339();
-        g.set_drive(&d);
-        store.save_goal(&g).unwrap();
-        assert!(goal_sweep(&store, Utc::now()).is_empty());
-        assert!(
-            stalled_goal_lines(&store, Utc::now()).is_empty(),
-            "marker cleared"
-        );
-        assert_eq!(
-            goal_sweep(&store, Utc::now() + chrono::Duration::hours(7)),
-            vec!["g".to_string()]
-        );
-    }
-
-    #[test]
-    fn stall_hours_override_applies() {
-        let store = Store::open_in_memory().unwrap();
-        goal_at(&store, "short", 3, Some(2.0));
-        goal_at(&store, "long", 7, Some(24.0));
-        assert_eq!(goal_sweep(&store, Utc::now()), vec!["short".to_string()]);
-    }
-
-    #[test]
-    fn quiet_hours_keep_the_marker_without_a_wake() {
-        let store = Store::open_in_memory().unwrap();
-        goal_at(&store, "g", 8, None);
-        assert!(goal_stall_wake(&store, Utc::now(), true).is_none());
-        assert_eq!(stalled_goal_lines(&store, Utc::now()).len(), 1);
-        assert!(
-            goal_stall_wake(&store, Utc::now(), false).is_none(),
-            "already flagged"
-        );
-        let store = Store::open_in_memory().unwrap();
-        goal_at(&store, "g", 8, None);
-        let text = goal_stall_wake(&store, Utc::now(), false).unwrap();
-        assert!(text.contains("## Goals stalled") && text.contains("last next_step: none"));
-    }
-
     fn agent(store: &Store, id: &str) {
         store
             .create_agent(&crate::coordination::types::Agent {
@@ -709,6 +760,241 @@ mod tests {
                 capabilities: vec![],
             })
             .unwrap();
+    }
+
+    fn accepted(
+        store: &Store,
+        id: &str,
+        minutes_ago: i64,
+        status: TaskStatus,
+        seat: &str,
+    ) -> String {
+        let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+        let mut task = Task::filed_by_human(
+            id.into(),
+            format!("T {id}"),
+            "d".into(),
+            format!("s-{id}"),
+            0,
+            at.clone(),
+        );
+        task.status = status;
+        store.create_task(&task).unwrap();
+        store
+            .add_task_agent_full(id, "w", "implementer", None, "", seat, &at)
+            .unwrap();
+        at
+    }
+
+    fn wait_in(store: &Store, session: &str, desk: &str, minutes_ago: i64, ask: bool) {
+        let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+        let questions = serde_json::json!({"questions": [{"text": "Ship it?"}]});
+        let scalar = if ask {
+            serde_json::json!({"pending_question": questions})
+        } else {
+            serde_json::json!({})
+        };
+        store
+            .save_session_scalar(
+                session,
+                "wk",
+                "/tmp",
+                Some("Worker"),
+                "waiting_for_input",
+                &scalar.to_string(),
+                &at,
+                &at,
+            )
+            .unwrap();
+        store
+            .set_session_role(session, "standard", Some(desk))
+            .unwrap();
+        let event = if ask {
+            crate::harness::HarnessEvent::UserQuestion { questions }
+        } else {
+            crate::harness::HarnessEvent::AssistantText {
+                text: "Shall I go on?".into(),
+                quiet: false,
+            }
+        };
+        store
+            .append_conversation_events(session, &[event], &at)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_invisible_ask_tells_its_desk_once_per_spell() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        wait_in(&store, "s-hidden", "w", 5, false);
+        wait_in(&store, "s-asks", "w", 5, true);
+        wait_in(&store, "s-fresh", "w", 0, false);
+        let now = Utc::now();
+
+        assert_eq!(
+            invisible_ask_sweep(&store, now),
+            vec!["s-hidden".to_string()]
+        );
+        assert!(invisible_ask_sweep(&store, now).is_empty());
+        let open = store.list_open_desk_events("w", 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, "invisible_ask");
+        assert!(open[0].summary.contains("[Worker](session:s-hidden)"));
+
+        store
+            .resolve_desk_events("w", &[open[0].id.clone()], "noop", &now.to_rfc3339())
+            .unwrap();
+        assert!(invisible_ask_sweep(&store, now).is_empty());
+
+        wait_in(&store, "s-hidden", "w", 3, false);
+        assert_eq!(
+            invisible_ask_sweep(&store, now),
+            vec!["s-hidden".to_string()]
+        );
+    }
+
+    fn not_started_notes(store: &Store, id: &str) -> Vec<String> {
+        store
+            .get_task(id)
+            .unwrap()
+            .unwrap()
+            .notifications
+            .into_iter()
+            .filter(|n| n.kind == "not_started")
+            .map(|n| n.message)
+            .collect()
+    }
+
+    #[test]
+    fn an_accepted_task_that_never_got_its_brief_is_flagged_twice_then_left_alone() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        accepted(&store, "ns-fresh", 1, TaskStatus::Todo, "active");
+        accepted(&store, "ns-queued", 3, TaskStatus::Todo, "active");
+        accepted(&store, "ns-offered", 30, TaskStatus::Todo, "offered");
+        accepted(&store, "ns-started", 30, TaskStatus::InProgress, "active");
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.events.push(crate::harness::HarnessEvent::Steer {
+            text: "<lead_task task_id=\"ns-started\" title=\"T\">brief</lead_task>".into(),
+        });
+        store
+            .import_session("s-ns-started", "wk", &state, &Default::default())
+            .unwrap();
+
+        let now = Utc::now();
+        assert_eq!(
+            not_started_sweep(&store, now, running),
+            vec!["ns-queued".to_string()]
+        );
+        let notes = not_started_notes(&store, "ns-queued");
+        assert!(
+            notes[0].contains("not started 3 min") && notes[0].contains("which is running"),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("do not file a duplicate"), "{notes:?}");
+        assert!(
+            not_started_sweep(&store, now, running).is_empty(),
+            "once per stage"
+        );
+
+        let later = now + chrono::Duration::minutes(10);
+        let mut second = not_started_sweep(&store, later, running);
+        second.sort();
+        assert_eq!(
+            second,
+            vec!["ns-fresh".to_string(), "ns-queued".to_string()]
+        );
+        assert!(
+            not_started_sweep(&store, later + chrono::Duration::hours(1), running)
+                .iter()
+                .all(|id| id != "ns-queued")
+        );
+        assert_eq!(
+            not_started_notes(&store, "ns-queued").len(),
+            2,
+            "at most two notices"
+        );
+        assert!(not_started_notes(&store, "ns-started").is_empty());
+        assert!(not_started_notes(&store, "ns-offered").is_empty());
+        assert_eq!(
+            store.list_tasks(None, None).unwrap().len(),
+            4,
+            "nothing is re-filed"
+        );
+    }
+
+    #[test]
+    fn a_task_chained_behind_a_running_one_names_what_it_waits_on() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        let at = accepted(&store, "ns-busy", 0, TaskStatus::InProgress, "offered");
+        accepted(&store, "ns-after", 5, TaskStatus::Blocked, "active");
+        store
+            .link_tasks(&crate::coordination::TaskLink {
+                from_task_id: "ns-busy".into(),
+                to_task_id: "ns-after".into(),
+                kind: crate::coordination::TaskLinkKind::Blocks,
+                created_at: at,
+            })
+            .unwrap();
+        assert_eq!(
+            not_started_sweep(&store, Utc::now(), running),
+            vec!["ns-after".to_string()]
+        );
+        let notes = not_started_notes(&store, "ns-after");
+        assert!(
+            notes[0].contains("waits on [T ns-busy](task:ns-busy) (in_progress)"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[0].contains("start it in its own session"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            store.get_task("ns-after").unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn an_idle_session_that_never_got_its_brief_is_redelivered_once() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "w");
+        let at = accepted(&store, "ns-lost", 3, TaskStatus::Todo, "active");
+        store.claim_task_for_dispatch("ns-lost", &at).unwrap();
+        assert_eq!(
+            store.get_task("ns-lost").unwrap().unwrap().status,
+            TaskStatus::InProgress
+        );
+
+        let now = Utc::now();
+        assert_eq!(
+            not_started_sweep(&store, now, idle),
+            vec!["ns-lost".to_string()]
+        );
+        let task = store.get_task("ns-lost").unwrap().unwrap();
+        assert_eq!(
+            task.status,
+            TaskStatus::Todo,
+            "handed back to the dispatcher"
+        );
+        assert!(task.reporting_session.is_none());
+        assert!(not_started_notes(&store, "ns-lost")[0].contains("delivering it again once"));
+
+        store
+            .claim_task_for_dispatch("ns-lost", &now.to_rfc3339())
+            .unwrap();
+        let later = now + chrono::Duration::minutes(11);
+        assert_eq!(
+            not_started_sweep(&store, later, idle),
+            vec!["ns-lost".to_string()]
+        );
+        assert_eq!(
+            store.get_task("ns-lost").unwrap().unwrap().status,
+            TaskStatus::InProgress,
+            "only the first notice re-delivers"
+        );
+        assert!(not_started_notes(&store, "ns-lost")[1].contains("which is idle"));
     }
 
     #[test]
@@ -795,6 +1081,11 @@ mod tests {
             resume_mode: "ask".into(),
             last_changes: None,
             total_changes: None,
+            user_seen_at: None,
+            finished_at: None,
+            result_summary: None,
+            pending_handoff: None,
+            managed_by: "human".into(),
         };
         store.create_conversation(&row, &[], "{}").unwrap();
         let user = |text: &str| crate::llm::HarnessMessage::User {

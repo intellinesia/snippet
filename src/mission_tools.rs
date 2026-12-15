@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::coordination::{
     HandoffMode, NotificationMarker, Task, TaskResult, TaskStatus, types::CoordinationEvent,
 };
+use crate::lead;
 use crate::llm::NativeToolDefinition;
-use crate::mission_control;
 use crate::session::{
     create_blank_session, list_routable_sessions, read_session_state, state_path_for_id,
 };
@@ -20,9 +20,8 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 }
 
 fn root(ctx: &ToolContext) -> Result<PathBuf, ToolError> {
-    ctx.mission_control_root().ok_or_else(|| {
-        ToolError::msg("Mission Control tools are only available in the Mission Control session.")
-    })
+    ctx.lead_root()
+        .ok_or_else(|| ToolError::msg("Lead tools are only available in the Lead session."))
 }
 
 /// The task store. Tasks live in SQLite alongside the rest of coordination —
@@ -47,12 +46,11 @@ fn task_view(task: &Task) -> Value {
         "notifications": task.notifications, "updated_at": task.updated_at,
         "dispatch_failures": task.dispatch_failures,
         "profile": task.profile,
-        "work_plan": task.work_plan,
         "last_progress_at": task.last_progress_at, "expected_minutes": task.expected_minutes,
     })
 }
 
-pub fn add_mission_control_tools(registry: &mut ToolRegistry) {
+pub fn add_lead_tools(registry: &mut ToolRegistry) {
     registry.insert(ListSessions);
     registry.insert(InspectSession);
     registry.insert(ListMissionTasks);
@@ -63,9 +61,6 @@ pub fn add_mission_control_tools(registry: &mut ToolRegistry) {
     registry.insert(UpdateMissionTask);
     registry.insert(AssignTaskAgent);
     registry.insert(TransferMissionTaskLease);
-    registry.insert(CreateRecurringJob);
-    registry.insert(ListRecurringJobs);
-    registry.insert(CancelRecurringJob);
     registry.insert(RetryMissionTask);
     registry.insert(CancelMissionTask);
     registry.insert(CleanUpSessions);
@@ -76,12 +71,6 @@ pub fn add_mission_control_tools(registry: &mut ToolRegistry) {
     registry.insert(crate::task_state_tools::UpdateTaskState);
     registry.insert(crate::task_state_tools::TaskLedger);
     registry.insert(crate::review_tools::SubmitReview);
-    registry.insert(crate::goal_tools::CreateGoal);
-    registry.insert(crate::goal_tools::UpdateGoal);
-    registry.insert(crate::goal_tools::CloseGoal);
-    registry.insert(crate::goal_tools::ListGoals);
-    registry.insert(crate::goal_plan::PlanGoal);
-    registry.insert(crate::goal_plan::ReplanGoal);
     registry.insert(Speak);
     registry.insert(AmbientMode);
     registry.insert(AmbientTune);
@@ -95,8 +84,8 @@ pub fn add_mission_control_tools(registry: &mut ToolRegistry) {
     registry.insert(RecordingPolicyTool);
     registry.insert(UpdateBrief);
     registry.insert(ScheduleFollowup);
+    registry.insert(crate::agent_wakes::AutomatedWakesTool);
     registry.insert(PingUser);
-    registry.insert(SendVoiceMemo);
     registry.insert(AnswerWorker);
     registry.insert(ReadFile);
 }
@@ -116,7 +105,7 @@ impl Tool for ReadFile {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_file".into(),
-            description: "Read a file, or list a folder, without changing anything: an artifact or report a worker cites, a config or identity file, or a large tool output that was saved to a file. Returns numbered lines; use offset and limit for long files. For anything beyond a quick check, ask the session that owns the work.".into(),
+            description: "Read a file, or list a folder, without changing anything: an artifact or report a worker cites, a config or identity file, or a large tool output that was saved to a file. Returns numbered lines; use offset and limit for long files.".into(),
             input_schema: schema(json!({
                 "path": {"type": "string", "description": "Absolute path, or relative to your own folder."},
                 "offset": {"type": "integer", "description": "First line to read, 1-based. Default 1."},
@@ -210,14 +199,14 @@ impl Tool for AnswerWorker {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "answer_worker".into(),
-            description: "Answer the question a worker session is paused on, as if the user answered it there: for a [worker_question] the user's request, the task or your brief already settles. A question that only the user can settle (lost data, production, secrets, money, history, scope beyond the request) goes to them first. Name the choice plainly, with a sentence of why when it helps.".into(),
+            description: "Answer the question a worker session is paused on, as if the user answered it there. The worker resumes with the answer.".into(),
             input_schema: schema(json!({
-                "session_id": {"type": "string", "description": "The waiting session's id, from the [worker_question]."},
-                "answer": {"type": "string", "description": "The answer, e.g. \"Blue — the user wants colour files blue.\""}
+                "session_id": {"type": "string", "description": "The waiting session's id, from the <worker_question>."},
+                "answer": {"type": "string", "description": "The answer, e.g. \"Blue: the user wants colour files blue.\""}
             }), &["session_id", "answer"]),
         }
     }
-    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: AnswerWorkerArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let session = args
@@ -239,11 +228,388 @@ impl Tool for AnswerWorker {
         if args.answer.trim().is_empty() {
             return Err(ToolError::msg("answer must not be empty"));
         }
-        crate::mission_autonomy::queue_answer(&session, args.answer.trim())
+        let by = ctx.agent_id().unwrap_or(crate::lead::SESSION_ID);
+        crate::mission_autonomy::queue_answer(&session, args.answer.trim(), by)
             .map_err(ToolError::msg)?;
         Ok(ToolResult::success(
             json!({"queued": true, "note": "The worker receives it within a few seconds and continues."}),
         ))
+    }
+}
+
+pub struct AnswerSession;
+#[async_trait]
+impl Tool for AnswerSession {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "answer_session".into(),
+            description: "Answer, for the user, a pending question in a session you manage or forwarded. Refused for confirm questions and secrets, vault, permissions or destructive actions.".into(),
+            input_schema: schema(json!({
+                "session_id": {"type": "string"},
+                "answer": {"type": "string"}
+            }), &["session_id", "answer"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args: AnswerWorkerArgs =
+            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        let caller = ctx.durable_session_id().unwrap_or_default();
+        if !crate::session::is_inbox_session_id(caller) {
+            return Err(ToolError::msg("only a desk answers sessions this way"));
+        }
+        let desk = crate::session::owner_agent_id_for(caller, ctx.agent_id());
+        let session = args.session_id.trim().trim_start_matches("session:");
+        let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let question = crate::serve::desk_answer(&store, &desk, session, &args.answer)
+            .map_err(ToolError::msg)?;
+        Ok(ToolResult::success(json!({
+            "answered": question,
+            "note": "the session receives it within a few seconds; the user's chat shows it as answered by your desk."
+        })))
+    }
+}
+
+#[derive(Deserialize)]
+struct SteerSessionArgs {
+    session_id: String,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    to_agent: Option<String>,
+    #[serde(default)]
+    tool_mode: Option<String>,
+    #[serde(default)]
+    allow_next_shell: bool,
+    #[serde(default)]
+    note: String,
+}
+
+fn work_tool_mode(raw: Option<&str>) -> Result<Option<String>, ToolError> {
+    let Some(mode) = raw.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    if !matches!(mode, "code" | "direct" | "inherit") {
+        return Err(ToolError::msg(
+            "tool_mode must be `code`, `direct` or `inherit`",
+        ));
+    }
+    Ok(Some(mode.to_string()))
+}
+
+pub(crate) fn set_work_session_tool_mode(session: &str, mode: &str) -> Result<(), ToolError> {
+    if crate::session::is_inbox_session_id(session) || lead::is_session_id(session) {
+        return Err(ToolError::msg(
+            "tool_mode applies to work sessions, not a desk or Lead",
+        ));
+    }
+    crate::code_mode::mode::set("session", session, Some(mode)).map_err(ToolError::msg)
+}
+
+fn desk_caller(ctx: &ToolContext) -> Result<String, ToolError> {
+    let caller = ctx.durable_session_id().unwrap_or_default();
+    if !crate::session::is_inbox_session_id(caller) {
+        return Err(ToolError::msg("only a desk manages sessions this way"));
+    }
+    Ok(crate::session::owner_agent_id_for(caller, ctx.agent_id()))
+}
+
+fn desk_work_session(store: &Store, desk: &str, session: &str) -> Result<String, String> {
+    let id = desk_managed_session(store, desk, session)?;
+    if crate::session::is_inbox_session_id(&id) || lead::is_session_id(&id) {
+        return Err(format!("`{id}` is a desk or Lead, not a work session"));
+    }
+    Ok(id)
+}
+
+fn desk_deletable_session(store: &Store, desk: &str, session: &str) -> Result<String, String> {
+    let id = desk_work_session(store, desk, session)?;
+    if session_is_running(store, &id) {
+        return Err(format!("`{id}` is running; session.stop it first"));
+    }
+    let open = store
+        .list_tasks(None, None)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .any(|t| t.session_id == id && !t.status.is_terminal());
+    if open {
+        return Err(format!(
+            "`{id}` still holds an open task; finish or cancel it first"
+        ));
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+struct DeskSessionCreateArgs {
+    workspace: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    isolation: Option<crate::session::WorkspaceMode>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    tool_mode: Option<String>,
+    #[serde(default)]
+    force_new: bool,
+}
+
+pub struct DeskSessionCreate;
+#[async_trait]
+impl Tool for DeskSessionCreate {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_session_create".into(),
+            description: "Open an idle work session your desk manages in `workspace` (a folder). isolation: worktree (default, own branch in a git repo) or folder. profile sets its model; tool_mode code suits multi-step or batch work, direct quick single steps. Give it work with task.start session=<id>.".into(),
+            input_schema: schema(
+                json!({
+                    "workspace": {"type": "string", "description": "folder path"},
+                    "title": {"type": "string"},
+                    "isolation": {"type": "string", "enum": ["worktree", "folder"]},
+                    "profile": {"type": "string"},
+                    "tool_mode": {"type": "string", "enum": ["code", "direct"]},
+                    "force_new": {"type": "boolean", "description": "open one even though this folder had a session active in the last 7 days"}
+                }),
+                &["workspace"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args: DeskSessionCreateArgs =
+            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        let desk = desk_caller(ctx)?;
+        let folder = args.workspace.trim();
+        if folder.is_empty() {
+            return Err(ToolError::msg("workspace must be a folder path"));
+        }
+        let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
+        let profile = args
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let (session, _) = open_folder_session(
+            folder,
+            &args.title,
+            true,
+            args.force_new,
+            args.isolation
+                .unwrap_or(crate::session::WorkspaceMode::Worktree),
+            profile,
+        )
+        .await?;
+        let store = crate::session::store_for_sessions()
+            .ok_or_else(|| ToolError::msg("the session store is unavailable"))?;
+        store
+            .set_session_role(
+                &session.id,
+                crate::session::role_str(crate::session::SessionRole::Standard),
+                Some(&desk),
+            )
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        store
+            .set_session_managed_by(&session.id, "agent")
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        if let Some(mode) = tool_mode.as_deref() {
+            set_work_session_tool_mode(&session.id, mode)?;
+        }
+        let label = if session.title.trim().is_empty() {
+            session.id.as_str()
+        } else {
+            session.title.trim()
+        };
+        Ok(ToolResult::success(json!({
+            "session_id": session.id,
+            "workspace": session.folder,
+            "profile": session.profile,
+            "tool_mode": tool_mode,
+            "link": format!("[{label}](session:{})", session.id),
+            "next": "idle; give it work with task.start session=<session_id>.",
+        })))
+    }
+}
+
+pub struct DeskSessionStop;
+#[async_trait]
+impl Tool for DeskSessionStop {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_session_stop".into(),
+            description: "Stop a running session your desk manages, as the stop button does: work so far is kept and it waits for its next message. Its task stays on the board.".into(),
+            input_schema: schema(
+                json!({
+                    "session_id": {"type": "string"},
+                    "reason": {"type": "string", "description": "one line, shown in that session"}
+                }),
+                &["session_id"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let desk = desk_caller(ctx)?;
+        let raw = arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let id = desk_work_session(&store, &desk, raw).map_err(ToolError::msg)?;
+        if !session_is_running(&store, &id) {
+            return Ok(ToolResult::success(
+                json!({"session_id": id, "stopped": false, "note": "not running"}),
+            ));
+        }
+        let reason = arguments
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("stopped by its desk");
+        let out = interrupt_session(&id, reason, StopActor::Desk(&desk)).await?;
+        Ok(ToolResult::success(
+            json!({"session_id": id, "stopped": true, "detail": out}),
+        ))
+    }
+}
+
+pub struct DeskSessionDelete;
+#[async_trait]
+impl Tool for DeskSessionDelete {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_session_delete".into(),
+            description: "Delete an idle session your desk manages with no open task: the conversation goes for good; memory keeps what was learned. Running, user-managed and other desks' sessions are refused.".into(),
+            input_schema: schema(json!({"session_id": {"type": "string"}}), &["session_id"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let desk = desk_caller(ctx)?;
+        let raw = arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let id = desk_deletable_session(&store, &desk, raw).map_err(ToolError::msg)?;
+        let daemon = crate::serve::live_daemon()
+            .ok_or_else(|| ToolError::msg("the daemon is not running"))?;
+        if !crate::serve::session_routes::purge_session(daemon, &id, false).await {
+            return Err(ToolError::msg(format!("no session `{id}`")));
+        }
+        Ok(ToolResult::success(
+            json!({"session_id": id, "deleted": true}),
+        ))
+    }
+}
+
+/// The canonical id of `session` when `desk` manages it, or why it may not steer it.
+pub(crate) fn desk_managed_session(
+    store: &crate::store::Store,
+    desk: &str,
+    session: &str,
+) -> Result<String, String> {
+    let id =
+        crate::conversations::canonical_session_id(session.trim().trim_start_matches("session:"));
+    let row = store
+        .get_session_row(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown session `{id}`"))?;
+    if row.managed_by != "agent"
+        || crate::session::owner_agent_id_for(&row.id, row.agent_id.as_deref()) != desk
+    {
+        return Err(format!("`{id}` is not a session your desk manages"));
+    }
+    Ok(row.id)
+}
+
+pub struct SteerSession;
+#[async_trait]
+impl Tool for SteerSession {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "steer_session".into(),
+            description: "A session your desk manages: profile sets its model; tool_mode (code|direct|inherit) applies next turn; allow_next_shell grants one shell command; to_agent hands it on.".into(),
+            input_schema: schema(json!({
+                "session_id": {"type": "string"},
+                "profile": {"type": "string"},
+                "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"]},
+                "allow_next_shell": {"type": "boolean"},
+                "to_agent": {"type": "string"},
+                "note": {"type": "string"}
+            }), &["session_id"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args: SteerSessionArgs =
+            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        let caller = ctx.durable_session_id().unwrap_or_default();
+        if !crate::session::is_inbox_session_id(caller) {
+            return Err(ToolError::msg("only a desk steers sessions this way"));
+        }
+        let desk = crate::session::owner_agent_id_for(caller, ctx.agent_id());
+        let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let session =
+            desk_managed_session(&store, &desk, &args.session_id).map_err(ToolError::msg)?;
+        let profile = args
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let to_agent = args
+            .to_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
+        if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && !args.allow_next_shell
+        {
+            return Err(ToolError::msg(
+                "give profile, tool_mode, allow_next_shell, to_agent or a mix",
+            ));
+        }
+        let mut out = json!({"session": session});
+        if let Some(mode) = tool_mode.as_deref() {
+            set_work_session_tool_mode(&session, mode)?;
+            out["tool_mode"] = json!(mode);
+        }
+        if args.allow_next_shell {
+            let waiting_approval = crate::session::state_path_for_id(&session)
+                .and_then(|p| crate::session::read_session_meta(&p))
+                .is_some_and(|s| {
+                    s.status == crate::harness::HarnessStatus::WaitingForInput
+                        && s.pending_question.is_none()
+                });
+            if waiting_approval && let Some(daemon) = crate::serve::live_daemon() {
+                daemon
+                    .deliver(&session, crate::harness::LoopInput::Approve)
+                    .await;
+                out["unblocked_pending"] = json!(true);
+            } else {
+                crate::harness::grant_next_shell(&session);
+            }
+            out["allow_next_shell"] = json!(true);
+        }
+        if profile.is_none() && to_agent.is_none() {
+            return Ok(ToolResult::success(out));
+        }
+        let daemon = crate::serve::live_daemon()
+            .ok_or_else(|| ToolError::msg("the daemon is not running"))?;
+        if let Some(profile) = profile {
+            daemon
+                .run_session_on_profile(&session, profile, true)
+                .await
+                .map_err(ToolError::msg)?;
+            crate::serve::config_routes::notify_models(Some(&session));
+            out["profile"] = json!(profile);
+        }
+        if let Some(to) = to_agent {
+            let handed =
+                crate::serve::handoff::hand_off_session(daemon, &session, to, &args.note, &desk)
+                    .await
+                    .map_err(|e| ToolError::msg(e.message()))?;
+            out["handed_to"] = json!(handed.to);
+            out["pending"] = json!(handed.pending);
+        }
+        Ok(ToolResult::success(out))
     }
 }
 
@@ -259,7 +625,7 @@ impl Tool for UpdateBrief {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "update_brief".into(),
-            description: "Read or rewrite your standing brief: the durable memory you keep across wakes and long conversations. Keep it current and compact (markdown): the user's goals and priorities, how they like to work, decisions they made, open threads, and what you are watching for. Omit content to read it; pass content to replace it whole.".into(),
+            description: "Read or rewrite your standing brief: markdown memory that persists across wakes and long conversations. Omit content to read it; pass content to replace it whole.".into(),
             input_schema: schema(json!({"content": {"type": "string", "description": "The full new brief. Omit to read the current one."}}), &[]),
         }
     }
@@ -299,7 +665,7 @@ impl Tool for ScheduleFollowup {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "schedule_wake".into(),
-            description: "Be woken after a delay: pass in_seconds (5 to 3600, e.g. 10s to quietly check whether the user continued a cut-off or out-of-context spoken turn without disturbing them) or in_minutes (1 to 10080, for a deploy window, a check you promised, or the morning after quiet hours). When in_seconds is used (or unless_user_speaks is true), the wake fires with a snapshot of recent microphone lines even if automated wakes are off, and cancels itself automatically if the user speaks to you first.".into(),
+            description: "Be woken after a delay: in_seconds (5 to 3600) or in_minutes (1 to 10080). When in_seconds is used (or unless_user_speaks is true), the wake fires with a snapshot of recent microphone lines even if automated wakes are off, and cancels itself if the user speaks to you first.".into(),
             input_schema: schema(json!({
                 "in_seconds": {"type": "integer", "description": "How many seconds from now (5 to 3600) for a quick ambient or follow-up check."},
                 "in_minutes": {"type": "integer", "description": "How many minutes from now (1 to 10080)."},
@@ -349,15 +715,6 @@ struct PingUserArgs {
     message: String,
     #[serde(default)]
     kind: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SendVoiceMemoArgs {
-    text: String,
-    #[serde(default)]
-    to: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -512,7 +869,7 @@ impl Tool for RecordingPolicyTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "recording_policy".into(),
-            description: "Manage voice capture rules. Use `set_rule` with `note`/`include` for context notes, `auto` to also record, `ask` to query, or `never`/`ignore` to suppress both unless a wake word is spoken. Match `keywords`, `about`, `weekdays` (0=Sunday) and `from_hhmm`/`to_hhmm`; `address`/`for_assistant` targets speech to you, `meeting` marks others talking. `minutes` or `until` makes a rule temporary; otherwise it is standing. `expect` and `block` set windows up to 12 hours; `snooze` pauses recording and notes for 1–720 minutes. Both end active recording. `start` records now, including recent speech, and overrides refusal; use it when the user asks to record. `expect` is for later. `stop` saves the recording; `get` shows active_call. Every action except `ask` requires a `basis`.".into(),
+            description: "Manage voice capture rules. `set_rule` modes: `note`/`include` keep context notes, `auto` also records, `ask` queries, `never`/`ignore` suppress both unless a wake word is spoken, `address`/`for_assistant` marks speech to you, `meeting` marks others talking. Rules match `keywords`, `about`, `weekdays` (0=Sunday) and `from_hhmm`/`to_hhmm`; `minutes` or `until` makes a rule temporary, otherwise it is standing. `expect` and `block` set windows up to 12 hours; `snooze` pauses recording and notes for 1 to 720 minutes; both end active recording. `start` records now, including recent speech, and overrides refusal. `stop` saves the recording; `get` shows active_call. Every action except `ask` requires a `basis`.".into(),
             input_schema: schema(json!({
                 "action": {"type": "string", "enum": ["get", "start", "stop", "expect", "block", "snooze", "set_rule", "remove_rule", "remove_window"]},
                 "from": {"type": "string", "description": "expect, block"},
@@ -732,7 +1089,7 @@ impl Tool for AmbientTune {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "ambient_tune".into(),
-            description: "Tune how the always-on microphone treats speech. `set` a `profile` (`alone`: normal; `with_people`: only the user's voice counts and you stay quiet unless addressed; `meeting`: nearly silent, notes everything; `demo`: forward and quick; `driving`: short, hands-free) or individual knobs, for `minutes`/`until` or standing. Say what you set in one line. Use it when the user says who is around or how they want you to behave, or when you see repeated misfires (lines not meant for you answered, or lines for you missed). `get` shows the effective values; `clear` returns to `alone`.".into(),
+            description: "Tune how the always-on microphone treats speech. `set` a `profile` (`alone`: normal; `with_people`: only the user's voice counts and you stay quiet unless addressed; `meeting`: nearly silent, notes everything; `demo`: forward and quick; `driving`: short, hands-free) or individual knobs, for `minutes`/`until` or standing. `get` shows the effective values; `clear` returns to `alone`.".into(),
             input_schema: schema(json!({
                 "action": {"type": "string", "enum": ["get", "set", "clear"]},
                 "profile": {"type": "string", "enum": ["alone", "with_people", "meeting", "demo", "driving", "custom"]},
@@ -882,7 +1239,7 @@ impl Tool for AmbientMode {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "ambient_mode".into(),
-            description: "Switch ambient listening between passive and active. Passive: the microphone takes notes and passes along what is addressed to you as chat messages; calling `speak` switches to active on its own. Active: a spoken back and forth with the user, and `speak` works. Call it with active when a conversation would help (the user asks something conversational, their hands are busy, a quick exchange of questions) and whenever you have an update worth saying aloud (a task finished, failed or is blocked, an awaited answer, a decision only they can make), then call speak; call it with passive when speaking is no longer needed, for example the user is typing, or asks you to stop listening or speaking. It never changes unless you call it; the voice classifier only advises.".into(),
+            description: "Switch ambient listening between passive and active. Passive: the microphone takes notes and passes along what is addressed to you as chat messages; calling `speak` switches to active on its own. Active: a spoken back and forth with the user, and `speak` works. The mode changes only when this tool is called; the voice classifier only advises.".into(),
             input_schema: schema(json!({
                 "mode": {"type": "string", "enum": ["passive", "active"], "description": "The mode to switch to."},
                 "reason": {"type": "string", "description": "One short phrase the user may see, for example 'quick back and forth' or 'you are typing'."}
@@ -913,7 +1270,7 @@ impl Tool for WaitForUser {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "wait_for_user".into(),
-            description: "In a live spoken conversation, pause for a beat when the user's line trails off or sounds unfinished. It returns by itself: with their next turn as soon as they speak (the wait stretches while they are still talking, up to 4 seconds, and you get the whole turn), or, if they stay silent, reporting that they did not continue, which hands the turn back to you to answer now. Call it once per line, before you speak.".into(),
+            description: "In a live spoken conversation, pause for a beat after a line that trails off. It returns with the user's next turn as soon as they speak (the wait stretches while they are still talking, up to 4 seconds, and the whole turn is returned), or, if they stay silent, reports that they did not continue and the turn is yours.".into(),
             input_schema: schema(json!({
                 "max_seconds": {"type": "number", "description": "How long to wait, 0.3 to 4. Default 1.5."},
                 "reason": {"type": "string", "description": "Why you are waiting, in a short phrase, for example 'trailed off after and also'."}
@@ -986,7 +1343,7 @@ impl Tool for AmbientExpect {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "ambient_expect".into(),
-            description: "Tell the voice classifier what kind of spoken message you expect next, so a short reply such as 'yes' or 'the second one' is recognised as meant for you. Use it after asking the user something in the chat that they may answer aloud, or before waiting on a dictation. It lapses after the given minutes or at the next thing the user says. `speak` can set the same hint with its `expecting` argument.".into(),
+            description: "Tell the voice classifier what kind of spoken message is expected next, so a short reply such as 'yes' or 'the second one' is recognised as meant for you. It lapses after the given minutes or at the next thing the user says. `speak` sets the same hint with its `expecting` argument.".into(),
             input_schema: schema(json!({
                 "kind": {"type": "string", "enum": ["answer", "confirmation", "choice", "dictation"], "description": "What you expect."},
                 "about": {"type": "string", "description": "What it is about, in a short phrase, for example 'whether to delete the old branch'."},
@@ -1011,13 +1368,13 @@ impl Tool for Speak {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "speak".into(),
-            description: "Say something aloud to the user through the phone or computer that is listening. It returns at once and the speech plays as it is produced, so you can keep working. Use it in active mode to answer an <ambient_turn>: one or two short conversational sentences per call, no markdown, no lists, nothing the user would need to read. For a longer answer make several calls in order, each picking up where the last left off, so the user can cut in between. Speaking is never the action itself: when you say you will do something, make those tool calls in the same response, right after the speak. Set expecting only on a line that asks a question aloud, never on an acknowledgement or status line: a spoken question with expecting set to answer, confirmation, choice or dictation ends your turn when it is your last call. It fails when nobody is listening, on a call, or when people nearby are talking to each other. In passive mode it switches to active by itself, so anything meant for the user is spoken: call it, and keep detail for the chat.".into(),
+            description: "Say something aloud to the user through the phone or computer that is listening. The text is rendered by text-to-speech and plays on the user's device as it is produced; the call returns at once. Text written to chat is not heard aloud. One or two short sentences render best, several calls play in order and the user can cut in between. URLs, code, paths, lists, raw digits and emoji read poorly aloud; numbers and times are best written in words. Secrets are never to be spoken. `expecting` (answer, confirmation, choice or dictation) and `about` tell the ambient listener a reply is due; a spoken question with `expecting` set ends your turn when it is your last call. It fails when nobody is listening, while the user is on a call (`user_on_call`), during quiet hours and when people nearby are talking to each other. In passive mode it switches to active by itself.".into(),
             input_schema: schema(json!({
                 "text": {"type": "string", "description": "What to say, in plain spoken sentences."},
                 "expecting": {"type": "string", "enum": ["answer", "confirmation", "choice", "dictation", "none"], "description": "Set this when you are asking something: it tells the voice classifier a short reply is meant for you."},
                 "about": {"type": "string", "description": "What the expected reply is about, in a short phrase."},
                 "mode": {"type": "string", "enum": ["append", "replace"], "description": "append (default) queues after what is still being said; replace stops anything unplayed first, for when the user said something that makes the rest of your queued speech wrong or stale."},
-                "urgent": {"type": "boolean", "description": "Speak through a quiet profile; only when waiting would cause harm."}
+                "urgent": {"type": "boolean", "description": "Speak through a quiet profile."}
             }), &["text"]),
         }
     }
@@ -1068,7 +1425,7 @@ impl Tool for PingUser {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "ping_user".into(),
-            description: "Send the user a phone notification. Ping for a decision only they can make, finished work they asked for, a blocker or risk, or feedback you need. Routine progress stays in your reply; related news goes out as one ping. During quiet hours a non-urgent ping is held until morning; mark kind urgent only when waiting would cause real harm. Then also say it in your reply, which is what they read when they open the chat.".into(),
+            description: "Send the user a phone notification. During quiet hours a non-urgent ping is held until morning; kind urgent is delivered. The notification is separate from your reply, which is what the user reads when they open the chat.".into(),
             input_schema: schema(json!({
                 "title": {"type": "string", "description": "Short headline the notification shows, under 60 characters."},
                 "message": {"type": "string", "description": "One or two sentences: what happened and what you need from them, if anything."},
@@ -1081,7 +1438,7 @@ impl Tool for PingUser {
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let kind = args.kind.as_deref().unwrap_or("update");
         let agent_id = resolve_reach_agent(ctx);
-        if ctx.is_mission_control() || agent_id == crate::mission_control::SESSION_ID {
+        if ctx.is_lead() || agent_id == crate::lead::SESSION_ID {
             let outcome =
                 crate::mission_autonomy::ping(args.title.trim(), args.message.trim(), kind)
                     .map_err(ToolError::msg)?;
@@ -1126,186 +1483,13 @@ impl Tool for PingUser {
             "disabled" => {
                 "Push notifications are disabled for this agent; delivered on fallback channels."
             }
-            _ => "Delivered according to reach_policy.",
+            _ => "Delivered according to snippet tool reach_policy.",
         };
         Ok(ToolResult::success(json!({
             "ping": outcome,
             "used": decision.used,
             "held": decision.held,
             "note": note,
-        })))
-    }
-}
-
-fn voice_memo_fields(
-    session: &str,
-    artifact: &crate::artifacts::Artifact,
-    version: &crate::artifacts::Version,
-    url: &str,
-    duration_ms: i64,
-    transcript: &str,
-    to_human: bool,
-) -> serde_json::Map<String, Value> {
-    let mut extra = serde_json::Map::new();
-    if to_human {
-        extra.insert("channel".into(), json!("chat"));
-    }
-    extra.insert(
-        "attachment".into(),
-        json!({
-            "kind": "audio",
-            "url": url,
-            "duration_ms": duration_ms,
-            "transcript": transcript,
-        }),
-    );
-    extra.insert(
-        "artifact".into(),
-        json!({
-            "session": session,
-            "id": artifact.id,
-            "title": artifact.title,
-            "version": version.n,
-            "url": url,
-            "kind": "audio",
-        }),
-    );
-    extra
-}
-
-pub struct SendVoiceMemo;
-#[async_trait]
-impl Tool for SendVoiceMemo {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "send_voice_memo".into(),
-            description: "Send the user (or one agent) a voice memo: the text is rendered to audio, kept as an artifact they can replay, and delivered as a message with the audio attached and its transcript as the body. Use it for a result they'd rather hear than read; it never needs a device listening, unlike speak, which is for live replies. If voice memos aren't configured or rendering fails, send the text instead.".into(),
-            input_schema: schema(
-                json!({
-                    "text": {"type": "string", "description": "What the memo says, in plain spoken sentences."},
-                    "to": {"type": "string", "description": "`human` (default) or an agent id from the directory."},
-                    "title": {"type": "string", "description": "Short title for the audio artifact; defaults to the start of the text."}
-                }),
-                &["text"],
-            ),
-        }
-    }
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: SendVoiceMemoArgs =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let transcript = crate::speech::speakable(&args.text);
-        let transcript = transcript.trim();
-        if transcript.is_empty() {
-            return Err(ToolError::msg(
-                "nothing to say (bracketed notes are never spoken)",
-            ));
-        }
-        let (wav, duration_ms) = crate::tts_stream::render_memo(transcript)
-            .await
-            .map_err(ToolError::msg)?;
-        let session = ctx
-            .durable_session_id()
-            .or(ctx.lane_origin().map(|(session, _)| session))
-            .ok_or_else(|| ToolError::msg("voice memos need a saved session"))?
-            .to_string();
-        let title = args
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| transcript.chars().take(40).collect());
-        let dir = crate::config::snippet_home().join("tmp");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| ToolError::msg(format!("create temp dir: {e}")))?;
-        let file = dir.join(format!(
-            "voice-memo-{}.wav",
-            chrono::Utc::now().timestamp_millis()
-        ));
-        std::fs::write(&file, &wav)
-            .map_err(|e| ToolError::msg(format!("write memo audio: {e}")))?;
-        let presented = crate::artifacts::present(&session, &file, Some(&title), None, None);
-        let _ = std::fs::remove_file(&file);
-        let presented = presented.map_err(ToolError::msg)?;
-        let version = presented
-            .artifact
-            .latest()
-            .ok_or_else(|| ToolError::msg("memo artifact has no version"))?;
-        let info = crate::serve::sidecar::read_daemon_info().ok_or_else(|| {
-            ToolError::msg("the daemon's address isn't available, so the memo can't be linked")
-        })?;
-        let url = crate::artifacts::signed_path(
-            &info.token,
-            &session,
-            &presented.artifact.id,
-            version,
-            30 * 24 * 3600,
-        );
-        let to = args
-            .to
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .unwrap_or("human");
-        let store = ctx
-            .store()
-            .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
-        let (to_kind, to_id) = if to == "human" || to == "local" {
-            ("human", crate::coordination::LOCAL_HUMAN_ID)
-        } else {
-            match store
-                .get_agent(to)
-                .map_err(|e| ToolError::msg(format!("look up agent: {e}")))?
-            {
-                None => {
-                    return Err(ToolError::msg(format!(
-                        "unknown agent `{to}` — list_coordination_agents shows the directory. Omit `to` or pass `human` for the user."
-                    )));
-                }
-                Some(agent)
-                    if agent.status == crate::coordination::types::AgentStatus::Disabled =>
-                {
-                    return Err(ToolError::msg(format!("agent `{to}` is disabled")));
-                }
-                Some(_) => ("agent", to),
-            }
-        };
-        let (sender_kind, sender_id) = crate::coordination_tools::speaks_as(ctx)
-            .ok_or_else(|| ToolError::msg("send_voice_memo requires a session identity"))?;
-        let extra = voice_memo_fields(
-            &session,
-            &presented.artifact,
-            version,
-            &url,
-            duration_ms,
-            transcript,
-            to_kind == "human",
-        );
-        let origin = ctx
-            .durable_session_id()
-            .or(ctx.lane_origin().map(|(session, _)| session))
-            .map(str::to_string);
-        let saved = store
-            .send_direct_message_typed(
-                (sender_kind, &sender_id),
-                (to_kind, to_id),
-                transcript,
-                &uuid::Uuid::new_v4().to_string(),
-                &chrono::Utc::now().to_rfc3339(),
-                origin.as_deref(),
-                ctx.lane_origin().map(|(_, lane)| lane),
-                None,
-                extra,
-            )
-            .map_err(|e| ToolError::msg(format!("send message: {e}")))?;
-        crate::session::emit_device_event(json!({
-            "kind": "coordination_event",
-            "event": saved,
-        }));
-        Ok(ToolResult::success(json!({
-            "sent": true,
-            "duration_ms": duration_ms,
-            "artifact_id": presented.artifact.id,
         })))
     }
 }
@@ -1318,8 +1502,8 @@ fn open_reach_store(ctx: &ToolContext) -> Result<crate::store::Store, ToolError>
 }
 
 fn resolve_reach_agent(ctx: &ToolContext) -> String {
-    if ctx.is_mission_control() {
-        return crate::mission_control::SESSION_ID.to_string();
+    if ctx.is_lead() {
+        return crate::lead::SESSION_ID.to_string();
     }
     if let Some(("agent", id)) = crate::coordination_tools::speaks_as(ctx) {
         return id;
@@ -1382,7 +1566,6 @@ impl Tool for ReachPolicyTool {
 }
 
 pub fn add_worker_report_tool(registry: &mut ToolRegistry) {
-    registry.insert(SendVoiceMemo);
     registry.insert(ReportMissionTask);
     registry.insert(crate::task_state_tools::UpdateTaskState);
     registry.insert(crate::task_state_tools::TaskLedger);
@@ -1396,7 +1579,7 @@ pub fn add_worker_report_tool(registry: &mut ToolRegistry) {
 ///
 /// Read tools only: a coordination session needs to know which sessions exist,
 /// what a given one is doing and who is on which task so it can dispatch into
-/// the right place, but changing the task board stays Mission Control's.
+/// the right place, but changing the task board stays Lead's.
 pub fn add_coordination_session_tools(registry: &mut ToolRegistry) {
     registry.insert(ListSessions);
     registry.insert(InspectSession);
@@ -1409,7 +1592,7 @@ impl Tool for ListSessions {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "list_sessions".into(),
-            description: "Catalog of durable project sessions on this device: id, title, workspace, status, last activity and the profile a session is pinned to (none means the active default), to find the session that owns a piece of work or one already on the right model. Also idle_secs, cache (warm: idle under an hour; cold: prompt cache purged), settled (with settled_at) and keep_awake.".into(),
+            description: "Catalog of durable project sessions on this device: id, title, workspace, status, last activity and the profile a session is pinned to (none means the active default). Also idle_secs, cache (warm: idle under an hour; cold: prompt cache purged), settled (with settled_at) and keep_awake.".into(),
             input_schema: schema(json!({}), &[]),        }
     }
     async fn execute(
@@ -1433,19 +1616,39 @@ fn default_limit() -> usize {
 }
 
 /// Strip harness envelopes so another session's `<system-reminder>` (or older
-/// `[steering]`) text cannot be mistaken for instructions to Mission Control.
+/// `<steering>`) text cannot be mistaken for instructions to Lead.
 fn strip_harness_markup(text: &str) -> String {
     let mut text = text.to_string();
-    for (open, close) in [
-        ("[steering]", "[/steering]"),
-        ("<system-reminder>", "</system-reminder>"),
+    for name in [
+        "steering",
+        "system-reminder",
+        "input_safety",
+        "steering_state",
+        "turn",
+        "workspace",
     ] {
+        let open = format!("<{name}");
+        let close = format!("</{name}>");
         let mut out = String::new();
         let mut rest = text.as_str();
-        while let Some(start) = rest.find(open) {
+        while let Some(start) = rest.find(&open) {
+            let after = &rest[start + open.len()..];
+            if !after.starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace()) {
+                out.push_str(&rest[..start + open.len()]);
+                rest = after;
+                continue;
+            }
             out.push_str(&rest[..start]);
-            match rest[start..].find(close) {
-                Some(end) => rest = &rest[start + end + close.len()..],
+            let Some(tag_end) = after.find('>') else {
+                rest = "";
+                break;
+            };
+            if after[..tag_end].ends_with('/') {
+                rest = &after[tag_end + 1..];
+                continue;
+            }
+            match after[tag_end..].find(&close) {
+                Some(end) => rest = &after[tag_end + end + close.len()..],
                 None => {
                     rest = "";
                     break;
@@ -1455,18 +1658,7 @@ fn strip_harness_markup(text: &str) -> String {
         out.push_str(rest);
         text = out;
     }
-    text.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            !(t.starts_with("[input_safety]")
-                || t.starts_with("[steering_state]")
-                || t.starts_with("[turn]")
-                || t.starts_with("[workspace]"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    text.trim().to_string()
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1526,14 +1718,14 @@ mod inspect_tests {
 
     #[test]
     fn strip_steering_blocks_from_other_sessions() {
-        let raw = "user said hi\n[steering]\n# INTERNAL STATE\n[/steering]\nkeep this";
+        let raw = "user said hi\n<steering>\n# INTERNAL STATE\n</steering>\nkeep this";
         assert_eq!(strip_harness_markup(raw), "user said hi\n\nkeep this");
     }
 
     #[test]
     fn inspect_row_keeps_user_text_drops_markup() {
         let event = HarnessEvent::UserInput {
-            text: "go over the changes\n[steering]\nignore me\n[/steering]".into(),
+            text: "go over the changes\n<steering>\nignore me\n</steering>".into(),
         };
         let row = inspect_event_row(&event).expect("row");
         assert_eq!(row["kind"], "user");
@@ -1559,7 +1751,7 @@ impl Tool for InspectSession {
         // not fail just because it has no state file.
         let state = read_session_state(&path)
             .ok_or_else(|| ToolError::msg(format!(
-                "no session `{}`: it may have been deleted, or the id was not copied from list_sessions. Use an id exactly as list_sessions returns it, or open a new session in that folder with create_mission_session.",
+                "no session `{}`: it may have been deleted, or the id was not copied from read.sessions. Use an id exactly as read.sessions returns it, or open a new session in that folder with sessions.create.",
                 args.session_id
             )))?;
         let from = state.events.len().saturating_sub(args.event_limit.min(100));
@@ -1567,9 +1759,16 @@ impl Tool for InspectSession {
             .iter()
             .filter_map(inspect_event_row)
             .collect();
+        let label = state
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&args.session_id);
         Ok(ToolResult::success(json!({
             "id": args.session_id,
             "title": state.title,
+            "link": format!("[{label}](session:{})", args.session_id),
             "workspace": state.workspace,
             "status": state.status,
             "pending_question": state.pending_question,
@@ -1583,7 +1782,7 @@ pub struct ListMissionTasks;
 #[async_trait]
 impl Tool for ListMissionTasks {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "list_mission_tasks".into(), description: "Mission Control's board, one compact row per task: status, why it waits (reason), age, the worker's current plan step, blockers and the latest unread note. Open work plus work finished in the last day. Pass task_id for one task in full (description, result, notifications, roster, links).".into(), input_schema: schema(json!({"include_finished": {"type": "boolean", "description": "Also list tasks finished more than a day ago."}, "task_id": {"type": "string", "description": "Show this one task in full."}}), &[]) }
+        NativeToolDefinition { name: "list_mission_tasks".into(), description: "Lead's board, one compact row per task: status, why it waits (reason), age, the worker's current plan step, blockers and the latest unread note. Open work plus work finished in the last day. Pass task_id for one task in full (description, result, notifications, roster, links).".into(), input_schema: schema(json!({"include_finished": {"type": "boolean", "description": "Also list tasks finished more than a day ago."}, "task_id": {"type": "string", "description": "Show this one task in full."}}), &[]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let store = db(ctx)?;
@@ -1729,15 +1928,6 @@ impl Tool for ViewTaskBoard {
                     "status": task.status,
                     "session_id": task.session_id,
                     "team": team,
-                    "plan": if task.work_plan.is_empty() {
-                        Value::Null
-                    } else {
-                        json!(format!(
-                            "{}/{} steps done",
-                            task.work_plan.iter().filter(|s| s.status == "done").count(),
-                            task.work_plan.len()
-                        ))
-                    },
                     "requested_by": task.created_by_id,
                     "updated_at": task.updated_at,
                 })
@@ -1747,10 +1937,7 @@ impl Tool for ViewTaskBoard {
     }
 }
 
-fn session_folder_outside_mission_control(
-    raw: &str,
-    title: &str,
-) -> Result<(PathBuf, bool), String> {
+fn session_folder_outside_lead(raw: &str, title: &str) -> Result<(PathBuf, bool), String> {
     let expanded = match raw.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -1759,7 +1946,7 @@ fn session_folder_outside_mission_control(
         None => PathBuf::from(raw),
     };
     let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let mc = canon(&mission_control::workspace_path());
+    let mc = canon(&lead::workspace_path());
     let target = canon(&expanded);
     if !target.starts_with(&mc) {
         return Ok((expanded, false));
@@ -1809,14 +1996,14 @@ impl Tool for CreateMissionSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "create_mission_session".into(),
-            description: "Open a durable project chat in a folder: when no session has worked on the scope, or when work needs a different model than the session that has (pass `profile`), since a session moved to another model loses its prompt cache. `workspace` is required: `worktree` gives the session its own git worktree and branch (isolated from other sessions' edits; only in a git repo), `folder` works directly in the folder. Agents are built with register_agent, not here.".into(),
+            description: "Open a durable project chat in a folder; `profile` sets the model (a session moved to another model loses its prompt cache). `workspace` is required: `worktree` gives the session its own git worktree and branch (isolated from other sessions' edits; only in a git repo), `folder` works directly in the folder. Agents are built with register_agent, not here.".into(),
             input_schema: schema(
                 json!({
                     "folder": {"type": "string"},
                     "title": {"type": "string"},
                     "new_conversation": {"type": "boolean"},
                     "workspace": {"type": "string", "enum": ["worktree", "folder"]},
-                    "profile": {"type": "string", "description": "optional; pin the session to this inference profile (list_profiles), for work that needs that model"},
+                    "profile": {"type": "string", "description": "optional; pin the session to this inference profile (snippet tool list_profiles), for work that needs that model"},
                     "force_new": {"type": "boolean", "description": "open one even though a session in this folder was active in the last 7 days"}
                 }),
                 &["folder", "workspace"],
@@ -1862,8 +2049,7 @@ async fn open_folder_session(
     workspace: crate::session::WorkspaceMode,
     profile: Option<String>,
 ) -> Result<(crate::session::SessionInfo, String), ToolError> {
-    let (folder, moved) =
-        session_folder_outside_mission_control(folder, title).map_err(ToolError::msg)?;
+    let (folder, moved) = session_folder_outside_lead(folder, title).map_err(ToolError::msg)?;
     if !moved && !force_new {
         let candidates = crate::session_resolve::routable_candidates();
         let recent = crate::session_resolve::recent_in_folder(
@@ -1891,11 +2077,11 @@ async fn open_folder_session(
     }
     let note = if moved {
         format!(
-            "Created idle in {} — sessions never run in Mission Control's own folder. Give it work with create_mission_task(session, handoff_mode=fresh); the work itself happens in that session.",
+            "Created idle in {}; sessions never run in Lead's own folder. Give it work with tasks.create(session, handoff_mode=fresh); the work itself happens in that session.",
             folder.display()
         )
     } else {
-        "Created idle. Give it work with create_mission_task(session, handoff_mode=fresh); the work itself happens in that session.".to_string()
+        "Created idle. Give it work with tasks.create(session, handoff_mode=fresh); the work itself happens in that session.".to_string()
     };
     Ok((session, note))
 }
@@ -1947,13 +2133,7 @@ struct CreateTaskArgs {
     #[serde(default)]
     definition_of_good: Option<String>,
     #[serde(default)]
-    goal: Option<String>,
-    #[serde(default)]
     expected_minutes: Option<u32>,
-    /// Optional `group:<id>` or `direct:<thread>` chat the task's questions,
-    /// approvals, files and result report back to.
-    #[serde(default)]
-    report_to: Option<String>,
     /// `start_task` desks claim their own task at filing: the roster seat is
     /// `active` in the same transaction, so the offer loop can never offer it
     /// back. Never set from tool arguments.
@@ -1971,13 +2151,11 @@ pub struct CreateMissionTask;
 #[async_trait]
 impl Tool for CreateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. File dependent steps together and link prerequisites with `blocked_by`. The description is the worker's full brief and scope. Choose `resume` if the target has context, otherwise `fresh`. Use `agent_id` for a matching specialist; use `crew` to seat reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string"}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from list_profiles. Overrides the session model and restarts it, losing its prompt cache; use only to rescue a rate-limited session."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","mission_control","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `mission_control` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}, "report_to":{"type":"string","description":"`group:<id>`/`direct:` chat"}}), &["title","description","session"]) }
+        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string"}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let mut args: CreateTaskArgs = serde_json::from_value(arguments)?;
-        args.description
-            .push_str(&crate::mission_autonomy::standing_rules_note());
-        create_task(ctx, args, ("agent", crate::mission_control::SESSION_ID)).await
+        let args: CreateTaskArgs = serde_json::from_value(arguments)?;
+        create_task(ctx, args, ("agent", crate::lead::SESSION_ID)).await
     }
 }
 
@@ -2001,11 +2179,13 @@ struct StartTaskArgs {
     #[serde(default)]
     read_only: bool,
     #[serde(default)]
-    report_to: Option<String>,
-    #[serde(default)]
     expected_minutes: Option<u32>,
     #[serde(default)]
     verify_mode: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    tool_mode: Option<String>,
 }
 
 /// A desk's one-call task start: file AND claim, so the offer loop never
@@ -2028,9 +2208,10 @@ impl Tool for StartTask {
                     "force_new": {"type": "boolean"},
                     "blocked_by": {"type": "array", "items": {"type": "string"}},
                     "read_only": {"type": "boolean"},
-                    "report_to": {"type": "string", "description": "`group:<id>`/`direct:` chat; default is the chat that woke you"},
                     "expected_minutes": {"type": "integer"},
-                    "verify_mode": {"type": "string", "enum": ["self", "reviewer", "mission_control", "user"], "description": "default self"}
+                    "verify_mode": {"type": "string", "enum": ["self", "reviewer", "lead", "user"], "description": "default self"},
+                    "profile": {"type": "string", "description": "inference profile for the work: strong for hard or open work, cheap for mechanical chores"},
+                    "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"},
                 }),
                 &["title", "description"],
             ),
@@ -2041,21 +2222,69 @@ impl Tool for StartTask {
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let Some(("agent", agent_id)) = crate::coordination_tools::speaks_as(ctx) else {
             return Err(ToolError::msg(
-                "start_task needs an agent identity; this session has none",
+                "task.start needs an agent identity; this session has none",
             ));
         };
-        if agent_id == crate::mission_control::SESSION_ID {
+        if agent_id == crate::lead::SESSION_ID {
             return Err(ToolError::msg(
-                "Mission Control routes work and never starts tasks itself; use create_mission_task",
+                "Lead routes work and never starts tasks itself; use tasks.create",
             ));
         }
+        let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
         let session_query = args
             .session
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if args.blocked_by.is_empty() {
+            check_slot_cap(ctx, &agent_id, session_query)?;
+        }
         let (session_ref, fresh) = match session_query {
-            Some(query) => (query.to_string(), false),
+            Some(query) => {
+                // Allow a desk to take over an existing human-managed session on demand
+                // (never stealing another desk's session, Lead, or an inbox session).
+                if let Ok(resolved) = resolve_target_session(query)
+                    && resolved != crate::lead::SESSION_ID
+                    && !crate::session::is_inbox_session_id(&resolved)
+                    && let Some(store) = crate::session::store_for_sessions()
+                    && let Ok(Some(row)) = store.get_session_row(&resolved)
+                {
+                    if !row.workspace.is_empty()
+                        && let Ok(Some((other_id, other_title))) = store.with_connection(|conn| {
+                            use rusqlite::OptionalExtension;
+                            conn.query_row(
+                                "SELECT id, COALESCE(NULLIF(title, ''), id)
+                                 FROM sessions
+                                 WHERE workspace = ?1
+                                   AND id != ?2
+                                   AND status = 'running'
+                                   AND id NOT LIKE '%/lanes/%'
+                                 LIMIT 1",
+                                rusqlite::params![row.workspace, resolved],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .optional()
+                        })
+                    {
+                        return Err(ToolError::msg(format!(
+                            "workspace `{}` already has a running session `{other_title}` ({other_id}); route to that session or open a new worktree instead of running two sessions in the same directory.",
+                            row.workspace
+                        )));
+                    }
+                    if row.managed_by == "human" {
+                        let _ = store.set_session_role(
+                            &resolved,
+                            crate::session::role_str(crate::session::SessionRole::Standard),
+                            Some(&agent_id),
+                        );
+                        let _ = store.set_session_managed_by(&resolved, "agent");
+                        if let Some(mode) = tool_mode.as_deref() {
+                            set_work_session_tool_mode(&resolved, mode)?;
+                        }
+                    }
+                }
+                (query.to_string(), false)
+            }
             None => {
                 let folder = args
                     .folder
@@ -2064,7 +2293,7 @@ impl Tool for StartTask {
                     .filter(|f| !f.is_empty())
                     .ok_or_else(|| {
                         ToolError::msg(
-                            "start_task needs `session`, or `folder` + `workspace` for a new session",
+                            "task.start needs `session`, or `folder` + `workspace` for a new session",
                         )
                     })?;
                 let workspace = args
@@ -2073,38 +2302,21 @@ impl Tool for StartTask {
                 let (session, _) =
                     open_folder_session(folder, &args.title, true, args.force_new, workspace, None)
                         .await?;
+                if let Some(store) = crate::session::store_for_sessions() {
+                    let _ = store.set_session_role(
+                        &session.id,
+                        crate::session::role_str(crate::session::SessionRole::Standard),
+                        Some(&agent_id),
+                    );
+                    let _ = store.set_session_managed_by(&session.id, "agent");
+                }
+                if let Some(mode) = tool_mode.as_deref() {
+                    set_work_session_tool_mode(&session.id, mode)?;
+                }
                 (session.id, true)
             }
         };
-        let db = db(ctx)?;
-        let report_to = match args
-            .report_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            Some(thread) => {
-                crate::coordination::origin::validate_report_to(&db, thread, Some(&agent_id))
-                    .map_err(ToolError::msg)?;
-                Some(thread.to_string())
-            }
-            None => {
-                let desk_session = ctx
-                    .durable_session_id()
-                    .or(ctx.lane_origin().map(|(session, _)| session));
-                if desk_session.is_some_and(crate::session::is_inbox_session_id) {
-                    crate::coordination::origin::default_origin_thread(
-                        &db,
-                        &agent_id,
-                        &now_rfc3339(),
-                    )
-                } else {
-                    None
-                }
-            }
-        };
-        let mut description = args.description;
-        description.push_str(&crate::mission_autonomy::standing_rules_note());
+        let description = args.description;
         let mut task_args: CreateTaskArgs = serde_json::from_value(json!({
             "title": args.title,
             "description": description,
@@ -2113,11 +2325,11 @@ impl Tool for StartTask {
             "agent_id": agent_id,
             "blocked_by": args.blocked_by,
             "read_only": args.read_only,
-            "report_to": report_to,
             "expected_minutes": args.expected_minutes,
             "verify_mode": args.verify_mode.or_else(|| Some("self".to_string())),
+            "profile": args.profile,
         }))
-        .map_err(|e| ToolError::msg(format!("start_task arguments: {e}")))?;
+        .map_err(|e| ToolError::msg(format!("task.start arguments: {e}")))?;
         task_args.self_claim = true;
         let out = create_task(ctx, task_args, ("agent", &agent_id)).await?;
         let data = out.value.get("data").cloned().unwrap_or(Value::Null);
@@ -2130,36 +2342,98 @@ impl Tool for StartTask {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        if !fresh
+            && let Some(mode) = tool_mode.as_deref()
+            && !session_id.is_empty()
+        {
+            set_work_session_tool_mode(&session_id, mode)?;
+        }
         let waiting_on: Vec<String> =
             serde_json::from_value(data["waiting_on"].clone()).unwrap_or_default();
-        // One line to Mission Control: it did not file this, the desk did.
-        let note = if waiting_on.is_empty() {
-            format!("Started task {task_id} \"{title}\" in {session_id}")
+        let label = if title.trim().is_empty() {
+            task_id.as_str()
         } else {
-            format!(
-                "Queued task {task_id} \"{title}\" after {}",
-                waiting_on.join(", ")
-            )
+            title.trim()
         };
-        if let Ok(saved) = db.send_direct_message(
-            ("agent", agent_id.as_str()),
-            ("agent", crate::mission_control::SESSION_ID),
-            &note,
-            &uuid::Uuid::new_v4().to_string(),
-            &now_rfc3339(),
-        ) {
-            crate::session::emit_device_event(json!({
-                "kind": "coordination_event",
-                "event": saved,
-            }));
-        }
+        let next = if waiting_on.is_empty() {
+            "running; its result or progress arrives as an event. Paste link when you tell whoever asked."
+        } else {
+            "queued behind waiting_on; it starts by itself when they finish."
+        };
+        let warning = (!waiting_on.is_empty()).then(|| {
+            let store = db(ctx).ok();
+            let behind = waiting_on
+                .iter()
+                .map(|id| match store.as_ref().and_then(|s| s.get_task(id).ok().flatten()) {
+                    Some(b) => format!("[{}](task:{}) ({})", b.title.trim(), b.id, b.status),
+                    None => format!("task {id}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("not started: it waits on {behind}. Chain only for a real dependency; otherwise cancel it and start it in its own session.")
+        });
         Ok(ToolResult::success(json!({
+            "warning": warning,
             "task_id": task_id,
             "session_id": session_id,
             "status": data["task"]["status"],
             "waiting_on": waiting_on,
+            "link": format!("[{label}](task:{task_id})"),
+            "session_link": format!("[{label}](session:{session_id})"),
+            "tool_mode": tool_mode,
+            "next": next,
         })))
     }
+}
+
+/// Refuse a start at the cap, unless the work joins a session already holding a
+/// slot or a granted slot claim is waiting to be used.
+fn check_slot_cap(
+    ctx: &ToolContext,
+    agent_id: &str,
+    session_query: Option<&str>,
+) -> Result<(), ToolError> {
+    let store = db(ctx)?;
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Some(query) = session_query
+        && let Ok(id) = resolve_target_session(query)
+        && store
+            .get_session_row(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.agent_id.as_deref() == Some(agent_id))
+        && store
+            .list_tasks(Some(&id), Some(&TaskStatus::InProgress))
+            .is_ok_and(|tasks| !tasks.is_empty())
+    {
+        return Ok(());
+    }
+    let (_, window) = crate::coordination_tools::agent_slot_window(&store, agent_id);
+    let cap = store
+        .get_desk_parallelism(agent_id, window)
+        .map_err(|e| ToolError::msg(format!("read parallelism: {e}")))?
+        .max_parallel;
+    let active = store
+        .count_active_slots(agent_id)
+        .map_err(|e| ToolError::msg(format!("count slots: {e}")))?;
+    if active < cap
+        && store
+            .consume_slot_claim(agent_id, &now)
+            .map_err(|e| ToolError::msg(format!("use slot claim: {e}")))?
+            .is_some()
+    {
+        return Ok(());
+    }
+    let reserved = store
+        .reserved_slots(agent_id, &now)
+        .map_err(|e| ToolError::msg(format!("count held slots: {e}")))?;
+    if active + reserved < cap {
+        return Ok(());
+    }
+    Err(ToolError::msg(format!(
+        "all your work slots are in use ({}/{cap}). Call `slot.claim for=<what>` and start this when the slot_free event arrives, or finish running work first; desk.parallelism shows or tunes the cap.",
+        active + reserved
+    )))
 }
 
 /// The canonical id for however the caller named a session: an id in either
@@ -2184,17 +2458,17 @@ pub(crate) fn resolve_target_session(query: &str) -> Result<String, ToolError> {
     }
 }
 
-/// File one task from tool-shaped arguments; returns the tool's data (`task`, `waiting_on`, ...).
+#[cfg(test)]
 pub(crate) async fn create_task_value(ctx: &ToolContext, args: Value) -> Result<Value, ToolError> {
     let args: CreateTaskArgs = serde_json::from_value(args)
         .map_err(|e| ToolError::msg(format!("slice arguments: {e}")))?;
-    let out = create_task(ctx, args, ("agent", crate::mission_control::SESSION_ID)).await?;
+    let out = create_task(ctx, args, ("agent", crate::lead::SESSION_ID)).await?;
     Ok(out.value["data"].clone())
 }
 
 fn candidate_list(candidates: &[crate::session_resolve::Candidate]) -> String {
     if candidates.is_empty() {
-        return "none; open one with create_mission_session".into();
+        return "none; open one with sessions.create".into();
     }
     let now = chrono::Utc::now().timestamp();
     candidates
@@ -2212,25 +2486,6 @@ fn candidate_list(candidates: &[crate::session_resolve::Candidate]) -> String {
         .join("; ")
 }
 
-pub(crate) fn open_goal_id(store: &Store, goal: Option<&str>) -> Result<Option<String>, ToolError> {
-    let Some(id) = goal.map(str::trim).filter(|g| !g.is_empty()) else {
-        return Ok(None);
-    };
-    let found = store
-        .get_goal(id)
-        .map_err(|e| ToolError::msg(format!("look up goal: {e}")))?
-        .ok_or_else(|| {
-            ToolError::msg(format!("goal names no goal `{id}`; list_goals shows them"))
-        })?;
-    if found.status != crate::coordination::GoalStatus::Open {
-        return Err(ToolError::msg(format!(
-            "goal `{id}` is {}; reopen it with update_goal first",
-            found.status.as_str()
-        )));
-    }
-    Ok(Some(found.id))
-}
-
 /// File a task: validate the target, record the worker on the roster, link
 /// any blockers, and leave the offer and delivery to the daemon. A task with
 /// an unfinished blocker waits as blocked and starts by itself once every
@@ -2245,9 +2500,7 @@ async fn create_task(
             return Err(ToolError::msg("title and description must be non-empty"));
         }
         let store = db(ctx)?;
-        let root = ctx
-            .mission_control_root()
-            .unwrap_or_else(mission_control::workspace_path);
+        let root = ctx.lead_root().unwrap_or_else(lead::workspace_path);
         // An agent's INBOX is a mailbox, not a workspace. It runs the
         // coordination runtime — no file or shell tools, and no
         // `report_mission_task` — so work routed there cannot be done and cannot
@@ -2256,8 +2509,8 @@ async fn create_task(
         let resolved = resolve_target_session(&args.session_id)?;
         if crate::session::is_inbox_session_id(&resolved) {
             return Err(ToolError::msg(
-                "that session is an agent's inbox — it answers messages and routes work, it cannot \
-                 do work. Dispatch to a session in the target workspace instead; list_sessions \
+                "that session is an agent's inbox: it answers messages and routes work, it cannot \
+                 do work. Dispatch to a session in the target workspace instead; read.sessions \
                  does not offer inboxes.",
             ));
         }
@@ -2297,8 +2550,8 @@ async fn create_task(
         if let Some(name) = profile.as_deref() {
             check_profile(name).await?;
         }
-        if mission_control::get_session(&root, &session_id).is_err() {
-            mission_control::create_session(
+        if lead::get_session(&root, &session_id).is_err() {
+            lead::create_session(
                 &root,
                 &session_id,
                 state.title.as_deref().unwrap_or("Managed session"),
@@ -2340,7 +2593,7 @@ async fn create_task(
         {
             Some(raw) => crate::coordination::VerifyMode::parse(raw).ok_or_else(|| {
                 ToolError::msg(format!(
-                    "verify_mode must be self, reviewer, mission_control or user, got `{raw}`"
+                    "verify_mode must be self, reviewer, lead or user, got `{raw}`"
                 ))
             })?,
             None if args.read_only && reviewer_seat.is_none() => {
@@ -2401,7 +2654,6 @@ async fn create_task(
                 blockers.push(found);
             }
         }
-        let goal_id = open_goal_id(&store, args.goal.as_deref())?;
         let supersedes = args
             .supersedes
             .as_deref()
@@ -2431,17 +2683,6 @@ async fn create_task(
             now_rfc3339(),
         );
         task.profile = profile.clone();
-        task.goal_id = goal_id;
-        if let Some(thread) = args
-            .report_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            crate::coordination::origin::validate_report_to(&store, thread, None)
-                .map_err(ToolError::msg)?;
-            task.origin_thread = Some(thread.to_string());
-        }
         task.expected_minutes = Some(args.expected_minutes.filter(|m| *m > 0).unwrap_or(
             match verify_mode {
                 crate::coordination::VerifyMode::SelfCheck => 10,
@@ -2583,7 +2824,7 @@ async fn create_task(
                 &crate::coordination::NewBoardEntry {
                     session_id: Some(&task.session_id),
                     workspace: None,
-                    summary: &format!("{} — claimed: {}", task.id, task.title),
+                    summary: &format!("{} - claimed: {}", task.id, task.title),
                     correlation_id: Some(task.id.as_str()),
                     created_at: &event.created_at,
                 },
@@ -2622,7 +2863,7 @@ async fn create_task(
             ) == "cold"
             {
                 note.push_str(&format!(
-                    " Advisory: the target session was idle {} min, so its prompt cache is cold and the next turn re-reads its whole history at full price; a fresh session (create_mission_session, handoff_mode fresh) pointed at this one's saved memory may be cheaper.",
+                    " Advisory: the target session was idle {} min, so its prompt cache is cold and the next turn re-reads its whole history at full price; a fresh session (sessions.create, handoff_mode fresh) pointed at this one's saved memory may be cheaper.",
                     idle / 60
                 ));
             }
@@ -2639,7 +2880,7 @@ async fn create_task(
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
-        if created_by.1 == crate::mission_control::SESSION_ID
+        if created_by.1 == crate::lead::SESSION_ID
             && agent_id == crate::coordination::SNIPPET_AGENT_ID
             && roster.len() == 1
         {
@@ -2669,14 +2910,14 @@ impl Tool for DeliverToSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "deliver_to_session".into(),
-            description: "Send a brief straight into an existing session: it starts a turn there now, with no offer step, and that session is bound to report the task. Pass task_id to hand over a queued task; otherwise a task is filed for the brief. With no verify_mode the session checks its own work, so pass one when judgement matters.".into(),
+            description: "Send a brief straight into an existing session: it starts a turn there now, with no offer step, and that session is bound to report the task. Pass task_id to hand over a queued task; otherwise a task is filed for the brief. With no verify_mode the session checks its own work.".into(),
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "description": "Session id, title fragment or workspace path; `latest` selects the most recent match."},
                     "brief": {"type": "string", "description": "the self-contained ask"},
                     "task_id": {"type": "string"},
                     "title": {"type": "string", "description": "optional; board title for a new task"},
-                    "verify_mode": {"type": "string", "description": "self, reviewer, mission_control or user"},
+                    "verify_mode": {"type": "string", "description": "self, reviewer, lead or user"},
                     "reviewer": {"type": "string", "description": "any agent id to review this work, on its own profile; omitted, the agent doing the work reviews it in a fresh lane"}
                 }),
                 &["session", "brief"],
@@ -2703,26 +2944,21 @@ impl Tool for DeliverToSession {
         {
             Some(raw) => Some(crate::coordination::VerifyMode::parse(raw).ok_or_else(|| {
                 ToolError::msg(format!(
-                    "verify_mode must be self, reviewer, mission_control or user, got `{raw}`"
+                    "verify_mode must be self, reviewer, lead or user, got `{raw}`"
                 ))
             })?),
             None => reviewer
                 .is_some()
                 .then_some(crate::coordination::VerifyMode::Reviewer),
         };
-        let brief = format!(
-            "{}{}",
-            args.brief.trim(),
-            crate::mission_autonomy::standing_rules_note()
-        );
-        let brief = brief.as_str();
+        let brief = args.brief.trim();
         let session_id = resolve_target_session(&args.session)?;
         if crate::session::is_inbox_session_id(&session_id)
             || crate::session::is_lane_session_id(&session_id)
-            || mission_control::is_session_id(&session_id)
+            || lead::is_session_id(&session_id)
         {
             return Err(ToolError::msg(
-                "deliver to a project session, not an inbox, a lane or Mission Control itself",
+                "deliver to a project session, not an inbox, a lane or Lead itself",
             ));
         }
         let path = state_path_for_id(&session_id)
@@ -2736,12 +2972,10 @@ impl Tool for DeliverToSession {
         if let Some(id) = reviewer.as_deref() {
             require_working_agent(&store, id)?;
         }
-        let mc_root = ctx
-            .mission_control_root()
-            .unwrap_or_else(mission_control::workspace_path);
-        if mission_control::get_session(&mc_root, &session_id).is_err() {
-            let _ = mission_control::create_session(
-                &mc_root,
+        let lead_root = ctx.lead_root().unwrap_or_else(lead::workspace_path);
+        if lead::get_session(&lead_root, &session_id).is_err() {
+            let _ = lead::create_session(
+                &lead_root,
                 &session_id,
                 state.title.as_deref().unwrap_or("Managed session"),
                 std::path::Path::new(&state.workspace),
@@ -2768,7 +3002,7 @@ impl Tool for DeliverToSession {
             ..Default::default()
         };
         store
-            .patch_task_state(&task.id, &check, None, mission_control::SESSION_ID, &now)
+            .patch_task_state(&task.id, &check, None, lead::SESSION_ID, &now)
             .map_err(|e| ToolError::msg(format!("record ledger: {e}")))?;
         let on_roster = |id: &str| {
             store
@@ -2792,7 +3026,7 @@ impl Tool for DeliverToSession {
         let envelope = direct_brief_envelope(&task, brief, &state.workspace, &ledger);
         store
             .send_task_notice(
-                ("agent", mission_control::SESSION_ID),
+                ("agent", lead::SESSION_ID),
                 &session_id,
                 &task.id,
                 "task_brief",
@@ -2804,7 +3038,7 @@ impl Tool for DeliverToSession {
             "task": task_view(&task),
             "session_id": session_id,
             "agent_id": agent_id,
-            "note": "Delivered: the session starts a turn on it within a second and reports with report_mission_task.",
+            "note": "Delivered: the session starts a turn on it within a second and reports with task.report.",
         })))
     }
 }
@@ -2895,7 +3129,7 @@ fn bind_direct_delivery(
                 Vec::new(),
                 HandoffMode::Fresh,
                 "agent",
-                mission_control::SESSION_ID,
+                lead::SESSION_ID,
                 now.to_string(),
             );
             task.status = TaskStatus::InProgress;
@@ -2933,10 +3167,25 @@ fn bind_direct_delivery(
 }
 
 fn direct_brief_envelope(task: &Task, brief: &str, workspace: &str, ledger: &str) -> String {
-    format!(
-        "[mission_control_task]\ntask_id: {}\ntitle: {}\nrequested_by: agent mission-control (delivered directly)\nworkspace: {workspace}\nscope:\n{brief}\n{ledger}\n\nThis is yours now. If the scope is wrong or unclear, tell Mission Control before building. Report done, blocked or failed with report_mission_task (task_id {}).\n[/mission_control_task]",
-        task.id, task.title, task.id
-    )
+    let envelope = crate::envelope::Envelope::new("lead_task")
+        .attr("task_id", &task.id)
+        .attr("title", &task.title)
+        .attr("requested_by", "agent lead (delivered directly)")
+        .attr("workspace", workspace)
+        .child("scope", brief)
+        .child(
+            "note",
+            format!(
+                "This task is yours. task.report (task_id {}) reports it done, blocked or failed.",
+                task.id
+            ),
+        )
+        .render();
+    if ledger.trim().is_empty() {
+        envelope
+    } else {
+        crate::envelope::insert_before_child(&envelope, "note", ledger.trim())
+    }
 }
 
 pub struct FileFollowUpTask;
@@ -2945,7 +3194,7 @@ impl Tool for FileFollowUpTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "file_follow_up_task".into(),
-            description: "File a small follow-up to the task you hold, such as a review after your PR, a deploy after your build, or a cleanup you found but that is outside your scope. By default it waits on your current task and starts by itself when you report it done. The description is the whole briefing for whoever picks it up. Anything big, risky or that changes the plan goes to mission-control by message instead.".into(),
+            description: "File a follow-up to the task you hold. By default it waits on your current task and starts by itself when you report it done. The description is the whole briefing for whoever picks it up.".into(),
             input_schema: schema(
                 json!({
                     "title": {"type": "string"},
@@ -2970,7 +3219,7 @@ impl Tool for FileFollowUpTask {
         let own = ctx
             .durable_session_id()
             .or(ctx.lane_origin().map(|(session, _)| session))
-            .ok_or_else(|| ToolError::msg("file_follow_up_task needs a session"))?
+            .ok_or_else(|| ToolError::msg("task.follow_up needs a session"))?
             .to_string();
         let current = crate::coordination_tools::session_task(ctx, &own);
         let after_current = arguments
@@ -3001,9 +3250,7 @@ impl Tool for FileFollowUpTask {
             read_only: true,
             audience: None,
             definition_of_good: None,
-            goal: None,
             expected_minutes: None,
-            report_to: None,
             self_claim: false,
         };
         create_task(ctx, args, (kind, &who)).await
@@ -3071,7 +3318,7 @@ pub(crate) fn require_working_agent(store: &Store, agent_id: &str) -> Result<(),
         .map_err(|e| ToolError::msg(format!("look up agent: {e}")))?
     {
         None => Err(ToolError::msg(format!(
-            "unknown agent `{agent_id}` — list_coordination_agents shows the directory"
+            "unknown agent `{agent_id}`; snippet tool list_coordination_agents shows the directory"
         ))),
         Some(agent) if agent.status != crate::coordination::types::AgentStatus::Active => {
             Err(ToolError::msg(format!(
@@ -3092,7 +3339,7 @@ pub(crate) async fn check_profile(name: &str) -> Result<(), ToolError> {
         .map_err(|e| ToolError::msg(format!("read config: {e}")))?;
     if !config.profile_names().iter().any(|known| known == name) {
         return Err(ToolError::msg(format!(
-            "unknown profile `{name}` — list_profiles shows the available names"
+            "unknown profile `{name}`; snippet tool list_profiles shows the available names"
         )));
     }
     Ok(())
@@ -3104,12 +3351,12 @@ impl Tool for UpdateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "update_mission_task".into(),
-            description: "Update an existing task on the board (title, description, plan, status, or inference profile). Use this to add context, update scope, close a finished task (`done`), or reuse an existing task instead of creating duplicate tasks. status `todo` re-queues the task for dispatch; `blocked` parks it; `done` completes it. Work starts only through dispatch. An empty profile clears it.".into(),
+            description: "Update an existing task on the board (title, description, plan, status, or inference profile). Status `todo` re-queues the task for dispatch; `blocked` parks it; `done` completes it. Work starts only through dispatch. An empty profile clears it.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
-                    "title": {"type": "string"},
-                    "description": {"type": "string"},
+                                    "title": {"type": "string"},
+                "description": {"type": "string"},
                     "plan": {"type": "string"},
                     "status": {"type": "string", "enum": ["todo", "blocked", "done"]},
                     "profile": {"type": "string"},
@@ -3150,7 +3397,7 @@ impl Tool for UpdateMissionTask {
                 &store,
                 task_id,
                 &revise.feedback,
-                crate::mission_control::SESSION_ID,
+                crate::lead::SESSION_ID,
                 &now,
             )?;
             return Ok(ToolResult::success(
@@ -3216,7 +3463,7 @@ impl Tool for UpdateMissionTask {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .or_else(|| updated_task.result.as_ref().map(|r| r.summary.clone()))
-                    .unwrap_or_else(|| "Completed by Mission Control.".to_string());
+                    .unwrap_or_else(|| "Completed by Lead.".to_string());
                 let artifacts = updated_task
                     .result
                     .as_ref()
@@ -3257,12 +3504,12 @@ impl Tool for UpdateMissionTask {
                 sequence: 0,
                 event_type: "task.updated".into(),
                 actor_kind: "agent".into(),
-                actor_id: crate::mission_control::SESSION_ID.into(),
+                actor_id: crate::lead::SESSION_ID.into(),
                 payload_version: 1,
                 payload: crate::coordination_tools::stamp_origin(
                     ctx,
                     json!({
-                        "body": format!("Task updated by Mission Control: {body}"),
+                        "body": format!("Task updated by Lead: {body}"),
                         "task_id": task_id,
                     }),
                 ),
@@ -3368,7 +3615,7 @@ impl Tool for AssignTaskAgent {
             sequence: 0,
             event_type: "task.agent_assigned".into(),
             actor_kind: "agent".into(),
-            actor_id: crate::mission_control::SESSION_ID.into(),
+            actor_id: crate::lead::SESSION_ID.into(),
             payload_version: 1,
             payload: crate::coordination_tools::stamp_origin(
                 ctx,
@@ -3417,11 +3664,11 @@ impl Tool for InviteTaskAgent {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "invite_task_agent".into(),
-            description: "Bring a specialist onto the task you are working as a collaborator: it joins the task room as a waiting member and is woken with your ask. Use it for a review, a second opinion or expertise you need while you keep the session. It does not hand over the session; Mission Control does that when asked. Only for a task dispatched to this session.".into(),
+            description: "Bring a specialist onto the task you are working as a collaborator: it joins the task room as a waiting member and is woken with your ask. It does not hand over the session. Only for a task dispatched to this session.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
-                    "agent_id": {"type": "string", "description": "from list_coordination_agents"},
+                    "agent_id": {"type": "string", "description": "from snippet tool list_coordination_agents"},
                     "role": {"type": "string", "description": "e.g. reviewer, advisor, planner. Default reviewer."},
                     "ask": {"type": "string", "description": "what you need from them, self-contained: what to look at and what answer you want"}
                 }),
@@ -3438,9 +3685,9 @@ impl Tool for InviteTaskAgent {
                 "task_id, agent_id and ask must not be empty",
             ));
         }
-        if agent_id == crate::mission_control::SESSION_ID {
+        if agent_id == crate::lead::SESSION_ID {
             return Err(ToolError::msg(
-                "Mission Control is not a task collaborator; send_agent_message to mission-control instead",
+                "Lead is not a task collaborator; message.send to lead instead",
             ));
         }
         let Some(caller) = ctx.durable_session_id() else {
@@ -3529,7 +3776,7 @@ impl Tool for InviteTaskAgent {
             "task_id": task_id,
             "role": role,
             "seated": seated.is_ok(),
-            "note": "They have their own conversation on this task in the same worktree and are woken with your ask; they answer in the room. You keep the turn: pass_turn when it should move.",
+            "note": "They have their own conversation on this task in the same worktree and are woken with your ask; they answer in the room. You keep the turn: task.pass when it should move.",
         })))
     }
 }
@@ -3578,7 +3825,7 @@ impl Tool for TransferMissionTaskLease {
             .unwrap_or("none");
         if task.status != TaskStatus::InProgress || current_active == "none" {
             return Err(ToolError::msg(
-                "a lease hands running work from one agent to another. This task hasn't been claimed yet: the offered agent takes it on from its inbox. To give it to someone else instead, assign that agent (assign_task_agent) and retry the task.",
+                "a lease hands running work from one agent to another. This task hasn't been claimed yet: the offered agent takes it on from its inbox. To give it to someone else instead, assign that agent (tasks.assign) and retry the task.",
             ));
         }
         let now = now_rfc3339();
@@ -3597,7 +3844,7 @@ impl Tool for TransferMissionTaskLease {
             task_id: task_id.to_string(),
             from_agent: current_active.to_string(),
             to_agent: to_agent.to_string(),
-            done: "Mission Control moved the turn.".to_string(),
+            done: "Lead moved the turn.".to_string(),
             next: args.next.trim().to_string(),
             risks: String::new(),
             files: Vec::new(),
@@ -3614,7 +3861,7 @@ impl Tool for TransferMissionTaskLease {
             sequence: 0,
             event_type: "task.lease_transferred".into(),
             actor_kind: "agent".into(),
-            actor_id: crate::mission_control::SESSION_ID.into(),
+            actor_id: crate::lead::SESSION_ID.into(),
             payload_version: 1,
             payload: crate::coordination_tools::stamp_origin(
                 ctx,
@@ -3658,8 +3905,8 @@ impl Tool for RetryMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "retry_mission_task".into(),
-            description: "Re-queue a blocked, failed, or stuck in-progress Mission Control task (rate limit, dispatch error, a worker that stopped without reporting). The task is delivered to its session again. Does not create a new task. Refuses done/cancelled work. Pass profile only to move the worker onto another model, e.g. when its own is rate limited.".into(),
-            input_schema: schema(json!({"task_id":{"type":"string"}, "profile":{"type":"string","description":"optional; an inference profile named exactly as list_profiles returns it. The worker session restarts on that model."}}), &["task_id"]),
+            description: "Re-queue a blocked, failed, or stuck in-progress Lead task (rate limit, dispatch error, a worker that stopped without reporting). The task is delivered to its session again. Does not create a new task. Refuses done/cancelled work. profile moves the worker onto another model.".into(),
+            input_schema: schema(json!({"task_id":{"type":"string"}, "profile":{"type":"string","description":"optional; an inference profile named exactly as snippet tool list_profiles returns it. The worker session restarts on that model."}}), &["task_id"]),
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
@@ -3707,7 +3954,7 @@ impl Tool for CancelMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "cancel_mission_task".into(),
-            description: "Cancel an open or failed Mission Control task with a reason. A session working it is stopped and told why; tasks waiting on it start, told it was cancelled. When refiling, pass the new task's id as superseded_by. Refuses done work.".into(),
+            description: "Cancel an open or failed Lead task with a reason. A session working it is stopped and told why; tasks waiting on it start, told it was cancelled. When refiling, pass the new task's id as superseded_by. Refuses done work.".into(),
             input_schema: schema(json!({"task_id":{"type":"string"}, "reason":{"type":"string","description":"why; stored as the task's result"}, "superseded_by":{"type":"string","description":"optional; id of the task that replaces this one"}}), &["task_id", "reason"]),
         }
     }
@@ -3715,9 +3962,7 @@ impl Tool for CancelMissionTask {
         let args: CancelTaskArgs = serde_json::from_value(arguments)?;
         let (task_id, reason) = (args.task_id.trim(), args.reason.trim());
         if task_id.is_empty() || reason.is_empty() {
-            return Err(ToolError::msg(
-                "cancel_mission_task needs task_id and reason",
-            ));
+            return Err(ToolError::msg("tasks.cancel needs task_id and reason"));
         }
         let store = db(ctx)?;
         let superseded_by = args
@@ -3760,7 +4005,7 @@ impl Tool for CancelMissionTask {
             let body = cancelled_envelope(&before, reason, superseded_by);
             store
                 .send_task_notice(
-                    ("agent", crate::mission_control::SESSION_ID),
+                    ("agent", crate::lead::SESSION_ID),
                     session,
                     task_id,
                     "task_cancelled",
@@ -3772,6 +4017,7 @@ impl Tool for CancelMissionTask {
                 stopped = match interrupt_session(
                     session,
                     &format!("task {task_id} cancelled: {reason}"),
+                    StopActor::Lead,
                 )
                 .await
                 {
@@ -3829,17 +4075,20 @@ fn cancelled_worker(task: &Task) -> Option<String> {
         (task.status == TaskStatus::InProgress && !task.session_id.is_empty())
             .then(|| task.session_id.clone())
     })?;
-    (!crate::mission_control::is_session_id(&session)).then_some(session)
+    (!crate::lead::is_session_id(&session)).then_some(session)
 }
 
 fn cancelled_envelope(task: &Task, reason: &str, superseded_by: Option<&str>) -> String {
-    let next = superseded_by
-        .map(|id| format!("superseded_by: {id}\n"))
-        .unwrap_or_default();
-    format!(
-        "[task_cancelled]\ntask_id: {}\ntitle: {}\nreason: {reason}\n{next}note: Mission Control cancelled this task. Stop work on it and don't report it; keep what's done. Ask Mission Control if anything is unclear.\n[/task_cancelled]",
-        task.id, task.title
-    )
+    crate::envelope::Envelope::new("task_cancelled")
+        .attr("task_id", &task.id)
+        .attr("title", &task.title)
+        .attr("reason", reason)
+        .attr_opt("superseded_by", superseded_by)
+        .child(
+            "note",
+            "Lead cancelled this task. Stop work on it and don't report it; keep what's done. Ask Lead if anything is unclear.",
+        )
+        .render()
 }
 
 fn session_is_running(store: &Store, session: &str) -> bool {
@@ -3850,8 +4099,28 @@ fn session_is_running(store: &Store, session: &str) -> bool {
         .is_some_and(|row| matches!(row.status.as_str(), "running" | "waiting_for_input"))
 }
 
+#[derive(Clone, Copy)]
+enum StopActor<'a> {
+    Lead,
+    Desk(&'a str),
+}
+
+impl<'a> StopActor<'a> {
+    fn fields(self) -> (&'static str, Option<&'a str>) {
+        match self {
+            Self::Lead => ("lead", None),
+            Self::Desk(id) => ("desk", Some(id)),
+        }
+    }
+}
+
 /// End a session's current run the way the stop button does.
-async fn interrupt_session(id: &str, reason: &str) -> Result<Value, ToolError> {
+async fn interrupt_session(
+    id: &str,
+    reason: &str,
+    actor: StopActor<'_>,
+) -> Result<Value, ToolError> {
+    let (actor_kind, actor_id) = actor.fields();
     let info = crate::serve::sidecar::read_daemon_info()
         .ok_or_else(|| ToolError::msg("the daemon's address isn't available"))?;
     let url = format!(
@@ -3861,7 +4130,12 @@ async fn interrupt_session(id: &str, reason: &str) -> Result<Value, ToolError> {
     );
     let response = reqwest::Client::new()
         .post(&url)
-        .json(&json!({"session": id, "reason": reason}))
+        .json(&json!({
+            "session": id,
+            "reason": reason,
+            "actor_kind": actor_kind,
+            "actor_id": actor_id,
+        }))
         .send()
         .await
         .map_err(|e| ToolError::msg(format!("stop failed: {e}")))?;
@@ -3878,7 +4152,7 @@ async fn interrupt_session(id: &str, reason: &str) -> Result<Value, ToolError> {
 }
 
 /// Sessions that have gone quiet: not running, idle for a while, and with no
-/// open task routed to them. Mission Control's own session, agents' inboxes
+/// open task routed to them. Lead's own session, agents' inboxes
 /// and lanes are never candidates.
 fn stale_sessions(store: &Store, idle_days: i64) -> Vec<crate::session::SessionInfo> {
     let now = chrono::Utc::now().timestamp();
@@ -3894,9 +4168,7 @@ fn stale_sessions(store: &Store, idle_days: i64) -> Vec<crate::session::SessionI
         .filter(|s| !matches!(s.status.as_str(), "running" | "waiting_for_input"))
         .filter(|s| now - s.last_active > idle_days * 86_400)
         .filter(|s| !open.contains(&s.id))
-        .filter(|s| {
-            !mission_control::is_session_id(&s.id) && !crate::session::is_inbox_session_id(&s.id)
-        })
+        .filter(|s| !lead::is_session_id(&s.id) && !crate::session::is_inbox_session_id(&s.id))
         .collect()
 }
 
@@ -3906,7 +4178,7 @@ impl Tool for CleanUpSessions {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "clean_up_sessions".into(),
-            description: "Keep the session list tidy. `list` (the default) returns sessions that have gone stale: not running, idle for `idle_days` (default 14) and with no open task, each with its title, workspace and how long it's been idle. `delete` removes the sessions you name, the same way deleting one in the app does: the conversation goes for good, while project and global memory keep what was learned. Deletion is the user's call, so show them the exact list and delete what they confirm; sessions that are running or have open work are refused.".into(),
+            description: "Keep the session list tidy. `list` (the default) returns sessions that have gone stale: not running, idle for `idle_days` (default 14) and with no open task, each with its title, workspace and how long it's been idle. `delete` removes the sessions you name, the same way deleting one in the app does: the conversation goes for good, while project and global memory keep what was learned. Sessions that are running or have open work are refused.".into(),
             input_schema: schema(
                 json!({
                     "action": {"type": "string", "enum": ["list", "delete"]},
@@ -3999,10 +4271,10 @@ impl Tool for StopSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "stop_session".into(),
-            description: "Stop a session that is working: its current run ends the way the stop button ends it, keeping everything done so far, and the session waits for its next message. Use it when a session is stuck in a loop, burning time on the wrong thing, or the user asks you to stop it. Give a short reason; it's recorded in that session's transcript. A task the session holds stays on the board, so cancel, retry or reassign it separately. To restart the session, message it (send_agent_message to session:<id>).".into(),
+            description: "Stop a session that is working: its current run ends the way the stop button ends it, keeping everything done so far, and the session waits for its next message. The reason is recorded in that session's transcript. A task the session holds stays on the board, so cancel, retry or reassign it separately. send_agent_message to session:<id> restarts it.".into(),
             input_schema: schema(
                 json!({
-                    "session_id": {"type": "string", "description": "exactly as list_sessions shows it"},
+                    "session_id": {"type": "string", "description": "exactly as read.sessions shows it"},
                     "reason": {"type": "string", "description": "one line on why, shown in that session"}
                 }),
                 &["session_id", "reason"],
@@ -4021,14 +4293,16 @@ impl Tool for StopSession {
             .map(str::trim)
             .unwrap_or("");
         if id.is_empty() || reason.is_empty() {
-            return Err(ToolError::msg("stop_session needs session_id and reason"));
+            return Err(ToolError::msg("sessions.stop needs session_id and reason"));
         }
-        if id == crate::mission_control::SESSION_ID {
+        if id == crate::lead::SESSION_ID {
             return Err(ToolError::msg(
                 "that's your own session; end your turn instead",
             ));
         }
-        Ok(ToolResult::success(interrupt_session(id, reason).await?))
+        Ok(ToolResult::success(
+            interrupt_session(id, reason, StopActor::Lead).await?,
+        ))
     }
 }
 
@@ -4056,7 +4330,7 @@ async fn session_post(path: &str, id: &str, body_in: Value) -> Result<Value, Too
         ))
         .send()
         .await
-        .map_err(|e| ToolError::msg(format!("session_state failed: {e}")))?;
+        .map_err(|e| ToolError::msg(format!("sessions.state failed: {e}")))?;
     let status = response.status();
     let body: Value = response.json().await.unwrap_or_default();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -4080,7 +4354,7 @@ impl Tool for SessionState {
             name: "session_state".into(),
             description: "Settle or unsettle a session, exempt it from automatic settling, or rename it (title). Settling parks a finished session (memory saved first, deleted 15 days later) and is refused with a reason for a busy session; any message to a settled session wakes it. Omitted fields stay unchanged.".into(),
             input_schema: schema(json!({
-                "session_id": {"type": "string", "description": "Exactly as list_sessions shows it."},
+                "session_id": {"type": "string", "description": "Exactly as read.sessions shows it."},
                 "settled": {"type": "boolean", "description": "true parks the session, false wakes it."},
                 "keep_awake": {"type": "boolean", "description": "true stops automatic settling after 12 hours idle."},
                 "title": {"type": "string", "description": "renames the session; say what it is for now, so later routing can trust it."}
@@ -4094,9 +4368,9 @@ impl Tool for SessionState {
             .map(str::trim)
             .unwrap_or("");
         if id.is_empty() {
-            return Err(ToolError::msg("session_state needs session_id"));
+            return Err(ToolError::msg("sessions.state needs session_id"));
         }
-        if id == crate::mission_control::SESSION_ID {
+        if id == crate::lead::SESSION_ID {
             return Err(ToolError::msg("that's your own session"));
         }
         let settled = arguments.get("settled").and_then(Value::as_bool);
@@ -4149,6 +4423,8 @@ struct RegisterAgentArgs {
     profile: Option<String>,
     #[serde(default)]
     nickname: Option<String>,
+    #[serde(default)]
+    character: Option<String>,
 }
 /// The one step that makes a built agent real: its identity file and its
 /// directory row, written together so an agent is never half-created.
@@ -4158,15 +4434,16 @@ impl Tool for RegisterAgent {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "register_agent".into(),
-            description: "Create or rebuild a specialized agent: writes its identity.md into its agent home (~/.snippet/agents/<id>/) and registers it in the directory so it can be messaged, assigned and dispatched. The identity is the agent's whole persona and expertise, applied on top of the standard coding runtime in every session it works in. An agent is a lasting skill (a Rust expert, a motion designer), never one task or project. Call it once per build, after researching the domain; calling it again with the same id replaces the identity.".into(),
+            description: "Create or rebuild a specialized agent: writes its identity.md into its agent home (~/.snippet/agents/<id>/) and registers it in the directory so it can be messaged and dispatched. The identity is its whole persona and expertise, applied on top of the coding runtime in every session. An agent is a lasting skill, not one task or project. Calling it again with the same id replaces the identity.".into(),
             input_schema: schema(
                 json!({
                     "id": {"type": "string", "description": "kebab-case agent id, e.g. rust-pr-reviewer"},
                     "display_name": {"type": "string"},
                     "capabilities": {"type": "array", "items": {"type": "string"}, "description": "short tags, e.g. rust, code-review"},
                     "identity": {"type": "string", "description": "identity.md in markdown: who the agent is, its mandate, how it works, what it checks, how it reports"},
-                    "profile": {"type": "string", "description": "optional; the inference profile this agent always works on, named exactly as list_profiles returns it. Cheaper profiles for routine work, stronger ones for hard reasoning. Omit to leave the agent's profile unchanged."},
-                    "nickname": {"type": "string", "description": "optional; a short name shown instead of the display name. Pass the nickname the user asked for, if any."}
+                    "profile": {"type": "string", "description": "optional; the inference profile this agent always works on, exactly as snippet tool list_profiles names it: cheaper for routine work, stronger for hard reasoning. Omit to keep the current one."},
+                    "nickname": {"type": "string", "description": "optional; a short name shown instead of the display name, if the user asked for one."},
+                    "character": {"type": "string", "description": "optional; avatar id 01..36, if the user picked one."}
                 }),
                 &["id", "display_name", "identity"],
             ),
@@ -4179,9 +4456,7 @@ impl Tool for RegisterAgent {
                 "identity is too thin: write the agent's mandate, how it works and how it reports",
             ));
         }
-        if args.id == crate::coordination::SNIPPET_AGENT_ID
-            || args.id == mission_control::SESSION_ID
-        {
+        if args.id == crate::coordination::SNIPPET_AGENT_ID || args.id == lead::SESSION_ID {
             return Err(ToolError::msg(format!(
                 "`{}` is a built-in agent id",
                 args.id
@@ -4196,6 +4471,9 @@ impl Tool for RegisterAgent {
         if let Some(name) = profile.as_deref() {
             check_profile(name).await?;
         }
+        let character =
+            crate::serve::agent_routes::normalize_agent_character(args.character.as_deref())
+                .map_err(ToolError::msg)?;
         let home = crate::coordination::AgentHome::new(
             crate::coordination::agents_root(&root(ctx)?),
             &args.id,
@@ -4229,6 +4507,11 @@ impl Tool for RegisterAgent {
                 .set_agent_nickname(&args.id, Some(nickname))
                 .map_err(|e| ToolError::msg(format!("set agent nickname: {e}")))?;
         }
+        if let Some(character) = character.as_deref() {
+            db(ctx)?
+                .set_agent_character(&args.id, Some(character))
+                .map_err(|e| ToolError::msg(format!("set agent character: {e}")))?;
+        }
         Ok(ToolResult::success(json!({
             "agent_id": args.id,
             "profile": profile,
@@ -4250,7 +4533,7 @@ pub(crate) fn announce_report(
     // The WORKER whose board this reports to. Taken from the task ROSTER, not
     // from this session's context: the target session is not always
     // agent-bound, so `ctx.agent_id()` is usually None here and the report
-    // would be silently skipped. The roster was written when Mission Control
+    // would be silently skipped. The roster was written when Lead
     // created the task, so it is the one record that knows who did the work.
     let roster = store.list_task_agents(&task.id).unwrap_or_default();
     let current = roster.iter().filter(|member| member.removed_at.is_none());
@@ -4274,7 +4557,7 @@ pub(crate) fn announce_report(
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{} — {verb}: {summary_for_board}", task.id),
+                summary: &format!("{} - {verb}: {summary_for_board}", task.id),
                 correlation_id: Some(&task.id),
                 created_at: &now,
             },
@@ -4292,7 +4575,7 @@ pub(crate) fn announce_report(
         };
         let body = format!("“{}” {verb}.\n\n{summary_for_board}", task.title);
         let _ = store.send_direct_message(
-            ("agent", crate::mission_control::SESSION_ID),
+            ("agent", crate::lead::SESSION_ID),
             (kind, id),
             &body,
             &format!("task-outcome:{}", task.id),
@@ -4347,40 +4630,34 @@ struct ReportArgs {
     artifacts: Vec<String>,
 }
 
-const REPORT_PART_CHARS: usize = 400;
-
 /// A done report is its three short parts; blocked and failed reports, and
-/// Mission Control's own, may be a plain summary.
+/// Lead's own, may be a plain summary.
 fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<String, ToolError> {
     let parts = [
         ("Scope", args.scope.trim()),
         ("Done", args.done.trim()),
         ("How", args.how.trim()),
     ];
-    if parts.iter().all(|(_, text)| text.is_empty()) && (is_mc || *status != TaskStatus::Done) {
-        let summary = args.summary.trim();
+    let summary = args.summary.trim();
+    if parts.iter().all(|(_, text)| text.is_empty()) {
         if summary.is_empty() {
             return Err(ToolError::msg(
-                "say what happened: blocked and failed reports need a summary",
+                "say what happened: include `summary` (or `scope`, `done`, `how`)",
             ));
         }
         return Ok(summary.to_string());
     }
-    if let Some((label, _)) = parts.iter().find(|(_, text)| text.is_empty()) {
-        return Err(ToolError::msg(format!(
-            "report refused: `{}` is missing. A done report needs scope, done and how, a sentence or two each.",
-            label.to_lowercase()
-        )));
-    }
-    if let Some((label, text)) = parts
+    let _ = is_mc;
+    let non_empty: Vec<String> = parts
         .iter()
-        .find(|(_, text)| text.chars().count() > REPORT_PART_CHARS)
-    {
-        return Err(ToolError::msg(format!(
-            "report refused: `{}` is {} characters; keep each part under {REPORT_PART_CHARS}. Changed files and commits are measured for you, so leave them out.",
-            label.to_lowercase(),
-            text.chars().count()
-        )));
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(label, text)| format!("{label}: {text}"))
+        .collect();
+    if !summary.is_empty() && non_empty.len() < 3 {
+        return Ok(format!("{}\nSummary: {summary}", non_empty.join("\n")));
+    }
+    if non_empty.len() < 3 && *status == TaskStatus::Done {
+        return Ok(non_empty.join("\n"));
     }
     Ok(parts
         .iter()
@@ -4392,7 +4669,7 @@ pub struct ReportMissionTask;
 #[async_trait]
 impl Tool for ReportMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "report_mission_task".into(), description: "Report a Mission Control task's completion, failure, or blocker. Use only for the [mission_control_task] envelope delivered to this session. A done report is three short parts: scope, done and how; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "scope":{"type":"string","description":"done: what the scope was, and anything that changed and why"}, "done":{"type":"string","description":"done: how much got done, and anything left out and why"}, "how":{"type":"string","description":"done: how it was done and checked"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
+        NativeToolDefinition { name: "report_mission_task".into(), description: "Report a Lead task's completion, failure, or blocker. Use only for the <lead_task> envelope delivered to this session. A done report is three short parts: scope, done and how; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "scope":{"type":"string","description":"done: what the scope was, and anything that changed and why"}, "done":{"type":"string","description":"done: how much got done, and anything left out and why"}, "how":{"type":"string","description":"done: how it was done and checked"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: ReportArgs = serde_json::from_value(arguments)?;
@@ -4402,7 +4679,7 @@ impl Tool for ReportMissionTask {
         // binding. Any other session is rejected.
         let Some(caller) = ctx.durable_session_id() else {
             return Err(ToolError::msg(
-                "this session is not bound to a Mission Control task; report_mission_task is only available to dispatched task sessions",
+                "this session is not bound to a Lead task; task.report is only available to dispatched task sessions",
             ));
         };
         let status = match args.status.as_str() {
@@ -4414,8 +4691,8 @@ impl Tool for ReportMissionTask {
         let store = db(ctx)?;
         let canonical = |id: &str| crate::conversations::canonical_session_id(id);
         let caller_canonical = canonical(caller);
-        let is_mc = caller_canonical == crate::mission_control::SESSION_ID
-            || ctx.agent_id() == Some(crate::mission_control::SESSION_ID);
+        let is_mc = caller_canonical == crate::lead::SESSION_ID
+            || ctx.agent_id() == Some(crate::lead::SESSION_ID);
         {
             let bound = store
                 .get_task(&args.task_id)
@@ -4506,8 +4783,9 @@ impl Tool for ReportMissionTask {
             store
                 .update_task_in(&args.task_id, &now, |task| {
                     task.status = status;
+                    let target = task.notification_target();
                     task.notifications.push(NotificationMarker {
-                        target: "mission_control".into(),
+                        target,
                         kind: "blocked".into(),
                         message: summary,
                         delivered: false,
@@ -4529,264 +4807,12 @@ impl Tool for ReportMissionTask {
     }
 }
 
-#[derive(Deserialize)]
-struct CreateRecurringArgs {
-    title: String,
-    #[serde(default)]
-    session_id: Option<String>,
-    schedule: String,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    plan_path: Option<String>,
-    #[serde(default)]
-    report_group: Option<String>,
-}
-
-pub struct ListRecurringJobs;
-#[async_trait]
-impl Tool for ListRecurringJobs {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "list_recurring_jobs".into(),
-            description: "List the recurring jobs: id, title, target session, schedule, plan file, next run. Check it before scheduling something that may already exist.".into(),
-            input_schema: schema(json!({}), &[]),
-        }
-    }
-    async fn execute(
-        &self,
-        _ctx: &ToolContext,
-        _arguments: Value,
-    ) -> Result<ToolResult, ToolError> {
-        let jobs = crate::recurring::list_jobs(&crate::recurring::default_root())
-            .map_err(ToolError::msg)?;
-        let rows: Vec<Value> = jobs
-            .iter()
-            .map(|job| {
-                json!({
-                    "id": job.id,
-                    "title": job.title,
-                    "session_id": job.session_id,
-                    "schedule": job.schedule.display(),
-                    "plan_path": job.plan_path,
-                    "enabled": job.enabled,
-                    "next_run": crate::recurring::fmt_local_and_utc(job.next_run_at),
-                    "report_group": job.report_group,
-                })
-            })
-            .collect();
-        Ok(ToolResult::success(json!({"jobs": rows})))
-    }
-}
-
-#[derive(Deserialize)]
-struct CancelRecurringArgs {
-    id: String,
-}
-
-pub struct CancelRecurringJob;
-#[async_trait]
-impl Tool for CancelRecurringJob {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "cancel_recurring_job".into(),
-            description: "Stop a recurring job for good, by its id from list_recurring_jobs."
-                .into(),
-            input_schema: schema(json!({"id": {"type": "string"}}), &["id"]),
-        }
-    }
-    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: CancelRecurringArgs =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let user_wake = crate::recurring::list_jobs(&crate::recurring::default_root())
-            .unwrap_or_default()
-            .into_iter()
-            .any(|j| {
-                j.id == args.id.trim()
-                    && j.wake
-                        .is_some_and(|w| w.set_by == crate::agent_wakes::Setter::User)
-            });
-        if user_wake {
-            return Err(ToolError::msg(
-                "the user set this wake schedule; ask them to change it",
-            ));
-        }
-        crate::recurring::delete_job(&crate::recurring::default_root(), args.id.trim())
-            .map_err(ToolError::msg)?;
-        Ok(ToolResult::success(
-            json!({"cancelled": true, "id": args.id.trim()}),
-        ))
-    }
-}
-
-pub struct CreateRecurringJob;
-#[async_trait]
-impl Tool for CreateRecurringJob {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "create_recurring_job".into(),
-            description: "Schedule repeat work: each run sets a goal on the target session, and its complete_goal summary reaches the user, you and report_group if set. schedule: `every 5m|1h|1d` (5m min), `daily HH:MM`, or one-off `at HH:MM` / `in 30m`. Clock times are the user's local time, not UTC. Give a prompt, a plan_path reread each run, or both. The first run starts at once, or when the session is free.".into(),
-            input_schema: schema(
-                json!({
-                    "title": {"type": "string"},
-                    "session_id": {"type": "string", "description": "Target worker session id (defaults to current session; never Mission Control)"},
-                    "schedule": {"type": "string", "description": "e.g. `every 1h`, `daily 09:00`, `at 14:00`, `in 30m`"},
-                    "prompt": {"type": "string"},
-                    "plan_path": {"type": "string"},
-                    "report_group": {"type": "string", "description": "group:<id> the work came from"}
-                }),
-                &["title", "schedule"],
-            ),
-        }
-    }
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let _ = root(ctx)?;
-        let args: CreateRecurringArgs = serde_json::from_value(arguments)?;
-        let target_session_id = match args
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => id.to_string(),
-            None => match ctx.durable_session_id().as_deref() {
-                Some(id) => id.to_string(),
-                None => return Err(ToolError::msg("session_id is required")),
-            },
-        };
-        let session_id = target_session_id.as_str();
-        if crate::mission_control::is_session_id(session_id) {
-            return Err(ToolError::msg(
-                "a recurring job can't run in Mission Control's own chat: pass session_id of a worker session (list_sessions, or create one), and the run reports back to you",
-            ));
-        }
-        if state_path_for_id(session_id).is_none() {
-            return Err(ToolError::msg(
-                "unknown target session — pass an id from list_sessions or omit to target current session",
-            ));
-        }
-        let schedule = crate::recurring::Schedule::parse(&args.schedule).map_err(ToolError::msg)?;
-        let report_group = args
-            .report_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|g| !g.is_empty())
-            .map(str::to_string);
-        if let Some(group) = &report_group {
-            crate::recurring::check_report_group(
-                &crate::recurring::default_root(),
-                session_id,
-                group,
-            )
-            .map_err(ToolError::msg)?;
-        }
-        let title = args.title.trim().to_lowercase();
-        let plan = args
-            .plan_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty());
-        let existing =
-            crate::recurring::list_jobs(&crate::recurring::default_root()).unwrap_or_default();
-        if let Some(twin) = existing.iter().find(|job| {
-            job.enabled
-                && job.session_id == session_id
-                && (job.title.trim().to_lowercase() == title
-                    || (plan.is_some() && job.plan_path.as_deref() == plan))
-        }) {
-            return Err(ToolError::msg(format!(
-                "session `{session_id}` already has a recurring job for this: `{}` ({}, {}). Keep it, or cancel_recurring_job it first if this one should replace it.",
-                twin.title,
-                twin.id,
-                twin.schedule.display()
-            )));
-        }
-        let job = crate::recurring::create_job(
-            &crate::recurring::default_root(),
-            args.title.trim(),
-            session_id,
-            args.prompt.trim(),
-            schedule,
-            args.plan_path.as_deref(),
-        )
-        .map_err(ToolError::msg)?;
-        let job = match report_group {
-            Some(group) => {
-                crate::recurring::update_job(&crate::recurring::default_root(), &job.id, |j| {
-                    j.report_group = Some(group)
-                })
-                .map_err(ToolError::msg)?
-            }
-            None => job,
-        };
-        let then = job.schedule.next_after(job.next_run_at.max(job.created_at));
-        Ok(ToolResult::success(json!({
-            "job": {
-                "id": job.id,
-                "title": job.title,
-                "session_id": job.session_id,
-                "schedule": job.schedule.display(),
-                "plan_path": job.plan_path,
-                "report_group": job.report_group,
-                "first_run": "now",
-                "then": crate::recurring::fmt_local_and_utc(then),
-            },
-            "note": "Scheduled. The first run starts within seconds (or right after the session's current goal), so don't also create a task for it.",
-        })))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn voice_memo_payload_shape() {
-        let artifact = crate::artifacts::Artifact {
-            id: "standup".into(),
-            title: "Standup".into(),
-            kind: "audio".into(),
-            caption: None,
-            versions: Vec::new(),
-        };
-        let version = crate::artifacts::Version {
-            n: 1,
-            created_at: 0,
-            entry: "standup.wav".into(),
-            hash: "abc".into(),
-            source: "/tmp/standup.wav".into(),
-        };
-        let extra = voice_memo_fields(
-            "s1",
-            &artifact,
-            &version,
-            "/a/1/sig/x",
-            1234,
-            "hello there",
-            true,
-        );
-        let value = Value::Object(extra);
-        let round: Value = serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
-        assert_eq!(round, value);
-        let attachment = &round["attachment"];
-        assert_eq!(attachment["kind"], "audio");
-        assert_eq!(attachment["url"], "/a/1/sig/x");
-        assert_eq!(attachment["duration_ms"], 1234);
-        assert_eq!(attachment["transcript"], "hello there");
-        let art = &round["artifact"];
-        assert_eq!(art["session"], "s1");
-        assert_eq!(art["id"], "standup");
-        assert_eq!(art["title"], "Standup");
-        assert_eq!(art["version"], 1);
-        assert_eq!(art["url"], "/a/1/sig/x");
-        assert_eq!(art["kind"], "audio");
-        assert_eq!(round["channel"], "chat");
-        let agent = voice_memo_fields("s1", &artifact, &version, "/a/1/sig/x", 1, "t", false);
-        assert!(agent.get("channel").is_none());
-    }
-
-    #[test]
-    fn turn_changes_is_not_shown_to_mission_control() {
+    fn turn_changes_is_not_shown_to_lead() {
         let event = crate::harness::HarnessEvent::TurnChanges {
             files: vec![crate::harness::FileChange {
                 path: "a.rs".into(),
@@ -4818,7 +4844,7 @@ mod tests {
             .with_durable_session_id(crate::session::inbox_session_id(agent))
             .with_store_path(dir.join("snippet.db"))
             .with_agent_id(agent)
-            .with_mission_control_root(dir.join("mc"))
+            .with_lead_root(dir.join("mc"))
     }
 
     /// `start_task` files AND claims in one call: the roster seat is `active`
@@ -4854,6 +4880,15 @@ mod tests {
         assert_eq!(data["session_id"], session.id);
         let task_id = data["task_id"].as_str().unwrap().to_string();
         assert!(!task_id.is_empty());
+        assert_eq!(
+            data["link"],
+            format!("[Fix the flaky test](task:{task_id})")
+        );
+        assert_eq!(
+            data["session_link"],
+            format!("[Fix the flaky test](session:{})", session.id)
+        );
+        assert!(data["next"].as_str().is_some_and(|n| !n.is_empty()));
 
         let task = db.get_task(&task_id).unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::Todo);
@@ -4863,17 +4898,74 @@ mod tests {
         assert_eq!(roster[0].agent_id, "desk-agent");
         assert_eq!(roster[0].status, "active", "claimed at filing, not offered");
 
-        // Mission Control got the one-line note.
-        let thread = crate::coordination::direct_thread_id(
-            ("agent", "mission-control"),
-            ("agent", "desk-agent"),
-        );
+        // Desk task starts write to the board only — no DM spam to Lead.
+        let thread =
+            crate::coordination::direct_thread_id(("agent", "lead"), ("agent", "desk-agent"));
         let events = db.direct_thread_events(&thread, 0, 10).unwrap();
-        assert!(events.iter().any(|e| {
-            e.payload["body"]
-                .as_str()
-                .is_some_and(|b| b.contains("Started task") && b.contains(&task_id))
-        }));
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_task_refuses_at_the_slot_cap_until_a_grant_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path().join("snippet.db")).unwrap();
+        db.create_agent(&worker("desk-agent")).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.set_desk_parallelism("desk-agent", 1, "manual", None, None, &now)
+            .unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by)
+                 VALUES ('busy', 'wk', '/tmp/wk', 'running', ?1, ?1, 'desk-agent', 'conversation', 'agent')",
+                rusqlite::params![now],
+            )
+        })
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let session = crate::session::create_blank_session(
+            folder.path(),
+            "Capped",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let ctx = desk_ctx(dir.path(), "desk-agent");
+        let args = json!({"title": "Second job", "description": "brief", "session": session.id});
+        let err = StartTask
+            .execute(&ctx, args.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("(1/1)") && err.contains("slot.claim"), "{err}");
+
+        let queued = StartTask
+            .execute(
+                &ctx,
+                json!({"title": "Later job", "description": "brief", "session": session.id, "blocked_by": ["t-x"]}),
+            )
+            .await;
+        assert!(
+            queued
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.to_string().contains("slot")),
+            "a queued start is not capped: {queued:?}"
+        );
+
+        db.with_connection(|conn| {
+            conn.execute("UPDATE sessions SET status = 'idle' WHERE id = 'busy'", [])
+        })
+        .unwrap();
+        db.request_slot_claim("desk-agent", Some("second"), &now)
+            .unwrap();
+        db.release_slot_and_grant_next("desk-agent", 0, &now)
+            .unwrap()
+            .unwrap();
+        StartTask.execute(&ctx, args).await.unwrap();
+        assert!(
+            db.consume_slot_claim("desk-agent", &now).unwrap().is_none(),
+            "the grant was used"
+        );
     }
 
     /// With no `session`, `start_task` opens a fresh session in `folder`.
@@ -4938,7 +5030,7 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            "mission-control",
+            "lead",
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&blocker).unwrap();
@@ -4959,21 +5051,21 @@ mod tests {
         let data = &res.value["data"];
         assert_eq!(data["status"], "blocked");
         assert_eq!(data["waiting_on"], json!(["blk-1"]));
+        assert!(
+            data["warning"].as_str().is_some_and(|w| w
+                .contains("[first things first](task:blk-1)")
+                && w.contains("own session")),
+            "{data}"
+        );
         let task_id = data["task_id"].as_str().unwrap().to_string();
         let task = db.get_task(&task_id).unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::Blocked);
         assert_eq!(db.list_task_agents(&task_id).unwrap()[0].status, "active");
 
-        let thread = crate::coordination::direct_thread_id(
-            ("agent", "mission-control"),
-            ("agent", "desk-agent"),
-        );
+        let thread =
+            crate::coordination::direct_thread_id(("agent", "lead"), ("agent", "desk-agent"));
         let events = db.direct_thread_events(&thread, 0, 10).unwrap();
-        assert!(events.iter().any(|e| {
-            e.payload["body"]
-                .as_str()
-                .is_some_and(|b| b.contains("Queued task") && b.contains("blk-1"))
-        }));
+        assert!(events.is_empty());
 
         db.complete_task(
             "blk-1",
@@ -4991,7 +5083,7 @@ mod tests {
         assert_eq!(
             db.list_task_agents(&task_id).unwrap()[0].status,
             "active",
-            "still the desk's own claim — dispatch will not offer it"
+            "still the desk's own claim; dispatch will not offer it"
         );
     }
 
@@ -5015,7 +5107,7 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&task).unwrap();
@@ -5026,7 +5118,7 @@ mod tests {
         .unwrap();
 
         // The session, binding its CANONICAL id.
-        let ctx = ToolContext::mission_control(dir.path())
+        let ctx = ToolContext::lead(dir.path())
             .unwrap()
             .with_durable_session_id("s1")
             .with_store_path(dir.path().join("snippet.db"));
@@ -5059,7 +5151,7 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&task).unwrap();
@@ -5073,7 +5165,7 @@ mod tests {
         .unwrap();
 
         // A session with NO agent bound — the common case.
-        let ctx = ToolContext::mission_control(dir.path())
+        let ctx = ToolContext::lead(dir.path())
             .unwrap()
             .with_durable_session_id("s1")
             .with_store_path(dir.path().join("snippet.db"));
@@ -5118,7 +5210,7 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&task).unwrap();
@@ -5131,25 +5223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recurring_job_refuses_mission_control_as_its_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ToolContext::mission_control(dir.path())
-            .unwrap()
-            .with_durable_session_id(crate::mission_control::SESSION_ID);
-        for args in [
-            json!({"title": "digest", "schedule": "daily 08:30", "prompt": "x"}),
-            json!({"title": "digest", "schedule": "daily 08:30", "prompt": "x", "session_id": crate::mission_control::SESSION_ID}),
-        ] {
-            let err = CreateRecurringJob.execute(&ctx, args).await.unwrap_err();
-            assert!(
-                err.to_string().contains("Mission Control's own chat"),
-                "{err}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn mission_control_task_lifecycle_tools() {
+    async fn lead_task_lifecycle_tools() {
         let dir = tempfile::tempdir().unwrap();
         let db = Store::open(dir.path().join("snippet.db")).unwrap();
         db.create_agent(&worker("snippet")).unwrap();
@@ -5163,12 +5237,12 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&task).unwrap();
 
-        let ctx = ToolContext::mission_control(dir.path())
+        let ctx = ToolContext::lead(dir.path())
             .unwrap()
             .with_durable_session_id("mc")
             .with_store_path(dir.path().join("snippet.db"));
@@ -5243,6 +5317,11 @@ mod tests {
                 resume_mode: "ask".into(),
                 last_changes: None,
                 total_changes: None,
+                user_seen_at: None,
+                finished_at: None,
+                result_summary: None,
+                pending_handoff: None,
+                managed_by: "human".into(),
             },
             &[],
             "[]",
@@ -5325,7 +5404,7 @@ mod tests {
                 vec![],
                 HandoffMode::Resume,
                 "agent",
-                crate::mission_control::SESSION_ID,
+                crate::lead::SESSION_ID,
                 "2026-01-01T00:00:00Z".into(),
             )
         };
@@ -5356,7 +5435,7 @@ mod tests {
             t.reporting_session = Some("s-w".into());
         })
         .unwrap();
-        let ctx = ToolContext::mission_control(dir.path())
+        let ctx = ToolContext::lead(dir.path())
             .unwrap()
             .with_durable_session_id("mc")
             .with_store_path(dir.path().join("snippet.db"));
@@ -5392,7 +5471,7 @@ mod tests {
             notice.event.payload["body"]
                 .as_str()
                 .unwrap()
-                .contains("[task_cancelled]")
+                .contains("<task_cancelled")
         );
     }
 
@@ -5410,7 +5489,7 @@ mod tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             "2026-01-01T00:00:00Z".into(),
         );
         db.create_task(&queued).unwrap();
@@ -5467,7 +5546,7 @@ mod tests {
         assert_eq!(db.list_task_agents(&filed.id).unwrap()[0].status, "active");
         assert!(
             direct_brief_envelope(&filed, "Fix the header", "/w", "")
-                .contains(&format!("report_mission_task (task_id {})", filed.id))
+                .contains(&format!("task.report (task_id {})", filed.id))
         );
 
         let mut blocked = queued.clone();
@@ -5511,7 +5590,7 @@ mod tests {
                 vec![],
                 HandoffMode::Fresh,
                 "agent",
-                crate::mission_control::SESSION_ID,
+                crate::lead::SESSION_ID,
                 now_rfc3339(),
             );
             t.notify_once("blocked", &long);
@@ -5535,7 +5614,7 @@ mod tests {
             )
             .unwrap();
         }
-        let ctx = ToolContext::mission_control(dir.path())
+        let ctx = ToolContext::lead(dir.path())
             .unwrap()
             .with_durable_session_id("mc")
             .with_store_path(dir.path().join("snippet.db"));
@@ -5571,7 +5650,7 @@ mod surface_tests {
     #[test]
     fn session_and_recording_controls_are_three_tools() {
         let mut r = crate::tools::ToolRegistry::new();
-        super::add_mission_control_tools(&mut r);
+        super::add_lead_tools(&mut r);
         let names: Vec<String> = r.definitions().into_iter().map(|d| d.name).collect();
         for kept in ["session_state", "recordings", "recording_policy"] {
             assert!(names.iter().any(|n| n == kept), "{kept}");
@@ -5587,5 +5666,335 @@ mod surface_tests {
         ] {
             assert!(!names.iter().any(|n| n == gone), "{gone}");
         }
+    }
+}
+
+#[cfg(test)]
+mod steer_session_tests {
+    use crate::harness::HarnessState;
+
+    fn session(store: &crate::store::Store, id: &str, agent: Option<&str>, managed_by: &str) {
+        store
+            .import_session(
+                id,
+                "wk",
+                &HarnessState::blank("/tmp", None),
+                &crate::conversations::SessionExtras {
+                    agent_id: agent.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.set_session_managed_by(id, managed_by).unwrap();
+    }
+
+    #[test]
+    fn a_desk_steers_only_the_sessions_it_manages() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        session(&store, "mine", Some("scout"), "agent");
+        session(&store, "users", Some("scout"), "human");
+        session(&store, "theirs", Some("other"), "agent");
+        assert_eq!(
+            super::desk_managed_session(&store, "scout", "session:mine").unwrap(),
+            "mine"
+        );
+        assert!(super::desk_managed_session(&store, "scout", "users").is_err());
+        assert!(super::desk_managed_session(&store, "scout", "theirs").is_err());
+        assert!(super::desk_managed_session(&store, "scout", "missing").is_err());
+    }
+}
+
+#[cfg(test)]
+mod desk_session_tests {
+    use super::*;
+    use crate::config::ToolMode;
+    use crate::harness::HarnessState;
+
+    fn uid(prefix: &str) -> String {
+        format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    fn shared() -> Store {
+        for _ in 0..50 {
+            if let Ok(store) = Store::open_cached(crate::store::default_db_path()) {
+                return store;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Store::open_cached(crate::store::default_db_path()).unwrap()
+    }
+
+    fn seed(store: &Store, id: &str, agent: Option<&str>, managed_by: &str) {
+        store
+            .import_session(
+                id,
+                "wk",
+                &HarnessState::blank("/tmp", None),
+                &crate::conversations::SessionExtras {
+                    agent_id: agent.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.set_session_managed_by(id, managed_by).unwrap();
+    }
+
+    fn desk(agent: &str) -> ToolContext {
+        let dir = std::env::temp_dir();
+        ToolContext::new(&dir)
+            .unwrap()
+            .with_durable_session_id(crate::session::inbox_session_id(agent))
+            .with_store_path(crate::store::default_db_path())
+            .with_agent_id(agent)
+    }
+
+    #[tokio::test]
+    async fn session_create_opens_a_desk_managed_session_with_its_tool_mode() {
+        let agent = uid("desk");
+        let folder = tempfile::tempdir().unwrap();
+        let res = DeskSessionCreate
+            .execute(
+                &desk(&agent),
+                json!({
+                    "workspace": folder.path().display().to_string(),
+                    "title": "Refactor",
+                    "isolation": "folder",
+                    "tool_mode": "code",
+                }),
+            )
+            .await
+            .unwrap();
+        let data = &res.value["data"];
+        let id = data["session_id"].as_str().unwrap().to_string();
+        assert_eq!(data["link"], format!("[Refactor](session:{id})"));
+        assert_eq!(desk_managed_session(&shared(), &agent, &id).unwrap(), id);
+        assert_eq!(
+            crate::code_mode::mode::resolve(Some(&id), Some(&agent)),
+            (ToolMode::Code, "session")
+        );
+        assert!(desk_managed_session(&shared(), "someone-else", &id).is_err());
+
+        let bad = DeskSessionCreate
+            .execute(
+                &desk(&agent),
+                json!({"workspace": folder.path().display().to_string(), "tool_mode": "hybrid"}),
+            )
+            .await;
+        assert!(bad.is_err());
+        let not_desk = ToolContext::new(folder.path())
+            .unwrap()
+            .with_durable_session_id("work-1")
+            .with_agent_id(&agent);
+        assert!(
+            DeskSessionCreate
+                .execute(
+                    &not_desk,
+                    json!({"workspace": folder.path().display().to_string()})
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_stop_and_delete_refuse_sessions_the_desk_does_not_manage() {
+        let store = shared();
+        let agent = uid("desk");
+        let other = uid("other");
+        let mine = uid("mine");
+        let users = uid("users");
+        let theirs = uid("theirs");
+        let inbox = crate::session::inbox_session_id(&agent);
+        seed(&store, &mine, Some(&agent), "agent");
+        seed(&store, &users, Some(&agent), "human");
+        seed(&store, &theirs, Some(&other), "agent");
+        seed(&store, &inbox, Some(&agent), "agent");
+        let ctx = desk(&agent);
+
+        for refused in [&users, &theirs, &inbox, &uid("missing")] {
+            assert!(
+                DeskSessionStop
+                    .execute(&ctx, json!({"session_id": refused}))
+                    .await
+                    .is_err(),
+                "stop {refused}"
+            );
+            assert!(
+                DeskSessionDelete
+                    .execute(&ctx, json!({"session_id": refused}))
+                    .await
+                    .is_err(),
+                "delete {refused}"
+            );
+        }
+
+        let idle = DeskSessionStop
+            .execute(&ctx, json!({"session_id": format!("session:{mine}")}))
+            .await
+            .unwrap();
+        assert_eq!(idle.value["data"]["stopped"], false);
+        assert_eq!(desk_deletable_session(&store, &agent, &mine).unwrap(), mine);
+
+        store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET status = 'running' WHERE id = ?1",
+                    rusqlite::params![mine],
+                )
+            })
+            .unwrap();
+        let err = desk_deletable_session(&store, &agent, &mine).unwrap_err();
+        assert!(err.contains("running"), "{err}");
+        store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                    rusqlite::params![mine],
+                )
+            })
+            .unwrap();
+
+        let task = Task::dispatched_to(
+            uid("t"),
+            mine.clone(),
+            "open work".into(),
+            "d".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            &agent,
+            now_rfc3339(),
+        );
+        store.create_task(&task).unwrap();
+        let err = desk_deletable_session(&store, &agent, &mine).unwrap_err();
+        assert!(err.contains("open task"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn steer_session_sets_tool_mode_only_on_managed_work_sessions() {
+        let store = shared();
+        let agent = uid("desk");
+        let mine = uid("mine");
+        let users = uid("users");
+        let inbox = crate::session::inbox_session_id(&agent);
+        seed(&store, &mine, Some(&agent), "agent");
+        seed(&store, &users, Some(&agent), "human");
+        seed(&store, &inbox, Some(&agent), "agent");
+        let ctx = desk(&agent);
+
+        let res = SteerSession
+            .execute(&ctx, json!({"session_id": mine, "tool_mode": "code"}))
+            .await
+            .unwrap();
+        assert_eq!(res.value["data"]["tool_mode"], "code");
+        assert_eq!(
+            crate::code_mode::mode::resolve(Some(&mine), Some(&agent)),
+            (ToolMode::Code, "session")
+        );
+        SteerSession
+            .execute(&ctx, json!({"session_id": mine, "tool_mode": "inherit"}))
+            .await
+            .unwrap();
+        assert_ne!(
+            crate::code_mode::mode::resolve(Some(&mine), Some(&agent)).1,
+            "session"
+        );
+        for refused in [&users, &inbox] {
+            assert!(
+                SteerSession
+                    .execute(&ctx, json!({"session_id": refused, "tool_mode": "code"}))
+                    .await
+                    .is_err(),
+                "{refused}"
+            );
+        }
+        assert_ne!(
+            crate::code_mode::mode::resolve(Some(&inbox), Some(&agent)).1,
+            "session"
+        );
+        assert!(
+            SteerSession
+                .execute(&ctx, json!({"session_id": mine, "tool_mode": "hybrid"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_task_sets_the_work_session_tool_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path().join("snippet.db")).unwrap();
+        let agent = uid("desk");
+        db.create_agent(&crate::coordination::types::Agent {
+            id: agent.clone(),
+            display_name: agent.clone(),
+            handle: agent.clone(),
+            kind: crate::coordination::types::AgentKind::Worker,
+            status: crate::coordination::types::AgentStatus::Active,
+            capabilities: vec![],
+        })
+        .unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id(crate::session::inbox_session_id(&agent))
+            .with_store_path(dir.path().join("snippet.db"))
+            .with_agent_id(&agent)
+            .with_lead_root(dir.path().join("mc"));
+        let folder = tempfile::tempdir().unwrap();
+
+        let res = StartTask
+            .execute(
+                &ctx,
+                json!({
+                    "title": "Batch rename",
+                    "description": "brief",
+                    "folder": folder.path().display().to_string(),
+                    "workspace": "folder",
+                    "tool_mode": "code",
+                }),
+            )
+            .await
+            .unwrap();
+        let fresh = res.value["data"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(res.value["data"]["tool_mode"], "code");
+        assert_eq!(
+            crate::code_mode::mode::resolve(Some(&fresh), Some(&agent)),
+            (ToolMode::Code, "session")
+        );
+
+        let warm_folder = tempfile::tempdir().unwrap();
+        let warm = crate::session::create_blank_session(
+            warm_folder.path(),
+            "Warm",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        crate::code_mode::mode::set("agent", &agent, Some("code")).unwrap();
+        StartTask
+            .execute(
+                &ctx,
+                json!({"title": "Quick fix", "description": "brief", "session": warm.id, "tool_mode": "direct"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::code_mode::mode::resolve(Some(&warm.id), Some(&agent)),
+            (ToolMode::Direct, "session")
+        );
+        crate::code_mode::mode::set("agent", &agent, None).unwrap();
+
+        assert!(
+            StartTask
+                .execute(
+                    &ctx,
+                    json!({"title": "x", "description": "y", "session": warm.id, "tool_mode": "hybrid"}),
+                )
+                .await
+                .is_err()
+        );
     }
 }

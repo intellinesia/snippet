@@ -99,6 +99,91 @@ pub struct LaneRecord {
     pub paths: Vec<String>,
 }
 
+const RECENT_ACTIVITY_LIMIT: usize = 3;
+const RECENT_ACTIVITY_MAX_CHARS: usize = 160;
+
+impl LaneRecord {
+    /// Last 3 activity log lines collapsed to single lines and trimmed to 160 chars.
+    pub fn recent_lines(&self) -> Vec<String> {
+        recent_activity(&self.activity_log)
+    }
+}
+
+pub fn recent_activity(log: &[LaneActivity]) -> Vec<String> {
+    let start = log.len().saturating_sub(RECENT_ACTIVITY_LIMIT);
+    log[start..]
+        .iter()
+        .filter_map(|entry| {
+            let line = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if line.is_empty() {
+                return None;
+            }
+            if line.chars().count() <= RECENT_ACTIVITY_MAX_CHARS {
+                Some(line)
+            } else {
+                let head: String = line.chars().take(RECENT_ACTIVITY_MAX_CHARS - 1).collect();
+                Some(format!("{head}…"))
+            }
+        })
+        .collect()
+}
+
+pub fn attach_recent(lane_json: &mut serde_json::Value, record: &LaneRecord) {
+    if let Some(o) = lane_json.as_object_mut() {
+        o.insert("recent".into(), serde_json::json!(record.recent_lines()));
+    }
+}
+
+/// Apply cancellation metadata to a lane record (shared by live and offline cancel).
+pub fn cancel_record(record: &mut LaneRecord, reason: &str) -> Result<String, String> {
+    if !matches!(record.status, LaneStatus::Running | LaneStatus::Paused) {
+        return Err(format!(
+            "delegated task `{}` is not running (status: {:?}).",
+            record.id, record.status
+        ));
+    }
+    record.status = LaneStatus::Cancelled;
+    record.error = Some(format!("cancelled by parent: {reason}"));
+    record.finished_at = Some(Utc::now().to_rfc3339());
+    let activity = LaneActivity {
+        at: Utc::now().to_rfc3339(),
+        kind: "cancelled".to_string(),
+        text: reason.to_string(),
+    };
+    record.activity = Some(activity.text.clone());
+    record.activity_kind = Some(activity.kind.clone());
+    record.activity_at = Some(activity.at.clone());
+    record.activity_log.push(activity);
+    const MAX_ACTIVITY: usize = 24;
+    if record.activity_log.len() > MAX_ACTIVITY {
+        let drop_count = record.activity_log.len() - MAX_ACTIVITY;
+        record.activity_log.drain(..drop_count);
+    }
+    Ok(record.title.clone())
+}
+
+static PENDING_CONTROLS: LazyLock<
+    Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn register_control(id: &str) -> tokio::sync::oneshot::Receiver<Result<String, String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut pending) = PENDING_CONTROLS.lock() {
+        pending.insert(id.to_string(), tx);
+    }
+    rx
+}
+
+pub fn complete_control(id: &str, result: Result<String, String>) {
+    let tx = PENDING_CONTROLS
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(id));
+    if let Some(tx) = tx {
+        let _ = tx.send(result);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LaneFinding {
     pub claim: String,
@@ -134,7 +219,7 @@ pub struct LaneResult {
     /// Full report for the lane record (TUI and follow-up).
     pub report: Option<String>,
     pub error: Option<String>,
-    /// Structured fields for the compact `[lane_report]` envelope.
+    /// Structured fields for the compact `<lane_report>` envelope.
     pub structured: Option<LaneStructuredReport>,
 }
 
@@ -240,7 +325,7 @@ impl Tool for MessageParent {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "message_parent".into(),
-            description: "Write to the agent that handed you this work, while you're still on it: a question you can't settle yourself, a finding that changes its plan or another lane's, or a heads-up before something hard to undo. With wait: true you pause for its answer (up to 10 minutes) and get it back here; otherwise carry on, and an answer arrives as a [parent_message].".into(),
+            description: "Write to the agent that handed you this work, while you're still on it: a question you can't settle yourself, a finding that changes its plan or another lane's, or a heads-up before something hard to undo. With wait: true you pause for its answer (up to 10 minutes) and get it back here; otherwise carry on, and an answer arrives as a <parent_message>.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -255,7 +340,7 @@ impl Tool for MessageParent {
 
     async fn execute(
         &self,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
         let args: MessageParentArgs =
@@ -273,10 +358,35 @@ impl Tool for MessageParent {
             .map_err(|_| {
                 ToolError::msg("the agent that handed you this has gone; put it in your report")
             })?;
+        if let Some(Ok(store)) = bound_store(ctx.store_path()) {
+            if let Some(key) = crate::coordination_tools::progress_key(ctx) {
+                let _ =
+                    store.mark_session_progress_reported(&key, &chrono::Utc::now().to_rfc3339());
+            }
+            let flat: String = message
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect();
+            let _ = store.record_board_entry(
+                ctx.agent_id()
+                    .unwrap_or(crate::coordination::SNIPPET_AGENT_ID),
+                crate::coordination::BoardEntryKind::Progress,
+                &crate::coordination::NewBoardEntry {
+                    session_id: ctx.lane_origin().map(|(session, _)| session),
+                    workspace: None,
+                    summary: &format!("lane {} to its session: {flat}", self.lane_id),
+                    correlation_id: Some(&self.lane_id),
+                    created_at: &chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
         if !args.wait {
             return Ok(ToolResult::success(serde_json::json!({
                 "sent": true,
-                "note": "Sent. Carry on; an answer, if one comes, arrives as a [parent_message].",
+                "note": "Sent. Carry on; an answer, if one comes, arrives as a <parent_message>.",
             })));
         }
         let answers = self.mailbox.wait(PARENT_REPLY_WAIT).await;
@@ -284,7 +394,7 @@ impl Tool for MessageParent {
             return Ok(ToolResult::success(serde_json::json!({
                 "sent": true,
                 "answer": null,
-                "note": "No answer yet. Go on with your best judgment and say in your report what you assumed; a later answer arrives as a [parent_message].",
+                "note": "No answer yet. Go on with your best judgment and say in your report what you assumed; a later answer arrives as a <parent_message>.",
             })));
         }
         Ok(ToolResult::success(serde_json::json!({
@@ -292,6 +402,13 @@ impl Tool for MessageParent {
             "answer": answers.join("\n\n"),
         })))
     }
+}
+
+pub(crate) fn bound_store(
+    path: Option<PathBuf>,
+) -> Option<Result<crate::store::Store, crate::store::StoreError>> {
+    path.or_else(|| (!cfg!(test)).then(crate::store::default_db_path))
+        .map(crate::store::Store::open_cached)
 }
 
 /// Who a lane works for, gathered from the parent session when the lane starts.
@@ -435,10 +552,11 @@ impl LaneManager {
         let Some(mailbox) = self.mailboxes.get(lane_id) else {
             return Err(format!("lane `{lane_id}` can't take messages right now."));
         };
-        mailbox.push(format!(
-            "[parent_message]\n{}\n[/parent_message]",
-            text.trim()
-        ));
+        mailbox.push(
+            crate::envelope::Envelope::new("parent_message")
+                .child("body", text)
+                .render(),
+        );
         Ok(record.title.clone())
     }
 
@@ -498,7 +616,7 @@ impl LaneManager {
             ));
         }
         context.push_str(
-            "\n\nYou aren't on your own. When you hit a question you can't settle, find something that changes the plan or touches another lane's piece, or are about to do something hard to undo, tell the agent that handed you this with `message_parent`. When something needs a peer, Mission Control, or the rest of your own work (your inbox knows it), use `send_agent_message`; the answer comes back to you here. Keep it to what matters: most of the job is doing your piece well.",
+            "\n\nYou aren't on your own. When you hit a question you can't settle, find something that changes the plan or touches another lane's piece, or are about to do something hard to undo, tell the agent that handed you this with `message_parent`. Anything for a peer, Lead or the user goes through it too. Keep it to what matters: most of the job is doing your piece well.",
         );
         LaneLink {
             origin_session,
@@ -539,6 +657,18 @@ impl LaneManager {
     ) -> Self {
         self.approval_tx = tx;
         self
+    }
+
+    /// A short id no record in this session uses yet; grows a character if
+    /// four keep colliding.
+    fn fresh_lane_id(&self) -> String {
+        for attempt in 0..32 {
+            let id = random_lane_id(if attempt < 16 { 4 } else { 6 });
+            if !self.records.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
+        random_lane_id(10)
     }
 
     /// Restore prior records (e.g. on resume) so the display reflects history.
@@ -598,21 +728,63 @@ impl LaneManager {
     ) -> Result<String, String> {
         if self.factory.is_none() {
             return Err(
-                "delegate_task is unavailable in this run (no model factory; interactive mode only)."
+                "delegate.run is unavailable in this run (no model factory; interactive mode only)."
                     .to_string(),
             );
         };
         if self.active_count() >= MAX_ACTIVE_LANES {
             return Err(format!(
-                "{MAX_ACTIVE_LANES} lanes are already running — wait for some to report before delegating more."
+                "{MAX_ACTIVE_LANES} lanes are already running; wait for some to report before delegating more."
             ));
         }
 
         if let Some(clash) = self.scope_clash(read_only, &paths) {
             return Err(clash);
         }
+        let id = self.push_record(
+            title,
+            brief,
+            read_only,
+            agent.clone(),
+            profile.clone(),
+            paths,
+        );
+        self.launch(&id, title, brief, false, read_only, agent, profile);
+        Ok(id)
+    }
+
+    pub fn reject_spawn(&mut self, spec: crate::harness::LaneSpawn, error: &str) -> String {
+        let id = self.push_record(
+            &spec.title,
+            &spec.brief,
+            spec.read_only,
+            spec.agent,
+            spec.profile,
+            spec.paths,
+        );
+        let _ = self.result_tx.send(LaneResult {
+            id: id.clone(),
+            title: spec.title,
+            status: LaneStatus::Failed,
+            summary: Some(format!("not started: {error}")),
+            report: None,
+            error: Some(format!("not started: {error}")),
+            structured: None,
+        });
+        id
+    }
+
+    fn push_record(
+        &mut self,
+        title: &str,
+        brief: &str,
+        read_only: bool,
+        agent: Option<String>,
+        profile: Option<String>,
+        paths: Vec<String>,
+    ) -> String {
         self.counter += 1;
-        let id = format!("lane-{}", self.counter);
+        let id = self.fresh_lane_id();
         self.records.push(LaneRecord {
             id: id.clone(),
             title: title.to_string(),
@@ -629,13 +801,12 @@ impl LaneManager {
             activity_at: None,
             activity_log: Vec::new(),
             read_only,
-            agent: agent.clone(),
-            profile: profile.clone(),
+            agent,
+            profile,
             transcript: self.transcript_id(&id),
             paths,
         });
-        self.launch(&id, title, brief, false, read_only, agent, profile);
-        Ok(id)
+        id
     }
 
     fn scope_clash(&self, read_only: bool, paths: &[String]) -> Option<String> {
@@ -667,13 +838,13 @@ impl LaneManager {
     ) -> Result<String, String> {
         if self.factory.is_none() {
             return Err(
-                "delegate_task is unavailable in this run (no model factory; interactive mode only)."
+                "delegate.run is unavailable in this run (no model factory; interactive mode only)."
                     .to_string(),
             );
         }
         if self.active_count() >= MAX_ACTIVE_LANES {
             return Err(format!(
-                "{MAX_ACTIVE_LANES} lanes are already running — wait for some to report before delegating more."
+                "{MAX_ACTIVE_LANES} lanes are already running; wait for some to report before delegating more."
             ));
         }
         let Some(record) = self.records.iter_mut().find(|r| r.id == lane_id) else {
@@ -689,9 +860,24 @@ impl LaneManager {
         };
         if record.status == LaneStatus::Running {
             return Err(format!(
-                "lane `{lane_id}` is still running — its report will arrive as a [lane_report]."
+                "lane `{lane_id}` is still running; its report will arrive as a <lane_report>."
             ));
         }
+        let check_paths = if !record.read_only && !record.paths.is_empty() {
+            Some(record.paths.clone())
+        } else {
+            None
+        };
+        if let Some(paths) = check_paths.as_deref()
+            && let Some(clash) = self.scope_clash(false, paths)
+        {
+            return Err(clash);
+        }
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == lane_id)
+            .expect("lane record verified above");
         // A lane lost to a restart has no live task but its state file survives —
         // following up is exactly how to revive it.
         record.status = LaneStatus::Running;
@@ -732,27 +918,63 @@ impl LaneManager {
                 break;
             }
         }
-        record.status = LaneStatus::Cancelled;
-        record.error = Some(format!("cancelled by parent: {reason}"));
-        record.finished_at = Some(Utc::now().to_rfc3339());
-        let activity = LaneActivity {
-            at: Utc::now().to_rfc3339(),
-            kind: "cancelled".to_string(),
-            text: reason.to_string(),
+        cancel_record(record, reason)
+    }
+
+    /// Start a new lane copying brief, paths, access, profile, and agent from a
+    /// failed or cancelled lane. Returns `(new_lane_id, title)`.
+    pub fn retry(&mut self, lane_id: &str) -> Result<(String, String), String> {
+        let Some(record) = self.records.iter().find(|r| r.id == lane_id) else {
+            return Err(format!(
+                "no delegated task `{lane_id}` is known in this conversation."
+            ));
         };
-        record.activity = Some(activity.text.clone());
-        record.activity_kind = Some(activity.kind.clone());
-        record.activity_at = Some(activity.at.clone());
-        record.activity_log.push(activity);
-        const MAX_ACTIVITY: usize = 24;
-        if record.activity_log.len() > MAX_ACTIVITY {
-            let drop_count = record.activity_log.len() - MAX_ACTIVITY;
-            record.activity_log.drain(..drop_count);
+        if !matches!(record.status, LaneStatus::Failed | LaneStatus::Cancelled) {
+            return Err(format!(
+                "delegated task `{lane_id}` cannot be retried (status: {:?}).",
+                record.status
+            ));
         }
-        Ok(record.title.clone())
+        let title = record.title.clone();
+        let brief = record
+            .handoff
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("delegated task `{lane_id}` has no brief to retry."))?
+            .to_string();
+        let read_only = record.read_only;
+        let agent = record.agent.clone();
+        let profile = record.profile.clone();
+        let paths = record.paths.clone();
+        let new_id = self.spawn_scoped(&title, &brief, read_only, agent, profile, paths)?;
+        Ok((new_id, title))
     }
 
     /// Shared spawn: run the lane on a tokio task and report back over the channel.
+    fn log_to_board(&self, agent: Option<&str>, lane_id: &str, summary: &str) {
+        let Some(parent) = self.parent.as_ref() else {
+            return;
+        };
+        let Some(Ok(store)) = bound_store(parent.store_path()) else {
+            return;
+        };
+        let agent = agent
+            .or_else(|| parent.agent_id())
+            .unwrap_or(crate::coordination::SNIPPET_AGENT_ID);
+        let _ = store.record_board_entry(
+            agent,
+            crate::coordination::BoardEntryKind::Progress,
+            &crate::coordination::NewBoardEntry {
+                session_id: parent.durable_session_id(),
+                workspace: Some(&self.workspace_root.display().to_string()),
+                summary,
+                correlation_id: Some(lane_id),
+                created_at: &Utc::now().to_rfc3339(),
+            },
+        );
+    }
+
     fn launch(
         &mut self,
         id: &str,
@@ -763,6 +985,8 @@ impl LaneManager {
         agent: Option<String>,
         profile: Option<String>,
     ) {
+        let verb = if resume { "resumed" } else { "started" };
+        self.log_to_board(agent.as_deref(), id, &format!("lane {id} {verb}: {title}"));
         let factory = self.factory.clone().expect("checked by callers");
         let result_tx = self.result_tx.clone();
         let progress_tx = self.progress_tx.clone();
@@ -938,6 +1162,30 @@ impl LaneManager {
                 record.activity_log.drain(..drop_count);
             }
         }
+        if result.status != LaneStatus::Running {
+            let agent = self
+                .records
+                .iter()
+                .find(|r| r.id == result.id)
+                .and_then(|r| r.agent.clone());
+            let outcome = result
+                .summary
+                .as_deref()
+                .or(result.error.as_deref())
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let outcome: String = outcome.chars().take(240).collect();
+            self.log_to_board(
+                agent.as_deref(),
+                &result.id,
+                &format!(
+                    "lane {} {}: {} - {outcome}",
+                    result.id,
+                    format!("{:?}", result.status).to_lowercase(),
+                    result.title
+                ),
+            );
+        }
         // Best-effort: drop temp diagnostic JSONL once the lane is terminal.
         if result.status != LaneStatus::Running {
             let _ = LaneLog::cleanup_lane(&result.id);
@@ -1067,11 +1315,28 @@ fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<Utc>> {
 }
 
 fn is_safe_lane_file_id(id: &str) -> bool {
-    // lane-<digits> only — never allow path separators or `..`.
+    // lane-<lowercase letters and digits> only — never path separators or `..`.
     let Some(rest) = id.strip_prefix("lane-") else {
         return false;
     };
-    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+}
+
+/// Letters and digits that cannot be misread for one another (no 0/o, 1/l/i).
+const LANE_ID_ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+
+/// A short random lane id such as `lane-k3f9`.
+fn random_lane_id(len: usize) -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let tail: String = bytes
+        .iter()
+        .take(len)
+        .map(|b| LANE_ID_ALPHABET[*b as usize % LANE_ID_ALPHABET.len()] as char)
+        .collect();
+    format!("lane-{tail}")
 }
 
 pub(crate) fn lane_tool_registry(
@@ -1083,11 +1348,7 @@ pub(crate) fn lane_tool_registry(
     let mut tools = coding_tools(exa_api_key)
         .with_custom_dir(crate::agent_tools::tools_dir(agent.unwrap_or("snippet")));
     tools.insert(message_parent);
-    tools.insert(crate::coordination_tools::SendAgentMessage);
-    tools.insert(crate::coordination_tools::ReadCoordinationBoard);
     tools.insert(crate::review_tools::SubmitReview);
-    tools.insert(crate::profiles::ListProfiles);
-    tools.remove(crate::progress::TOOL_NAME);
     tools.remove("pass_turn");
     if read_only {
         // Investigation lane: strip the file-mutation tools so a fan-out of
@@ -1098,10 +1359,10 @@ pub(crate) fn lane_tool_registry(
     tools
 }
 
-pub const WORK_TOOL_BUDGET_BYTES: usize = 34_100;
-pub const MISSION_CONTROL_TOOL_BUDGET_BYTES: usize = 63_600;
-pub const DESK_TOOL_BUDGET_BYTES: usize = 20_300;
-pub const LANE_TOOL_BUDGET_BYTES: usize = 9_500;
+pub const WORK_TOOL_BUDGET_BYTES: usize = 26_624;
+pub const LEAD_TOOL_BUDGET_BYTES: usize = 31_900;
+pub const DESK_TOOL_BUDGET_BYTES: usize = 13_900;
+pub const LANE_TOOL_BUDGET_BYTES: usize = 10_500;
 
 pub fn definition_byte_size(d: &NativeToolDefinition) -> usize {
     d.name.len() + d.description.len() + d.input_schema.to_string().len()
@@ -1118,21 +1379,33 @@ pub fn role_tool_definitions(
     };
     match role {
         "work" => Some((
-            with_meta(
-                crate::session::work_tool_registry(key, custom_dir).definitions(),
-                true,
-            ),
+            crate::code_mode::runner::seat_tools(
+                crate::surface::SeatRole::Work,
+                with_meta(
+                    crate::session::work_tool_registry(key, custom_dir).definitions(),
+                    true,
+                ),
+                crate::config::ToolMode::Direct,
+            )
+            .0,
             WORK_TOOL_BUDGET_BYTES,
         )),
-        "mission_control" => Some((
-            with_meta(
-                crate::session::mission_control_tool_registry(key).definitions(),
-                true,
-            ),
-            MISSION_CONTROL_TOOL_BUDGET_BYTES,
+        "lead" => Some((
+            crate::code_mode::runner::seat_tools(
+                crate::surface::SeatRole::Lead,
+                with_meta(crate::session::lead_tool_registry(key).definitions(), false),
+                crate::config::ToolMode::Direct,
+            )
+            .0,
+            LEAD_TOOL_BUDGET_BYTES,
         )),
         "desk" => Some((
-            crate::session::coordination_tool_registry(key).definitions(),
+            crate::code_mode::runner::seat_tools(
+                crate::surface::SeatRole::Desk,
+                crate::session::coordination_tool_registry(key).definitions(),
+                crate::config::ToolMode::Direct,
+            )
+            .0,
             DESK_TOOL_BUDGET_BYTES,
         )),
         "lane" => {
@@ -1142,8 +1415,10 @@ pub fn role_tool_definitions(
                 progress_tx,
                 mailbox: Arc::new(LaneMailbox::default()),
             };
+            let mut defs = lane_tool_registry(key, None, parent, false).definitions();
+            defs.push(crate::meta::terminate_loop_tool());
             Some((
-                lane_tool_registry(key, None, parent, false).definitions(),
+                crate::surface::advertise(crate::surface::SeatRole::Lane, defs),
                 LANE_TOOL_BUDGET_BYTES,
             ))
         }
@@ -1254,7 +1529,14 @@ async fn run_lane(
                     crate::routing::mark_limited(name, crate::routing::reset_from(None));
                 }
                 brief = format!(
-                    "{brief}\n\n[routing] An earlier attempt at this on {on} stopped partway when that model hit its usage limit. Check the workspace for changes it already made before continuing."
+                    "{brief}\n\n{}",
+                    crate::envelope::Envelope::new("routing")
+                        .attr("kind", "usage_limit_retry")
+                        .child(
+                            "note",
+                            format!("An earlier attempt at this on {on} stopped partway when that model hit its usage limit. Check the workspace for changes it already made before continuing."),
+                        )
+                        .render()
                 );
                 resume = false;
                 last = Some(message);
@@ -1321,7 +1603,6 @@ async fn run_lane_once(
         Ok(context) => {
             let context = context
                 .with_write_scope(link.write_scope.clone())
-                .with_read_only_shell(read_only)
                 .with_lease_token(link.lease_token)
                 .with_agent_id_opt(link.agent_id.clone())
                 .with_store_path(
@@ -1354,7 +1635,7 @@ async fn run_lane_once(
     );
     let identity = agent.as_deref().map(|agent_name| {
         let body = crate::coordination::AgentHome::new(
-            crate::coordination::agents_root(&crate::config::snippet_home().join("mission-control")),
+            crate::coordination::agents_root(&crate::config::snippet_home().join("lead")),
             agent_name,
         )
         .ok()
@@ -1393,6 +1674,7 @@ async fn run_lane_once(
             lane_approval: approval,
             lane_mailbox: Some(link.mailbox.clone()),
             session_title: Some(link.title.clone()).filter(|t| !t.trim().is_empty()),
+            seat_role: crate::surface::SeatRole::Lane,
             ..defaults
         },
         tools,
@@ -1467,12 +1749,10 @@ async fn run_lane_once(
     Ok((summary, full_text, structured))
 }
 
-pub(crate) fn lane_finish_instructions(is_cli: bool) -> &'static str {
-    if is_cli {
-        "When you're done, write your closing response directly (do not call `message_parent` with the final report) using the four headings `Summary` (the outcome, under 600 characters), `Findings` (one `- <claim> (<file:line>)` bullet each), `Tests` and `Open`; do not paste diffs or file contents into the report."
-    } else {
-        "When you're done, finish with `terminate_loop` giving `summary` (the outcome, under 600 characters), `findings` (one line each with its `file:line`), `tests` and `open`; do not paste diffs or file contents into the report."
-    }
+pub(crate) fn lane_finish_instructions(_is_cli: bool) -> &'static str {
+    // Every lane, API or CLI, finishes through terminate_loop: the call is the
+    // signal that it is done, so a turn that merely stops is never taken as a report.
+    "When you're done, finish with `terminate_loop` giving `summary` (the outcome, under 600 characters), `findings` (one line each with its `file:line`), `tests` and `open`; do not paste diffs or file contents into the report. Ending your turn without it does not finish the lane."
 }
 
 /// Verify every `path:line` reference in `text` against the workspace and the
@@ -2022,7 +2302,7 @@ mod tests {
     /// above today's sizes; lower them as descriptions get tighter.
     #[test]
     fn tool_definition_budget_per_role() {
-        for role in ["work", "mission_control", "desk", "lane"] {
+        for role in ["work", "lead", "desk", "lane"] {
             let (defs, cap) = role_tool_definitions(role, None).unwrap();
             let sizes = tool_bytes(&defs);
             let total: usize = sizes.iter().map(|s| s.1).sum();
@@ -2318,6 +2598,21 @@ mod tests {
     }
 
     #[test]
+    fn lane_ids_are_short_safe_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let id = random_lane_id(4);
+            assert_eq!(id.len(), "lane-".len() + 4);
+            assert!(is_safe_lane_file_id(&id), "{id}");
+            seen.insert(id);
+        }
+        assert!(seen.len() > 150);
+        assert!(!is_safe_lane_file_id("lane-../x"));
+        assert!(!is_safe_lane_file_id("lane-AB"));
+        assert!(is_safe_lane_file_id("lane-304"));
+    }
+
+    #[test]
     fn with_records_preserves_counter_past_pruned_ids() {
         let dir = std::env::temp_dir().join(format!("snippet-lane-hk-ctr-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -2440,11 +2735,8 @@ mod tests {
         assert!(api_footer.contains("findings"));
         assert!(api_footer.contains("do not paste diffs"));
 
-        let cli_footer = super::lane_finish_instructions(true);
-        assert!(cli_footer.contains("Summary"));
-        assert!(cli_footer.contains("Findings"));
-        assert!(cli_footer.contains("Tests"));
-        assert!(cli_footer.contains("Open"));
+        // CLI lanes finish the same way: the call is the signal they are done.
+        assert_eq!(super::lane_finish_instructions(true), api_footer);
 
         let text = "\
 ## Summary
@@ -2625,5 +2917,177 @@ Open: docs pending
         );
         let _ = std::fs::remove_dir_all(crate::checkpoint::shadow_dir(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recent_activity_keeps_last_three_single_line_trimmed_to_160() {
+        let long = "a\n  b\t".to_string() + &"x".repeat(200);
+        let log = vec![
+            LaneActivity {
+                at: "t1".into(),
+                kind: "tool_call".into(),
+                text: "first".into(),
+            },
+            LaneActivity {
+                at: "t2".into(),
+                kind: "tool_call".into(),
+                text: "   \n ".into(),
+            },
+            LaneActivity {
+                at: "t3".into(),
+                kind: "tool_call".into(),
+                text: "second\nline".into(),
+            },
+            LaneActivity {
+                at: "t4".into(),
+                kind: "tool_call".into(),
+                text: long,
+            },
+        ];
+        let recent = recent_activity(&log);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0], "second line");
+        assert_eq!(recent[1].chars().count(), 160);
+        assert!(recent[1].starts_with("a b x"));
+        assert!(recent[1].ends_with('…'));
+
+        let mut rec = test_record();
+        rec.activity_log = log;
+        let mut val = serde_json::to_value(&rec).unwrap();
+        attach_recent(&mut val, &rec);
+        assert_eq!(val["recent"], serde_json::json!(recent));
+    }
+
+    #[test]
+    fn cancel_record_stops_running_and_rejects_completed() {
+        let mut rec = test_record();
+        assert_eq!(
+            cancel_record(&mut rec, "stopped by the user").unwrap(),
+            "audit"
+        );
+        assert_eq!(rec.status, LaneStatus::Cancelled);
+        assert_eq!(
+            rec.error.as_deref(),
+            Some("cancelled by parent: stopped by the user")
+        );
+        assert_eq!(rec.activity.as_deref(), Some("stopped by the user"));
+        assert!(cancel_record(&mut rec, "again").is_err());
+    }
+
+    #[tokio::test]
+    async fn retry_copies_brief_paths_access_profile_and_agent() {
+        use crate::llm::{GeneratedToolCall, HarnessMessage, ModelOutput};
+
+        struct StubModel(Option<ModelOutput>);
+
+        #[async_trait::async_trait]
+        impl AgentModel for StubModel {
+            async fn generate(
+                &mut self,
+                _messages: &[HarnessMessage],
+                _tools: &[NativeToolDefinition],
+                _force_tool: bool,
+                _sink: Option<crate::llm::StreamHandle>,
+            ) -> Result<ModelOutput, ToolError> {
+                Ok(self.0.take().expect("called once"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("snippet-lane-retry-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let factory: ModelFactory = Arc::new(|_, _| {
+            Ok(Box::new(StubModel(Some(ModelOutput {
+                calls: vec![GeneratedToolCall {
+                    tool_name: "terminate_loop".into(),
+                    arguments: serde_json::json!({ "summary": "done" }),
+                    id: Some("c1".into()),
+                    origin_model: None,
+                    signature: None,
+                }],
+                ..Default::default()
+            }))))
+        });
+
+        let now = Utc::now().to_rfc3339();
+        let mut failed = test_record();
+        failed.id = "lane-1".into();
+        failed.status = LaneStatus::Failed;
+        failed.started_at = now.clone();
+        failed.finished_at = Some(now.clone());
+        failed.handoff = Some("fix the bug".into());
+        failed.paths = vec!["src/lanes.rs".into()];
+        failed.read_only = false;
+        failed.agent = Some("moss".into());
+        failed.profile = Some("claude-sonnet".into());
+
+        let mut cancelled = test_record();
+        cancelled.id = "lane-2".into();
+        cancelled.status = LaneStatus::Cancelled;
+        cancelled.started_at = now.clone();
+        cancelled.finished_at = Some(now.clone());
+        cancelled.handoff = Some("review diff".into());
+        cancelled.read_only = true;
+
+        let mut running = test_record();
+        running.id = "lane-3".into();
+        running.started_at = now;
+        running.status = LaneStatus::Running;
+
+        let mut mgr = LaneManager::new(
+            Some(factory),
+            dir.clone(),
+            dir.clone(),
+            result_tx,
+            progress_tx,
+            None,
+        )
+        .with_records(vec![failed, cancelled, running]);
+
+        assert!(mgr.retry("lane-3").is_err());
+        assert!(mgr.retry("missing").is_err());
+
+        let (id1, title1) = mgr.retry("lane-1").unwrap();
+        assert!(
+            is_safe_lane_file_id(&id1) && !["lane-1", "lane-2", "lane-3"].contains(&id1.as_str())
+        );
+        assert_eq!(title1, "audit");
+        let rec1 = mgr.records().iter().find(|r| r.id == id1).unwrap();
+        assert_eq!(rec1.status, LaneStatus::Running);
+        assert_eq!(rec1.handoff.as_deref(), Some("fix the bug"));
+        assert_eq!(rec1.paths, vec!["src/lanes.rs".to_string()]);
+        assert!(!rec1.read_only);
+        assert_eq!(rec1.agent.as_deref(), Some("moss"));
+        assert_eq!(rec1.profile.as_deref(), Some("claude-sonnet"));
+
+        let (id2, _) = mgr.retry("lane-2").unwrap();
+        assert!(is_safe_lane_file_id(&id2) && id2 != id1);
+        let rec2 = mgr.records().iter().find(|r| r.id == id2).unwrap();
+        assert!(rec2.read_only);
+        assert_eq!(rec2.handoff.as_deref(), Some("review diff"));
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane_spawned_retry_of_is_optional_on_wire() {
+        let old = serde_json::json!({"kind": "lane_spawned", "id": "lane-1", "title": "audit"});
+        let parsed: crate::harness::HarnessEvent = serde_json::from_value(old).unwrap();
+        assert!(matches!(
+            parsed,
+            crate::harness::HarnessEvent::LaneSpawned { retry_of: None, .. }
+        ));
+        let reencoded = serde_json::to_value(&parsed).unwrap();
+        assert!(reencoded.get("retry_of").is_none());
+
+        let retry = crate::harness::HarnessEvent::LaneSpawned {
+            id: "lane-2".into(),
+            title: "audit".into(),
+            retry_of: Some("lane-1".into()),
+        };
+        let v = serde_json::to_value(&retry).unwrap();
+        assert_eq!(v["retry_of"], "lane-1");
     }
 }

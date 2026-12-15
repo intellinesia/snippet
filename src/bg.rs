@@ -5,7 +5,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static BG_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    BG_REVISION.load(Ordering::Acquire)
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +42,8 @@ pub struct BgEntry {
     pub pid: u32,
     pub started_at: String,
     pub log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// A short, file-safe id for a new background process.
@@ -54,6 +63,7 @@ pub fn record(
     command: &str,
     label: Option<&str>,
     pid: u32,
+    session: Option<&str>,
 ) -> std::io::Result<()> {
     let dir = bg_dir(workspace);
     std::fs::create_dir_all(&dir)?;
@@ -67,6 +77,7 @@ pub fn record(
         pid,
         started_at: chrono::Utc::now().to_rfc3339(),
         log: log_path(workspace, id).display().to_string(),
+        session: session.map(str::to_string),
     };
     std::fs::write(
         dir.join(format!("{id}.json")),
@@ -90,6 +101,7 @@ fn fingerprint(procs: &[BgStatus]) -> String {
 }
 
 fn notify_changed(workspace: &Path) {
+    BG_REVISION.fetch_add(1, Ordering::Release);
     crate::session::emit_device_event(serde_json::json!({
         "kind": "process",
         "workspace": workspace.display().to_string(),
@@ -210,6 +222,8 @@ pub struct BgStatus {
     pub started_at: String,
     pub log: String,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// Exit code / "signal" once it has exited; None while running.
     pub status: Option<String>,
 }
@@ -248,6 +262,7 @@ pub fn list(workspace: &Path) -> Vec<BgStatus> {
             started_at: entry.started_at,
             log: entry.log,
             running,
+            session: entry.session,
             status,
         });
     }
@@ -255,10 +270,37 @@ pub fn list(workspace: &Path) -> Vec<BgStatus> {
     out
 }
 
+/// Count currently running background processes for a workspace without reading
+/// when the workspace has no `.snippet/scratch/bg` directory.
+pub fn running_count(workspace: &Path) -> usize {
+    if !bg_dir(workspace).is_dir() {
+        return 0;
+    }
+    list(workspace).into_iter().filter(|p| p.running).count()
+}
+
+/// One recorded process by id, with its live state.
+pub fn find(workspace: &Path, id: &str) -> Option<BgStatus> {
+    list(workspace).into_iter().find(|p| p.id == id)
+}
+
 /// Terminate a recorded background process (its group if it leads one, else the
 /// process). Returns Ok(true) if the process was running and signaled, Ok(false)
 /// if it had already exited. Returns Err if the record doesn't exist or is invalid.
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn kill_by_id(workspace: &Path, id: &str) -> std::io::Result<bool> {
+    if !valid_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid process id `{id}`"),
+        ));
+    }
     let path = bg_dir(workspace).join(format!("{id}.json"));
     let txt = std::fs::read_to_string(&path)?;
     let entry: BgEntry = serde_json::from_str(&txt)
@@ -286,6 +328,12 @@ pub fn kill_by_id(workspace: &Path, id: &str) -> std::io::Result<bool> {
 /// Read trailing lines from a background process's log file.
 /// Returns (content, truncated_flag).
 pub fn tail_log(workspace: &Path, id: &str, max_lines: usize) -> std::io::Result<(String, bool)> {
+    if !valid_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid process id `{id}`"),
+        ));
+    }
     let (out, truncated) = tail_file(&log_path(workspace, id), max_lines)?;
     match tail_file(&err_path(workspace, id), max_lines) {
         Ok((err, err_truncated)) if !err.trim().is_empty() => Ok((
@@ -357,7 +405,7 @@ pub fn render_live(workspace: &Path) -> Option<String> {
             .unwrap_or_else(|| entry.log.clone());
         if pid_is_recorded_process(entry.pid, &entry.started_at) {
             lines.push(format!(
-                "- [{}] {} — pid {}, running. log: {}",
+                "- [{}] {}: pid {}, running. log: {}",
                 entry.id, display_name, entry.pid, log
             ));
         } else {
@@ -372,7 +420,7 @@ pub fn render_live(workspace: &Path) -> Option<String> {
                 _ => "exited".to_string(),
             };
             lines.push(format!(
-                "- [{}] {} — {}. log: {}",
+                "- [{}] {}: {}. log: {}",
                 entry.id, display_name, status, log
             ));
             let _ = std::fs::remove_file(&path);
@@ -395,7 +443,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let ws = temp.path();
         let id = "test1234";
-        record(ws, id, "cargo run", Some("Start API Server"), 99999).unwrap();
+        record(ws, id, "cargo run", Some("Start API Server"), 99999, None).unwrap();
 
         let entries = list(ws);
         assert_eq!(entries.len(), 1);
@@ -417,13 +465,14 @@ mod tests {
             "cargo run --bin auth",
             Some("Start Auth Server"),
             77777,
+            None,
         )
         .unwrap();
         // Record is dead (pid 77777 doesn't exist), so render_live reports it exited
         std::fs::write(status_path(ws, id), "0").unwrap();
 
         let rendered = render_live(ws).unwrap();
-        assert!(rendered.contains("- [srv9999] Start Auth Server — exited (ok)."));
+        assert!(rendered.contains("- [srv9999] Start Auth Server: exited (ok)."));
     }
 
     #[test]
@@ -431,7 +480,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let ws = temp.path();
         let id = "logproc";
-        record(ws, id, "echo test", Some("Echo Test"), 12345).unwrap();
+        record(ws, id, "echo test", Some("Echo Test"), 12345, None).unwrap();
 
         let lpath = log_path(ws, id);
         let log_content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
@@ -452,5 +501,55 @@ mod tests {
         let ws = temp.path();
         let res = kill_by_id(ws, "nonexistent");
         assert!(res.is_err());
+    }
+}
+
+/// The session a background process belongs to, for scoping `manage_process list`.
+pub fn session_key(ctx: &crate::tools::ToolContext) -> &str {
+    ctx.durable_session_id().unwrap_or_else(|| ctx.owner())
+}
+
+/// Reads only what a process's logs gained since the last call, so a match
+/// cannot scroll out of a fixed tail between polls.
+pub struct LogCursor {
+    paths: [PathBuf; 2],
+    offsets: [u64; 2],
+    carry: String,
+}
+
+impl LogCursor {
+    pub fn new(workspace: &Path, id: &str) -> Self {
+        Self {
+            paths: [log_path(workspace, id), err_path(workspace, id)],
+            offsets: [0, 0],
+            carry: String::new(),
+        }
+    }
+
+    /// New text since the previous call, prefixed by a short carry-over so a
+    /// pattern split across two reads still matches.
+    pub fn next_window(&mut self) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut fresh = String::new();
+        for (i, path) in self.paths.iter().enumerate() {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                continue;
+            };
+            if file.seek(SeekFrom::Start(self.offsets[i])).is_err() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if file.read_to_end(&mut buf).is_ok() {
+                self.offsets[i] += buf.len() as u64;
+                fresh.push_str(&String::from_utf8_lossy(&buf));
+            }
+        }
+        let window = format!("{}{}", self.carry, fresh);
+        let keep = window.len().saturating_sub(4096);
+        let keep = (keep..=window.len())
+            .find(|i| window.is_char_boundary(*i))
+            .unwrap_or(window.len());
+        self.carry = window[keep..].to_string();
+        window
     }
 }

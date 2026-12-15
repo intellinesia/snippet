@@ -27,6 +27,14 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              max_context_tokens INTEGER NOT NULL
          );
 
+         CREATE TABLE IF NOT EXISTS tool_modes (
+             scope TEXT NOT NULL,
+             id TEXT NOT NULL,
+             mode TEXT NOT NULL,
+             PRIMARY KEY (scope, id)
+         );
+         DROP TABLE IF EXISTS agent_tool_modes;
+
          CREATE TABLE IF NOT EXISTS agent_nicknames (
              agent_id TEXT PRIMARY KEY NOT NULL,
              nickname TEXT NOT NULL
@@ -48,6 +56,11 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE TABLE IF NOT EXISTS agent_shapes (
              agent_id TEXT PRIMARY KEY NOT NULL,
              shape TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS agent_characters (
+             agent_id TEXT PRIMARY KEY NOT NULL,
+             character TEXT NOT NULL
          );
 
          CREATE TABLE IF NOT EXISTS agent_channels (
@@ -161,7 +174,10 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              origin_thread TEXT,
              -- The last approval/question attention id already mirrored to
              -- origin_thread, so each request posts once.
-             origin_attention TEXT
+             origin_attention TEXT,
+             -- The board event carrying that mirrored card, so its outcome can
+             -- be stamped without a payload scan.
+             origin_attention_event TEXT
          );
          CREATE INDEX IF NOT EXISTS tasks_status_priority
              ON tasks(status, priority DESC, created_at);
@@ -249,7 +265,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- Which agents are on a task, and what they own. Kept as a membership
          -- row with a removal timestamp rather than a hard delete: the record of
          -- who worked on a task outlives the assignment, and the roster is
-         -- expected to change as Mission Control learns more about the work.
+         -- expected to change as Lead learns more about the work.
          CREATE TABLE IF NOT EXISTS task_agents (
              task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
              agent_id TEXT NOT NULL REFERENCES agents(id),
@@ -284,6 +300,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              awaiting_reply TEXT,
              nagged_at TEXT,
              nag_count INTEGER NOT NULL DEFAULT 0,
+             -- A group wake closed without reaching the agent (moot or snoozed).
+             skipped_at TEXT,
              PRIMARY KEY (event_id, recipient)
          );
          CREATE INDEX IF NOT EXISTS message_deliveries_pending
@@ -320,7 +338,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              thread_id TEXT PRIMARY KEY REFERENCES board_threads(id) ON DELETE CASCADE,
              lead_agent TEXT,
              created_by TEXT NOT NULL,
-             created_at TEXT NOT NULL
+             created_at TEXT NOT NULL,
+             archived_at TEXT
          );
          CREATE TABLE IF NOT EXISTS group_replies (
              post_event_id TEXT NOT NULL,
@@ -376,6 +395,180 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS session_followups_due
              ON session_followups(delivered_at, due_at);
+         CREATE TABLE IF NOT EXISTS desk_fallbacks (
+             key TEXT PRIMARY KEY,
+             desk TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             what TEXT NOT NULL,
+             event_index INTEGER NOT NULL,
+             body TEXT NOT NULL,
+             extra_json TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             due_at TEXT NOT NULL,
+             done_at TEXT
+         );
+         CREATE INDEX IF NOT EXISTS desk_fallbacks_due
+             ON desk_fallbacks(done_at, due_at);
+         CREATE TABLE IF NOT EXISTS desk_inbox (
+             id TEXT PRIMARY KEY,
+             agent_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             thread_id TEXT,
+             reply_thread TEXT,
+             source_ref TEXT,
+             priority INTEGER NOT NULL DEFAULT 0,
+             is_mention INTEGER NOT NULL DEFAULT 0,
+             summary TEXT NOT NULL,
+             payload_json TEXT NOT NULL DEFAULT '{}',
+             deadline_at TEXT,
+             wake INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             delivered_at TEXT,
+             presented_at TEXT,
+             resolved_at TEXT,
+             resolution TEXT,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             settled_via TEXT,
+             settled_link TEXT
+         );
+         CREATE INDEX IF NOT EXISTS desk_inbox_open
+             ON desk_inbox(agent_id, resolved_at);
+         CREATE INDEX IF NOT EXISTS desk_inbox_thread
+             ON desk_inbox(agent_id, thread_id, resolved_at);
+         CREATE INDEX IF NOT EXISTS desk_inbox_source
+             ON desk_inbox(agent_id, source_ref);
+         CREATE INDEX IF NOT EXISTS desk_inbox_pending
+             ON desk_inbox(resolved_at, presented_at, created_at);
+         CREATE TABLE IF NOT EXISTS open_threads (
+             id TEXT PRIMARY KEY NOT NULL,
+             owner TEXT NOT NULL,
+             title TEXT NOT NULL,
+             origin_message TEXT,
+             thread_id TEXT,
+             state TEXT NOT NULL CHECK(state IN ('open','tasked','asked','done','dropped','dormant')),
+             next_check_at TEXT NOT NULL,
+             checks INTEGER NOT NULL DEFAULT 0,
+             chases INTEGER NOT NULL DEFAULT 0,
+             task_id TEXT,
+             settled_via TEXT,
+             settled_link TEXT,
+             version INTEGER NOT NULL DEFAULT 1,
+             cycle INTEGER NOT NULL DEFAULT 1,
+             phase TEXT NOT NULL DEFAULT 'scheduled',
+             snoozes INTEGER NOT NULL DEFAULT 0,
+             check_event TEXT,
+             check_inbox_id TEXT,
+             check_version INTEGER,
+             asked_message TEXT,
+             chase_due_at TEXT,
+             action_requested INTEGER NOT NULL DEFAULT 0,
+             detail TEXT,
+             completion_note TEXT,
+             created_at TEXT NOT NULL,
+             updated_at TEXT
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS open_threads_origin ON open_threads(origin_message) WHERE origin_message IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS open_threads_due ON open_threads(state, next_check_at);
+         CREATE INDEX IF NOT EXISTS open_threads_task ON open_threads(task_id);
+         CREATE INDEX IF NOT EXISTS open_threads_owner_state ON open_threads(owner,state);
+         CREATE INDEX IF NOT EXISTS open_threads_asked ON open_threads(asked_message);
+         CREATE TABLE IF NOT EXISTS tool_intents (
+             request_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, inbox_ids TEXT NOT NULL,
+             exec_name TEXT NOT NULL, destination TEXT, status TEXT NOT NULL,
+             result_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS loose_changes (
+             item_id TEXT NOT NULL, version INTEGER NOT NULL, cycle INTEGER NOT NULL,
+             actor TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL,
+             request_key TEXT NOT NULL UNIQUE, payload_hash TEXT, PRIMARY KEY(item_id,version)
+         );
+         CREATE TABLE IF NOT EXISTS loose_origins (
+             inbox_id TEXT NOT NULL, message_id TEXT NOT NULL, owner TEXT NOT NULL,
+             thread_id TEXT, eligible INTEGER NOT NULL, PRIMARY KEY(inbox_id,message_id)
+         );
+         CREATE TABLE IF NOT EXISTS loose_reviews (
+             owner TEXT NOT NULL, local_day TEXT NOT NULL, cutoff TEXT NOT NULL,
+             event_id TEXT NOT NULL, candidates_json TEXT NOT NULL,
+             PRIMARY KEY(owner,local_day)
+         );
+         CREATE TABLE IF NOT EXISTS attention_posts (
+             post_key TEXT PRIMARY KEY, local_day TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
+             owner TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL,
+             event_id TEXT UNIQUE, created_at TEXT NOT NULL, sent_at TEXT,
+             UNIQUE(local_day,owner), UNIQUE(local_day,slot)
+         );
+         CREATE TABLE IF NOT EXISTS attention_items (
+             post_key TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
+             cycle INTEGER NOT NULL, rung TEXT NOT NULL,
+             PRIMARY KEY(post_key,kind,item_id), UNIQUE(kind,item_id,cycle,rung)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS desk_inbox_open_thread_source
+             ON desk_inbox(agent_id,source_ref) WHERE source_ref IS NOT NULL AND kind LIKE 'loose_%';
+
+         CREATE TABLE IF NOT EXISTS group_rounds (
+             round_id TEXT PRIMARY KEY,
+             thread_id TEXT NOT NULL,
+             lead_agent TEXT NOT NULL,
+             opened_at TEXT NOT NULL,
+             latest_event_id TEXT NOT NULL,
+             lead_acked_at TEXT,
+             lead_decision TEXT,
+             failover_count INTEGER NOT NULL DEFAULT 0,
+             status TEXT NOT NULL DEFAULT 'open',
+             assigned_by TEXT
+         );
+         CREATE TABLE IF NOT EXISTS group_roles (
+             thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
+             agent_id TEXT NOT NULL,
+             scope TEXT NOT NULL,
+             set_by TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (thread_id, agent_id)
+         );
+         CREATE INDEX IF NOT EXISTS group_rounds_thread_status
+             ON group_rounds(thread_id, status);
+         CREATE TABLE IF NOT EXISTS group_snoozes (
+             agent_id TEXT NOT NULL,
+             thread_id TEXT NOT NULL,
+             until_at TEXT,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY (agent_id, thread_id)
+         );
+         CREATE TABLE IF NOT EXISTS agent_desk_settings (
+             agent_id TEXT PRIMARY KEY,
+             max_parallel INTEGER NOT NULL,
+             source TEXT NOT NULL DEFAULT 'auto',
+             basis_profile TEXT,
+             basis_window INTEGER,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS desk_overflow (
+             agent_id TEXT PRIMARY KEY,
+             policy TEXT NOT NULL DEFAULT 'defer',
+             cap_pressure_at TEXT,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS slot_claims (
+             id TEXT PRIMARY KEY,
+             agent_id TEXT NOT NULL,
+             requested_for TEXT,
+             status TEXT NOT NULL DEFAULT 'waiting',
+             granted_at TEXT,
+             expires_at TEXT,
+             consumed_at TEXT,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS slot_claims_agent_status
+             ON slot_claims(agent_id, status, created_at);
+         CREATE TABLE IF NOT EXISTS session_progress (
+             session_id TEXT PRIMARY KEY,
+             agent_id TEXT,
+             tool_rounds INTEGER NOT NULL DEFAULT 0,
+             last_reported_round INTEGER NOT NULL DEFAULT 0,
+             turn_start_round INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );
 "#,
     )
 }

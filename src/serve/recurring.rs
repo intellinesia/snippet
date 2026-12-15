@@ -1,25 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::{Json, Path as AxumPath, State};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
-use serde::Deserialize;
-
-use super::{Shared, mission_error};
-use crate::harness::{GoalStatus, LoopInput};
-use crate::recurring::{self, Schedule};
+use super::Shared;
+use crate::harness::{HarnessStatus, LoopInput};
+use crate::recurring::{self};
 use crate::session::{read_session_meta, state_path_for_id, status_str};
-
-pub fn router() -> Router<Shared> {
-    Router::new()
-        .route("/recurring", get(list_recurring).post(create_recurring))
-        .route(
-            "/recurring/{id}",
-            put(update_recurring).delete(delete_recurring),
-        )
-}
 
 pub(super) fn session_busy_for_recurring(id: &str) -> bool {
     let Some(sp) = state_path_for_id(id) else {
@@ -33,11 +18,6 @@ pub(super) fn session_busy_for_recurring(id: &str) -> bool {
             .lanes
             .iter()
             .any(|l| matches!(l.status, crate::lanes::LaneStatus::Running))
-        || state.goal.as_ref().is_some_and(|g| match g.status {
-            GoalStatus::Active => true,
-            GoalStatus::Paused => !g.text.starts_with("**Scheduled run"),
-            _ => false,
-        })
 }
 
 pub async fn tick_loop(daemon: Shared) {
@@ -57,7 +37,9 @@ pub async fn tick_loop(daemon: Shared) {
                 continue;
             }
             if session_busy_for_recurring(&job.session_id) {
-                let _ = recurring::mark_queued(&daemon.recurring_root, &job.id);
+                if !job.queued {
+                    let _ = recurring::mark_queued(&daemon.recurring_root, &job.id);
+                }
                 continue;
             }
             if let Some(wake) = &job.wake
@@ -77,7 +59,7 @@ pub async fn tick_loop(daemon: Shared) {
                         .map(|s| s.events.len())
                         .unwrap_or(0);
                     daemon
-                        .deliver(&job.session_id, LoopInput::SetGoal(text))
+                        .deliver(&job.session_id, LoopInput::UserMessage(text))
                         .await;
                     let _ = recurring::mark_fired(&daemon.recurring_root, &job.id, now);
                     let run_id = recurring::store_at(&daemon.recurring_root)
@@ -151,17 +133,15 @@ async fn open_owner(daemon: &Shared, wake: &crate::agent_wakes::WakePolicy) -> R
         crate::agent_wakes::OwnerKind::Agent => {
             super::direct::ensure_agent_inbox(daemon, &wake.owner).await
         }
-        crate::agent_wakes::OwnerKind::MissionControl => {
-            super::mission_control::open_mission_control(daemon, None)
-                .await
-                .map(|_| ())
+        crate::agent_wakes::OwnerKind::Lead => {
+            super::lead::open_lead(daemon, None).await.map(|_| ())
         }
         crate::agent_wakes::OwnerKind::Session => Ok(()),
     }
 }
 
 /// Wait for a scheduled run to finish, record it, and report it: by the wake
-/// policy for a wake schedule, else to Mission Control while automated wakes are on.
+/// policy for a wake schedule, else to Lead while automated wakes are on.
 async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<i64>, seen: usize) {
     let finish = |status: &str, summary: Option<&str>, reported_to: Option<&str>| {
         if let (Some(id), Ok(store)) = (run_id, recurring::store_at(&daemon.recurring_root)) {
@@ -183,27 +163,28 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<
         let Some(state) = crate::session::read_session_state(&sp) else {
             continue;
         };
-        let outcome = state
+        if state.events.len() <= seen || state.status == HarnessStatus::Running {
+            continue;
+        }
+        let status = match state.status {
+            HarnessStatus::Failed => "failed".to_string(),
+            HarnessStatus::Interrupted => "interrupted".to_string(),
+            _ => "completed".to_string(),
+        };
+        let summary = state
             .events
             .iter()
             .skip(seen)
+            .rev()
             .find_map(|event| match event {
-                crate::harness::HarnessEvent::SystemDecision { step, reasoning }
-                    if matches!(
-                        step.as_str(),
-                        "goal_completed" | "goal_cancelled" | "goal_paused"
-                    ) =>
+                crate::harness::HarnessEvent::AssistantText { text, .. }
+                    if !text.trim().is_empty() =>
                 {
-                    Some((
-                        step.trim_start_matches("goal_").to_string(),
-                        reasoning.clone(),
-                    ))
+                    Some(text.clone())
                 }
                 _ => None,
-            });
-        let Some((status, summary)) = outcome else {
-            continue;
-        };
+            })
+            .unwrap_or_default();
         let summary = summary.trim().to_string();
         let previous = job.last_result.clone();
         let _ = recurring::update_job(&daemon.recurring_root, &job.id, |j| {
@@ -217,15 +198,9 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<
             Some(wake) => {
                 report_wake(&daemon, &job, wake, &status, &summary, previous.as_deref()).await
             }
-            None => report_run_to_mission_control(
-                &daemon,
-                &job.title,
-                &job.session_id,
-                &status,
-                &summary,
-            )
-            .await
-            .to_string(),
+            None => report_run_to_lead(&daemon, &job.title, &job.session_id, &status, &summary)
+                .await
+                .to_string(),
         };
         let reported = match report_run_to_group(&daemon, &job, &status, &summary) {
             Some(group) => format!("{reported}; {group}"),
@@ -264,26 +239,25 @@ async fn report_wake(
             Ok(sent) => format!("user: {sent}"),
             Err(error) => format!("user: failed: {error}"),
         },
-        ReportTo::MissionControl => {
-            let text = format!(
-                "[agent_wake_report]\nowner: {}\nschedule: {}\nsession_id: {}\nstatus: {status}\nsummary: {summary}\n[/agent_wake_report]\nA scheduled wake finished. Pass on what's worth the user's attention or act on it; otherwise no reply.",
-                wake.owner,
-                job.schedule.display(),
-                job.session_id,
-            );
-            if super::mission_control::open_mission_control(daemon, None)
-                .await
-                .is_ok()
-            {
+        ReportTo::Lead => {
+            let text = crate::envelope::Envelope::new("agent_wake_report")
+                .attr("owner", &wake.owner)
+                .attr("schedule", job.schedule.display().to_string())
+                .attr("session_id", &job.session_id)
+                .attr("status", status.to_string())
+                .child("summary", &summary)
+                .child(
+                    "instructions",
+                    "A scheduled wake finished. No reply is expected.",
+                )
+                .render();
+            if super::lead::open_lead(daemon, None).await.is_ok() {
                 daemon
-                    .deliver_wake(
-                        crate::mission_control::SESSION_ID,
-                        LoopInput::UserMessage(text),
-                    )
+                    .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
                     .await;
-                "mission_control".into()
+                "lead".into()
             } else {
-                "mission_control: unavailable".into()
+                "lead: unavailable".into()
             }
         }
         ReportTo::Group => {
@@ -332,7 +306,7 @@ fn post_to_task_room(
     let actor_kind = match wake.owner_kind {
         crate::agent_wakes::OwnerKind::Agent => "agent",
         crate::agent_wakes::OwnerKind::Session => "session",
-        crate::agent_wakes::OwnerKind::MissionControl => "system",
+        crate::agent_wakes::OwnerKind::Lead => "system",
     };
     let event = crate::coordination::types::CoordinationEvent {
         event_id: uuid::Uuid::new_v4().to_string(),
@@ -360,7 +334,7 @@ fn post_to_task_room(
     Ok(())
 }
 
-/// A plain recurring run's outcome for Mission Control. Completed runs are
+/// A plain recurring run's outcome for Lead. Completed runs are
 /// noted for the next wake; others open a turn. Only while automated wakes are on.
 /// Posts the run's outcome to the job's group, waking nobody: the run itself
 /// names whoever it hands work to.
@@ -405,7 +379,7 @@ fn post_run_card(daemon: &Shared, thread: &str, poster: &str, body: &str) -> Str
     }
 }
 
-async fn report_run_to_mission_control(
+async fn report_run_to_lead(
     daemon: &Shared,
     title: &str,
     session_id: &str,
@@ -429,183 +403,23 @@ async fn report_run_to_mission_control(
             let excess = s.run_notes.len().saturating_sub(20);
             s.run_notes.drain(..excess);
         });
-        return "mission_control: next wake";
+        return "lead: next wake";
     }
-    let text = format!(
-        "[recurring_run_report]\njob: {label}\nsession_id: {session_id}\nstatus: {status}\nsummary: {}\n[/recurring_run_report]\nWorkflow W6 · recurring run report: pass on what's worth the user's attention, note it in your brief if it changes anything, then stop. Don't read the session's files or logs; this report is the outcome.",
-        summary.trim()
-    );
-    if super::mission_control::open_mission_control(daemon, None)
-        .await
-        .is_err()
-    {
-        return "mission_control: unavailable";
+    let text = crate::envelope::Envelope::new("recurring_run_report")
+        .attr("job", label)
+        .attr("session_id", session_id)
+        .attr("status", status.to_string())
+        .child("summary", summary.trim())
+        .child(
+            "instructions",
+            "Recurring run report. The report is the run's outcome; no reply is expected.",
+        )
+        .render();
+    if super::lead::open_lead(daemon, None).await.is_err() {
+        return "lead: unavailable";
     }
     daemon
-        .deliver_wake(
-            crate::mission_control::SESSION_ID,
-            LoopInput::UserMessage(text),
-        )
+        .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
         .await;
-    "mission_control"
-}
-
-async fn list_recurring(State(d): State<Shared>) -> Response {
-    match recurring::list_jobs(&d.recurring_root) {
-        Ok(jobs) => Json(jobs).into_response(),
-        Err(error) => mission_error(error),
-    }
-}
-
-#[derive(Deserialize)]
-struct RecurringCreateReq {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    plan_path: Option<String>,
-    #[serde(default)]
-    schedule: String,
-    #[serde(default)]
-    delivery: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RecurringUpdateReq {
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    plan_path: Option<String>,
-    #[serde(default)]
-    schedule: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-    /// A group thread id; empty clears it.
-    #[serde(default)]
-    report_group: Option<String>,
-}
-
-async fn create_recurring(
-    State(d): State<Shared>,
-    Json(req): Json<RecurringCreateReq>,
-) -> Response {
-    let schedule = match Schedule::parse(&req.schedule) {
-        Ok(s) => s,
-        Err(error) => return mission_error(error),
-    };
-    let delivery = match req.delivery.as_deref() {
-        None | Some("") | Some("goal") => recurring::Delivery::Goal,
-        Some("message") => recurring::Delivery::Message,
-        Some(other) => {
-            return mission_error(format!("delivery must be goal or message, got `{other}`"));
-        }
-    };
-    match recurring::create_job_with(
-        &d.recurring_root,
-        &req.title,
-        &req.session_id,
-        &req.prompt,
-        schedule,
-        req.plan_path.as_deref(),
-        delivery,
-    ) {
-        Ok(job) => Json(job).into_response(),
-        Err(error) => mission_error(error),
-    }
-}
-
-async fn update_recurring(
-    State(d): State<Shared>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<RecurringUpdateReq>,
-) -> Response {
-    let schedule = match req.schedule.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => match Schedule::parse(raw) {
-            Ok(s) => Some(s),
-            Err(error) => return mission_error(error),
-        },
-        _ => None,
-    };
-    let report_group = req.report_group.as_deref().map(str::trim);
-    if let Some(group) = report_group.filter(|g| !g.is_empty()) {
-        let session = match recurring::list_jobs(&d.recurring_root)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|j| j.id == id)
-        {
-            Some(job) => req.session_id.clone().unwrap_or(job.session_id),
-            None => return mission_error(format!("no recurring job `{id}`")),
-        };
-        if let Err(error) = recurring::check_report_group(&d.recurring_root, &session, group) {
-            return mission_error(error);
-        }
-    }
-    match recurring::update_job(&d.recurring_root, &id, |job| {
-        if let Some(group) = report_group {
-            job.report_group = Some(group.to_string()).filter(|g| !g.is_empty());
-        }
-        if let Some(title) = req.title.as_deref() {
-            let title = title.trim();
-            if !title.is_empty() {
-                job.title = title.to_string();
-            }
-        }
-        if let Some(session_id) = req.session_id.as_deref() {
-            let session_id = session_id.trim();
-            if !session_id.is_empty() {
-                job.session_id = session_id.to_string();
-            }
-        }
-        if let Some(prompt) = req.prompt.as_deref() {
-            job.prompt = prompt.trim().to_string();
-        }
-        if let Some(plan_path) = req.plan_path.as_deref() {
-            let trimmed = plan_path.trim();
-            job.plan_path = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-        if let Some(schedule) = schedule.clone() {
-            job.schedule = schedule;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            job.next_run_at = job.schedule.next_after(now);
-            job.queued = false;
-        }
-        if let Some(enabled) = req.enabled {
-            job.enabled = enabled;
-            if !enabled {
-                job.queued = false;
-            } else {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if job.next_run_at < now {
-                    job.next_run_at = job.schedule.next_after(now);
-                }
-            }
-        }
-    }) {
-        Ok(job) => Json(job).into_response(),
-        Err(error) => mission_error(error),
-    }
-}
-
-async fn delete_recurring(State(d): State<Shared>, AxumPath(id): AxumPath<String>) -> Response {
-    match recurring::delete_job(&d.recurring_root, &id) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(error) => mission_error(error),
-    }
+    "lead"
 }

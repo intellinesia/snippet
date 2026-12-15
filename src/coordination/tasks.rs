@@ -98,7 +98,7 @@ pub struct Task {
     pub dispatch_failures: u32,
     /// Terminal outcome, when a worker reported one.
     pub result: Option<TaskResult>,
-    /// Pending / undelivered notification markers for Mission Control.
+    /// Pending / undelivered notification markers for Lead.
     pub notifications: Vec<NotificationMarker>,
     /// Workspace paths this task writes to. Held only while `InProgress`, so a
     /// blocked or retried task keeps its claim without locking anyone out.
@@ -134,6 +134,9 @@ pub struct Task {
     /// `origin_thread`, so each request posts there once.
     #[serde(default)]
     pub origin_attention: Option<String>,
+    /// The board event carrying the mirrored card, when one was posted.
+    #[serde(default)]
+    pub origin_attention_event: Option<String>,
 }
 
 /// One step of a task's working plan.
@@ -190,7 +193,7 @@ pub struct TaskResult {
     pub authoritative: bool,
 }
 
-/// A notification marker attached to a task, for Mission Control to read.
+/// A notification marker attached to a task, for Lead to read.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct NotificationMarker {
     pub target: String,
@@ -317,6 +320,12 @@ pub fn board_reason(
     Some(reason.to_string())
 }
 
+/// `(done, total)` steps in a task's mirrored working plan.
+pub fn plan_counts(task: &Task) -> (usize, usize) {
+    let done = task.work_plan.iter().filter(|s| s.status == "done").count();
+    (done, task.work_plan.len())
+}
+
 /// The first unfinished step of a worker's plan.
 pub fn current_step(task: &Task) -> Option<String> {
     task.work_plan
@@ -337,7 +346,18 @@ pub fn offer_marker(agent_id: &str) -> String {
 /// Create a task's initial dispatch state in one value, so a caller cannot
 /// forget `handoff_mode` and leave delivery semantics unset.
 impl Task {
-    /// Queue a notice for Mission Control unless the same one is already on the
+    /// Who receives notifications for this task: the agent desk that created it,
+    /// or Lead when Lead or a human created it.
+    pub fn notification_target(&self) -> String {
+        let id = self.created_by_id.trim();
+        if self.created_by_kind == "agent" && !id.is_empty() {
+            id.to_string()
+        } else {
+            "lead".to_string()
+        }
+    }
+
+    /// Queue a notice for the task's owner unless the same one is already on the
     /// task, so a condition that persists across ticks is reported once.
     pub fn notify_once(&mut self, kind: &str, message: &str) {
         if self
@@ -347,8 +367,9 @@ impl Task {
         {
             return;
         }
+        let target = self.notification_target();
         self.notifications.push(NotificationMarker {
-            target: "mission_control".into(),
+            target,
             kind: kind.into(),
             message: message.into(),
             delivered: false,
@@ -411,10 +432,11 @@ impl Task {
             expected_minutes: None,
             origin_thread: None,
             origin_attention: None,
+            origin_attention_event: None,
         }
     }
 
-    /// A task routed to a session by Mission Control or an agent tool. Unlike a
+    /// A task routed to a session by Lead or an agent tool. Unlike a
     /// human filing, this carries the target session, owned paths, and delivery
     /// semantics from the moment it exists.
     #[allow(clippy::too_many_arguments)]
@@ -458,6 +480,7 @@ impl Task {
             expected_minutes: None,
             origin_thread: None,
             origin_attention: None,
+            origin_attention_event: None,
         }
     }
 }
@@ -471,7 +494,7 @@ pub struct TaskLink {
 }
 
 /// One agent's membership on a task. `removed_at` is set instead of deleting the
-/// row: the roster changes as Mission Control learns more about the work, and
+/// row: the roster changes as Lead learns more about the work, and
 /// "who worked on this" has to outlive the assignment.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TaskAgent {
@@ -588,6 +611,7 @@ pub(super) fn task_from_row(row: &rusqlite::Row<'_>) -> Result<Task, rusqlite::E
         expected_minutes: row.get::<_, Option<i64>>(25)?.map(|m| m.max(0) as u32),
         origin_thread: row.get(26)?,
         origin_attention: row.get(27)?,
+        origin_attention_event: row.get(28)?,
     })
 }
 
@@ -608,7 +632,7 @@ pub(super) const TASK_COLUMNS: &str = "id, title, description, status, priority,
      created_by_id, created_at, updated_at, completed_at, thread_id, session_id,
      handoff_json, handoff_mode, reporting_session, dispatch_failures, result_json,
      notifications_json, owned_paths_json, profile, plan, work_plan_json, superseded_by, goal_id,
-     last_progress_at, expected_minutes, origin_thread, origin_attention";
+     last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event";
 
 /// Persist every mutable column of a task. Takes the connection so it composes
 /// into the read-modify-write transaction in `update_task_in` — a separate
@@ -640,7 +664,8 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             last_progress_at = ?20,
             expected_minutes = ?21,
             origin_thread = ?22,
-            origin_attention = ?23
+            origin_attention = ?23,
+            origin_attention_event = ?24
          WHERE id = ?1",
         params![
             task.id,
@@ -666,6 +691,7 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             task.expected_minutes,
             task.origin_thread,
             task.origin_attention,
+            task.origin_attention_event,
         ],
     )?;
     Ok(())
@@ -695,8 +721,8 @@ impl Store {
                     completed_at, thread_id, session_id, handoff_json, handoff_mode,
                     reporting_session, dispatch_failures, result_json,
                     notifications_json, owned_paths_json, profile, plan, superseded_by, goal_id,
-                    last_progress_at, expected_minutes, origin_thread, origin_attention)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                    last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
                 params![
                     task.id,
                     task.title,
@@ -725,6 +751,7 @@ impl Store {
                     task.expected_minutes,
                     task.origin_thread,
                     task.origin_attention,
+                    task.origin_attention_event,
                 ],
             )?;
             tx.execute(
@@ -796,6 +823,21 @@ impl Store {
             let rows = stmt.query_map(params![session_id, status], task_from_row)?;
             rows.collect()
         })
+    }
+
+    /// When the task's worker took it on: its latest claim event, or creation.
+    pub fn task_accepted_at(&self, task: &Task) -> String {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT MAX(created_at) FROM board_events
+                 WHERE thread_id = ?1 AND event_type = 'task.dispatched'",
+                params![task.thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.created_at.clone())
     }
 
     /// Every task with an origin chat, any status — the set the origin mirror
@@ -895,8 +937,9 @@ impl Store {
             task.result = Some(result.clone());
             task.owned_paths.clear();
             task.reporting_session = None;
+            let target = task.notification_target();
             task.notifications.push(NotificationMarker {
-                target: "mission_control".into(),
+                target,
                 kind: kind.into(),
                 message: result.summary.clone(),
                 delivered: false,
@@ -986,7 +1029,7 @@ impl Store {
             task.notifications.retain(|n| {
                 !matches!(
                     n.kind.as_str(),
-                    "stalled" | "offer_stuck" | "offer_unclaimed"
+                    "stalled" | "offer_stuck" | "offer_unclaimed" | "not_started"
                 ) && !n.target.starts_with("offer:")
             });
         })?;
@@ -1063,7 +1106,7 @@ impl Store {
     /// Record the working plan of the session doing a task. Written apart
     /// from `update_task_in` so it leaves `updated_at` alone: a plan update is
     /// progress, not a change on the board, and must not start a round. The
-    /// first plan for a task also leaves a notification for Mission Control.
+    /// first plan for a task also leaves a notification for Lead.
     /// Returns whether this was the first plan.
     pub fn set_task_work_plan(
         &self,
@@ -1093,7 +1136,7 @@ impl Store {
                     .collect::<Vec<_>>()
                     .join("\n");
                 markers.push(NotificationMarker {
-                    target: "mission_control".into(),
+                    target: "lead".into(),
                     kind: "plan".into(),
                     message: summary,
                     delivered: false,
@@ -1598,28 +1641,6 @@ impl Store {
         Ok(())
     }
 
-    /// The one in-progress task an agent is actively working in its own session.
-    /// `None` when there are none or several: then nobody can say which the
-    /// user means.
-    pub fn working_task_of_agent(&self, agent_id: &str) -> Result<Option<Task>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks
-                 WHERE status = 'in_progress' AND session_id <> ''
-                   AND EXISTS (
-                        SELECT 1 FROM task_agents ta
-                        WHERE ta.task_id = tasks.id AND ta.agent_id = ?1
-                          AND ta.status = 'active' AND ta.removed_at IS NULL)
-                 ORDER BY updated_at DESC, id DESC
-                 LIMIT 2"
-            ))?;
-            let mut tasks = stmt
-                .query_map(params![agent_id], task_from_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(if tasks.len() == 1 { tasks.pop() } else { None })
-        })
-    }
-
     /// Open (non-terminal) tasks an agent is on, most recently updated first.
     pub fn open_tasks_of_agent(&self, agent_id: &str, limit: u32) -> Result<Vec<Task>, StoreError> {
         self.with_connection(|conn| {
@@ -1893,7 +1914,7 @@ impl Store {
     /// `report_mission_task` leaves its task looking active. This is the one
     /// place that notices, so the board does not quietly accumulate work that
     /// nothing is doing. The notification marker is deliberately left
-    /// undelivered: it is what surfaces the failure to Mission Control.
+    /// undelivered: it is what surfaces the failure to Lead.
     pub fn block_tasks_for_failed_session(
         &self,
         session_id: &str,
@@ -1924,8 +1945,9 @@ impl Store {
                     }
                     t.status = TaskStatus::Blocked;
                     t.reporting_session = None;
+                    let target = t.notification_target();
                     t.notifications.push(NotificationMarker {
-                        target: "mission_control".into(),
+                        target,
                         kind: "blocked".into(),
                         message: message.clone(),
                         delivered: false,

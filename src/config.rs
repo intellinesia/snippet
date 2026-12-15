@@ -88,7 +88,44 @@ pub fn snippet_home() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Unit tests that never set HOME were writing memory repos into the user's real ~/.snippet.
+    #[cfg(test)]
+    if is_login_home(&home) {
+        return test_snippet_home();
+    }
     home.join(".snippet")
+}
+
+#[cfg(test)]
+fn is_login_home(home: &Path) -> bool {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return false;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    Path::new(&*dir.to_string_lossy()) == home
+}
+
+#[cfg(test)]
+fn test_snippet_home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        std::env::temp_dir()
+            .join(format!("snippet-test-home-{}", std::process::id()))
+            .join(".snippet")
+    })
+    .clone()
 }
 
 /// The default config file: `~/.snippet/config.toml`.
@@ -255,7 +292,7 @@ pub struct InferenceProfileConfig {
     #[serde(default = "default_cache_prompt")]
     pub cache_prompt: bool,
     /// Anthropic only: `"1h"` writes prompt-cache entries with the one-hour TTL
-    /// (dearer writes, and what makes keep-warm possible). Default is 5 minutes.
+    /// (dearer writes). Default is 5 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
     /// Force the streaming wire protocol (`stream: true`) even on the buffered
@@ -268,6 +305,14 @@ pub struct InferenceProfileConfig {
     /// `/v1/responses` so Grok can search X. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub x_search: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolMode {
+    #[default]
+    Direct,
+    Code,
 }
 
 impl Default for SnippetConfig {
@@ -1060,10 +1105,36 @@ pub fn save_config(config: &SnippetConfig, path: &Path) -> Result<(), String> {
     let toml_str = toml::to_string_pretty(config).map_err(|e| e.to_string())?;
     toml::from_str::<SnippetConfig>(&toml_str)
         .map_err(|e| format!("refusing to write config that won't round-trip: {e}"))?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let _ = std::fs::create_dir_all(parent);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        set_private(&tmp);
+        f.write_all(toml_str.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", path.display()));
     }
-    std::fs::write(path, toml_str).map_err(|e| format!("write {}: {e}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
     set_private(path);
     Ok(())
 }
@@ -1083,5 +1154,20 @@ mod tests {
         };
         let model = profile.build_model_for_session(Some("session-1".to_string()));
         assert_eq!(model.context_settings(), Some((1_048_576, 90)));
+    }
+}
+
+#[cfg(test)]
+mod home_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn unit_tests_never_resolve_the_login_home() {
+        let real = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        if is_login_home(&real) {
+            assert!(!snippet_home().starts_with(real.join(".snippet")));
+        }
     }
 }

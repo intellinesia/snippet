@@ -495,7 +495,7 @@ fn build_responses_request(
                     // Orphaned result (call was compacted away) — send as plain text.
                     input.push(message_item(
                         "user",
-                        &format!("[tool_result {tool_name}]\n{output}\n[/tool_result]"),
+                        &crate::harness::tool_result_envelope(tool_name, &output),
                     ));
                 } else {
                     input.push(json!({
@@ -520,7 +520,7 @@ fn build_responses_request(
             HarnessMessage::Summary { kind, content } => {
                 input.push(message_item(
                     "user",
-                    &format!("[summary:{kind}]\n{content}\n[/summary]"),
+                    &crate::harness::summary_envelope(kind, content),
                 ));
             }
         }
@@ -796,12 +796,14 @@ async fn parse_responses_sse(
                     });
                 }
             }
-            "response.failed" | "response.incomplete" => {
+            "error" | "response.failed" | "response.incomplete" => {
                 if chunk.get("type").and_then(Value::as_str) == Some("response.incomplete") {
                     incomplete = true;
                 }
                 failure = chunk
                     .pointer("/response/error/message")
+                    .or_else(|| chunk.pointer("/error/message"))
+                    .or_else(|| chunk.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| Some("response failed".to_string()));
@@ -816,8 +818,7 @@ async fn parse_responses_sse(
     .map_err(|e| ToolError::model_request(format!("chatgpt stream error: {e}"), true))?;
 
     if let Some(err) = failure
-        && text.is_empty()
-        && calls.is_empty()
+        && (!incomplete || (text.is_empty() && calls.is_empty()))
     {
         let fatal = err.contains("context_length")
             || err.contains("insufficient_quota")

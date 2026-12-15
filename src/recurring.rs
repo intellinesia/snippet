@@ -1,4 +1,4 @@
-//! Durable recurring jobs that poke Mission Control or any conversation session.
+//! Durable recurring jobs that poke Lead or any conversation session.
 //!
 //! **Detection:** jobs live in the device SQLite database, alongside every other
 //! durable record. The serve tick loop is the only reader. It claims due jobs and
@@ -176,7 +176,7 @@ fn display_days(mask: u8) -> String {
     }
 }
 
-/// The user's offset from Mission Control's settings, else the server's.
+/// The user's offset from Lead's settings, else the server's.
 pub fn user_offset() -> chrono::FixedOffset {
     crate::mission_autonomy::offset_or_local(crate::mission_autonomy::user_offset_minutes())
 }
@@ -264,7 +264,7 @@ fn next_time_after(from: u64, hour: u8, minute: u8, days: u8, offset: chrono::Fi
 pub struct RecurringJob {
     pub id: String,
     pub title: String,
-    /// Target conversation: `mission-control` or any session id.
+    /// Target conversation: `lead` or any session id.
     pub session_id: String,
     pub prompt: String,
     /// Optional markdown/plan file, read at fire time (relative to the session
@@ -441,7 +441,7 @@ impl RecurringJob {
             self.title.trim()
         };
         let mut out = String::new();
-        out.push_str(&format!("**Scheduled run — {job_label}**\n\n"));
+        out.push_str(&format!("**Scheduled run: {job_label}**\n\n"));
         out.push_str(&format!("- Schedule: {}\n", self.schedule.display()));
         out.push_str(&format!("- Fired: {}\n", fmt_local_time(epoch_secs())));
         out.push_str("\n---\n\n");
@@ -455,7 +455,7 @@ impl RecurringJob {
         }
         let playbook = self.playbook_topic();
         out.push_str(&format!("\n\n---\n\nThis job runs again, and each run should go better than the last. Before you start, read its playbook in project memory (`playbooks/{playbook}`) if it exists, and follow it. Before you finish, update that playbook: what worked and should stay the approach, what went wrong and what to do instead next time (situation → approach → why), and any entry this run proved wrong. Keep it short: a proven rule replaces the run notes that led to it."));
-        out.push_str("\n\nWhen the work is done, or genuinely blocked after you tried it (a failed tool call alone is not a blocker), call `complete_goal` with a short summary saying **what this run was**, **what you did**, **how it went**, and **what the next run will do better** — that summary is surfaced to the user as the run's outcome.");
+        out.push_str("\n\nWhen the work is done, or genuinely blocked after you tried it (a failed tool call alone is not a blocker), reply with a short summary saying **what this run was**, **what you did**, **how it went**, and **what the next run will do better**; that summary is recorded as the run's outcome.");
         Ok(out)
     }
 
@@ -689,6 +689,19 @@ pub fn has_queued(root: &Path) -> bool {
 /// After a successful delivery: clear queue, stamp last_run, advance schedule
 /// from `now` (skip missed intervals). A `Once` schedule is disabled instead —
 /// it has fired its one shot and stays visible in the UI as done.
+fn next_for_job(job: &RecurringJob, now: u64) -> u64 {
+    if let Some(off) = job
+        .wake
+        .as_ref()
+        .and_then(|w| w.utc_offset_minutes)
+        .and_then(|m| chrono::FixedOffset::east_opt(m * 60))
+    {
+        job.schedule.next_after_in(now, off)
+    } else {
+        job.schedule.next_after(now)
+    }
+}
+
 pub fn mark_fired(root: &Path, id: &str, now: u64) -> Result<RecurringJob, String> {
     update_job(root, id, |job| {
         job.queued = false;
@@ -697,7 +710,7 @@ pub fn mark_fired(root: &Path, id: &str, now: u64) -> Result<RecurringJob, Strin
         if matches!(job.schedule, Schedule::Once { .. }) {
             job.enabled = false;
         } else {
-            job.next_run_at = job.schedule.next_after(now);
+            job.next_run_at = next_for_job(job, now);
         }
     })
 }
@@ -715,9 +728,13 @@ pub fn mark_error(root: &Path, id: &str, error: &str) -> Result<RecurringJob, St
     let now = epoch_secs();
     update_job(root, id, |job| {
         job.last_error = Some(error.to_string());
-        // Still advance so a persistent failure doesn't tight-loop.
         job.queued = false;
-        job.next_run_at = job.schedule.next_after(now);
+        if matches!(job.schedule, Schedule::Once { .. }) {
+            // Don't tight-loop a failed one-shot wake every tick.
+            job.enabled = false;
+        } else {
+            job.next_run_at = next_for_job(job, now);
+        }
     })
 }
 
@@ -805,7 +822,7 @@ mod tests {
         let job = create_job(
             root.path(),
             "Nightly review",
-            "mission-control",
+            "lead",
             "Review the inbox",
             Schedule::Interval { every_secs: 3600 },
             None,
@@ -824,7 +841,7 @@ mod tests {
         let job = create_job(
             root.path(),
             "One-off",
-            "mission-control",
+            "lead",
             "Say hi at noon",
             Schedule::Once { at: epoch_secs() },
             None,
@@ -847,7 +864,7 @@ mod tests {
         let raw = serde_json::to_string(&RecurringJob {
             id: "x".into(),
             title: "t".into(),
-            session_id: "mission-control".into(),
+            session_id: "lead".into(),
             prompt: "p".into(),
             plan_path: None,
             schedule: Schedule::Interval { every_secs: 3600 },
@@ -876,14 +893,14 @@ mod tests {
         let job = create_job(
             root.path(),
             "Check CI",
-            "mission-control",
+            "lead",
             "summarize CI",
             Schedule::parse("every 1h").unwrap(),
             None,
         )
         .unwrap();
         assert!(job.enabled);
-        assert_eq!(job.session_id, "mission-control");
+        assert_eq!(job.session_id, "lead");
         assert!(!job.queued);
         // First run is immediate: due on the next tick, not a full interval out.
         assert!(job.next_run_at <= job.created_at);
@@ -992,7 +1009,7 @@ mod tests {
         let job = RecurringJob {
             id: "abc".into(),
             title: "Ping".into(),
-            session_id: "mission-control".into(),
+            session_id: "lead".into(),
             prompt: "say hello".into(),
             plan_path: None,
             schedule: Schedule::Interval { every_secs: 300 },
@@ -1010,13 +1027,13 @@ mod tests {
         };
         let msg = job.render_goal(None).unwrap();
         // Formatted header, then the instruction, then the outcome directive.
-        assert!(msg.starts_with("**Scheduled run — Ping**"));
+        assert!(msg.starts_with("**Scheduled run: Ping**"));
         assert!(msg.contains("say hello"));
         assert!(msg.contains("Schedule: every 5m"));
         assert!(msg.contains("Fired: "));
-        assert!(msg.contains("complete_goal"));
+        assert!(!msg.contains("complete_goal"));
         assert!(msg.contains("how it went"));
-        assert!(!msg.contains("[recurring_job]"));
+        assert!(!msg.contains("<recurring_job"));
     }
 
     #[test]

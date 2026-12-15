@@ -13,20 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
 use regex::Regex;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{Shared, api_error};
+use super::Shared;
 use crate::coordination::types::AgentStatus;
 use crate::coordination::watches as cw;
 use crate::store::Store;
@@ -157,7 +151,7 @@ pub fn gate_open(
     fires_last_day < watch.max_wakes_per_day as i64
 }
 
-/// The `[watch]` envelope. The body is capped at 4 KB, cut at a line boundary.
+/// The `<watch>` envelope. The body is capped at 4 KB, cut at a line boundary.
 pub fn watch_envelope(watch: &cw::Watch, event: &str, body: &[String], held: usize) -> String {
     let mut text = body.join("\n");
     const CAP: usize = 4096;
@@ -171,21 +165,31 @@ pub fn watch_envelope(watch: &cw::Watch, event: &str, body: &[String], held: usi
         }
         text.truncate(end);
     }
-    let mut out = format!(
-        "[watch]\nname: {}\nwatch_id: {}\nmode: {}\nevent: {}\nlines: {}",
-        watch.name,
-        watch.id,
-        watch.mode,
-        event,
-        body.len()
-    );
-    if held > 0 {
-        out.push_str(&format!("\nheld: {held}"));
-    }
-    out.push_str(&format!(
-        "\n---\n{text}\n---\nnote: your own watch fired. Act on what matters (answer, file a task, tell the user per your reach policy); otherwise end quietly. If it misfires, fix it with watch update or remove it.\n[/watch]"
-    ));
-    out
+    let watch_tool = if watch.owner == crate::lead::SESSION_ID {
+        "wake.watch"
+    } else {
+        "wake.watch"
+    };
+    crate::envelope::Envelope::new("watch")
+        .attr("name", &watch.name)
+        .attr("watch_id", &watch.id)
+        .attr("mode", watch.mode.to_string())
+        .attr("event", event)
+        .attr("lines", body.len().to_string())
+        .attr(
+            "held",
+            if held > 0 {
+                held.to_string()
+            } else {
+                String::new()
+            },
+        )
+        .child("body", text)
+        .child(
+            "note",
+            format!("your own watch fired. {watch_tool} (op: update) changes it or removes it."),
+        )
+        .render()
 }
 
 /// Merge held lines with new ones, capped at 16 KB dropping the oldest.
@@ -238,9 +242,9 @@ fn systemd_run_available() -> bool {
 /// Scope units are named `<prefix><watch id>-<nonce>` so a restarted daemon can
 /// stop the scripts its previous run left behind. The prefix hashes the data
 /// root, so a second daemon with its own root never stops this one's scripts.
-pub(crate) fn scope_prefix(mc_root: &Path) -> String {
+pub(crate) fn scope_prefix(lead_root: &Path) -> String {
     let mut hash: u32 = 0x811c_9dc5;
-    for byte in mc_root.to_string_lossy().bytes() {
+    for byte in lead_root.to_string_lossy().bytes() {
         hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);
     }
     format!("snippet-watch-{hash:08x}-")
@@ -343,7 +347,7 @@ impl DaemonSink {
 #[async_trait]
 impl WatchSink for DaemonSink {
     async fn deliver(&self, owner: &str, envelope: String) -> Result<(), String> {
-        if owner != crate::mission_control::SESSION_ID {
+        if owner != crate::lead::SESSION_ID {
             super::direct::ensure_agent_inbox(&self.d, owner).await?;
         }
         let session_id = super::direct::recipient_session_id(owner);
@@ -403,7 +407,7 @@ struct PollOutcome {
 
 pub struct WatchRunner {
     store: Store,
-    mc_root: PathBuf,
+    lead_root: PathBuf,
     sink: Arc<dyn WatchSink>,
     tx: mpsc::UnboundedSender<WatchMsg>,
     rx: mpsc::UnboundedReceiver<WatchMsg>,
@@ -413,22 +417,22 @@ pub struct WatchRunner {
 }
 
 impl WatchRunner {
-    pub fn new(store: Store, mc_root: PathBuf, sink: Arc<dyn WatchSink>) -> Self {
+    pub fn new(store: Store, lead_root: PathBuf, sink: Arc<dyn WatchSink>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             store,
-            mc_root: mc_root.clone(),
+            lead_root: lead_root.clone(),
             sink,
             tx,
             rx,
             tasks: HashMap::new(),
             restarts: HashMap::new(),
-            scope_prefix: scope_prefix(&mc_root),
+            scope_prefix: scope_prefix(&lead_root),
         }
     }
 
     fn owner_active(&self, owner: &str) -> bool {
-        if owner == crate::mission_control::SESSION_ID {
+        if owner == crate::lead::SESSION_ID {
             return true;
         }
         match self.store.get_agent(owner) {
@@ -457,8 +461,8 @@ impl WatchRunner {
     /// Spawn the watch's process here so the supervisor knows its pid and can
     /// kill the whole group on stop; the reader task owns the child after.
     async fn spawn_script_task(&mut self, watch: &cw::Watch, stream: bool) {
-        let watches_dir = cw::watches_dir(&self.mc_root, &watch.owner);
-        let state_dir = cw::state_dir(&self.mc_root, &watch.owner, &watch.name);
+        let watches_dir = cw::watches_dir(&self.lead_root, &watch.owner);
+        let state_dir = cw::state_dir(&self.lead_root, &watch.owner, &watch.name);
         let _ = std::fs::create_dir_all(&state_dir);
         let script = PathBuf::from(&watch.script_path);
         let script_text = std::fs::read_to_string(&script).unwrap_or_default();
@@ -742,7 +746,7 @@ impl WatchRunner {
             }
             Err(error) => {
                 eprintln!("[watches] delivery failed for {}: {error}", watch.id);
-                let merged = merge_pending(watch.pending.as_deref(), &all);
+                let merged = merge_pending(watch.pending.as_deref(), &new);
                 let _ = self.store.set_watch_runtime(
                     &watch.id,
                     &cw::WatchRuntime {
@@ -769,7 +773,7 @@ impl WatchRunner {
         self.sink.deliver(&watch.owner, envelope).await
     }
 
-    /// The one-shot `event: error` wake; not gated.
+    /// The one-shot `error` wake; not gated.
     async fn deliver_error(&self, watch: &cw::Watch, detail: &str) {
         let body: Vec<String> = detail.lines().map(str::to_string).collect();
         let envelope = watch_envelope(watch, "error", &body, 0);
@@ -1216,142 +1220,6 @@ async fn stream_loop(
 // Routes
 // ---------------------------------------------------------------------------
 
-pub fn router() -> Router<Shared> {
-    Router::new()
-        .route("/agents/{id}/watches", get(list_watches))
-        .route("/agents/{id}/watches/{watch_id}/events", get(watch_events))
-        .route("/agents/{id}/watches/{watch_id}/script", get(watch_script))
-        .route(
-            "/agents/{id}/watches/{watch_id}",
-            post(set_enabled).delete(delete_watch),
-        )
-}
-
-fn store_error(error: crate::store::StoreError) -> Response {
-    match error {
-        crate::store::StoreError::InvalidInput(message) => {
-            api_error(StatusCode::BAD_REQUEST, message)
-        }
-        other => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("watch: {other}")),
-    }
-}
-
-fn find_watch(d: &Shared, owner: &str, watch_id: &str) -> Result<cw::Watch, Box<Response>> {
-    match d.store.watch_by_id(watch_id) {
-        Ok(Some(watch)) if watch.owner == owner => Ok(watch),
-        Ok(_) => Err(Box::new(api_error(StatusCode::NOT_FOUND, "no such watch"))),
-        Err(error) => Err(Box::new(store_error(error))),
-    }
-}
-
-async fn list_watches(
-    State(d): State<Shared>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Response {
-    match d.store.list_watches(Some(&id)) {
-        Ok(watches) => {
-            let mut views = Vec::new();
-            for watch in &watches {
-                match d.store.watch_view(watch) {
-                    Ok(view) => views.push(view),
-                    Err(error) => return store_error(error),
-                }
-            }
-            Json(json!({"watches": views})).into_response()
-        }
-        Err(error) => store_error(error),
-    }
-}
-
-#[derive(Deserialize)]
-struct EventsQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-}
-
-async fn watch_events(
-    State(d): State<Shared>,
-    axum::extract::Path((id, watch_id)): axum::extract::Path<(String, String)>,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    let watch = match find_watch(&d, &id, &watch_id) {
-        Ok(watch) => watch,
-        Err(response) => return *response,
-    };
-    match d.store.list_watch_events(&watch.id, q.limit.unwrap_or(20)) {
-        Ok(events) => {
-            let events: Vec<Value> = events
-                .into_iter()
-                .map(|e| json!({"kind": e.kind, "at": e.at, "excerpt": e.excerpt}))
-                .collect();
-            Json(json!({"events": events})).into_response()
-        }
-        Err(error) => store_error(error),
-    }
-}
-
-async fn watch_script(
-    State(d): State<Shared>,
-    axum::extract::Path((id, watch_id)): axum::extract::Path<(String, String)>,
-) -> Response {
-    let watch = match find_watch(&d, &id, &watch_id) {
-        Ok(watch) => watch,
-        Err(response) => return *response,
-    };
-    match std::fs::read_to_string(&watch.script_path) {
-        Ok(script) => Json(json!({"script": script})).into_response(),
-        Err(_) => api_error(StatusCode::NOT_FOUND, "script file is gone"),
-    }
-}
-
-#[derive(Deserialize)]
-struct EnabledReq {
-    enabled: bool,
-}
-
-async fn set_enabled(
-    State(d): State<Shared>,
-    axum::extract::Path((id, watch_id)): axum::extract::Path<(String, String)>,
-    Json(req): Json<EnabledReq>,
-) -> Response {
-    let watch = match find_watch(&d, &id, &watch_id) {
-        Ok(watch) => watch,
-        Err(response) => return *response,
-    };
-    match d.store.update_watch(
-        &watch.id,
-        &cw::WatchPatch {
-            enabled: Some(req.enabled),
-            ..cw::WatchPatch::default()
-        },
-    ) {
-        Ok(Some(updated)) => match d.store.watch_view(&updated) {
-            Ok(view) => Json(view).into_response(),
-            Err(error) => store_error(error),
-        },
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "no such watch"),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn delete_watch(
-    State(d): State<Shared>,
-    axum::extract::Path((id, watch_id)): axum::extract::Path<(String, String)>,
-) -> Response {
-    let watch = match find_watch(&d, &id, &watch_id) {
-        Ok(watch) => watch,
-        Err(response) => return *response,
-    };
-    match d.store.delete_watch(&watch.id) {
-        Ok(true) => {
-            cw::remove_watch_files(&d.mission_control_root, &watch.owner, &watch.name);
-            Json(json!({"removed": true})).into_response()
-        }
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "no such watch"),
-        Err(error) => store_error(error),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1360,7 +1228,7 @@ async fn delete_watch(
 pub async fn watch_loop(d: Shared) {
     let mut runner = WatchRunner::new(
         d.store.clone(),
-        d.mission_control_root.clone(),
+        d.lead_root.clone(),
         Arc::new(DaemonSink::new(d)),
     );
     runner.run().await;
@@ -1373,11 +1241,8 @@ mod tests {
 
     #[test]
     fn scope_prefix_is_stable_and_root_specific() {
-        let a = scope_prefix(Path::new("/home/x/.snippet/mission-control"));
-        assert_eq!(
-            a,
-            scope_prefix(Path::new("/home/x/.snippet/mission-control"))
-        );
+        let a = scope_prefix(Path::new("/home/x/.snippet/lead"));
+        assert_eq!(a, scope_prefix(Path::new("/home/x/.snippet/lead")));
         assert_ne!(a, scope_prefix(Path::new("/tmp/test-root")));
         assert!(a.starts_with("snippet-watch-") && a.ends_with('-'));
     }
@@ -1508,19 +1373,28 @@ mod tests {
     fn envelope_format() {
         let w = watch();
         let env = watch_envelope(&w, "change", &["hello".into(), "world".into()], 3);
-        assert!(env.starts_with("[watch]\nname: inbox\nwatch_id: w1\nmode: poll\nevent: change\nlines: 2\nheld: 3\n---\n"));
-        assert!(env.ends_with("[/watch]"));
+        assert!(crate::envelope::is(&env, "watch"));
+        assert_eq!(
+            crate::envelope::attr(&env, "name").as_deref(),
+            Some("inbox")
+        );
+        assert_eq!(crate::envelope::attr(&env, "lines").as_deref(), Some("2"));
+        assert_eq!(crate::envelope::attr(&env, "held").as_deref(), Some("3"));
+        assert!(env.ends_with("</watch>"));
         assert!(env.contains("hello\nworld"));
         // 4 KB body cap, cut at a line.
         let big: Vec<String> = (0..500)
             .map(|i| format!("line {i} {}", "x".repeat(20)))
             .collect();
         let env = watch_envelope(&w, "change", &big, 0);
-        let body = env.split("\n---\n").nth(1).unwrap();
+        let body = crate::envelope::child(&env, "body").unwrap();
         assert!(body.len() <= 4096);
         let err = watch_envelope(&w, "error", &["boom".into()], 0);
-        assert!(err.contains("event: error"));
-        assert!(!err.contains("held:"));
+        assert_eq!(
+            crate::envelope::attr(&err, "event").as_deref(),
+            Some("error")
+        );
+        assert!(crate::envelope::attr(&err, "held").is_none());
     }
 
     #[derive(Default)]
@@ -1615,7 +1489,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "a");
         assert!(got[0].1.contains("new-2"), "{}", got[0].1);
-        assert!(got[0].1.contains("[watch]"));
+        assert!(got[0].1.contains("<watch "));
     }
 
     #[tokio::test]
@@ -1650,7 +1524,7 @@ mod tests {
         }
         let got = sink.envelopes.lock().unwrap();
         assert_eq!(got.len(), 1, "{got:?}");
-        assert!(got[0].1.contains("event: error"));
+        assert!(crate::envelope::attr(&got[0].1, "event").as_deref() == Some("error"));
         assert!(got[0].1.contains("boom"));
     }
 

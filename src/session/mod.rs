@@ -17,7 +17,7 @@ use crate::coordination::{AgentHome, IdentityError};
 use crate::harness::{CodingHarness, HarnessConfig, HarnessState, LoopInput};
 use crate::lanes::ModelFactory;
 use crate::llm::StreamHandle;
-use crate::prompts::{conversation_prompt, mission_control_system_prompt};
+use crate::prompts::{conversation_prompt, lead_system_prompt};
 use crate::tools::{ToolContext, ToolError, ToolRegistry};
 
 pub struct SessionHandle {
@@ -104,13 +104,13 @@ pub fn start_inbox_session(
 pub(crate) fn minimal_inbox_identity(agent_id: &str) -> String {
     format!(
         "You are `{agent_id}`'s inbox. Answer messages and look things up (read-only shell, web) yourself; \
-         anything that changes files, has side effects or takes long goes to Mission Control as a task request. \
-         If the ask needs more than your desk budget, do not drop it: hand it to your work session, a lane or Mission Control in the same turn, and say so. \
-         Your channels and the kinds of message each carries are in reach_policy; a reply goes back on the channel the message came from, and a question for the user that cannot wait goes through reach_policy's question channels."
+         anything that changes files, has side effects or takes long goes to Lead as a task request. \
+         If the ask needs more than your desk budget, do not drop it: hand it to your work session, a lane or Lead in the same turn, and say so. \
+         Your channels and the kinds of message each carries are in snippet tool reach_policy; a reply goes back on the channel the message came from, and a question for the user that cannot wait goes through its question channels."
     )
 }
 
-pub fn start_mission_control_session(
+pub fn start_lead_session(
     config: &SnippetConfig,
     state_path: PathBuf,
     initial: Option<String>,
@@ -123,21 +123,21 @@ pub fn start_mission_control_session(
         initial,
         resume,
         stream,
-        SessionConfig::mission_control(),
+        SessionConfig::lead(),
     )
 }
 
 /// The two kinds of session. Not three.
 ///
 /// An AGENT is a separate entity — who is working — not a kind of session. A
-/// session is either Mission Control or it is not; a plain conversation and one
+/// session is either Lead or it is not; a plain conversation and one
 /// worked by a specialist are the SAME kind, differing only by their agent. The
 /// previous three-variant enum fused the two axes, so "which agent" could only
 /// be expressed by claiming a different kind of session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionRole {
-    MissionControl,
+    Lead,
     Standard,
     /// An agent's coordination session: it answers direct messages and dispatches
     /// work, and deliberately has no workspace tools.
@@ -172,9 +172,9 @@ impl SessionConfig {
         }
     }
 
-    fn mission_control() -> Self {
+    fn lead() -> Self {
         Self {
-            role: SessionRole::MissionControl,
+            role: SessionRole::Lead,
             agent: None,
         }
     }
@@ -221,9 +221,17 @@ pub struct SessionSidecar {
 /// values and the change would appear to do nothing.
 pub fn write_session_sidecar(state_path: &Path, sidecar: &SessionSidecar) {
     if let Some(store) = store_for_sessions() {
-        let id = session_id_for_state_path(state_path);
-        let _ = store.set_session_role(&id, role_str(sidecar.role), sidecar.agent_id.as_deref());
+        write_session_sidecar_in(&store, state_path, sidecar);
     }
+}
+
+pub(crate) fn write_session_sidecar_in(
+    store: &crate::store::Store,
+    state_path: &Path,
+    sidecar: &SessionSidecar,
+) {
+    let id = session_id_for_state_path(state_path);
+    let _ = store.set_session_role(&id, role_str(sidecar.role), sidecar.agent_id.as_deref());
 }
 
 /// Read a session's persisted kind and agent. THE one parser.
@@ -235,17 +243,34 @@ pub fn write_session_sidecar(state_path: &Path, sidecar: &SessionSidecar) {
 ///
 /// Store first: a migrated session has no `.role`, so reading only the file would
 /// report every session as a plain standard session — the routing agent would
-/// then treat Mission Control as ordinary work.
+/// then treat Lead as ordinary work.
 pub fn read_session_sidecar(state_path: &Path) -> Option<SessionSidecar> {
-    if crate::mission_control::is_session_id(&session_id_for_state_path(state_path)) {
+    if crate::lead::is_session_id(&session_id_for_state_path(state_path)) {
         return Some(SessionSidecar {
-            role: SessionRole::MissionControl,
+            role: SessionRole::Lead,
             agent_id: None,
         });
     }
-    let row = store_session_row(state_path)?;
-    let role = if row.role == "mission_control" {
-        SessionRole::MissionControl
+    let store = store_for_sessions()?;
+    read_session_sidecar_in(&store, state_path)
+}
+
+pub(crate) fn read_session_sidecar_in(
+    store: &crate::store::Store,
+    state_path: &Path,
+) -> Option<SessionSidecar> {
+    let id = session_id_for_state_path(state_path);
+    if crate::lead::is_session_id(&id) {
+        return Some(SessionSidecar {
+            role: SessionRole::Lead,
+            agent_id: None,
+        });
+    }
+    let row = store.get_session_row(&id).ok()??;
+    let role = if row.role == "lead" {
+        SessionRole::Lead
+    } else if row.role == "coordination" {
+        SessionRole::Coordination
     } else {
         SessionRole::Standard
     };
@@ -257,7 +282,7 @@ pub fn read_session_sidecar(state_path: &Path) -> Option<SessionSidecar> {
 
 /// Everything that distinguishes one kind of session from another, resolved once.
 ///
-/// Replaces a single `mission_control: bool` that drove five separate branches
+/// Replaces a single `lead: bool` that drove five separate branches
 /// in `start_session_with_role` — model factory, tool context, tool registry,
 /// system prompt, and lane control. Adding a kind meant finding all five, and
 /// nothing said when one was missed: the two places that read a role back off
@@ -272,9 +297,10 @@ struct AgentRuntime {
     context: ToolContext,
     tools: ToolRegistry,
     prompt: String,
-    /// Mission Control coordinates durable sessions; it does not spawn lanes.
+    /// Lead coordinates durable sessions; it does not spawn lanes.
     allow_lane_control: bool,
     hidden_meta: &'static [&'static str],
+    seat_role: crate::surface::SeatRole,
     /// Whether the project memory block and reflection apply. Only a session
     /// that works in a project has a project to remember.
     memory: bool,
@@ -298,32 +324,33 @@ struct RuntimeInputs {
 type AgentIdentity<'a> = (&'a str, &'a str);
 
 impl AgentRuntime {
-    /// Mission Control: routing and orchestration only.
+    /// Lead: routing and orchestration only.
     ///
     /// No model factory (the daemon drives it rather than delegating to it), a
     /// routing-only tool set, and the orchestrator prompt — which deliberately
     /// does NOT stack the coding-agent layer, because that identity ("own the
-    /// task end to end") made Mission Control advertise as a general engineer
+    /// task end to end") made Lead advertise as a general engineer
     /// and skip `list_sessions`.
-    fn mission_control(i: RuntimeInputs) -> Result<Self, ToolError> {
-        let context = ToolContext::mission_control(i.workspace)?
+    fn lead(i: RuntimeInputs) -> Result<Self, ToolError> {
+        let context = ToolContext::lead(i.workspace)?
             .with_durable_session_id_opt(i.durable_id)
             .with_store_path(crate::store::default_db_path())
-            // Mission Control is an ADDRESSABLE agent: it holds a directory row
+            // Lead is an ADDRESSABLE agent: it holds a directory row
             // and an agent id, so a peer can name it and a lease can attribute a
             // turn to it. Without this it could post to the board but nothing
             // could address it back.
-            .with_agent_id(crate::mission_control::SESSION_ID);
+            .with_agent_id(crate::lead::SESSION_ID);
 
-        let tools = mission_control_tool_registry(i.exa_api_key.clone());
+        let tools = lead_tool_registry(i.exa_api_key.clone());
 
         Ok(Self {
             factory: None,
             context,
             tools,
-            prompt: mission_control_system_prompt(),
+            prompt: lead_system_prompt(),
             allow_lane_control: false,
-            hidden_meta: &["monitor", "set_session_title", "update_plan"],
+            hidden_meta: &["monitor", "update_plan"],
+            seat_role: crate::surface::SeatRole::Lead,
             memory: true,
         })
     }
@@ -399,6 +426,7 @@ impl AgentRuntime {
             prompt,
             allow_lane_control: true,
             hidden_meta: &[],
+            seat_role: crate::surface::SeatRole::Work,
             memory: true,
         })
     }
@@ -414,7 +442,7 @@ impl AgentRuntime {
     /// so carrying them would be dead weight that invites misuse.
     ///
     /// It keeps read-only session awareness so it can dispatch into the right
-    /// place, but not Mission Control's task tools — the runtime owns task state,
+    /// place, but not Lead's task tools — the runtime owns task state,
     /// and a peer managing it would be a second owner.
     fn coordination(i: RuntimeInputs, identity: AgentIdentity<'_>) -> Result<Self, ToolError> {
         let (agent_id, body) = identity;
@@ -427,10 +455,7 @@ impl AgentRuntime {
 
         let tools = coordination_tool_registry(i.exa_api_key.clone());
 
-        // The environment layer claims a full shell and filesystem; the flag keeps
-        // that out of the prompt.
-        let mut prompt_ctx = i.prompt_ctx;
-        prompt_ctx.coordination = true;
+        let prompt_ctx = i.prompt_ctx;
 
         Ok(Self {
             factory: None,
@@ -445,13 +470,8 @@ impl AgentRuntime {
             ),
             // Nothing to delegate: no lane control in a coordination session.
             allow_lane_control: false,
-            hidden_meta: &[
-                "ask_user",
-                "monitor",
-                "present_file",
-                "set_session_title",
-                "update_plan",
-            ],
+            hidden_meta: &["ask_user", "monitor", "present_file", "update_plan"],
+            seat_role: crate::surface::SeatRole::Desk,
             memory: true,
         })
     }
@@ -465,7 +485,7 @@ impl AgentRuntime {
     /// comment.
     fn resolve(config: SessionConfig, inputs: RuntimeInputs) -> Result<Self, ToolError> {
         match config.role {
-            SessionRole::MissionControl => Self::mission_control(inputs),
+            SessionRole::Lead => Self::lead(inputs),
             SessionRole::Standard => Self::snippet(
                 inputs,
                 config
@@ -476,7 +496,7 @@ impl AgentRuntime {
             SessionRole::Coordination => {
                 let identity = config.agent.as_ref().ok_or_else(|| {
                     ToolError::msg(
-                        "a coordination session requires an agent identity — its board is per agent",
+                        "a coordination session requires an agent identity; its board is per agent",
                     )
                 })?;
                 Self::coordination(
@@ -488,22 +508,23 @@ impl AgentRuntime {
     }
 }
 
-/// Mission Control's tools: routing and coordination, no file editing.
-pub(crate) fn mission_control_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
+/// Lead's tools: routing and coordination, no file editing.
+pub(crate) fn lead_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.insert(crate::builtins::BashTool);
     tools.insert(crate::builtins::ViewImageTool);
-    // Mission Control may research current docs and issues while routing work.
+    // Lead may research current docs and issues while routing work.
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
         tools.insert(crate::builtins::WebSearchTool {
             api_key: key.clone(),
         });
         tools.insert(crate::builtins::WebReadTool { api_key: key });
     }
-    crate::mission_tools::add_mission_control_tools(&mut tools);
+    crate::mission_tools::add_lead_tools(&mut tools);
     crate::coordination_tools::add_coordination_tools(&mut tools);
+    tools.insert(crate::coordination_tools::DeskOverflowTool);
     for name in [
-        "message_mission_control",
+        "message_lead",
         "claim_and_dispatch_task",
         "pass_turn",
         "post_coordination_message",
@@ -524,17 +545,18 @@ pub(crate) fn work_tool_registry(
     crate::mission_tools::add_worker_report_tool(&mut tools);
     crate::coordination_tools::add_coordination_tools(&mut tools);
     for name in [
-        "message_mission_control",
+        "message_lead",
         "read_agent_inbox",
         "claim_and_dispatch_task",
         "post_coordination_message",
     ] {
         tools.remove(name);
     }
-    tools.insert(crate::progress::ReportProgress);
     tools.insert(crate::review_tools::SubmitReview);
+    tools.insert(crate::coordination_tools::ProgressReportTool);
     tools.insert(crate::profiles::ListProfiles);
     tools.insert(crate::followup_tool::SessionWakeTool);
+    tools.insert(crate::session_handoff_tool::HandOffSession);
     tools
 }
 
@@ -543,22 +565,27 @@ pub(crate) fn work_tool_registry(
 pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     crate::coordination_tools::add_coordination_tools(&mut tools);
+    crate::coordination_tools::add_desk_event_tools(&mut tools);
     crate::mission_tools::add_coordination_session_tools(&mut tools);
     tools.insert(crate::mission_tools::StartTask);
+    tools.insert(crate::mission_tools::AnswerSession);
+    tools.insert(crate::mission_tools::SteerSession);
+    tools.insert(crate::mission_tools::DeskSessionCreate);
+    tools.insert(crate::mission_tools::DeskSessionStop);
+    tools.insert(crate::mission_tools::DeskSessionDelete);
     tools.insert(crate::coordination_tools::DeclineTask);
     tools.insert(crate::followup_tool::SessionWakeTool);
-    tools.insert(crate::builtins::read_only_shell::ReadOnlyBashTool);
+    tools.insert(crate::profiles::ListProfiles);
+    tools.insert(crate::builtins::BashTool);
+    tools.insert(crate::builtins::ChangeFilesTool);
+    tools.insert(crate::builtins::ViewImageTool);
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
         tools.insert(crate::builtins::WebSearchTool {
             api_key: key.clone(),
         });
         tools.insert(crate::builtins::WebReadTool { api_key: key });
     }
-    for name in [
-        "message_mission_control",
-        "pass_turn",
-        "post_coordination_message",
-    ] {
+    for name in ["message_lead", "pass_turn", "post_coordination_message"] {
         tools.remove(name);
     }
     tools
@@ -585,12 +612,13 @@ fn start_session_with_role(
     let context_limit = crate::agent_context::limit_for(
         crate::agent_context::agent_for_session(
             session.agent.as_ref().map(|a| a.agent_id.as_str()),
-            matches!(session.role, SessionRole::MissionControl),
+            matches!(session.role, SessionRole::Lead),
         )
         .as_deref(),
     );
     let context_window_tokens =
         crate::agent_context::effective_context_window(model_config.context_window, context_limit);
+
     let compact_at_pct = model_config.compact_at_pct;
     let memory_enabled = config.memory_enabled;
     let memory_reflect = config.memory_reflect;
@@ -610,10 +638,10 @@ fn start_session_with_role(
             memory_writable: memory_enabled,
             skills: !crate::skills::discover().is_empty(),
             vault: !crate::vault::Vault::load().is_empty(),
-            // Set by the role, once it is known: only a coordination runtime
-            // wants that layer, and it is the reason the environment layer is
-            // dropped from its prompt.
-            coordination: false,
+            agent_managed: durable_id
+                .as_deref()
+                .and_then(|id| store_for_sessions()?.session_managed_by(id).ok().flatten())
+                .is_some_and(|m| m == "agent"),
             images: model.supports_images(),
         };
         let runtime = AgentRuntime::resolve(
@@ -643,6 +671,7 @@ fn start_session_with_role(
                 allow_lane_control: runtime.allow_lane_control,
                 profile,
                 hidden_meta: runtime.hidden_meta,
+                seat_role: runtime.seat_role,
                 ..HarnessConfig::default()
             },
             runtime.tools,
@@ -702,7 +731,7 @@ pub async fn reflect_stored_session(
         memory_writable: config.memory_enabled,
         skills: false,
         vault: false,
-        coordination: false,
+        agent_managed: false,
         images: model.supports_images(),
     };
     let runtime = AgentRuntime::resolve(
@@ -724,6 +753,7 @@ pub async fn reflect_stored_session(
             resume: true,
             memory_enabled: config.memory_enabled && runtime.memory,
             memory_reflect: config.memory_reflect,
+            seat_role: runtime.seat_role,
             ..HarnessConfig::default()
         },
         runtime.tools,
@@ -774,7 +804,7 @@ pub struct SessionInfo {
     /// who needs the user without fetching every session's state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention: Option<serde_json::Value>,
-    /// Parked by auto-settle or Mission Control: not routed to, deleted later.
+    /// Parked by auto-settle or Lead: not routed to, deleted later.
     pub settled: bool,
     pub settled_at: Option<i64>,
     /// Opted out of automatic settling.
@@ -808,6 +838,160 @@ pub struct SessionInfo {
     /// Members seated on this session's task (on the parent session).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<SessionMember>>,
+    /// Latest `update_plan` progress for this session, when it has a plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SessionPlan>,
+    /// Running delegated lanes, capped at 3 items in `items`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<SessionLanes>,
+    /// Earliest pending `schedule_wake` unix timestamp, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_wake_at: Option<i64>,
+    /// Cached GitHub PR summary for this session's branch, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<SessionPr>,
+    /// The agent that owns this session (`"lead"`, inbox agent,
+    /// bound/seated agent, or `"snippet"` by default).
+    pub owner_agent_id: String,
+    /// Unix seconds when a turn last ended with a result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// First line of the finished turn's result, trimmed to 200 chars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    /// Unix seconds when the user last saw or sent input in this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_seen_at: Option<i64>,
+    /// Whether this session finished with an unseen result.
+    pub came_back: bool,
+    /// `human` when the user leads the session, `agent` when its agent runs it.
+    pub managed_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPlan {
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
+    pub step_started_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLaneItem {
+    pub id: String,
+    pub title: String,
+    pub agent: Option<String>,
+    pub activity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLanes {
+    pub running: usize,
+    pub items: Vec<SessionLaneItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPr {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub checks: String,
+    pub mergeable: Option<bool>,
+    pub url: String,
+}
+
+/// Summarize a session's plan from its `PlanUpdated` events ordered newest-first.
+pub fn compute_session_plan(
+    events_desc: &[(Vec<crate::harness::PlanStep>, Option<i64>)],
+) -> Option<SessionPlan> {
+    let (latest_steps, latest_at) = events_desc.first()?;
+    if latest_steps.is_empty() {
+        return None;
+    }
+    let done = latest_steps
+        .iter()
+        .filter(|s| s.status == crate::harness::PlanStatus::Done)
+        .count();
+    let total = latest_steps.len();
+    let current = latest_steps
+        .iter()
+        .find(|s| s.status == crate::harness::PlanStatus::InProgress)
+        .map(|s| s.step.clone());
+    let step_started_at = current.as_deref().and_then(|cur| {
+        let mut started = *latest_at;
+        for (steps, at) in events_desc.iter().skip(1) {
+            let prev_cur = steps
+                .iter()
+                .find(|s| s.status == crate::harness::PlanStatus::InProgress)
+                .map(|s| s.step.as_str());
+            if prev_cur == Some(cur) {
+                if at.is_some() {
+                    started = *at;
+                }
+            } else {
+                break;
+            }
+        }
+        started
+    });
+    Some(SessionPlan {
+        done,
+        total,
+        current,
+        step_started_at,
+    })
+}
+
+/// Resolve the owning agent for a session row or id.
+pub fn owner_agent_id_for(session_id: &str, agent_id: Option<&str>) -> String {
+    if crate::lead::is_session_id(session_id) {
+        return crate::lead::SESSION_ID.to_string();
+    }
+    if let Some(inbox_agent) = session_id
+        .strip_prefix("inbox-")
+        .filter(|_| is_inbox_session_id(session_id))
+    {
+        return agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(inbox_agent)
+            .to_string();
+    }
+    agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::coordination::SNIPPET_AGENT_ID)
+        .to_string()
+}
+
+/// True when a standard session finished after the user last saw it.
+pub fn compute_came_back(
+    id: &str,
+    status: &str,
+    finished_at: Option<i64>,
+    user_seen_at: Option<i64>,
+) -> bool {
+    if crate::lead::is_session_id(id) || is_inbox_session_id(id) || is_lane_session_id(id) {
+        return false;
+    }
+    if matches!(status, "waiting_for_input" | "running") {
+        return false;
+    }
+    finished_at.is_some_and(|fin| fin > user_seen_at.unwrap_or(0))
+}
+
+/// First non-empty line of a notification body, trimmed to 200 characters.
+pub fn summarize_result_body(body: Option<&str>) -> Option<String> {
+    let first_line = body?.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let clipped: String = first_line.chars().take(200).collect();
+    let trimmed = clipped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn mark_session_user_seen(id: &str) {
+    if let Some(store) = store_for_sessions() {
+        let _ = store.set_session_user_seen(id, now_unix_secs());
+    }
 }
 
 /// The inbox session id for an agent: `inbox-<agent-id>`.
@@ -845,8 +1029,8 @@ pub fn is_inbox_session_id(id: &str) -> bool {
 /// Traversal is rejected lexically for that reason — canonicalizing the parent
 /// returns `None` when the directory does not exist.
 pub fn state_path_for_id(id: &str) -> Option<PathBuf> {
-    if crate::mission_control::is_session_id(id) {
-        return Some(crate::mission_control::session_state_path());
+    if crate::lead::is_session_id(id) {
+        return Some(crate::lead::session_state_path());
     }
     resolve_session_path(&workspaces_root(), id)
 }
@@ -910,9 +1094,17 @@ pub fn read_session_profile(state_path: &std::path::Path) -> Option<String> {
 /// value — the switch would appear to revert on the next read.
 pub fn write_session_profile(state_path: &std::path::Path, profile: &str) {
     if let Some(store) = store_for_sessions() {
-        let id = session_id_for_state_path(state_path);
-        let _ = store.set_session_profile(&id, Some(profile.trim()));
+        write_session_profile_in(&store, state_path, profile);
     }
+}
+
+pub(crate) fn write_session_profile_in(
+    store: &crate::store::Store,
+    state_path: &Path,
+    profile: &str,
+) {
+    let id = session_id_for_state_path(state_path);
+    let _ = store.set_session_profile(&id, Some(profile.trim()));
 }
 
 /// Merge the two session sources into the final catalog.
@@ -1021,25 +1213,31 @@ pub fn session_task_contexts(store: &crate::store::Store) -> SessionTaskContexts
 /// [`list_device_sessions`] instead.
 pub fn all_device_sessions() -> Vec<SessionInfo> {
     let store = store_for_sessions();
-    let contexts = store
-        .as_ref()
-        .map(session_task_contexts)
-        .unwrap_or_default();
+    all_device_sessions_with(store.as_ref())
+}
+
+pub fn all_device_sessions_in(store: &crate::store::Store) -> Vec<SessionInfo> {
+    all_device_sessions_with(Some(store))
+}
+
+pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> Vec<SessionInfo> {
+    let contexts = store.map(session_task_contexts).unwrap_or_default();
+    let mut plans = store.map(|s| s.session_plans()).unwrap_or_default();
+    let mut lanes_map = store.map(|s| s.session_running_lanes()).unwrap_or_default();
+    let mut wakes = store.map(|s| s.session_next_wakes()).unwrap_or_default();
+    let lead_wake = store
+        .map(crate::mission_autonomy::load_from)
+        .and_then(|a| a.followups.iter().map(|f| f.due_at).min());
     let now = now_unix_secs();
     let ttls = crate::settle::profile_cache_ttls();
     let mut out: Vec<SessionInfo> = store
-        .as_ref()
         .and_then(|store| store.list_all_sessions().ok())
         .unwrap_or_default()
         .into_iter()
         .map(|row| {
             let origin = worktree_origin(Path::new(&row.workspace));
             let attention = (row.status == "waiting_for_input")
-                .then(|| {
-                    store
-                        .as_ref()
-                        .and_then(|s| s.current_attention(&row.id).ok().flatten())
-                })
+                .then(|| store.and_then(|s| s.current_attention(&row.id).ok().flatten()))
                 .flatten();
             let (task_id, parent_session_id, agent_id, members) =
                 if let Some((parent_id, task_id, seated_agent)) = contexts.seats.get(&row.id) {
@@ -1066,6 +1264,20 @@ pub fn all_device_sessions() -> Vec<SessionInfo> {
                     crate::settle::ttl_for(&ttls, row.profile.as_deref()),
                 )
             };
+            let plan = plans.remove(&row.id);
+            let lanes = lanes_map.remove(&row.id);
+            let wake_db = wakes.remove(&row.id);
+            let next_wake_at = if crate::lead::is_session_id(&row.id) {
+                match (wake_db, lead_wake) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                wake_db
+            };
+            let owner_agent_id = owner_agent_id_for(&row.id, agent_id.as_deref());
+            let came_back =
+                compute_came_back(&row.id, &row.status, row.finished_at, row.user_seen_at);
             SessionInfo {
                 attention,
                 conversation: conversation_name_from_id(&row.id).to_string(),
@@ -1099,16 +1311,23 @@ pub fn all_device_sessions() -> Vec<SessionInfo> {
                 task_id,
                 parent_session_id,
                 members,
+                plan,
+                lanes,
+                next_wake_at,
+                pr: None,
+                owner_agent_id,
+                finished_at: row.finished_at,
+                result_summary: row.result_summary,
+                user_seen_at: row.user_seen_at,
+                came_back,
+                managed_by: row.managed_by,
             }
         })
         .collect();
 
     out.sort_by(|a, b| b.last_active.cmp(&a.last_active));
-    // Mission Control is always the first entry.
-    if let Some(idx) = out
-        .iter()
-        .position(|s| crate::mission_control::is_session_id(&s.id))
-    {
+    // Lead is always the first entry.
+    if let Some(idx) = out.iter().position(|s| crate::lead::is_session_id(&s.id)) {
         let mc = out.remove(idx);
         out.insert(0, mc);
     }
@@ -1142,7 +1361,7 @@ fn conversation_name_from_id(id: &str) -> &str {
 ///
 /// Two exclusions, both structural rather than stylistic:
 ///
-/// - Mission Control coordinates; routing work to itself is a loop.
+/// - Lead coordinates; routing work to itself is a loop.
 /// - An agent's INBOX is a mailbox. It runs the coordination runtime — no file
 ///   or shell tools, and no `report_mission_task` — so work sent there can be
 ///   neither done nor reported, and the task sits InProgress forever.
@@ -1150,10 +1369,10 @@ fn conversation_name_from_id(id: &str) -> &str {
 /// Named so the rule has one home and can be asserted directly; when this was
 /// an inline filter, the inbox case was simply missing.
 pub fn is_routable_target(id: &str) -> bool {
-    !crate::mission_control::is_session_id(id) && !is_inbox_session_id(id)
+    !crate::lead::is_session_id(id) && !is_inbox_session_id(id)
 }
 
-/// Same catalog as [`list_device_sessions`], without Mission Control itself and
+/// Same catalog as [`list_device_sessions`], without Lead itself and
 /// without agent inboxes — neither is a place work runs. Seated member conversations
 /// are also excluded so work is not dispatched into a collaborator seat.
 pub fn list_routable_sessions() -> Vec<SessionInfo> {
@@ -1188,37 +1407,42 @@ fn effective_title(state: &HarnessState) -> String {
 /// use the envelope's own title, job or sender instead.
 pub(crate) fn request_label(request: &str) -> String {
     let text = request.trim();
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
     if let Some(job) = text
-        .strip_prefix("**Scheduled run — ")
+        .strip_prefix("**Scheduled run: ")
+        .or_else(|| text.strip_prefix("**Scheduled run — "))
         .and_then(|rest| rest.split("**").next())
     {
         return format!("Scheduled: {}", job.trim());
     }
-    let envelope = text.starts_with('[') || text.contains("[mission_control_task]");
-    if !envelope {
+    if crate::envelope::kind(text).is_none() {
         return text.lines().next().unwrap_or("").trim().to_string();
     }
-    if let Some(title) = field("title:")
-        .or_else(|| field("task_title:"))
-        .or_else(|| field("task:"))
-        .or_else(|| field("job:"))
+    let field = |name: &str| {
+        crate::envelope::attr(text, name)
+            .or_else(|| crate::envelope::child(text, name))
+            .map(|v| v.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(title) = field("title")
+        .or_else(|| field("task_title"))
+        .or_else(|| field("task"))
+        .or_else(|| field("job"))
     {
         return title;
     }
-    if let Some(from) = field("from_id:").or_else(|| field("from:")) {
+    if let Some(from) = field("from_id").or_else(|| field("from")) {
         return format!("Message from {from}");
     }
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('['))
-        .unwrap_or("")
-        .to_string()
+    ["body", "brief", "scope", "note"]
+        .iter()
+        .find_map(|name| crate::envelope::child(text, name))
+        .and_then(|v| {
+            v.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// The status string exposed on the session list / events APIs. Uses the enum's
@@ -1233,18 +1457,18 @@ pub fn status_str(status: crate::harness::HarnessStatus) -> String {
 /// The persisted spelling of a session's role.
 ///
 /// Explicit rather than derived from serde: this string is stored in the
-/// `sessions.role` column and compared against literal `'mission_control'`, so a
-/// silent rename under it would strand every mission-control session as
+/// `sessions.role` column and compared against literal `'lead'`, so a
+/// silent rename under it would strand every lead session as
 /// "standard" — routing would then treat the coordinator as ordinary work.
 pub fn role_str(role: SessionRole) -> &'static str {
     match role {
-        SessionRole::MissionControl => "mission_control",
+        SessionRole::Lead => "lead",
         SessionRole::Standard => "standard",
         SessionRole::Coordination => "coordination",
     }
 }
 
-fn now_unix_secs() -> i64 {
+pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1309,8 +1533,8 @@ pub fn park_failed_session_work(id: &str, prev_status: &str, state: &HarnessStat
 }
 
 pub fn session_id_for_state_path(state_path: &Path) -> String {
-    if state_path == crate::mission_control::session_state_path() {
-        return crate::mission_control::SESSION_ID.to_string();
+    if state_path == crate::lead::session_state_path() {
+        return crate::lead::SESSION_ID.to_string();
     }
     let root = workspaces_root();
     let relative = state_path
@@ -1391,6 +1615,15 @@ pub fn read_session_event_page(
         return None;
     }
     store.load_conversation_event_page(&id, before, size).ok()
+}
+
+/// Persisted write times (unix ms) for events `[start, start + len)`; `None`
+/// for a session with no store row.
+pub fn read_event_times(state_path: &Path, start: usize, len: usize) -> Option<Vec<Option<i64>>> {
+    let id = session_id_for_state_path(state_path);
+    store_for_sessions()?
+        .event_times(&id, start, start + len)
+        .ok()
 }
 
 /// Open the session store, if one exists at the canonical path.
@@ -1534,6 +1767,15 @@ fn emit_device_event_with_store(
         {
             notification["body"] = text.into();
         }
+        if matches!(notification["kind"].as_str(), Some("idle" | "done"))
+            && let Some(session_id) = notification["session"].as_str()
+            && !crate::lead::is_session_id(session_id)
+            && !is_inbox_session_id(session_id)
+            && !is_lane_session_id(session_id)
+        {
+            let summary = summarize_result_body(notification["body"].as_str());
+            let _ = store.set_session_finished(session_id, now_unix_secs(), summary.as_deref());
+        }
         if let Ok(settings) = store.load_control_settings()
             && notification_allowed(&settings, &notification)
         {
@@ -1554,7 +1796,7 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
     let kind = event.get("kind")?.as_str()?;
     let mut value = event.clone();
     if matches!(kind, "done" | "idle")
-        && event.get("session").and_then(|s| s.as_str()) == Some(crate::mission_control::SESSION_ID)
+        && event.get("session").and_then(|s| s.as_str()) == Some(crate::lead::SESSION_ID)
         && crate::mission_autonomy::is_on()
     {
         return None;
@@ -1563,7 +1805,10 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
         && event
             .get("session")
             .and_then(|s| s.as_str())
-            .is_some_and(|id| is_inbox_session_id(id.split('/').next().unwrap_or(id)))
+            .is_some_and(|id| {
+                // A lane reports to its parent session, which tells the user what matters.
+                is_inbox_session_id(id.split('/').next().unwrap_or(id)) || is_lane_session_id(id)
+            })
     {
         return None;
     }
@@ -1572,7 +1817,11 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
         value["destination"] = serde_json::json!({"type": "session", "id": session});
     } else if matches!(kind, "call_prompt" | "call_state") {
         value["destination"] =
-            serde_json::json!({"type": "session", "id": crate::mission_control::SESSION_ID});
+            serde_json::json!({"type": "session", "id": crate::lead::SESSION_ID});
+    } else if kind == "coordination_event"
+        && crate::coordination::unsend::is_unsent(&event["event"]["payload"])
+    {
+        return None;
     } else if kind == "coordination_event" && event["event"]["event_type"] == "group_message" {
         let source = &event["event"];
         let payload = &source["payload"];
@@ -1606,7 +1855,7 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
             }
             "task.message" => {
                 let id = source.get("correlation_id")?.as_str()?;
-                serde_json::json!({"type": "task", "id": id, "session": crate::mission_control::SESSION_ID})
+                serde_json::json!({"type": "task", "id": id, "session": crate::lead::SESSION_ID})
             }
             _ => return None,
         };
@@ -1654,7 +1903,7 @@ fn notification_attention_current(store: &crate::store::Store, event: &serde_jso
 }
 
 fn notification_allowed(
-    settings: &crate::mission_control::ControlSettings,
+    settings: &crate::lead::ControlSettings,
     event: &serde_json::Value,
 ) -> bool {
     // A call prompt needs an answer whatever the policy; unanswered it just expires.
@@ -1672,9 +1921,8 @@ fn notification_allowed(
     };
     match settings.notification_policy.as_str() {
         "all_sessions" => true,
-        "mission_control_only" => session.is_some_and(|id| {
-            id == crate::mission_control::SESSION_ID
-                || settings.mission_control_session_id.as_deref() == Some(id)
+        "lead_only" => session.is_some_and(|id| {
+            id == crate::lead::SESSION_ID || settings.lead_session_id.as_deref() == Some(id)
         }),
         _ => false,
     }
@@ -1729,7 +1977,7 @@ pub fn replay_notification_events_after_cursor(
 
 fn notification_tuple_page(
     store: &crate::store::Store,
-    settings: &crate::mission_control::ControlSettings,
+    settings: &crate::lead::ControlSettings,
     created_at: i64,
     event_id: u64,
     limit: usize,
@@ -1745,6 +1993,7 @@ fn notification_tuple_page(
     let mut has_more = more_rows;
     for row in rows {
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["created_at"]
                 .as_i64()
                 .is_some_and(|ts| ts >= now - NOTIFICATION_RETENTION_SECS)
@@ -1762,7 +2011,12 @@ fn notification_tuple_page(
             events.push(row);
         }
     }
-    Ok(serde_json::json!({"events": events, "next_cursor": cursor, "has_more": has_more}))
+    Ok(serde_json::json!({
+        "events": events,
+        "next_cursor": cursor,
+        "has_more": has_more,
+        "revoked": store.revoked_notification_ids().unwrap_or_default(),
+    }))
 }
 
 pub fn replay_notification_events(since: u64, limit: usize) -> Result<serde_json::Value, String> {
@@ -1773,7 +2027,7 @@ pub fn replay_notification_events(since: u64, limit: usize) -> Result<serde_json
 
 fn notification_page_from_store(
     store: &crate::store::Store,
-    settings: &crate::mission_control::ControlSettings,
+    settings: &crate::lead::ControlSettings,
     since: u64,
     limit: usize,
 ) -> Result<serde_json::Value, String> {
@@ -1796,12 +2050,13 @@ fn notification_page_from_store(
     if more_rows {
         page["has_more"] = serde_json::json!(true);
     }
+    page["revoked"] = serde_json::json!(store.revoked_notification_ids().unwrap_or_default());
     Ok(page)
 }
 
 fn notification_page(
     rows: Vec<serde_json::Value>,
-    settings: &crate::mission_control::ControlSettings,
+    settings: &crate::lead::ControlSettings,
     since: u64,
     limit: usize,
 ) -> serde_json::Value {
@@ -1813,6 +2068,7 @@ fn notification_page(
     for row in rows {
         let id = row["event_id"].as_u64().unwrap_or(cursor);
         let eligible = row.get("notification_id").is_some()
+            && row.get("revoked_at").is_none()
             && row["expires_at"]
                 .as_i64()
                 .is_some_and(|expiry| expiry > now)
@@ -1923,7 +2179,7 @@ pub fn create_blank_session_in(
     // row exists, whether or not any file was ever written for it.
     if !new_conversation && store.has_conversation(&id).unwrap_or(false) {
         return Err(
-            "this folder already has a default session — pass new_conversation=true or route to the existing id".into(),
+            "this folder already has a default session; pass new_conversation=true or route to the existing id".into(),
         );
     }
 
@@ -1936,6 +2192,7 @@ pub fn create_blank_session_in(
     // sends a message there. Opening this chat later must not re-bump.
     let extras = crate::conversations::SessionExtras {
         last_active: Some(now_unix_secs()),
+        managed_by: Some("agent".into()),
         ..Default::default()
     };
     store
@@ -1980,6 +2237,16 @@ pub fn create_blank_session_in(
         task_id: None,
         parent_session_id: None,
         members: None,
+        plan: None,
+        lanes: None,
+        next_wake_at: None,
+        pr: None,
+        owner_agent_id: crate::coordination::SNIPPET_AGENT_ID.to_string(),
+        finished_at: None,
+        result_summary: None,
+        user_seen_at: None,
+        came_back: false,
+        managed_by: "agent".into(),
     })
 }
 

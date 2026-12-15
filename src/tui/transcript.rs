@@ -166,10 +166,15 @@ pub(super) fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     result = Some(r.clone());
                     events.next();
                 }
-                if !HIDDEN_TOOL_ROWS.contains(&tool_name.as_str()) {
+                let (resolved_tool, resolved_args) =
+                    match crate::surface::lower(tool_name, arguments).ok().flatten() {
+                        Some((n, a)) => (n, a),
+                        None => (tool_name.clone(), arguments.clone()),
+                    };
+                if !HIDDEN_TOOL_ROWS.contains(&resolved_tool.as_str()) {
                     run.push(RunStep {
-                        tool: tool_name.clone(),
-                        args: arguments.clone(),
+                        tool: resolved_tool,
+                        args: resolved_args,
                         result,
                     });
                 }
@@ -423,7 +428,7 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
     }
     match event {
         HarnessEvent::UserInput { text } => {
-            if text.trim_start().starts_with("[routing]") {
+            if crate::envelope::is(text, "routing") {
                 Vec::new()
             } else {
                 user_lines(text, width)
@@ -432,7 +437,7 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
         // Steers are still your words mid-run — same column as user messages, no
         // extra ↳ gutter (that stacked with the speaker tag and broke indent).
         HarnessEvent::Steer { text } => {
-            if text.trim_start().starts_with("[routing]") {
+            if crate::envelope::is(text, "routing") {
                 Vec::new()
             } else {
                 steer_lines(text, width)
@@ -570,6 +575,23 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
             }
         }
         HarnessEvent::ModelError { message } => marker_block("✗", danger(), message, width),
+        HarnessEvent::SessionHandoff {
+            from,
+            to,
+            note,
+            by,
+            pending,
+            ..
+        } => {
+            let label = if *pending {
+                format!("Hands to {to} after this turn")
+            } else if note.trim().is_empty() {
+                format!("{from} → {to} (by {by})")
+            } else {
+                format!("{from} → {to} · {} (by {by})", note.trim())
+            };
+            marker_block("→", muted(), &label, width)
+        }
         HarnessEvent::UserQuestion { questions } => {
             // No "? " marker — questions almost always end with one already.
             let text = question_text(questions).unwrap_or_else(|| "(question)".to_string());
@@ -577,13 +599,56 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
         }
         HarnessEvent::ApprovalRequest { .. } => {
             // While pending it's shown in the approval card above the input; the
-            // outcome is logged via the `approval_resolved` decision. No transcript
+            // outcome is logged via the `decision` event. No transcript
             // line for the bare request.
             Vec::new()
         }
+        HarnessEvent::Decision {
+            outcome,
+            answer,
+            summary,
+            tool_name,
+            by,
+            ..
+        } => {
+            let actor = if by == "human" || by.is_empty() {
+                "You"
+            } else if by == "lead" {
+                "Lead"
+            } else {
+                by.as_str()
+            };
+            let line = match outcome.as_str() {
+                "approved" => match summary.as_deref().or(tool_name.as_deref()) {
+                    Some(s) if !s.is_empty() => format!("{actor} approved · {s}"),
+                    _ => format!("{actor} approved"),
+                },
+                "approved_all" => format!("{actor} approved all"),
+                "denied" => match summary.as_deref().or(tool_name.as_deref()) {
+                    Some(s) if !s.is_empty() => format!("{actor} denied · {s}"),
+                    _ => format!("{actor} denied"),
+                },
+                "answered" => match answer.as_deref() {
+                    Some(a) if !a.is_empty() => format!("{actor} answered: {a}"),
+                    _ => format!("{actor} answered"),
+                },
+                "skipped" => format!("{actor} skipped"),
+                "outdated" => "Request outdated".to_string(),
+                other => format!("{actor} {other}"),
+            };
+            marker_block("·", muted(), &line, width)
+        }
         // Subject only — lane ids are internal plumbing, not for the transcript.
-        HarnessEvent::LaneSpawned { id: _, title } => {
-            marker_block("→", lane(), &format!("delegated: {title}"), width)
+        HarnessEvent::LaneSpawned {
+            id: _,
+            title,
+            retry_of,
+        } => {
+            let label = match retry_of.as_deref() {
+                Some(old_id) => format!("delegated: {title} (retry of {old_id})"),
+                None => format!("delegated: {title}"),
+            };
+            marker_block("→", lane(), &label, width)
         }
         HarnessEvent::LaneCancelled { title, reason, .. } => marker_block(
             "×",
@@ -601,7 +666,8 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
             tool_name,
             arguments,
         } => {
-            if HIDDEN_TOOL_ROWS.contains(&tool_name.as_str()) {
+            let resolved = crate::surface::resolve(tool_name, arguments);
+            if HIDDEN_TOOL_ROWS.contains(&resolved.as_str()) {
                 return Vec::new();
             }
             tool_call_lines(tool_name, arguments, width, false)

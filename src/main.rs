@@ -95,6 +95,20 @@ enum Command {
         #[command(subcommand)]
         action: AgentAction,
     },
+    #[command(
+        disable_help_flag = true,
+        about = "Run an allowed daemon tool as the calling session."
+    )]
+    Tool {
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(short = 'h', long = "help")]
+        help: bool,
+        name: Option<String>,
+        args: Vec<String>,
+    },
     /// Check external tools and voice assets, and show how to install what is missing.
     Doctor {
         /// Machine output: one tab-separated line per missing item (id, required|optional, purpose, command).
@@ -160,11 +174,13 @@ enum AgentAction {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Undo the last change to an agent's identity.")]
+    Revert { agent_id: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum HistoryAction {
-    /// Full-text search, best matches first.
+    /// Search the session's full log (messages first, newest first), then the compaction archive.
     Search {
         /// Words to look for.
         query: String,
@@ -175,16 +191,16 @@ enum HistoryAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Print archived messages in full, by id or as an id range.
+    /// Print messages in full, by id or as an id range: `e<n>` ids are log events, `#<n>` archived messages.
     Show {
-        /// Message ids from `snippet history search`.
-        ids: Vec<i64>,
+        /// Ids from `snippet history search` (`e123` or `#456`).
+        ids: Vec<String>,
         /// First id of a range.
         #[arg(long)]
-        from: Option<i64>,
+        from: Option<String>,
         /// Last id of a range.
         #[arg(long)]
-        to: Option<i64>,
+        to: Option<String>,
         /// Session to read (defaults to $SNIPPET_SESSION_ID).
         #[arg(long)]
         session: Option<String>,
@@ -252,11 +268,31 @@ fn vault_cli(action: VaultAction) -> Result<(), Box<dyn std::error::Error>> {
 /// schema migration — so `init` is deliberately just an open plus a report, not a
 /// separate creation path that could drift from what the daemon does at startup.
 fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> {
-    use snippet::history_archive::{recall_turn_range, recall_turns, render_turn, search_history};
+    use snippet::history_archive::{
+        recall_events, recall_turn_range, recall_turns, render_event, render_turn, search_events,
+        search_history,
+    };
+    enum Id {
+        Event(i64),
+        Archive(i64),
+    }
+    let parse = |raw: &str| -> Result<Id, String> {
+        let raw = raw.trim();
+        let bad = || format!("`{raw}` is not a history id (use e123 or #456)");
+        match raw.strip_prefix('e') {
+            Some(n) => n.parse().map(Id::Event).map_err(|_| bad()),
+            None => raw
+                .trim_start_matches('#')
+                .parse()
+                .map(Id::Archive)
+                .map_err(|_| bad()),
+        }
+    };
     let session = |explicit: Option<String>| {
         explicit
             .or_else(|| std::env::var("SNIPPET_SESSION_ID").ok())
             .filter(|s| !s.trim().is_empty())
+            .map(|s| snippet::conversations::canonical_session_id(s.trim()))
             .ok_or("no session: pass --session <id> (inside an agent shell $SNIPPET_SESSION_ID is set)")
     };
     let store = snippet::store::Store::open(snippet::store::default_db_path())?;
@@ -266,9 +302,25 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
             limit,
             session: explicit,
         } => {
-            let hits = search_history(&store, &session(explicit)?, &query, limit.clamp(1, 50))?;
-            if hits.is_empty() {
+            let session = session(explicit)?;
+            let limit = limit.clamp(1, 50);
+            let events = search_events(&store, &session, &query, limit)?;
+            for hit in &events {
+                let when = hit
+                    .created_at
+                    .get(..16)
+                    .unwrap_or(&hit.created_at)
+                    .replace('T', " ");
+                println!("e{}  {}  {when}", hit.ordinal, hit.kind);
+                println!("    {}", hit.text);
+            }
+            let hits = search_history(&store, &session, &query, limit - events.len().min(limit))
+                .unwrap_or_default();
+            if events.is_empty() && hits.is_empty() {
                 println!("no matches for {query:?}");
+            }
+            if !hits.is_empty() && !events.is_empty() {
+                println!("-- compaction archive --");
             }
             for hit in hits {
                 let who = hit.tool_name.as_deref().unwrap_or(&hit.role);
@@ -286,21 +338,50 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
             session: explicit,
         } => {
             let session = session(explicit)?;
-            let turns = match (from, to) {
-                (Some(from), Some(to)) => recall_turn_range(&store, &session, from, to, 50)?,
+            let mut printed = 0;
+            match (from, to) {
+                (Some(from), Some(to)) => match (parse(&from)?, parse(&to)?) {
+                    (Id::Event(a), Id::Event(b)) => {
+                        for hit in recall_events(&store, &session, a, b, 60)? {
+                            println!("{}", render_event(&hit));
+                            printed += 1;
+                        }
+                    }
+                    (Id::Archive(a), Id::Archive(b)) => {
+                        for turn in recall_turn_range(&store, &session, a, b, 50)? {
+                            println!("{}", render_turn(&turn));
+                            printed += 1;
+                        }
+                    }
+                    _ => return Err("a range needs two ids of the same kind (e.. or #..)".into()),
+                },
                 (Some(_), None) | (None, Some(_)) => {
                     return Err("pass both --from and --to for a range".into());
                 }
                 (None, None) if ids.is_empty() => {
                     return Err("pass message ids, or --from and --to".into());
                 }
-                (None, None) => recall_turns(&store, &session, &ids)?,
-            };
-            if turns.is_empty() {
-                println!("no archived messages with those ids in this session");
+                (None, None) => {
+                    for raw in &ids {
+                        match parse(raw)? {
+                            Id::Event(n) => {
+                                for hit in recall_events(&store, &session, n, n, 1)? {
+                                    println!("{}", render_event(&hit));
+                                    printed += 1;
+                                }
+                            }
+                            Id::Archive(n) => {
+                                for turn in recall_turns(&store, &session, &[n])? {
+                                    println!("{}", render_turn(&turn));
+                                    printed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            for turn in turns {
-                println!("{}", render_turn(&turn));
+            if printed == 0 {
+                println!("no messages with those ids in this session");
             }
         }
     }
@@ -313,8 +394,20 @@ fn history_cli(action: HistoryAction) -> Result<(), Box<dyn std::error::Error>> 
 /// as an identity the directory already knows.
 fn cli_actor(as_actor: Option<&str>) -> (String, String) {
     match as_actor.map(str::trim).filter(|actor| !actor.is_empty()) {
-        None | Some("human") | Some("local") => ("human".to_string(), "local".to_string()),
+        Some("human") | Some("local") => ("human".to_string(), "local".to_string()),
         Some(agent) => ("agent".to_string(), agent.to_string()),
+        None => match std::env::var("SNIPPET_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) if sid == snippet::lead::SESSION_ID => ("agent".to_string(), sid),
+            Some(sid) => match sid.strip_prefix("inbox-") {
+                Some(agent) if !agent.is_empty() => ("agent".to_string(), agent.to_string()),
+                _ => ("session".to_string(), sid),
+            },
+            None => ("human".to_string(), "local".to_string()),
+        },
     }
 }
 
@@ -376,12 +469,24 @@ async fn daemon_http(
 /// daemon owns delivery, wake-up, and the retry ledger, so a message this CLI
 /// accepts is still delivered after a restart.
 async fn agent_cli(action: AgentAction) -> Result<(), Box<dyn std::error::Error>> {
+    if let AgentAction::Revert { agent_id } = action {
+        let lead_root = snippet::lead::LeadStore::default_root(None);
+        let agents_root = snippet::coordination::agents_root(&lead_root);
+        let home = snippet::coordination::AgentHome::new(agents_root, &agent_id)
+            .map_err(|error| error.to_string())?;
+        let summary = home
+            .revert_last_identity_change()
+            .map_err(|error| error.to_string())?;
+        println!("{summary}");
+        return Ok(());
+    }
     let state = serve_connection().map_err(|error| {
         format!(
             "{error}\n\nis the daemon running? start it with `snippet serve`, then check `snippet serve --status`"
         )
     })?;
     match action {
+        AgentAction::Revert { .. } => unreachable!(),
         AgentAction::List { json } => {
             let value = daemon_http(&state, "GET", "agents", &[], None).await?;
             if json {
@@ -565,6 +670,235 @@ async fn agent_cli(action: AgentAction) -> Result<(), Box<dyn std::error::Error>
     }
 }
 
+const TOOL_CLI_HELP: &str = "\
+Run an allowed daemon tool as the calling session.
+
+Usage:
+  snippet tool --list [--session <id>]
+  snippet tool <name> --help [--session <id>]
+  snippet tool <name> '<json>' [--session <id>]
+  snippet tool <name> key=value ... [--session <id>]
+  echo '<json>' | snippet tool <name> [--session <id>]
+
+Options:
+  --list            List allowed tools for the session
+  --session <id>    Session id (defaults to $SNIPPET_SESSION_ID)
+  -h, --help        Show this help, or schema help for <name>";
+
+fn one_line_description(description: &str) -> String {
+    let flat = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.find(". ") {
+        Some(idx) => flat[..=idx].to_string(),
+        None => flat,
+    }
+}
+
+fn parse_kv_value(raw: &str) -> serde_json::Value {
+    match raw {
+        "true" => serde_json::Value::Bool(true),
+        "false" => serde_json::Value::Bool(false),
+        "null" => serde_json::Value::Null,
+        _ => {
+            if (raw.starts_with('{') || raw.starts_with('[') || raw.starts_with('"'))
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw)
+            {
+                return parsed;
+            }
+            if let Ok(number) = serde_json::from_str::<serde_json::Number>(raw) {
+                return serde_json::Value::Number(number);
+            }
+            serde_json::Value::String(raw.to_string())
+        }
+    }
+}
+
+fn parse_tool_arguments(args: &[String]) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::io::{IsTerminal, Read};
+    if args.is_empty() {
+        if !std::io::stdin().is_terminal() {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let value: serde_json::Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("invalid JSON on stdin: {e}"))?;
+                if !value.is_object() {
+                    return Err("stdin JSON must be an object".into());
+                }
+                return Ok(value);
+            }
+        }
+        return Ok(serde_json::json!({}));
+    }
+    if args.len() == 1 && args[0].trim_start().starts_with('{') {
+        let value: serde_json::Value =
+            serde_json::from_str(&args[0]).map_err(|e| format!("invalid JSON arguments: {e}"))?;
+        if !value.is_object() {
+            return Err("tool arguments must be a JSON object".into());
+        }
+        return Ok(value);
+    }
+    let mut map = serde_json::Map::new();
+    let mut stdin_used = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (raw_key, raw_val) = if let Some(rest) = arg.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                (k, v)
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                i += 1;
+                (rest, args[i].as_str())
+            } else {
+                (rest, "true")
+            }
+        } else if let Some((k, v)) = arg.split_once('=') {
+            (k, v)
+        } else {
+            return Err(format!(
+                "expected a JSON object, --key value, or key=value pairs, got `{arg}`"
+            )
+            .into());
+        };
+        let key = raw_key.trim().replace('-', "_");
+        if key.is_empty() {
+            return Err(format!("empty argument key in `{arg}`").into());
+        }
+        let val = if raw_val == "-" {
+            if stdin_used {
+                return Err("only one argument may read from stdin (`-`)".into());
+            }
+            stdin_used = true;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            serde_json::Value::String(buf.trim_end_matches('\n').to_string())
+        } else {
+            parse_kv_value(raw_val)
+        };
+        map.insert(key, val);
+        i += 1;
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+async fn tool_cli(
+    list: bool,
+    session: Option<String>,
+    help: bool,
+    name: Option<String>,
+    args: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if name.is_none() && help {
+        println!("{TOOL_CLI_HELP}");
+        return Ok(());
+    }
+    if !list && name.is_none() {
+        eprintln!("{TOOL_CLI_HELP}");
+        return Err("pass --list or a tool name".into());
+    }
+    let session_id = session
+        .or_else(|| std::env::var("SNIPPET_SESSION_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or(
+            "no session: pass --session <id> (inside an agent shell $SNIPPET_SESSION_ID is set)",
+        )?;
+    let state = serve_connection().map_err(|error| {
+        format!(
+            "{error}\n\nis the daemon running? start it with `snippet serve`, then check `snippet serve --status`"
+        )
+    })?;
+    if list {
+        let value = daemon_http(
+            &state,
+            "GET",
+            "api/tools",
+            &[("session_id", session_id)],
+            None,
+        )
+        .await?;
+        let tools = value
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if tools.is_empty() {
+            println!("no allowed tools for this session");
+            return Ok(());
+        }
+        for tool in tools {
+            let tool_name = tool
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let desc = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            println!("{tool_name:<26} {}", one_line_description(desc));
+        }
+        return Ok(());
+    }
+    let tool_name = name.unwrap();
+    if help || args.iter().any(|a| a == "--help" || a == "-h") {
+        let value = daemon_http(
+            &state,
+            "GET",
+            "api/tools",
+            &[("session_id", session_id)],
+            None,
+        )
+        .await?;
+        let tools = value
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(found) = tools.iter().find(|t| {
+            t.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|n| n == tool_name)
+        }) {
+            let desc = found
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let schema = found
+                .get("input_schema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            println!(
+                "{tool_name}\n\n{desc}\n\nSchema:\n{}",
+                serde_json::to_string_pretty(&schema)?
+            );
+            return Ok(());
+        }
+        let allowed: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        return Err(format!(
+            "tool `{tool_name}` is not allowed for this session (allowed tools: {})",
+            allowed.join(", ")
+        )
+        .into());
+    }
+    let arguments = parse_tool_arguments(&args)?;
+    let value = daemon_http(
+        &state,
+        "POST",
+        "api/tools/run",
+        &[],
+        Some(serde_json::json!({
+            "session_id": session_id,
+            "tool": tool_name,
+            "arguments": arguments,
+        })),
+    )
+    .await?;
+    print_json(&value)
+}
+
 /// Read a line from the TTY with echo disabled (crossterm raw mode) — no extra
 /// password-prompt dependency needed.
 fn rpassword_read() -> Result<String, Box<dyn std::error::Error>> {
@@ -681,6 +1015,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Vault { action }) => return vault_cli(action),
         Some(Command::History { action }) => return history_cli(action),
         Some(Command::Agent { action }) => return runtime()?.block_on(agent_cli(action)),
+        Some(Command::Tool {
+            list,
+            session,
+            help,
+            name,
+            args,
+        }) => return runtime()?.block_on(tool_cli(list, session, help, name, args)),
         Some(Command::AgyHook) => return Ok(snippet::antigravity::run_hook()?),
         Some(Command::DevinHook) => return Ok(snippet::devin::run_hook()?),
         Some(Command::Doctor { tsv, pm, prefetch }) => {

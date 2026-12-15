@@ -10,38 +10,38 @@ use serde_json::{Value, json};
 use crate::llm::NativeToolDefinition;
 
 /// Names the harness loop must intercept instead of dispatching to the registry.
-pub const META_TOOL_NAMES: [&str; 8] = [
-    "update_plan",
+pub const META_TOOL_NAMES: [&str; 5] = [
     "ask_user",
     "delegate_task",
     "cancel_delegated_task",
-    "complete_goal",
     "monitor",
     "present_file",
-    "set_session_title",
 ];
 
 pub fn is_meta_tool(name: &str) -> bool {
     META_TOOL_NAMES.contains(&name)
 }
 
+pub fn definition_for(name: &str) -> Option<NativeToolDefinition> {
+    match name {
+        "ask_user" => Some(ask_user_tool()),
+        "delegate_task" => Some(delegate_task_tool()),
+        "cancel_delegated_task" => Some(cancel_delegated_task_tool()),
+        "monitor" => Some(monitor_tool()),
+        "present_file" => Some(present_file_tool()),
+        "terminate_loop" => Some(terminate_loop_tool()),
+        _ => None,
+    }
+}
+
 pub fn conversation_meta_definitions_for(
-    goal_active: bool,
+    _goal_active: bool,
     allow_lane_control: bool,
 ) -> Vec<NativeToolDefinition> {
-    let mut tools = vec![
-        update_plan_tool(),
-        ask_user_tool(),
-        monitor_tool(),
-        present_file_tool(),
-        set_session_title_tool(),
-    ];
+    let mut tools = vec![ask_user_tool(), monitor_tool(), present_file_tool()];
     if allow_lane_control {
         tools.push(delegate_task_tool());
         tools.push(cancel_delegated_task_tool());
-    }
-    if goal_active {
-        tools.push(complete_goal_tool());
     }
     tools
 }
@@ -49,7 +49,7 @@ pub fn conversation_meta_definitions_for(
 fn cancel_delegated_task_tool() -> NativeToolDefinition {
     NativeToolDefinition {
         name: "cancel_delegated_task".to_string(),
-        description: "Stop one running or paused delegated task and reclaim its scope before doing that work yourself. Use only when the user redirects, the work is now unnecessary, or you must deliberately take over. Give the lane_id and a concise reason. The lane's partial workspace changes are preserved; validate them before relying on them.".to_string(),
+        description: "Stop one running or paused delegated task and reclaim its scope before doing that work yourself. Takes the lane_id and a reason. The lane's partial workspace changes are preserved.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -58,23 +58,6 @@ fn cancel_delegated_task_tool() -> NativeToolDefinition {
             },
             "required": ["lane_id", "reason"],
             "additionalProperties": false,
-        }),
-    }
-}
-fn set_session_title_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "set_session_title".to_string(),
-        description: "Change the title of the current session. Use a short, descriptive title that reflects the user's request or the work underway. This is a harmless conversation action and does not require approval.".to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "The new session title. Use an empty string to clear the custom title."
-                }
-            },
-            "required": ["title"],
-            "additionalProperties": false
         }),
     }
 }
@@ -133,28 +116,6 @@ fn monitor_tool() -> NativeToolDefinition {
     }
 }
 
-fn complete_goal_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "complete_goal".to_string(),
-        description: "Finish the current /goal once every part of it is done and verified; the loop then \
-            stops nudging you to continue. Pass a short `summary` of what you accomplished, which \
-            the user sees. A pause, a question or remaining work isn't a finish: keep going, or say \
-            what you need."
-            .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": "A short summary of what the goal accomplished (shown to the user)."
-                }
-            },
-            "required": ["summary"],
-            "additionalProperties": false,
-        }),
-    }
-}
-
 /// Explicit completion tool for HEADLESS runs (delegated lanes, one-shot
 /// `run()`) — not advertised to the user-facing conversation agent. A lane ends
 /// by calling this with a deliberate `summary` (the structured handoff folded
@@ -202,45 +163,6 @@ pub fn terminate_loop_tool() -> NativeToolDefinition {
                 }
             },
             "required": ["summary"],
-            "additionalProperties": false,
-        }),
-    }
-}
-
-fn update_plan_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "update_plan".to_string(),
-        description: "Keep a short, visible plan for work with several distinct steps; the user \
-            sees it as a checklist. Send the whole list every time: short concrete steps, each \
-            `pending`, `in_progress` or `done`, with exactly one `in_progress` while you work. Mark \
-            a step done as soon as it is, in the same batch as the work, and finish with every \
-            step done or removed. Reshape the list when you learn something that \
-            changes the work (say why in `explanation`). Skip it for small tasks. Updating the \
-            plan is not progress by itself: after updating it, do the work."
-            .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "steps": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 12,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "step": { "type": "string", "description": "A short, concrete step." },
-                            "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
-                        },
-                        "required": ["step", "status"],
-                        "additionalProperties": false
-                    }
-                },
-                "explanation": {
-                    "type": "string",
-                    "description": "Optional: why the plan changed."
-                }
-            },
-            "required": ["steps"],
             "additionalProperties": false,
         }),
     }
@@ -346,7 +268,7 @@ fn delegate_task_tool() -> NativeToolDefinition {
                 },
                 "profile": {
                     "type": "string",
-                    "description": "A name from list_profiles; omitted, the lane runs on your profile."
+                    "description": "A name from delegate.profiles; omitted, the lane runs on your profile."
                 }
             },
             "required": ["description"],
@@ -418,7 +340,7 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         Some("read_only") => true,
         Some(other) => {
             return Err(format!(
-                "delegate_task `access` must be `full` or `read_only`, not `{other}`."
+                "delegate.run `access` must be `full` or `read_only`, not `{other}`."
             ));
         }
     };
@@ -431,7 +353,7 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
     // A follow-up reuses the existing lane's title; a new lane needs one.
     if title.is_empty() && lane_id.is_none() {
         return Err(
-            "delegate_task requires a non-empty `title` (or a `lane_id` to follow up).".to_string(),
+            "delegate.run requires a non-empty `title` (or a `lane_id` to follow up).".to_string(),
         );
     }
 
@@ -452,14 +374,14 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         .count();
     if lane_id.is_some() && description.is_empty() {
         return Err(
-            "delegate_task with a lane_id needs a description: the message for that lane."
+            "delegate.run with a lane_id needs a description: the message for that lane."
                 .to_string(),
         );
     }
     if lane_id.is_none() && collapsed_len < MIN_DELEGATE_DESCRIPTION_CHARS {
         return Err(format!(
-            "delegate_task needs a brief describing what the lane should do and what it should \
-             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters — a sentence or two)."
+            "delegate.run needs a brief describing what the lane should do and what it should \
+             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters, a sentence or two)."
         ));
     }
 

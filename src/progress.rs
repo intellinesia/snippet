@@ -10,18 +10,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::coordination::{
     BoardEntry, BoardEntryKind, BoardQuery, NewBoardEntry, SNIPPET_AGENT_ID, TaskStatus,
 };
-use crate::llm::NativeToolDefinition;
 use crate::store::Store;
-use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
-
-pub const TOOL_NAME: &str = "report_progress";
+use crate::tools::ToolContext;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MIN_TOOL_CALLS: u32 = 20;
 const RECENT_LABELS: usize = 6;
@@ -77,7 +72,7 @@ pub fn call_label(arguments: &Value) -> String {
 static CLOCKS: LazyLock<Mutex<HashMap<String, Clock>>> = LazyLock::new(Default::default);
 
 fn reporting_session(ctx: &ToolContext) -> Option<&str> {
-    if ctx.lane_origin().is_some() || ctx.is_mission_control() {
+    if ctx.lane_origin().is_some() || ctx.is_lead() {
         return None;
     }
     ctx.durable_session_id()
@@ -89,7 +84,7 @@ pub fn note_tool_call(ctx: &ToolContext, tool: &str, label: String) -> Option<St
     let session = reporting_session(ctx)?;
     let now = Instant::now();
     let mut clocks = CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if tool == TOOL_NAME {
+    if tool == "update_plan" {
         clocks.insert(session.to_string(), Clock::new(now));
         return None;
     }
@@ -124,7 +119,7 @@ pub fn note_tool_call(ctx: &ToolContext, tool: &str, label: String) -> Option<St
         return None;
     }
     Some(format!(
-        "Progress report due: {} tool calls over {} minutes since your last one. Add {TOOL_NAME} to your next batch of tool calls with what you did and why, rather than spending a turn on it.",
+        "Progress report due: {} tool calls over {} minutes since your last one. Update your plan with `update_plan` (marking done steps with a `note`) so your board stays current.",
         clock.tool_calls,
         now.duration_since(clock.since).as_secs() / 60,
     ))
@@ -187,65 +182,6 @@ fn record_progress(ctx: &ToolContext, session: &str, summary: &str) -> Result<St
     Ok(agent)
 }
 
-#[derive(Deserialize)]
-struct ReportArgs {
-    summary: String,
-    #[serde(default)]
-    why: Option<String>,
-    #[serde(default)]
-    learned: Option<String>,
-}
-
-fn report_text(args: &ReportArgs) -> String {
-    let mut text = args.summary.trim().to_string();
-    for (label, part) in [("Why", &args.why), ("Learned", &args.learned)] {
-        if let Some(part) = part.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            text.push_str(&format!("\n{label}: {part}"));
-        }
-    }
-    text
-}
-
-pub struct ReportProgress;
-
-#[async_trait]
-impl Tool for ReportProgress {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: TOOL_NAME.into(),
-            description: "Log important findings, actions or decisions to your agent board. It wakes no one. Use `send_agent_message` for another agent, `post_task_coordination` for task-room messages, and `ask_user` for user questions.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "summary": {"type": "string", "description": "one to three sentences: what you did or found since your last report"},
-                    "why": {"type": "string", "description": "why you did it that way, or why it mattered"},
-                    "learned": {"type": "string", "description": "what would help you or the next agent on similar work"}
-                },
-                "required": ["summary"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: ReportArgs =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        if args.summary.trim().is_empty() {
-            return Err(ToolError::msg("summary must not be empty"));
-        }
-        let summary = report_text(&args);
-        let Some(session) = reporting_session(ctx) else {
-            return Err(ToolError::msg(
-                "only a working session reports progress; a lane reports to the session that started it",
-            ));
-        };
-        let agent = record_progress(ctx, session, &summary).map_err(ToolError::msg)?;
-        Ok(ToolResult::success(
-            json!({"recorded": true, "agent": agent}),
-        ))
-    }
-}
-
 /// The written log lines a ledger reader gets, oldest first. Empty when none.
 pub fn ledger_log(db: &Store, task_id: &str) -> String {
     let rows = db
@@ -272,7 +208,7 @@ pub fn ledger_log(db: &Store, task_id: &str) -> String {
     }
     lines.reverse();
     format!(
-        "\nprogress log so far (read_coordination_board with task_id for more):\n{}",
+        "\nprogress log so far (read.board with task_id for more):\n{}",
         lines.join("\n")
     )
 }
@@ -303,7 +239,7 @@ pub fn inbox_digest(db: &Store, agent: &str) -> String {
         return String::new();
     }
     format!(
-        "What your sessions reported most recently (read_coordination_board for more):\n{}",
+        "What your sessions reported most recently (read.board for more):\n{}",
         lines.join("\n")
     )
 }
@@ -316,4 +252,367 @@ fn digest_line(row: &BoardEntry) -> String {
         row.session_id.as_deref().unwrap_or("no session"),
         clip_summary(&row.summary),
     )
+}
+
+const DESK_STATE_EVENTS: u32 = 8;
+const DESK_STATE_SESSIONS: u32 = 6;
+const DESK_STATE_SNOOZES: usize = 4;
+const DESK_STATE_SUMMARY_CHARS: usize = 90;
+pub const DESK_STATE_MAX_BYTES: usize = 1500;
+
+/// Compact 1-line summary of running or recently active (last 24h, unsettled)
+/// non-lane, non-inbox sessions. Leads keep the device-wide view; other desks
+/// only see sessions they own.
+fn recent_active_sessions(db: &Store, agent_id: &str) -> Vec<String> {
+    let now_s = chrono::Utc::now().timestamp();
+    let cutoff = now_s - 24 * 3600;
+    let device_wide = agent_id == crate::lead::SESSION_ID
+        || db
+            .with_connection(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT lead_agent FROM group_meta WHERE lead_agent = ?1 LIMIT 1")?;
+                stmt.exists(rusqlite::params![agent_id])
+            })
+            .unwrap_or(false);
+    let scope = if device_wide { "" } else { agent_id };
+    let rows: Vec<(String, String, String, String, String, Option<i64>, Option<String>)> = db
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, COALESCE(NULLIF(title, ''), id), status, COALESCE(managed_by, 'human'),
+                        COALESCE(workspace, ''), last_active, result_summary
+                 FROM sessions
+                 WHERE settled_at IS NULL
+                   AND id NOT LIKE '%/lanes/%'
+                   AND id NOT LIKE 'inbox-%'
+                   AND id != 'lead'
+                   AND (?2 = '' OR agent_id = ?2)
+                   AND (status IN ('running', 'waiting_for_input') OR (last_active IS NOT NULL AND last_active >= ?1))
+                 ORDER BY CASE WHEN status IN ('running', 'waiting_for_input') THEN 0 ELSE 1 END,
+                          COALESCE(last_active, 0) DESC
+                 LIMIT 6",
+            )?;
+            let out = stmt
+                .query_map(rusqlite::params![cutoff, scope], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    rows.into_iter()
+        .map(
+            |(id, title, status, managed_by, workspace, last_active, summary)| {
+                let ws_name = std::path::Path::new(&workspace)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("-");
+                let state = if status == "idle" {
+                    let mins = last_active.map(|la| (now_s - la).max(0) / 60).unwrap_or(0);
+                    if mins >= 60 {
+                        format!("idle {}h", mins / 60)
+                    } else {
+                        format!("idle {mins}m")
+                    }
+                } else {
+                    status
+                };
+                let title_short: String = title.chars().take(42).collect();
+                let note = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let clipped: String = clean.chars().take(60).collect();
+                        format!(": {clipped}")
+                    })
+                    .unwrap_or_default();
+                format!("[{title_short}](session:{id}) [{state}, {managed_by}, ws:{ws_name}]{note}")
+            },
+        )
+        .collect()
+}
+
+fn model_line(db: &Store, agent_id: &str) -> Option<String> {
+    let config = std::fs::read_to_string(crate::config::default_config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::config::SnippetConfig>(&raw).ok())?;
+    let work = db
+        .agent_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| config.active_setup.clone());
+    let desk = db
+        .agent_desk_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| work.clone())?;
+    let model = config
+        .setups
+        .as_ref()
+        .and_then(|s| s.get(&desk))
+        .map(|p| p.model.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "default".into());
+    let tail = match work {
+        Some(w) if w != desk => format!("; work sessions: {w}"),
+        _ => String::new(),
+    };
+    Some(format!("  model: {desk} ({model}){tail}"))
+}
+
+/// The desk's live state for its reminder: open events, their deadlines and
+/// the work sessions it is waiting on, capped so it fits every turn.
+pub fn desk_state_render(db: &Store, agent_id: &str) -> String {
+    desk_state_render_excluding(db, agent_id, &[])
+}
+
+/// Same as [`desk_state_render`], omitting events already listed in the
+/// accompanying `<desk_events>` batch so a wake never prints an event twice.
+pub fn desk_state_render_excluding(
+    db: &Store,
+    agent_id: &str,
+    exclude_event_ids: &[&str],
+) -> String {
+    let events: Vec<_> = db
+        .list_open_desk_events(agent_id, DESK_STATE_EVENTS)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !exclude_event_ids.contains(&e.id.as_str()))
+        .collect();
+    let sessions = db
+        .desk_work_sessions(agent_id, DESK_STATE_SESSIONS)
+        .unwrap_or_default();
+    let snoozes = db
+        .list_active_group_snoozes(agent_id, &chrono::Utc::now().to_rfc3339())
+        .unwrap_or_default();
+    let recent = recent_active_sessions(db, agent_id);
+    if events.is_empty() && sessions.is_empty() && snoozes.is_empty() && recent.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["now:".to_string()];
+    if let Ok((used, cap)) =
+        crate::coordination_tools::slot_usage(db, agent_id, &chrono::Utc::now().to_rfc3339())
+    {
+        let hint = if used >= cap {
+            " (at cap: slot.claim)"
+        } else {
+            ""
+        };
+        lines.push(format!("  slots: {used}/{cap}{hint}"));
+    }
+    lines.extend(model_line(db, agent_id));
+    if !snoozes.is_empty() {
+        let mut parts: Vec<String> = snoozes
+            .iter()
+            .take(DESK_STATE_SNOOZES)
+            .map(|s| match s.until_at.as_deref() {
+                Some(until) => format!("{} until {until}", s.thread_id),
+                None => format!("{} until pinged", s.thread_id),
+            })
+            .collect();
+        if snoozes.len() > DESK_STATE_SNOOZES {
+            parts.push(format!("+{} more", snoozes.len() - DESK_STATE_SNOOZES));
+        }
+        lines.push(format!(
+            "  snoozes (group.snooze off=true ends one): {}",
+            parts.join(", ")
+        ));
+    }
+    if events.is_empty() {
+        if exclude_event_ids.is_empty() {
+            lines.push("  events: none open".to_string());
+        }
+    } else {
+        let label = if exclude_event_ids.is_empty() {
+            "  events (event.ack/noop/defer; re=<id> on a call acks it):"
+        } else {
+            "  other open events (event.ack/noop/defer; re=<id> on a call acks it):"
+        };
+        lines.push(label.to_string());
+        for e in &events {
+            let mut line = format!("  - {} {} p{}", e.id, e.kind, e.priority);
+            if e.is_mention {
+                line.push_str(" @");
+            }
+            if let Some(reply) = e.reply_thread.as_deref().or(e.thread_id.as_deref()) {
+                line.push_str(&format!(" reply={reply}"));
+            }
+            if let Some(due) = e.deadline_at.as_deref() {
+                line.push_str(&format!(" due={due}"));
+            }
+            let summary: String = e.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary = match summary.char_indices().nth(DESK_STATE_SUMMARY_CHARS) {
+                Some((cut, _)) => format!("{}…", &summary[..cut]),
+                None => summary,
+            };
+            line.push_str(&format!(": {summary}"));
+            lines.push(line);
+        }
+        let mut deadlines: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|e| e.deadline_at.as_deref().map(|d| (d, e.id.as_str())))
+            .collect();
+        deadlines.sort();
+        if !deadlines.is_empty() {
+            lines.push(format!(
+                "  deadlines: {}",
+                deadlines
+                    .iter()
+                    .map(|(d, id)| format!("{id}@{d}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if !sessions.is_empty() {
+        let now_ts = chrono::Utc::now().timestamp();
+        lines.push("  work:".to_string());
+        for s in &sessions {
+            let quiet = chrono::DateTime::parse_from_rfc3339(&s.updated_at)
+                .ok()
+                .map(|dt| now_ts.saturating_sub(dt.timestamp()))
+                .filter(|&secs| secs >= 24 * 3600)
+                .map(|secs| format!(" quiet={}d", secs / (24 * 3600)))
+                .unwrap_or_default();
+            let ctx = db
+                .context_used_pct(&s.session_id)
+                .map(|pct| format!(" ctx={pct}%"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - session={} task={} reply={}{ctx}{quiet}",
+                s.session_id,
+                s.task_id,
+                s.reply_thread.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    if !recent.is_empty() {
+        lines.push(
+            "  active_sessions (inspect unfamiliar recent ones with read.session):".to_string(),
+        );
+        for r in &recent {
+            lines.push(format!("  - {r}"));
+        }
+    }
+    let mut out = String::new();
+    for line in lines {
+        if out.len() + line.len() + 1 > DESK_STATE_MAX_BYTES - 5 {
+            out.push_str("\n  …");
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod desk_state_tests {
+    use super::*;
+    use crate::coordination::desk_inbox::NewDeskEvent;
+
+    #[test]
+    fn renders_open_events_and_stays_under_the_cap() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(desk_state_render(&store, "a"), "");
+        let now = "2026-11-26T10:00:00Z";
+        store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "dm".into(),
+                    thread_id: Some("direct:a:human".into()),
+                    reply_thread: Some("direct:a:human".into()),
+                    is_mention: true,
+                    summary: "can you check the deploy?".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let reminder = store
+            .create_self_desk_event(
+                "a",
+                "follow up on CI",
+                Some("2026-11-26T12:00:00Z"),
+                None,
+                2,
+                now,
+            )
+            .unwrap();
+        let out = desk_state_render(&store, "a");
+        assert!(out.starts_with("now:"), "{out}");
+        assert!(out.contains("  slots: 0/"), "{out}");
+        assert!(
+            out.contains("dm p0 @ reply=direct:a:human: can you check the deploy?"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{} self p2 due=2026-11-26T12:00:00Z", reminder.id)),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("deadlines: {}@2026-11-26T12:00:00Z", reminder.id)),
+            "{out}"
+        );
+
+        for i in 0..20 {
+            store
+                .enqueue_desk_event(
+                    &NewDeskEvent {
+                        agent_id: "a".into(),
+                        kind: "progress".into(),
+                        reply_thread: Some(format!(
+                            "task-thread-with-a-long-name-{i}-{}",
+                            "x".repeat(60)
+                        )),
+                        deadline_at: Some("2026-11-26T13:00:00Z".into()),
+                        summary: "y".repeat(400),
+                        wake: true,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        let out = desk_state_render(&store, "a");
+        assert!(out.len() <= DESK_STATE_MAX_BYTES, "{}", out.len());
+        assert!(out.ends_with('…'), "{out}");
+    }
+
+    #[test]
+    fn active_sessions_are_scoped_to_the_desk_agent() {
+        let store = Store::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (id, agent) in [("sess-a", "a"), ("sess-b", "b")] {
+            store
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by, last_active, title)
+                         VALUES (?1, 'wk', '/tmp/wk', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?2, 'conversation', 'agent', ?3, ?1)",
+                        rusqlite::params![id, agent, now],
+                    )
+                })
+                .unwrap();
+        }
+        let state = desk_state_render(&store, "a");
+        assert!(state.contains("active_sessions"), "{state}");
+        assert!(state.contains("sess-a"), "{state}");
+        assert!(!state.contains("sess-b"), "{state}");
+        let lead = desk_state_render(&store, crate::lead::SESSION_ID);
+        assert!(lead.contains("sess-a") && lead.contains("sess-b"), "{lead}");
+    }
 }

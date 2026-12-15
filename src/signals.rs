@@ -95,7 +95,7 @@ impl RuntimeSignal {
             ),
             Self::BatchBackpressure { batch_size } => format!(
                 "You issued {batch_size} tool calls in one turn. Large fan-outs are hard to verify \
-                 and recover from — prefer a few focused calls, read the results, then continue."
+                 and recover from. Prefer a few focused calls, read the results, then continue."
             ),
             Self::StuckEscalation {
                 failed_turns,
@@ -109,7 +109,7 @@ impl RuntimeSignal {
                      and what you'd need to continue"
                 };
                 format!(
-                    "Your last {failed_turns} turns of tool calls all failed — the current approach \
+                    "Your last {failed_turns} turns of tool calls all failed: the current approach \
                      is not working. STOP repeating it. Step back: question your assumptions, list \
                      what you know, and try a genuinely different angle (different tool, different \
                      starting point, simplify the step, or investigate the failure itself first); \

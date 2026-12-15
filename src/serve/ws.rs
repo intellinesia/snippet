@@ -87,8 +87,13 @@ pub(crate) async fn attach_ws(
     Query(q): Query<AttachQuery>,
 ) -> Response {
     let on = |v: &Option<String>| v.as_deref().is_some_and(|v| v != "0" && v != "false");
-    let compact = on(&q.compact);
     let stream_delta = on(&q.stream_delta);
+    let wire_mode = match q.enc.as_deref() {
+        Some("zstream") => WireMode::Stream,
+        Some("gzip") => WireMode::Gzip,
+        _ => WireMode::Plain,
+    };
+    let resume = q.from.zip(q.at).filter(|(from, _)| *from > 0);
     if crate::session::is_lane_session_id(&q.session) {
         let Some(state_path) = state_path_for_id(&q.session)
             .filter(|path| crate::session::read_session_meta(path).is_some())
@@ -108,9 +113,10 @@ pub(crate) async fn attach_ws(
                 stream,
                 None,
                 AttachOptions {
-                    compact,
                     stream_delta,
                     read_only: true,
+                    wire_mode,
+                    resume,
                 },
             )
         });
@@ -132,9 +138,10 @@ pub(crate) async fn attach_ws(
                     stream,
                     terms,
                     AttachOptions {
-                        compact,
                         stream_delta,
                         read_only: false,
+                        wire_mode,
+                        resume,
                     },
                 )
             })
@@ -145,9 +152,10 @@ pub(crate) async fn attach_ws(
 
 #[derive(Clone, Copy)]
 struct AttachOptions {
-    compact: bool,
     stream_delta: bool,
     read_only: bool,
+    wire_mode: WireMode,
+    resume: Option<(usize, i64)>,
 }
 
 async fn handle_ws(
@@ -160,14 +168,14 @@ async fn handle_ws(
     options: AttachOptions,
 ) {
     let AttachOptions {
-        compact,
         stream_delta,
         read_only,
+        wire_mode,
+        resume: resume_request,
     } = options;
     let (mut sender, mut receiver) = socket.split();
     let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<usize>)>();
     let history_request_tx = history_tx.clone();
-    let (event_request_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let (ping_tx, mut ping_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
     let push_daemon = daemon.clone();
@@ -190,13 +198,14 @@ async fn handle_ws(
             session_woke: false,
         };
         let mut check_state_next = true;
-        let mut pending_event: Option<usize> = None;
         let mut pending_history: Option<(usize, Option<usize>)> = None;
         let mut pinged = false;
         let mut last_state_fingerprint = None;
         let mut last_events: Vec<crate::harness::HarnessEvent> = Vec::new();
         let mut last_event_offset = 0usize;
         let mut last_lanes_json: Option<String> = None;
+        let mut last_lane_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut last_stream_fp: u64 = 0;
         let mut sent_text = String::new();
         let mut sent_thinking = String::new();
@@ -204,6 +213,14 @@ async fn handle_ws(
         let mut last_queue_revision = 0;
         let mut attach_revision: u64 = 0;
         let mut term_seq: u64 = 0;
+        let mut last_counts: Option<SessionCounts> = None;
+        let mut last_counts_bg_rev: u64 = 0;
+        let mut last_counts_pr_rev: u64 = 0;
+        let mut last_counts_check: Option<tokio::time::Instant> = None;
+        let mut workspace_dir: Option<PathBuf> = None;
+        let mut resume_request = resume_request;
+        let mut packer = Packer::new(wire_mode);
+        let packed = wire_mode != WireMode::Plain;
         let mut last_frame_sent = tokio::time::Instant::now();
         let load_initial = |path: &Path| {
             let path = path.to_path_buf();
@@ -228,12 +245,48 @@ async fn handle_ws(
             } else {
                 None
             };
+            let state_changed = fingerprint.is_some_and(|fp| Some(fp) != last_state_fingerprint)
+                || queue_revision != last_queue_revision;
+            let bg_rev = crate::bg::revision();
+            let pr_rev = super::github_routes::pr_cache_revision();
+            let mut precomputed_counts: Option<SessionCounts> = None;
+            let mut counts_changed = false;
+            if check_state
+                && !state_changed
+                && let Some(ws) = workspace_dir.as_ref()
+                && (last_counts.is_none()
+                    || bg_rev != last_counts_bg_rev
+                    || pr_rev != last_counts_pr_rev
+                    || last_counts_check.is_none_or(|t| t.elapsed() >= COUNTS_TTL_CHECK))
+            {
+                let store = daemon.store.clone();
+                let sid = session.clone();
+                let ws = ws.clone();
+                if let Ok(counts) =
+                    tokio::task::spawn_blocking(move || compute_session_counts(&store, &sid, &ws))
+                        .await
+                {
+                    last_counts_bg_rev = bg_rev;
+                    last_counts_pr_rev = pr_rev;
+                    last_counts_check = Some(tokio::time::Instant::now());
+                    counts_changed = Some(counts) != last_counts;
+                    precomputed_counts = Some(counts);
+                }
+            }
             if let Some(fingerprint) = fingerprint
-                && (Some(fingerprint) != last_state_fingerprint
-                    || queue_revision != last_queue_revision)
+                && (state_changed || counts_changed)
             {
                 let resume = !last_events.is_empty();
-                let loaded = if resume {
+                let resumed = match resume_request.take() {
+                    Some((from, at)) => resume_tail(&state_path, from, at).await,
+                    None => None,
+                };
+                let was_resumed = resumed.is_some();
+                let loaded = if let Some((state, base, from)) = resumed {
+                    last_events = state.events[..from - base].to_vec();
+                    last_event_offset = base;
+                    Some((state, true, base))
+                } else if resume {
                     let path = state_path.clone();
                     let from = last_event_offset;
                     let tail =
@@ -266,7 +319,31 @@ async fn handle_ws(
                             .queued_inputs
                             .retain(|item| !hidden.contains(&item.id));
                     }
+                    workspace_dir =
+                        (!state.workspace.is_empty()).then(|| PathBuf::from(&state.workspace));
+                    let counts = match precomputed_counts {
+                        Some(c) => c,
+                        None => {
+                            let store = daemon.store.clone();
+                            let sid = session.clone();
+                            let ws = workspace_dir.clone();
+                            let computed = tokio::task::spawn_blocking(move || match ws {
+                                Some(ref dir) if dir.is_dir() => {
+                                    compute_session_counts(&store, &sid, dir)
+                                }
+                                _ => SessionCounts::default(),
+                            })
+                            .await
+                            .unwrap_or_default();
+                            last_counts_bg_rev = crate::bg::revision();
+                            last_counts_pr_rev = super::github_routes::pr_cache_revision();
+                            last_counts_check = Some(tokio::time::Instant::now());
+                            computed
+                        }
+                    };
+                    last_counts = Some(counts);
                     let events = std::mem::take(&mut state.events);
+                    let mut backfill: Option<serde_json::Value> = None;
                     if let Ok(mut v) = serde_json::to_value(&state) {
                         if let Some(o) = v.as_object_mut() {
                             o.remove("messages");
@@ -285,11 +362,24 @@ async fn handle_ws(
                                 o.remove("rate_limit");
                             }
                         }
-                        if compact
-                            && let Some(lanes) = v.get_mut("lanes").and_then(|l| l.as_array_mut())
-                        {
-                            trim_finished_lanes(lanes, &session);
+                        if let Some(lanes) = v.get_mut("lanes").and_then(|l| l.as_array_mut()) {
+                            for (lane_json, record) in lanes.iter_mut().zip(state.lanes.iter()) {
+                                crate::lanes::attach_recent(lane_json, record);
+                            }
                         }
+                        let lane_map: std::collections::HashMap<String, String> = v
+                            .get("lanes")
+                            .and_then(|l| l.as_array())
+                            .map(|lanes| {
+                                lanes
+                                    .iter()
+                                    .filter_map(|lane| {
+                                        let id = lane.get("id")?.as_str()?.to_string();
+                                        Some((id, lane.to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let lanes_json = v
                             .get("lanes")
                             .map(|l| l.to_string())
@@ -297,15 +387,43 @@ async fn handle_ws(
                         attach_revision = attach_revision.wrapping_add(1);
                         if let Some(o) = v.as_object_mut() {
                             o.insert("revision".into(), serde_json::json!(attach_revision));
+                            o.insert("counts".into(), serde_json::json!(counts));
                             if continuous {
-                                let tail = &events[last_events.len()..];
                                 let total_events = last_event_offset + events.len();
                                 o.insert("wire".into(), serde_json::json!("delta"));
-                                o.insert("new_events".into(), wire_events(tail, compact));
+                                let mut added = wire_events_slice(&events, last_events.len());
+                                stamp_event_times(
+                                    &state_path,
+                                    last_event_offset + last_events.len(),
+                                    &mut added,
+                                )
+                                .await;
+                                o.insert("new_events".into(), added);
                                 o.insert("event_count".into(), serde_json::json!(events.len()));
                                 o.insert("total_events".into(), serde_json::json!(total_events));
+                                if was_resumed {
+                                    o.insert("resumed".into(), serde_json::json!(true));
+                                }
                                 if last_lanes_json.as_deref() == Some(lanes_json.as_str()) {
                                     o.remove("lanes");
+                                } else if packed
+                                    && !last_lane_map.is_empty()
+                                    && let Some(serde_json::Value::Array(lanes)) = o.remove("lanes")
+                                {
+                                    let ids: Vec<serde_json::Value> = lanes
+                                        .iter()
+                                        .map(|lane| lane.get("id").cloned().unwrap_or_default())
+                                        .collect();
+                                    let patch: Vec<serde_json::Value> = lanes
+                                        .into_iter()
+                                        .filter(|lane| {
+                                            let id = lane.get("id").and_then(|i| i.as_str());
+                                            id.and_then(|id| last_lane_map.get(id))
+                                                != Some(&lane.to_string())
+                                        })
+                                        .collect();
+                                    o.insert("lanes_patch".into(), serde_json::json!(patch));
+                                    o.insert("lane_ids".into(), serde_json::json!(ids));
                                 } else if !o.contains_key("lanes") {
                                     o.insert("lanes".into(), serde_json::json!([]));
                                 }
@@ -315,18 +433,38 @@ async fn handle_ws(
                                 let start = base_offset + rel_start;
                                 last_event_offset = start;
                                 o.insert("wire".into(), serde_json::json!("snapshot"));
-                                o.insert(
-                                    "events".into(),
-                                    wire_events(&events[rel_start..], compact),
-                                );
-                                o.insert("event_offset".into(), serde_json::json!(start));
+                                let mut window = wire_events_slice(&events, rel_start);
+                                stamp_event_times(&state_path, start, &mut window).await;
+                                let older = if packed {
+                                    split_first_paint(&mut window)
+                                } else {
+                                    Vec::new()
+                                };
+                                let shown_start = start + older.len();
+                                if !older.is_empty() {
+                                    backfill = Some(serde_json::json!({
+                                        "wire": "history",
+                                        "events": older,
+                                        "start": start,
+                                        "end": shown_start,
+                                        "has_older": start > 0,
+                                    }));
+                                }
+                                o.insert("events".into(), window);
+                                o.insert("event_offset".into(), serde_json::json!(shown_start));
                                 last_events = events[rel_start..].to_vec();
                             }
                         }
                         last_lanes_json = Some(lanes_json);
+                        last_lane_map = lane_map;
                         last_queue_revision = queue_revision;
                         if let Ok(json) = serde_json::to_string(&v) {
-                            if sender.send(Message::Text(json.into())).await.is_err() {
+                            if !send_wire(&mut sender, json, &mut packer).await {
+                                break;
+                            }
+                            if let Some(frame) = backfill.take()
+                                && !send_wire(&mut sender, frame.to_string(), &mut packer).await
+                            {
                                 break;
                             }
                             last_frame_sent = tokio::time::Instant::now();
@@ -369,7 +507,7 @@ async fn handle_ws(
                     sent_text = snap;
                     sent_thinking = think;
                     if let Ok(json) = serde_json::to_string(&frame)
-                        && sender.send(Message::Text(json.into())).await.is_err()
+                        && !send_wire(&mut sender, json, &mut packer).await
                     {
                         break;
                     }
@@ -401,35 +539,10 @@ async fn handle_ws(
                         "alive": alive,
                     });
                     if let Ok(json) = serde_json::to_string(&frame)
-                        && sender.send(Message::Text(json.into())).await.is_err()
+                        && !send_wire(&mut sender, json, &mut packer).await
                     {
                         break 'attach;
                     }
-                }
-            }
-            let event_request = match pending_event.take().or_else(|| event_rx.try_recv().ok()) {
-                Some(index) => {
-                    let path = state_path.clone();
-                    tokio::task::spawn_blocking(move || read_session_state_tail(&path, index))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(state, _)| (index, state))
-                }
-                None => None,
-            };
-            if let Some((index, state)) = event_request {
-                let frame = serde_json::json!({
-                    "wire": "event",
-                    "index": index,
-                    "event": state.events.first(),
-                });
-                if sender
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
                 }
             }
             if let Some((before, limit)) = pending_history
@@ -469,18 +582,16 @@ async fn handle_ws(
                 };
                 if let Some((events, start, end)) = paged {
                     let has_older = start > 0;
+                    let mut page = wire_events(&events);
+                    stamp_event_times(&state_path, start, &mut page).await;
                     let frame = serde_json::json!({
                         "wire": "history",
-                        "events": wire_events(&events, compact),
+                        "events": page,
                         "start": start,
                         "end": end,
                         "has_older": has_older,
                     });
-                    if sender
-                        .send(Message::Text(frame.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                    if !send_wire(&mut sender, frame.to_string(), &mut packer).await {
                         break;
                     }
                     last_frame_sent = tokio::time::Instant::now();
@@ -503,7 +614,6 @@ async fn handle_ws(
                 (last_frame_sent + HEARTBEAT).min(tokio::time::Instant::now() + PUSH_FALLBACK_TICK);
             tokio::select! {
                 _ = signals.changed() => {}
-                Some(index) = event_rx.recv() => pending_event = Some(index),
                 Some(request) = history_rx.recv() => pending_history = Some(request),
                 Some(()) = ping_rx.recv() => pinged = true,
                 _ = tokio::time::sleep_until(deadline) => check_state_next = true,
@@ -540,12 +650,6 @@ async fn handle_ws(
                         let _ = history_request_tx.send((before, limit));
                         continue;
                     }
-                    if val.get("kind").and_then(|k| k.as_str()) == Some("event") {
-                        if let Some(index) = val.get("index").and_then(|v| v.as_u64()) {
-                            let _ = event_request_tx.send(index as usize);
-                        }
-                        continue;
-                    }
                     if let Some(nonce) = val.get("nonce").and_then(|n| n.as_str())
                         && let Some(kind) = val.get("kind").and_then(|k| k.as_str())
                     {
@@ -557,6 +661,7 @@ async fn handle_ws(
                                 | "answer"
                                 | "approve"
                                 | "approve_all"
+                                | "approve_rule"
                                 | "deny"
                                 | "queue"
                                 | "unqueue"
@@ -571,8 +676,94 @@ async fn handle_ws(
                 if read_only {
                     continue;
                 }
+                let parsed_val = serde_json::from_str::<serde_json::Value>(t.as_str()).ok();
                 if let Ok(input) = serde_json::from_str::<LoopInput>(t.as_str()) {
-                    if let LoopInput::Answer(text) = &input
+                    let via = parsed_val
+                        .as_ref()
+                        .and_then(|v| v.get("via"))
+                        .and_then(|v| v.as_str())
+                        .filter(|v| {
+                            matches!(
+                                *v,
+                                "app" | "notification" | "desk" | "tui" | "voice" | "agent"
+                            )
+                        })
+                        .unwrap_or("app");
+                    let by = parsed_val
+                        .as_ref()
+                        .and_then(|v| v.get("by"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("human");
+                    if matches!(
+                        input.inner(),
+                        LoopInput::UserMessage(_)
+                            | LoopInput::Answer(_)
+                            | LoopInput::Queue(_)
+                            | LoopInput::SteerQueued(_)
+                            | LoopInput::Approve
+                            | LoopInput::ApproveAll
+                            | LoopInput::ApproveRule
+                            | LoopInput::Deny
+                    ) {
+                        let _ = daemon
+                            .store
+                            .set_session_user_seen(&session, crate::session::now_unix_secs());
+                    }
+                    // When the user steps in and drives an agent-managed work
+                    // session directly, ownership transfers to the user.
+                    if by == "human"
+                        && matches!(
+                            input.inner(),
+                            LoopInput::UserMessage(_)
+                                | LoopInput::Queue(_)
+                                | LoopInput::SteerQueued(_)
+                        )
+                        && !crate::session::is_inbox_session_id(&session)
+                        && session != crate::lead::SESSION_ID
+                        && daemon
+                            .store
+                            .session_managed_by(&session)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("agent")
+                    {
+                        let prev_desk =
+                            crate::coordination::origin::managing_desk(&daemon.store, &session);
+                        let _ = daemon.store.set_session_managed_by(&session, "human");
+                        if let Some(desk) = prev_desk {
+                            let label =
+                                crate::coordination::origin::session_label(&daemon.store, &session);
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let _ = daemon.store.enqueue_desk_event(
+                                &crate::coordination::desk_inbox::NewDeskEvent {
+                                    agent_id: desk,
+                                    kind: "session".into(),
+                                    thread_id: None,
+                                    reply_thread: None,
+                                    source_ref: Some(format!(
+                                        "takeover:{session}:{}",
+                                        crate::session::now_unix_secs()
+                                    )),
+                                    priority: 10,
+                                    is_mention: false,
+                                    summary: format!(
+                                        "The user took over session {label} ({session}); hands off unless asked."
+                                    ),
+                                    payload: Some(serde_json::json!({
+                                        "session": session,
+                                        "event": "user_takeover",
+                                    })),
+                                    deadline_at: None,
+                                    wake: false,
+                                },
+                                &now,
+                            );
+                        }
+                    }
+                    if let LoopInput::Answer(text) = input.inner()
                         && let Some(question) =
                             direct::latest_question_event(&daemon.store, &session)
                     {
@@ -585,7 +776,7 @@ async fn handle_ws(
                         );
                     }
                     if matches!(
-                        input,
+                        input.inner(),
                         LoopInput::UserMessage(_)
                             | LoopInput::Queue(_)
                             | LoopInput::Answer(_)
@@ -594,9 +785,21 @@ async fn handle_ws(
                     ) {
                         crate::speech::cancel_all("interrupted");
                     }
-                    if matches!(input, LoopInput::UserMessage(_)) && resume_lean(&session, true) {
+                    if matches!(input.inner(), LoopInput::UserMessage(_))
+                        && resume_lean(&session, true)
+                    {
                         daemon.deliver(&session, LoopInput::ContinueLean).await;
                     }
+                    let input = match input {
+                        LoopInput::Approve
+                        | LoopInput::ApproveAll
+                        | LoopInput::ApproveRule
+                        | LoopInput::Deny
+                        | LoopInput::Answer(_)
+                        | LoopInput::UserMessage(_)
+                        | LoopInput::Interrupt => input.with_source(by, via),
+                        other => other,
+                    };
                     daemon.deliver(&session, input).await;
                 }
             }
@@ -607,41 +810,245 @@ async fn handle_ws(
     push.abort();
 }
 
-const TRIMMED_SUMMARY_CHARS: usize = 600;
+const HEARTBEAT: Duration = Duration::from_secs(5);
+const RESUME_CONTEXT_EVENTS: usize = 64;
+const PACK_MIN_BYTES: usize = 1024;
+const PACK_CHUNK_BYTES: usize = 16 * 1024;
+const PACK_BLOCKING_BYTES: usize = 256 * 1024;
+const PACK_FLAG_BASE: u8 = 0x80;
+const PACK_FLAG_FINAL: u8 = 0x01;
+const PACK_FLAG_GZIP: u8 = 0x02;
+const PACK_FLAG_STREAM: u8 = 0x04;
+const FIRST_PAINT_BYTES: usize = 32 * 1024;
+const FIRST_PAINT_MIN_EVENTS: usize = 12;
 
-/// Finished lanes keep their card fields; the full text is `GET /session/lane`.
-fn trim_finished_lanes(lanes: &mut [serde_json::Value], session: &str) {
-    for lane in lanes {
-        let Some(o) = lane.as_object_mut() else {
-            continue;
-        };
-        if matches!(
-            o.get("status").and_then(|s| s.as_str()),
-            Some("running" | "paused")
-        ) {
-            continue;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireMode {
+    Plain,
+    Gzip,
+    Stream,
+}
+
+struct Packer {
+    mode: WireMode,
+    stream: Option<Box<flate2::Compress>>,
+}
+
+impl Packer {
+    fn new(mode: WireMode) -> Self {
+        let stream = (mode == WireMode::Stream)
+            .then(|| Box::new(flate2::Compress::new(flate2::Compression::new(6), false)));
+        Self { mode, stream }
+    }
+}
+
+fn deflate_sync(z: &mut flate2::Compress, input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 3 + 256);
+    let mut consumed = 0usize;
+    loop {
+        if out.capacity() - out.len() < 1024 {
+            out.reserve(out.capacity().max(4096));
         }
-        let mut trimmed = false;
-        for key in ["handoff", "report", "activity_log"] {
-            trimmed |= o.remove(key).is_some();
-        }
-        if let Some(summary) = o.get("summary").and_then(|s| s.as_str())
-            && summary.chars().count() > TRIMMED_SUMMARY_CHARS
-        {
-            let short: String = summary.chars().take(TRIMMED_SUMMARY_CHARS).collect();
-            o.insert("summary".into(), serde_json::json!(format!("{short}…")));
-            trimmed = true;
-        }
-        if trimmed {
-            o.insert("trimmed".into(), serde_json::json!(true));
-            o.insert("session".into(), serde_json::json!(session));
+        let before = z.total_in();
+        z.compress_vec(&input[consumed..], &mut out, flate2::FlushCompress::Sync)
+            .ok()?;
+        consumed += (z.total_in() - before) as usize;
+        if consumed >= input.len() && out.len() < out.capacity() {
+            return Some(out);
         }
     }
 }
 
-const HEARTBEAT: Duration = Duration::from_secs(5);
+fn split_first_paint(window: &mut serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(list) = window.as_array_mut() else {
+        return Vec::new();
+    };
+    let mut bytes = 0usize;
+    let mut keep = 0usize;
+    for event in list.iter().rev() {
+        let size = event.to_string().len();
+        if keep >= FIRST_PAINT_MIN_EVENTS && bytes + size > FIRST_PAINT_BYTES {
+            break;
+        }
+        bytes += size;
+        keep += 1;
+    }
+    let split = list.len() - keep;
+    list.drain(..split).collect()
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 4),
+        flate2::Compression::new(5),
+    );
+    enc.write_all(raw).ok()?;
+    enc.finish().ok()
+}
+
+async fn send_wire<S>(sender: &mut S, json: String, packer: &mut Packer) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    if packer.mode == WireMode::Stream {
+        let Some(mut z) = packer.stream.take() else {
+            return false;
+        };
+        let out = if json.len() >= PACK_BLOCKING_BYTES {
+            match tokio::task::spawn_blocking(move || {
+                let out = deflate_sync(&mut z, json.as_bytes());
+                (z, out)
+            })
+            .await
+            {
+                Ok((z, out)) => {
+                    packer.stream = Some(z);
+                    out
+                }
+                Err(_) => return false,
+            }
+        } else {
+            let out = deflate_sync(&mut z, json.as_bytes());
+            packer.stream = Some(z);
+            out
+        };
+        let Some(out) = out else {
+            return false;
+        };
+        for message in pack_messages(&out, PACK_FLAG_STREAM) {
+            if sender.send(Message::Binary(message.into())).await.is_err() {
+                return false;
+            }
+        }
+        return true;
+    }
+    if packer.mode == WireMode::Plain || json.len() < PACK_MIN_BYTES {
+        return sender.send(Message::Text(json.into())).await.is_ok();
+    }
+    let gz = if json.len() >= PACK_BLOCKING_BYTES {
+        let raw = json.clone();
+        tokio::task::spawn_blocking(move || gzip_bytes(raw.as_bytes()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        gzip_bytes(json.as_bytes())
+    };
+    let Some(gz) = gz else {
+        return sender.send(Message::Text(json.into())).await.is_ok();
+    };
+    drop(json);
+    for message in pack_messages(&gz, PACK_FLAG_GZIP) {
+        if sender.send(Message::Binary(message.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn pack_messages(gz: &[u8], kind: u8) -> Vec<Vec<u8>> {
+    let count = gz.len().div_ceil(PACK_CHUNK_BYTES).max(1);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let chunk =
+            &gz[(i * PACK_CHUNK_BYTES).min(gz.len())..((i + 1) * PACK_CHUNK_BYTES).min(gz.len())];
+        let mut flag = PACK_FLAG_BASE | kind;
+        if i + 1 == count {
+            flag |= PACK_FLAG_FINAL;
+        }
+        let mut message = Vec::with_capacity(chunk.len() + 1);
+        message.push(flag);
+        message.extend_from_slice(chunk);
+        out.push(message);
+    }
+    out
+}
+
+async fn resume_tail(
+    path: &Path,
+    from: usize,
+    at: i64,
+) -> Option<(crate::harness::HarnessState, usize, usize)> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let held = crate::session::read_event_times(&path, from - 1, 1)?;
+        if held.first().copied().flatten() != Some(at) {
+            return None;
+        }
+        let base = from.saturating_sub(RESUME_CONTEXT_EVENTS);
+        let (state, count) = read_session_state_tail(&path, base)?;
+        (count >= from && base + state.events.len() == count).then_some((state, base, from))
+    })
+    .await
+    .ok()
+    .flatten()
+}
 // Backstop for writers that bypass the change signals (e.g. another process).
 const PUSH_FALLBACK_TICK: Duration = Duration::from_secs(1);
+const COUNTS_TTL_CHECK: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+struct SessionCounts {
+    changed_files: usize,
+    open_prs: usize,
+    processes: usize,
+}
+
+fn compute_session_counts(
+    store: &crate::store::Store,
+    session: &str,
+    workspace: &Path,
+) -> SessionCounts {
+    let changed_files = store
+        .get_session_row(session)
+        .ok()
+        .flatten()
+        .and_then(|row| {
+            let is_git = crate::session_stats::git_branch(workspace).is_some();
+            let raw = if is_git {
+                row.total_changes.or(row.last_changes)
+            } else {
+                row.last_changes
+            };
+            raw.as_deref()
+                .and_then(|j| serde_json::from_str::<crate::session_stats::Changes>(j).ok())
+        })
+        .map(|c| c.files as usize)
+        .unwrap_or(0);
+    let open_prs = super::github_routes::cached_open_pr_count(session, workspace);
+    let processes = crate::bg::running_count(workspace);
+    SessionCounts {
+        changed_files,
+        open_prs,
+        processes,
+    }
+}
+
+/// Adds each wire event's persisted write time (`at_ms`, unix ms) so clients
+/// can time a turn from its events; `start` is the first event's absolute
+/// index. A separate key, because `Decision` and `SessionHandoff` already
+/// carry their own `at` in seconds.
+async fn stamp_event_times(path: &Path, start: usize, events: &mut serde_json::Value) {
+    let Some(list) = events.as_array_mut() else {
+        return;
+    };
+    if list.is_empty() {
+        return;
+    }
+    let (path, len) = (path.to_path_buf(), list.len());
+    let times =
+        tokio::task::spawn_blocking(move || crate::session::read_event_times(&path, start, len))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    for (event, at) in list.iter_mut().zip(times) {
+        if let (Some(o), Some(at)) = (event.as_object_mut(), at) {
+            o.insert("at_ms".into(), serde_json::json!(at));
+        }
+    }
+}
 
 fn load_initial_state(path: &Path) -> Option<(crate::harness::HarnessState, usize)> {
     if let Some(mut meta) = crate::session::read_session_meta(path)
@@ -793,25 +1200,6 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn finished_lanes_are_trimmed_and_running_ones_kept_whole() {
-        let mut lanes = vec![
-            serde_json::json!({"id": "lane-1", "status": "completed", "report": "r", "handoff": "h", "summary": "x".repeat(700), "transcript": "t"}),
-            serde_json::json!({"id": "lane-2", "status": "running", "handoff": "h", "activity_log": [1]}),
-        ];
-        trim_finished_lanes(&mut lanes, "s1");
-        assert!(lanes[0].get("report").is_none() && lanes[0].get("handoff").is_none());
-        assert_eq!(lanes[0]["trimmed"], true);
-        assert_eq!(lanes[0]["session"], "s1");
-        assert_eq!(lanes[0]["transcript"], "t");
-        assert_eq!(
-            lanes[0]["summary"].as_str().unwrap().chars().count(),
-            TRIMMED_SUMMARY_CHARS + 1
-        );
-        assert_eq!(lanes[1]["handoff"], "h");
-        assert!(lanes[1].get("trimmed").is_none());
-    }
-
     fn signals_for(
         stream: &crate::llm::StreamHandle,
     ) -> (AttachSignals, tokio::sync::watch::Sender<()>) {
@@ -893,7 +1281,7 @@ fn stream_frame(
 
 #[cfg(test)]
 mod stream_frame_tests {
-    use super::stream_frame;
+    use super::{SessionCounts, compute_session_counts, stream_frame};
 
     #[test]
     fn voice_flag_only_on_voice_turns() {
@@ -902,5 +1290,39 @@ mod stream_frame_tests {
         let plain = stream_frame(true, "hi", "", true, false);
         assert!(plain.get("voice").is_none());
         assert_eq!(plain["append"], true);
+    }
+
+    #[test]
+    fn compute_session_counts_reads_diff_stats_and_bg_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store
+            .save_session_scalar(
+                "s1",
+                "k1",
+                &tmp.path().display().to_string(),
+                Some("t"),
+                "idle",
+                "{}",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        store.record_turn_changes("s1", 4, 10, 2).unwrap();
+
+        let counts = compute_session_counts(&store, "s1", tmp.path());
+        assert_eq!(
+            counts,
+            SessionCounts {
+                changed_files: 4,
+                open_prs: 0,
+                processes: 0,
+            }
+        );
+
+        let pid = std::process::id();
+        crate::bg::record(tmp.path(), "p1", "sleep 10", None, pid, None).unwrap();
+        let counts = compute_session_counts(&store, "s1", tmp.path());
+        assert_eq!(counts.processes, 1);
     }
 }

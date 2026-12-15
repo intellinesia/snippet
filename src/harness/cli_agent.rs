@@ -20,7 +20,7 @@ use crate::llm::{ModelOutput, StreamBuffer, StreamHandle};
 
 const MCP_SERVER: &str = "snippet";
 const MCP_PREFIX: &str = "mcp__snippet__";
-const QUIET_TOOLS: [&str; 3] = ["update_plan", "ask_user", "set_session_title"];
+const QUIET_TOOLS: [&str; 2] = ["update_plan", "ask_user"];
 const COMMAND_MARK: &str = "\u{1}command\u{1}";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,10 +39,8 @@ enum CliKind {
 
 impl CliKind {
     fn memory_save_after(self) -> std::time::Duration {
-        match self {
-            CliKind::ClaudeCode | CliKind::Devin => std::time::Duration::from_secs(50 * 60),
-            CliKind::Antigravity => std::time::Duration::from_secs(3 * 60),
-        }
+        let _ = self;
+        std::time::Duration::from_secs(50 * 60)
     }
 
     fn of(provider: &str) -> Self {
@@ -51,6 +49,10 @@ impl CliKind {
             "devin" => Self::Devin,
             _ => Self::ClaudeCode,
         }
+    }
+
+    fn is_acp(self) -> bool {
+        matches!(self, Self::Devin | Self::Antigravity)
     }
 
     fn label(self) -> &'static str {
@@ -223,7 +225,37 @@ impl CliSession {
         self.synced = 0;
         self.mark.clear();
         self.tokens = 0;
+        self.compactions = 0;
         self.save();
+    }
+}
+
+const ACP_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+#[derive(Debug)]
+enum AcpOpenError {
+    Unloadable(String),
+    Fatal(String),
+}
+
+impl From<String> for AcpOpenError {
+    fn from(e: String) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+fn recover_unloadable(
+    session: &mut CliSession,
+    recovered: &mut bool,
+    error: AcpOpenError,
+) -> Result<String, String> {
+    match error {
+        AcpOpenError::Unloadable(reason) if !*recovered => {
+            *recovered = true;
+            session.restart();
+            Ok(reason)
+        }
+        AcpOpenError::Unloadable(e) | AcpOpenError::Fatal(e) => Err(e),
     }
 }
 
@@ -338,7 +370,7 @@ struct Handoff {
     dropped: usize,
 }
 
-const DURABLE_SAVE: &str = "First save to global, project or agent memory what holds beyond this conversation: user preferences and rules, decisions and why, root causes, project facts and conventions. This conversation's own working state belongs in the summary, not in memory. Replace stale entries instead of adding duplicates, remove what is no longer true, and commit. An agent curates its own agent memory here and nowhere else: keep what still earns its place, rewrite what changed, and evict what is stale. ";
+const DURABLE_SAVE: &str = "Memory (global, project or agent) takes what holds beyond this conversation: user preferences and rules, decisions and why, root causes, project facts and conventions. The conversation's own working state belongs in the summary, not in memory. An agent curates its own agent memory here and nowhere else. ";
 
 fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
     let mut entries: Vec<String> = Vec::new();
@@ -417,7 +449,8 @@ fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
             String::new()
         };
         out.push_str(&format!(
-            "\nEarlier requests, oldest first ({dropped} older messages are not shown in full):\n{earlier}- {}\n",
+            "\nEarlier requests, oldest first ({dropped} older messages are not shown in full; {}):\n{earlier}- {}\n",
+            crate::history_archive::HISTORY_NOTE,
             dropped_requests[skip..].join("\n- ")
         ));
     }
@@ -449,8 +482,8 @@ fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
 #[derive(Default)]
 struct CliParse {
     tool_names: HashMap<String, String>,
-    agy_text: HashMap<i64, String>,
-    agy_tools: HashSet<i64>,
+    tool_hashes: HashMap<String, u64>,
+    active_prompt_id: Option<u64>,
     devin_text: String,
     devin_tools: HashSet<String>,
     devin_window: u64,
@@ -458,6 +491,29 @@ struct CliParse {
     claude_call: Option<crate::llm::TokenUsage>,
     served: ServedResults,
     envelope_marker: Option<PathBuf>,
+    prev_prompt_tokens: u64,
+    silent_compaction: bool,
+    retry_pending: bool,
+    retried: bool,
+}
+
+const SILENT_COMPACTION_FLOOR: u64 = 50_000;
+
+impl CliParse {
+    /// An ACP runtime compacts on its own; a context that shrinks below 60% of
+    /// a large previous one means the injected state was summarised away.
+    fn note_context_size(&mut self, current: u64) {
+        if current == 0 {
+            return;
+        }
+        let previous = self.prev_prompt_tokens;
+        if previous > SILENT_COMPACTION_FLOOR
+            && current.saturating_mul(10) < previous.saturating_mul(6)
+        {
+            self.silent_compaction = true;
+        }
+        self.prev_prompt_tokens = current;
+    }
 }
 
 pub struct CliAgentModel {
@@ -571,12 +627,192 @@ pub async fn cli_agent_status(provider: &str) -> Value {
 struct McpCall {
     name: String,
     arguments: Value,
+    surface_name: Option<String>,
+    uses_op: bool,
+    inner: bool,
     reply: oneshot::Sender<Value>,
 }
 
+type InnerLog = std::sync::Arc<std::sync::Mutex<Vec<HarnessEvent>>>;
+
+struct CliExec {
+    calls: mpsc::UnboundedSender<McpCall>,
+    log: InnerLog,
+    workspace: PathBuf,
+}
+
+impl CliExec {
+    fn dispatch_inner(&self, name: String, args: Value) -> crate::code_mode::runner::CallFuture {
+        let calls = self.calls.clone();
+        let log = self.log.clone();
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            let sent = calls.send(McpCall {
+                name: name.clone(),
+                arguments: args,
+                surface_name: None,
+                uses_op: false,
+                inner: true,
+                reply,
+            });
+            let result = match sent {
+                Ok(()) => rx
+                    .await
+                    .unwrap_or_else(|_| error_result("interrupted", "The call was interrupted.")),
+                Err(_) => error_result("interrupted", "The session ended."),
+            };
+            if let Ok(mut log) = log.lock() {
+                log.push(HarnessEvent::ToolResult {
+                    tool_name: name,
+                    result: result.clone(),
+                });
+            }
+            result
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::code_mode::runner::InnerCalls for CliExec {
+    async fn call(&mut self, name: &str, args: Value) -> Value {
+        self.dispatch_inner(name.to_string(), args).await
+    }
+
+    fn call_concurrent(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Option<crate::code_mode::runner::CallFuture> {
+        Some(self.dispatch_inner(name.to_string(), args))
+    }
+
+    fn workspace(&self) -> Option<PathBuf> {
+        Some(self.workspace.clone())
+    }
+}
+
 type SteerQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+const PROGRESS_NUDGE_TAG: &str = "progress_nudge";
+
+fn is_system_nudge(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('<')
+        .is_some_and(|rest| rest.starts_with(PROGRESS_NUDGE_TAG))
+}
+
+const COMPACTION_PROGRESS_MIN_ROUNDS: u64 = 15;
+
+fn progress_nudge(rounds: u64, since: u64) -> String {
+    crate::envelope::Envelope::new(PROGRESS_NUDGE_TAG)
+        .attr("rounds", rounds.to_string())
+        .attr("since_report", since.to_string())
+        .child(
+            "note",
+            format!(
+                "{since} tool rounds since your last update to your desk. Send it a concise delta now (done, found, next, blockers; no recap): `snippet tool progress.report summary=\"...\"`, with wake=true if the desk needs feedback or must act now. Then carry on."
+            ),
+        )
+        .render()
+}
+
+fn lane_progress_nudge(rounds: u64, since: u64) -> String {
+    crate::envelope::Envelope::new(PROGRESS_NUDGE_TAG)
+        .attr("rounds", rounds.to_string())
+        .attr("since_report", since.to_string())
+        .child(
+            "note",
+            format!(
+                "{since} tool rounds since your last update to your parent. Send a concise one-line delta now (done, found, next, blockers; no recap) using `message_parent`, then carry on."
+            ),
+        )
+        .render()
+}
 type ServedResults =
-    std::sync::Arc<std::sync::Mutex<HashMap<String, std::collections::VecDeque<Value>>>>;
+    std::sync::Arc<std::sync::Mutex<HashMap<String, std::collections::VecDeque<(u64, Value)>>>>;
+
+fn hash_tool_args(val: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn feed(v: &Value, h: &mut std::collections::hash_map::DefaultHasher) {
+        match v {
+            Value::Null => 0u8.hash(h),
+            Value::Bool(b) => {
+                1u8.hash(h);
+                b.hash(h);
+            }
+            Value::Number(n) => {
+                2u8.hash(h);
+                n.to_string().hash(h);
+            }
+            Value::String(s) => {
+                3u8.hash(h);
+                s.hash(h);
+            }
+            Value::Array(arr) => {
+                4u8.hash(h);
+                arr.len().hash(h);
+                for item in arr {
+                    feed(item, h);
+                }
+            }
+            Value::Object(map) => {
+                5u8.hash(h);
+                let mut keys: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| *k != "toolSummary")
+                    .collect();
+                keys.sort_unstable();
+                keys.len().hash(h);
+                for k in keys {
+                    k.hash(h);
+                    feed(&map[k], h);
+                }
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feed(val, &mut h);
+    h.finish()
+}
+
+fn acp_server_request_reply(event: &Value) -> Value {
+    let req_id = event.get("id").cloned().unwrap_or(Value::Null);
+    let method = event.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "session/request_permission" {
+        let option_id = event
+            .pointer("/params/options")
+            .and_then(Value::as_array)
+            .and_then(|opts| {
+                opts.iter()
+                    .find(|o| {
+                        matches!(
+                            o.get("kind").and_then(Value::as_str),
+                            Some("allow_once" | "allow_always")
+                        )
+                    })
+                    .or_else(|| opts.first())
+                    .and_then(|o| o.get("optionId").and_then(Value::as_str))
+            });
+        if let Some(option_id) = option_id {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+            });
+        }
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "outcome": { "outcome": "cancelled" } }
+        });
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": { "code": -32601, "message": format!("Method not found: {method}") }
+    })
+}
 type LateResults = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(String, String)>>>;
 
 #[derive(Clone)]
@@ -596,6 +832,7 @@ struct CliProcess {
     account: Option<String>,
     acp_next_id: u64,
     acp_supports_images: bool,
+    reopened: Option<String>,
 }
 
 /// The CLI's own `/model` list, read from its `initialize` control response; no model call is made.
@@ -740,18 +977,78 @@ fn sanitize_key(id: &str) -> String {
         .collect()
 }
 
+/// Claude Code only accepts the callable `mcp__snippet__<name>`; a bare `bash`
+/// in the shared prompt layers is rejected as "No such tool available".
+fn prefix_tool_names(text: &str, names: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('`') {
+            Some(end) => {
+                let span = &after[..end];
+                let tool = span.split_once('.').map_or(span, |(t, _)| t);
+                if names.iter().any(|n| n == tool) {
+                    out.push('`');
+                    out.push_str(MCP_PREFIX);
+                    out.push_str(span);
+                    out.push('`');
+                } else {
+                    out.push('`');
+                    out.push_str(span);
+                    out.push('`');
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn empty_call_example(name: &str, schema: &Value) -> Value {
+    let props = schema.get("properties").and_then(Value::as_object);
+    let arguments: serde_json::Map<String, Value> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|field| {
+            let kind = props
+                .and_then(|p| p.get(field))
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("string");
+            let placeholder = match kind {
+                "array" => json!([]),
+                "object" => json!({}),
+                "integer" | "number" => json!(1),
+                "boolean" => json!(true),
+                _ => json!(format!("<{field}>")),
+            };
+            (field.to_string(), placeholder)
+        })
+        .collect();
+    json!({"server_name": MCP_SERVER, "tool_name": name, "arguments": arguments})
+}
+
 fn tool_prompt_preamble(kind: CliKind) -> String {
     match kind {
         CliKind::ClaudeCode => format!(
-            "## Tools in this runtime\n\nThe tools named in this prompt are served to you as `{MCP_PREFIX}<name>`: where it says `bash`, call `{MCP_PREFIX}bash`, and so on. These are your only tools: you have no built-in ones in this session. Read and search files with `bash` (cat, sed -n, rg, ls), and make every change, command, question and delegation through the snippet tools."
+            "## Tools in this runtime\n\nYou run as Claude Code over stream-json; Snippet drives each turn and compacts your context with Claude Code's native /compact when it grows. The tools named in this prompt are served to you as `{MCP_PREFIX}<name>`: where it says `bash`, call `{MCP_PREFIX}bash`, and so on. These are your only tools: you have no built-in ones in this session. Read and search files with `bash` (cat, sed -n, rg, ls), and make every change, command, question and delegation through the snippet tools."
         ),
         CliKind::Devin => format!(
-            "## Tools in this runtime\n\nThe tools named in these instructions are served by the `{MCP_SERVER}` MCP server. Call them via `mcp_call_tool` with `server_name: \"{MCP_SERVER}\"`, `tool_name` set to the exact tool name (`bash`, `change_files`, `update_plan`, `ask_user`, `delegate_task`, and the rest), and `arguments` matching its schema (call `mcp_list_tools` for `{MCP_SERVER}` once first if your runtime requires it). Every built-in tool of yours (`exec`, `read`, `write`, `edit`, `grep`, `glob`, `skill`, `ask_user_question`, `todo_write`) is disabled in this session: read and search files with `bash` (`cat`, `sed -n`, `rg`, `ls`), edit files with `change_files`, and make every command, question and delegation through the `{MCP_SERVER}` MCP tools."
+            "## Tools in this runtime\n\nYou run as Devin over `devin acp`; these instructions are your AGENTS.md, and you manage your own context compaction. Snippet's tools come from the `{MCP_SERVER}` MCP server and are listed below, so skip `mcp_list_tools`. Call each via `mcp_call_tool` with `server_name: \"{MCP_SERVER}\"`, `tool_name` (`bash`, `change_files`, `code`, ...) and a nested `arguments` object carrying the tool's own fields in full on every call, for example `{{\"server_name\": \"{MCP_SERVER}\", \"tool_name\": \"bash\", \"arguments\": {{\"command\": \"ls\", \"label\": \"list files\"}}}}`; without it the tool gets nothing and fails. Your built-in tools (`exec`, `read`, `write`, `edit`, `grep`, `glob`, `skill`, `ask_user_question`, `todo_write`) are disabled: read and search with `bash`, edit with `change_files`, and run every command, question and delegation through the snippet tools."
         ),
         CliKind::Antigravity => format!(
-            "## Tools in this runtime\n\nThe tools named in these instructions are served by the `{}` MCP server: call them with call_mcp_tool, ServerName `{}` and ToolName exactly as named here (`bash`, `change_files`, `update_plan`, `ask_user`, `delegate_task`, and the rest). These are your only working tools: every built-in tool of yours is switched off in this session. Read and search files with the snippet `bash` tool (cat, sed -n, rg, ls), research with its `web_search` and `web_read`, and make every change, command, question and delegation through the snippet tools. The one exception: when a tool result says its output was saved to a file inside your own Antigravity folder, read that file with view_file.",
-            crate::antigravity::MCP_SERVER_NAME,
-            crate::antigravity::MCP_SERVER_NAME,
+            "## Tools in this runtime\n\nYou run as Antigravity over `agy acp` and manage your own context compaction. Snippet's tools are served directly as `{0}<name>`: `bash` is `{0}bash`, `change_files` is `{0}change_files`, `code` is `{0}code`, and so on. These are your only working tools; your built-in ones are switched off. Read and search files with `{0}bash` (cat, sed -n, rg, ls), edit with `{0}change_files`, and run every command, question and delegation through the snippet tools. One exception: a file Snippet saved inside your own `.gemini` folder (a tool output or an image) is opened with `view_file`.",
+            crate::antigravity::ACP_TOOL_PREFIX,
         ),
     }
 }
@@ -762,7 +1059,7 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
             "## Snippet tools and their arguments\n\nCall each through `mcp_call_tool` with `server_name: \"snippet\"` and `tool_name` set to the name below. Pass every required argument by its exact name; optional ones in brackets.\n"
         }
         _ => {
-            "## Snippet tools and their arguments\n\nCall each through call_mcp_tool with ServerName `snippet_snippet`. Pass every required argument by its exact name; optional ones in brackets.\n"
+            "## Snippet tools and their arguments\n\nCall each directly as `mcp_snippet_<name>` (for example `mcp_snippet_bash`). Pass every required argument by its exact name; optional ones in brackets.\n"
         }
     };
     let mut out = String::from(header);
@@ -778,7 +1075,7 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
             .take(160)
             .collect();
         out.push_str(&format!(
-            "- `{}`({}) — {}\n",
+            "- `{}`({}): {}\n",
             def.name,
             args.join(", "),
             summary.trim_end_matches('.')
@@ -919,7 +1216,7 @@ fn user_line_with_attachments(kind: CliKind, text: &str) -> Value {
             if kind_word == "image" {
                 images.push(path.clone());
                 if kind == CliKind::Antigravity {
-                    return format!("[attached image: {path} — open it with view_file to see it]");
+                    return format!("[attached image: {path}; open it with view_file to see it]");
                 }
             }
             format!("[attached {kind_word}: {path}]")
@@ -941,8 +1238,8 @@ fn error_result(code: &str, message: &str) -> Value {
     json!({"schema_version": 1, "status": "error", "error": {"code": code, "message": message}})
 }
 
-fn tool_result_from_block(block: &Value) -> Value {
-    let text = match block.get("content") {
+fn block_text(block: &Value) -> String {
+    match block.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
@@ -950,7 +1247,26 @@ fn tool_result_from_block(block: &Value) -> Value {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
-    };
+    }
+}
+
+/// The structured value the bridge served for this block, matched by its
+/// rendered text so parallel calls of one tool never swap results.
+fn served_result_for_block(served: &ServedResults, name: &str, block: &Value) -> Option<Value> {
+    let text = block_text(block);
+    if text.is_empty() {
+        return None;
+    }
+    let mut served = served.lock().ok()?;
+    let queue = served.get_mut(name)?;
+    let pos = queue
+        .iter()
+        .position(|(_, v)| text.starts_with(&crate::llm::render_tool_result(v)))?;
+    queue.remove(pos).map(|(_, v)| v)
+}
+
+fn tool_result_from_block(block: &Value) -> Value {
+    let text = block_text(block);
     if let Ok(value) = serde_json::from_str::<Value>(&text)
         && value.get("status").is_some()
     {
@@ -1191,9 +1507,7 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                 .unwrap_or_else(|| json!({}));
             let known: Vec<String> = state.tools.iter().map(|t| t.name.clone()).collect();
             let (name, arguments) = normalise_call(&raw_name, raw_arguments, &known);
-            if name != raw_name {
-                tracing::debug!("normalised tool call {raw_name} -> {name}");
-            }
+            let args_hash = hash_tool_args(&arguments);
             let (reply, rx) = oneshot::channel();
             let mut rx = Box::pin(rx);
             let name_for_record = name.clone();
@@ -1202,6 +1516,9 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                 .send(McpCall {
                     name,
                     arguments,
+                    surface_name: None,
+                    uses_op: false,
+                    inner: false,
                     reply,
                 })
                 .is_err()
@@ -1236,7 +1553,7 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                     // Keeps `served` one entry per call so the next call to this tool records its own value.
                     if let Ok(mut served) = state.served.lock() {
                         let queue = served.entry(name_for_record.clone()).or_default();
-                        queue.push_back(json!({"schema_version": 1, "status": "success", "data": {"output": pending.clone()}}));
+                        queue.push_back((args_hash, json!({"schema_version": 1, "status": "success", "data": {"output": pending.clone()}})));
                         if queue.len() > 32 {
                             queue.pop_front();
                         }
@@ -1261,7 +1578,7 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
             }
             if let Ok(mut served) = state.served.lock() {
                 let queue = served.entry(name_for_record).or_default();
-                queue.push_back(value.clone());
+                queue.push_back((args_hash, value.clone()));
                 if queue.len() > 32 {
                     queue.pop_front();
                 }
@@ -1294,11 +1611,16 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                 .lock()
                 .map(|mut q| std::mem::take(&mut *q))
                 .unwrap_or_default();
+            let (system, steers): (Vec<String>, Vec<String>) =
+                steers.into_iter().partition(|s| is_system_nudge(s));
             if !steers.is_empty() {
                 content.push(json!({"type": "text", "text": format!(
                     "<user_message_mid_turn>\nThe user sent this while you were working. It takes priority: adjust what you are doing now.\n{}\n</user_message_mid_turn>",
                     steers.join("\n\n")
                 )}));
+            }
+            for nudge in system {
+                content.push(json!({"type": "text", "text": nudge}));
             }
             json!({
                 "content": content,
@@ -1360,12 +1682,35 @@ fn cli_meta_tool_definitions(
     lanes: bool,
     hidden: &[&str],
 ) -> Vec<NativeToolDefinition> {
-    meta::conversation_meta_definitions_for(!once, lanes)
+    let mut defs: Vec<NativeToolDefinition> = meta::conversation_meta_definitions_for(!once, lanes)
         .into_iter()
         .filter(|d| !once || !matches!(d.name.as_str(), "ask_user" | "monitor"))
         .filter(|d| !hidden.contains(&d.name.as_str()))
-        .collect()
+        .collect();
+    // A headless run (a lane) ends by handing back its report.
+    if once {
+        defs.push(meta::terminate_loop_tool());
+    }
+    defs
 }
+
+fn custom_tool_definition() -> NativeToolDefinition {
+    NativeToolDefinition {
+        name: "custom_tool".into(),
+        description: "Run one of your custom tools by name, including one you created or changed during this conversation that isn't in your tool list yet.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The custom tool's name."},
+                "arguments": {"type": "object", "description": "Its arguments, as its parameters schema describes."}
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+type StreakCell = std::sync::Arc<std::sync::Mutex<super::guards::FailStreak>>;
 
 const CLI_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const MCP_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
@@ -1388,25 +1733,21 @@ fn stall_action(restarts: u8, kind: CliKind) -> StallAction {
     }
 }
 
-fn cli_goal_due(state: &HarnessState, idle_pass: bool, outbox_empty: bool, once: bool) -> bool {
-    !once
-        && idle_pass
-        && outbox_empty
-        && state.status == HarnessStatus::Idle
-        && state.pending_question.is_none()
-        && state
-            .goal
-            .as_ref()
-            .is_some_and(|g| g.status == GoalStatus::Active)
-}
-
 async fn start_mcp_server(
     tools: Vec<NativeToolDefinition>,
     steers: SteerQueue,
     served: ServedResults,
     images: bool,
-) -> Result<(String, mpsc::UnboundedReceiver<McpCall>), String> {
+) -> Result<
+    (
+        String,
+        mpsc::UnboundedReceiver<McpCall>,
+        mpsc::UnboundedSender<McpCall>,
+    ),
+    String,
+> {
     let (calls, rx) = mpsc::unbounded_channel();
+    let own = calls.clone();
     let token = uuid::Uuid::new_v4().simple().to_string();
     let state = McpState {
         token: token.clone(),
@@ -1430,7 +1771,7 @@ async fn start_mcp_server(
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Ok((format!("http://{addr}/mcp/{token}"), rx))
+    Ok((format!("http://{addr}/mcp/{token}"), rx, own))
 }
 
 impl CodingHarness {
@@ -1448,6 +1789,46 @@ impl CodingHarness {
                 _ => None,
             })
             .unwrap_or_else(|| self.config.system_prompt.clone());
+        let system = if kind == CliKind::ClaudeCode {
+            let mut internal: Vec<NativeToolDefinition> = self
+                .tools
+                .definitions()
+                .into_iter()
+                .chain(cli_meta_tool_definitions(false, true, &[]))
+                .collect();
+            if self.tools.custom_dir().is_some() {
+                internal.push(custom_tool_definition());
+            }
+            let mut names: Vec<String> = crate::code_mode::runner::seat_tools(
+                self.seat_role(true),
+                internal.clone(),
+                self.tool_mode(),
+            )
+            .0
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+            for def in internal {
+                if !names.iter().any(|n| n == &def.name) {
+                    names.push(def.name);
+                }
+            }
+            prefix_tool_names(&system, &names)
+        } else {
+            system
+        };
+        if kind.is_acp() {
+            // Put the runtime tool contract first so it overrides the host CLI's
+            // built-in tool instructions immediately.
+            let mut prompt = tool_prompt_preamble(kind);
+            if !session.tool_guide.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&session.tool_guide);
+            }
+            prompt.push_str("\n\n");
+            prompt.push_str(&system);
+            return prompt;
+        }
         let mut prompt = format!("{system}\n\n{}", tool_prompt_preamble(kind));
         if !session.tool_guide.is_empty() {
             prompt.push_str("\n\n");
@@ -1456,27 +1837,221 @@ impl CodingHarness {
         prompt
     }
 
+    fn workspace_snapshot(
+        &self,
+        kind: CliKind,
+        profile: &InferenceProfileConfig,
+        bridge_mode: crate::config::ToolMode,
+    ) -> String {
+        let root = self.context.workspace_root();
+        let mut lines = Vec::new();
+        let model = profile.model.trim();
+        let mode_label = crate::code_mode::mode::label(bridge_mode);
+        lines.push(format!(
+            "runtime: {} ({}, {} mode)",
+            kind.label(),
+            if model.is_empty() { "default" } else { model },
+            mode_label
+        ));
+        lines.push(format!("workspace: {}", root.display()));
+        if let Ok(out) = std::process::Command::new("git")
+            .args([
+                "-C",
+                &root.display().to_string(),
+                "rev-parse",
+                "--abbrev-ref",
+                "HEAD",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let sha = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    &root.display().to_string(),
+                    "rev-parse",
+                    "--short",
+                    "HEAD",
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !branch.is_empty() {
+                lines.push(format!("git_head: {branch} ({sha})"));
+            }
+            if let Ok(st) = std::process::Command::new("git")
+                .args(["-C", &root.display().to_string(), "status", "--short"])
+                .output()
+                && st.status.success()
+            {
+                let dirty: Vec<String> = String::from_utf8_lossy(&st.stdout)
+                    .lines()
+                    .take(20)
+                    .map(str::to_string)
+                    .collect();
+                if dirty.is_empty() {
+                    lines.push("git_status: clean".to_string());
+                } else {
+                    lines.push(format!("git_status:\n{}", dirty.join("\n")));
+                }
+            }
+            if let Ok(log) = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    &root.display().to_string(),
+                    "log",
+                    "-n",
+                    "5",
+                    "--oneline",
+                ])
+                .output()
+                && log.status.success()
+            {
+                let commits: Vec<String> = String::from_utf8_lossy(&log.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                if !commits.is_empty() {
+                    lines.push(format!("recent_commits:\n{}", commits.join("\n")));
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name == ".git" {
+                        return None;
+                    }
+                    let dir = e.file_type().ok().is_some_and(|t| t.is_dir());
+                    Some(if dir { format!("{name}/") } else { name })
+                })
+                .collect();
+            names.sort_unstable();
+            let total = names.len();
+            names.truncate(40);
+            if !names.is_empty() {
+                let suffix = if total > names.len() {
+                    format!(" (+{} more)", total - names.len())
+                } else {
+                    String::new()
+                };
+                lines.push(format!("top_level: {}{suffix}", names.join(", ")));
+            }
+        }
+        format!(
+            "<session_context>\n{}\n</session_context>",
+            lines.join("\n")
+        )
+    }
+
     fn memory_on(&self) -> bool {
         self.config.memory_enabled && self.context.lane_origin().is_none()
     }
 
     fn compaction_save_prompt(&self) -> Option<String> {
-        self.memory_on().then(|| format!("[compaction] This conversation is about to be compacted. {}Then reply with one line saying what you saved.", DURABLE_SAVE))
+        self.memory_on().then(|| {
+            crate::envelope::Envelope::new("compaction")
+                .attr("kind", "save")
+                .child(
+                    "note",
+                    format!("This conversation is about to be compacted. {DURABLE_SAVE}Reply with one line saying what you saved."),
+                )
+                .render()
+        })
     }
 
     fn idle_memory_prompt(&self) -> Option<String> {
-        self.memory_on().then(|| "[memory] The user has stepped away. Before they're back, save what this conversation established since your last memory save that holds beyond it: user preferences and rules, decisions and why, root causes, project facts and conventions, in global, project or agent memory. Update or remove stale entries instead of adding duplicates, keep entries short, and commit. If nothing durable came up, change nothing. Don't continue the work. Then reply with one line saying what you saved, or that nothing needed saving.".to_string())
+        self.memory_on().then(|| {
+            crate::envelope::Envelope::new("memory")
+                .attr("kind", "idle_save")
+                .child("note", "The user has stepped away. This turn is for saving to global, project or agent memory what this conversation established since your last memory save that holds beyond it. The work is not continued in this turn. Reply with one line saying what you saved, or that nothing needed saving.")
+                .render()
+        })
     }
 
-    fn agy_compaction_prompt(&self) -> String {
-        let save = if self.memory_on() { DURABLE_SAVE } else { "" };
-        format!(
-            "[compaction] This conversation is about to be compacted: it will continue in a fresh conversation that starts from your summary. {save}Then reply with only the summary, about 2k tokens: the user's requests in order (one line each), the goal and what counts as done, progress (done, in progress, left), decisions and constraints, the next steps and the exact values (paths, ids, error strings) they need."
-        )
+    fn progress_store(&self) -> Option<(crate::store::Store, String)> {
+        let key = crate::coordination_tools::progress_key(&self.context)?;
+        let store = crate::store::Store::open_cached(self.context.store_path()?).ok()?;
+        Some((store, key))
+    }
+
+    fn mark_desk_cap_pressure(&self, session_key: &str, on: bool) {
+        let Some(path) = self.context.store_path() else {
+            return;
+        };
+        let agent = self
+            .context
+            .agent_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| session_key.trim_start_matches("inbox-").to_string());
+        if let Ok(store) = crate::store::Store::open_cached(path) {
+            let now = chrono::Utc::now().to_rfc3339();
+            if let Err(error) = store.set_desk_cap_pressure(&agent, on, &now) {
+                eprintln!("[desk cap] pressure for {agent}: {error}");
+            }
+        }
+    }
+
+    pub(super) fn note_turn_start(&self) {
+        if let Some((store, key)) = self.progress_store() {
+            let _ = store.mark_session_turn_start(
+                &key,
+                self.context.agent_id(),
+                &chrono::Utc::now().to_rfc3339(),
+            );
+        }
+    }
+
+    /// Count a tool round; every 40 since the last report, the nudge to send one.
+    pub(super) fn note_tool_round(&self) -> Option<String> {
+        let (store, key) = self.progress_store()?;
+        let (rounds, since) = store
+            .record_session_tool_round(
+                &key,
+                self.context.agent_id(),
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .ok()?;
+        if since == 0 || since % crate::coordination::slots::PROGRESS_EVERY_ROUNDS != 0 {
+            return None;
+        }
+        if self.context.lane_origin().is_some() {
+            return Some(lane_progress_nudge(rounds, since));
+        }
+        let session = self.context.durable_session_id()?.to_string();
+        crate::coordination::origin::managing_desk(&store, &session)?;
+        Some(progress_nudge(rounds, since))
+    }
+
+    /// After compaction, nudge for a progress delta if the last report was not recent.
+    fn compaction_progress_nudge(&self) -> Option<String> {
+        let (store, key) = self.progress_store()?;
+        let (rounds, since) = store.rounds_since_progress_report(&key).ok().flatten()?;
+        if since < COMPACTION_PROGRESS_MIN_ROUNDS {
+            return None;
+        }
+        if self.context.lane_origin().is_some() {
+            return Some(lane_progress_nudge(rounds, since));
+        }
+        let session = self.context.durable_session_id()?.to_string();
+        crate::coordination::origin::managing_desk(&store, &session)?;
+        Some(progress_nudge(rounds, since))
     }
 
     fn compact_command(&self) -> String {
-        "/compact Keep the summary lean, about 2k tokens: the user's requests in order (one line each), the goal and what counts as done, progress (done, in progress, left), decisions and constraints, the next steps and the exact values (paths, ids, error strings) they need.".to_string()
+        let mut command = "/compact Keep the summary lean, about 2k tokens: the user's requests in order (one line each), the goal and what counts as done, progress (done, in progress, left), decisions and constraints, the next steps and the exact values (paths, ids, error strings) they need.".to_string();
+        if self
+            .session_id()
+            .is_some_and(|id| crate::session::is_inbox_session_id(&id))
+        {
+            command.push_str(" This is a desk: keep every open desk event id (ev-...) with its kind, deadline and reply thread, every promised follow-up with its deadline, and the exact thread or group each pending reply goes to.");
+        }
+        command
     }
 
     fn effort_arg(profile: &InferenceProfileConfig) -> Option<&str> {
@@ -1522,6 +2097,7 @@ impl CodingHarness {
             .env("MCP_TOOL_TIMEOUT", "3600000")
             .env("MCP_TIMEOUT", "30000")
             .env("CLAUDE_CODE_ENTRYPOINT", "snippet");
+        cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
         if let Some(token) = account.and_then(claude_account_token) {
             cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
         }
@@ -1557,7 +2133,7 @@ impl CodingHarness {
 
     fn antigravity_command(
         &self,
-        profile: &InferenceProfileConfig,
+        _profile: &InferenceProfileConfig,
         prompt: &str,
         mcp_url: &str,
         session: &CliSession,
@@ -1572,26 +2148,13 @@ impl CodingHarness {
         };
         let mut cmd = Command::new(bin);
         cmd.current_dir(self.context.workspace_root())
-            .arg("--print=")
-            .args([
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ])
-            .arg("--disable-slash-commands")
+            .arg("acp")
+            .arg("--dangerously-skip-permissions")
             .env("XDG_CONFIG_HOME", xdg("XDG_CONFIG_HOME", ".config"))
             .env("XDG_CACHE_HOME", xdg("XDG_CACHE_HOME", ".cache"))
             .env("XDG_DATA_HOME", xdg("XDG_DATA_HOME", ".local/share"))
             .env("HOME", home)
             .env(crate::antigravity::SESSION_ENV, mcp_url);
-        let model = profile.model.trim();
-        if !model.is_empty() {
-            cmd.args(["--model", model]);
-        }
-        if let Some(id) = session.id.as_deref() {
-            cmd.args(["--conversation", id]);
-        }
         Ok(cmd)
     }
 
@@ -1619,15 +2182,25 @@ impl CodingHarness {
             "The Devin CLI (devin) isn't installed or isn't on PATH (set SNIPPET_DEVIN_BIN to its path)".to_string()
         })?;
         let env = crate::devin::prepare_home(&session.key, mcp_url, prompt, account)?;
+        Ok(self.build_devin_command(bin, env, profile, mcp_url))
+    }
+
+    fn build_devin_command(
+        &self,
+        bin: PathBuf,
+        env: crate::devin::PreparedEnv,
+        profile: &InferenceProfileConfig,
+        mcp_url: &str,
+    ) -> Command {
         let mut cmd = Command::new(bin);
         cmd.current_dir(self.context.workspace_root())
-            .args(["--config", &env.config_path.display().to_string()]);
+            .args(["--config", &env.config_path.display().to_string()])
+            .arg("acp");
         let model = Self::resolved_devin_model(profile);
         if !model.is_empty() {
             cmd.args(["--model", &model]);
         }
-        cmd.arg("acp")
-            .env("HOME", &env.home)
+        cmd.env("HOME", &env.home)
             .env("XDG_CONFIG_HOME", &env.xdg_config_home)
             .env("XDG_DATA_HOME", &env.xdg_data_home)
             .env("XDG_CACHE_HOME", &env.xdg_cache_home)
@@ -1637,30 +2210,65 @@ impl CodingHarness {
         if let Some(token) = env.api_key {
             cmd.env("WINDSURF_API_KEY", token);
         }
-        Ok(cmd)
+        cmd
     }
 
-    async fn devin_rpc(
+    fn unknown_tool_hint(&self) -> &'static str {
+        if self.context.workspace_root() == crate::lead::workspace_path() {
+            " You are Lead: to check on, run or change anything in a project, ask the session that owns it (tasks.create to that session, or read.session)."
+        } else if self
+            .session_id()
+            .is_some_and(|id| crate::session::is_inbox_session_id(&id))
+        {
+            " You are a desk: run desk tools through bash as `snippet tool <name> key=value` (`snippet tool --list` lists them, `snippet tool <name> --help` shows flags)."
+        } else {
+            ""
+        }
+    }
+
+    async fn acp_rpc(
+        label: &str,
         stdin: &mut ChildStdin,
         reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         id: u64,
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        Self::acp_rpc_within(
+            label,
+            stdin,
+            reader,
+            id,
+            method,
+            params,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn acp_rpc_within(
+        label: &str,
+        stdin: &mut ChildStdin,
+        reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         stdin
             .write_all(format!("{req}\n").as_bytes())
             .await
-            .map_err(|e| format!("send Devin {method}: {e}"))?;
+            .map_err(|e| format!("send {label} {method}: {e}"))?;
         stdin
             .flush()
             .await
-            .map_err(|e| format!("flush Devin {method}: {e}"))?;
+            .map_err(|e| format!("flush {label} {method}: {e}"))?;
         let wait = async {
             while let Some(line) = reader
                 .next_line()
                 .await
-                .map_err(|e| format!("read Devin {method}: {e}"))?
+                .map_err(|e| format!("read {label} {method}: {e}"))?
             {
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     continue;
@@ -1669,22 +2277,26 @@ impl CodingHarness {
                     return Ok(value);
                 }
             }
-            Err(format!("Devin exited during {method}"))
+            Err(format!("{label} exited during {method}"))
         };
-        tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+        tokio::time::timeout(timeout, wait)
             .await
-            .map_err(|_| format!("Devin timed out during {method}"))?
+            .map_err(|_| format!("{label} timed out during {method}"))?
     }
 
-    async fn handshake_devin(
+    async fn handshake_acp(
         &self,
+        kind: CliKind,
         profile: &InferenceProfileConfig,
         mcp_url: &str,
         stdin: &mut ChildStdin,
         reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         session: &mut CliSession,
-    ) -> Result<(u64, bool), String> {
-        let init = Self::devin_rpc(
+        load_timeout: std::time::Duration,
+    ) -> Result<(u64, bool), AcpOpenError> {
+        let label = kind.label();
+        let init = Self::acp_rpc(
+            label,
             stdin,
             reader,
             1,
@@ -1692,7 +2304,7 @@ impl CodingHarness {
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": {"name": "snippet", "version": env!("CARGO_PKG_VERSION")}
+                "clientInfo": {"name": "snippet", "title": "Snippet", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
         .await?;
@@ -1700,45 +2312,45 @@ impl CodingHarness {
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Devin initialize failed");
-            return Err(msg.to_string());
+                .unwrap_or("ACP initialize failed");
+            return Err(format!("{label}: {msg}").into());
         }
         let cwd = self.context.workspace_root().display().to_string();
+        let mcp_name = match kind {
+            CliKind::Antigravity => crate::antigravity::ACP_MCP_SERVER_NAME,
+            _ => crate::devin::MCP_SERVER_NAME,
+        };
         let mcp_servers = json!([{
             "type": "http",
-            "name": crate::devin::MCP_SERVER_NAME,
+            "name": mcp_name,
             "url": mcp_url,
             "headers": []
         }]);
         let mut next_id = 2u64;
         let session_reply = if let Some(existing) = session.id.clone().filter(|_| session.started) {
-            let loaded = Self::devin_rpc(
+            let loaded = Self::acp_rpc_within(
+                label,
                 stdin,
                 reader,
                 next_id,
                 "session/load",
                 json!({"sessionId": existing, "cwd": cwd, "mcpServers": mcp_servers}),
+                load_timeout,
             )
-            .await?;
+            .await
+            .map_err(AcpOpenError::Unloadable)?;
             next_id += 1;
-            if loaded.get("error").is_some() {
-                session.id = None;
-                session.started = false;
-                let created = Self::devin_rpc(
-                    stdin,
-                    reader,
-                    next_id,
-                    "session/new",
-                    json!({"cwd": cwd, "mcpServers": mcp_servers}),
-                )
-                .await?;
-                next_id += 1;
-                created
-            } else {
-                loaded
+            if let Some(err) = loaded.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("session/load failed");
+                return Err(AcpOpenError::Unloadable(format!("{label}: {msg}")));
             }
+            loaded
         } else {
-            let created = Self::devin_rpc(
+            let created = Self::acp_rpc(
+                label,
                 stdin,
                 reader,
                 next_id,
@@ -1753,8 +2365,8 @@ impl CodingHarness {
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Devin session setup failed");
-            return Err(msg.to_string());
+                .unwrap_or("ACP session setup failed");
+            return Err(format!("{label}: {msg}").into());
         }
         if let Some(new_id) = session_reply
             .pointer("/result/sessionId")
@@ -1763,17 +2375,38 @@ impl CodingHarness {
             session.adopt(new_id);
         }
         let Some(sid) = session.id.clone() else {
-            return Err("Devin did not return a sessionId".to_string());
+            return Err(format!("{label} did not return a sessionId").into());
         };
-        let _ = Self::devin_rpc(
-            stdin,
-            reader,
-            next_id,
-            "session/set_mode",
-            json!({"sessionId": sid, "modeId": "bypass"}),
-        )
-        .await?;
-        next_id += 1;
+        match kind {
+            CliKind::Devin => {
+                let _ = Self::acp_rpc(
+                    label,
+                    stdin,
+                    reader,
+                    next_id,
+                    "session/set_mode",
+                    json!({"sessionId": sid, "modeId": "bypass"}),
+                )
+                .await?;
+                next_id += 1;
+            }
+            CliKind::Antigravity => {
+                let model = profile.model.trim();
+                if !model.is_empty() {
+                    let _ = Self::acp_rpc(
+                        label,
+                        stdin,
+                        reader,
+                        next_id,
+                        "session/set_model",
+                        json!({"sessionId": sid, "modelId": model}),
+                    )
+                    .await;
+                    next_id += 1;
+                }
+            }
+            CliKind::ClaudeCode => {}
+        }
         if let Some(effort) = Self::effort_arg(profile) {
             let has_thought = session_reply
                 .pointer("/result/configOptions")
@@ -1783,7 +2416,8 @@ impl CodingHarness {
                         .any(|o| o.get("id").and_then(Value::as_str) == Some("thought_level"))
                 });
             if has_thought {
-                let _ = Self::devin_rpc(
+                let _ = Self::acp_rpc(
+                    label,
                     stdin,
                     reader,
                     next_id,
@@ -1794,32 +2428,38 @@ impl CodingHarness {
                 next_id += 1;
             }
         }
-        let supports_images = session_reply
-            .pointer("/result/configOptions")
-            .and_then(Value::as_array)
-            .and_then(|opts| {
-                let model_opt = opts
-                    .iter()
-                    .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))?;
-                let cur = model_opt.get("currentValue").and_then(Value::as_str)?;
-                model_opt
-                    .get("options")
-                    .and_then(Value::as_array)?
-                    .iter()
-                    .find(|v| v.get("value").and_then(Value::as_str) == Some(cur))?
-                    .pointer("/_meta/cognition.ai~1supportsImages")
-                    .or_else(|| {
-                        model_opt
-                            .get("options")
-                            .and_then(Value::as_array)?
-                            .iter()
-                            .find(|v| v.get("value").and_then(Value::as_str) == Some(cur))?
-                            .get("_meta")?
-                            .get("cognition.ai/supportsImages")
-                    })
-                    .and_then(Value::as_bool)
-            })
-            .unwrap_or_else(|| !Self::resolved_devin_model(profile).starts_with("swe-2"));
+        let supports_images = if kind == CliKind::Antigravity {
+            init.pointer("/result/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        } else {
+            session_reply
+                .pointer("/result/configOptions")
+                .and_then(Value::as_array)
+                .and_then(|opts| {
+                    let model_opt = opts
+                        .iter()
+                        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))?;
+                    let cur = model_opt.get("currentValue").and_then(Value::as_str)?;
+                    model_opt
+                        .get("options")
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .find(|v| v.get("value").and_then(Value::as_str) == Some(cur))?
+                        .pointer("/_meta/cognition.ai~1supportsImages")
+                        .or_else(|| {
+                            model_opt
+                                .get("options")
+                                .and_then(Value::as_array)?
+                                .iter()
+                                .find(|v| v.get("value").and_then(Value::as_str) == Some(cur))?
+                                .get("_meta")?
+                                .get("cognition.ai/supportsImages")
+                        })
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or_else(|| !Self::resolved_devin_model(profile).starts_with("swe-2"))
+        };
         Ok((next_id.max(10), supports_images))
     }
 
@@ -1833,46 +2473,62 @@ impl CodingHarness {
         session: &mut CliSession,
     ) -> Result<CliProcess, String> {
         let kind = session.kind;
-        let prompt = self.cli_system_prompt(state, session);
-        let account = kind.pooled_provider().and_then(crate::accounts::active);
-        let mut cmd = match kind {
-            CliKind::ClaudeCode => {
-                self.claude_command(profile, &prompt, mcp_url, session, account.as_deref())?
-            }
-            CliKind::Antigravity => self.antigravity_command(profile, &prompt, mcp_url, session)?,
-            CliKind::Devin => {
-                self.devin_command(profile, &prompt, mcp_url, session, account.as_deref())?
-            }
-        };
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
         let label = kind.label();
-        let mut child = cmd.spawn().map_err(|e| format!("start {label}: {e}"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or(format!("{label} stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or(format!("{label} stdout unavailable"))?;
-        let stderr = child.stderr.take();
-        let mut reader = BufReader::new(stdout).lines();
-        let (acp_next_id, acp_supports_images) = if kind == CliKind::Devin {
+        let mut reopened: Option<String> = None;
+        let mut recovered = false;
+        let (child, stdin, stderr, mut reader, account, acp_next_id, acp_supports_images) = loop {
+            let prompt = self.cli_system_prompt(state, session);
+            let account = kind.pooled_provider().and_then(crate::accounts::active);
+            let mut cmd = match kind {
+                CliKind::ClaudeCode => {
+                    self.claude_command(profile, &prompt, mcp_url, session, account.as_deref())?
+                }
+                CliKind::Antigravity => {
+                    self.antigravity_command(profile, &prompt, mcp_url, session)?
+                }
+                CliKind::Devin => {
+                    self.devin_command(profile, &prompt, mcp_url, session, account.as_deref())?
+                }
+            };
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().map_err(|e| format!("start {label}: {e}"))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or(format!("{label} stdin unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or(format!("{label} stdout unavailable"))?;
+            let stderr = child.stderr.take();
+            let mut reader = BufReader::new(stdout).lines();
+            if !kind.is_acp() {
+                break (child, stdin, stderr, reader, account, 10, true);
+            }
             match self
-                .handshake_devin(profile, mcp_url, &mut stdin, &mut reader, session)
+                .handshake_acp(
+                    kind,
+                    profile,
+                    mcp_url,
+                    &mut stdin,
+                    &mut reader,
+                    session,
+                    ACP_LOAD_TIMEOUT,
+                )
                 .await
             {
-                Ok(pair) => pair,
+                Ok((next_id, images)) => {
+                    break (child, stdin, stderr, reader, account, next_id, images);
+                }
                 Err(e) => {
                     let _ = child.start_kill();
-                    return Err(e);
+                    drop(child);
+                    reopened = Some(recover_unloadable(session, &mut recovered, e)?);
                 }
             }
-        } else {
-            (10, true)
         };
         let err_task = tokio::spawn(async move {
             let mut tail = String::new();
@@ -1909,6 +2565,7 @@ impl CodingHarness {
             account,
             acp_next_id,
             acp_supports_images,
+            reopened,
         })
     }
 
@@ -1962,11 +2619,12 @@ impl CodingHarness {
                 .unwrap_or_else(|| "The CLI agent finished without a summary".to_string());
             return Err(ToolError::msg(message));
         }
+        let closing = cli_closing(&state.events);
         Ok(HarnessOutcome {
             final_text: state.final_text,
             events: state.events,
             iterations: state.iterations,
-            closing: None,
+            closing,
         })
     }
 
@@ -2017,28 +2675,24 @@ impl CodingHarness {
         let mut vars = LoopVars::default();
         let meta_defs = self.cli_meta_definitions(once, lanes_enabled);
         let meta_names: Vec<String> = meta_defs.iter().map(|d| d.name.clone()).collect();
-        let mut bridge_tools = self.tools.definitions();
+        let mut internal_tools = self.tools.definitions();
         if self.tools.custom_dir().is_some() {
-            bridge_tools.push(NativeToolDefinition {
-                name: "custom_tool".into(),
-                description: "Run one of your custom tools by name, including one you created or changed during this conversation that isn't in your tool list yet.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "The custom tool's name."},
-                        "arguments": {"type": "object", "description": "Its arguments, as its parameters schema describes."}
-                    },
-                    "required": ["name"],
-                    "additionalProperties": false
-                }),
-            });
+            internal_tools.push(custom_tool_definition());
         }
-        bridge_tools.extend(meta_defs);
+        internal_tools.extend(meta_defs);
+        let mut bridge_mode = self.tool_mode();
+        let (bridge_tools, mut script_tools) = crate::code_mode::runner::seat_tools(
+            self.seat_role(!once),
+            internal_tools.clone(),
+            bridge_mode,
+        );
+        let mut advertised_tools = script_tools.clone();
+        let inner_log: InnerLog = Default::default();
         let kind = CliKind::of(&profile.provider);
         let guide = tool_guide(kind, &bridge_tools);
         let steers: SteerQueue = Default::default();
         let served: ServedResults = Default::default();
-        let (mcp_url, mut mcp_rx) =
+        let (mut mcp_url, mut mcp_rx, mut mcp_tx) =
             start_mcp_server(bridge_tools, steers.clone(), served.clone(), true)
                 .await
                 .map_err(ToolError::msg)?;
@@ -2056,6 +2710,8 @@ impl CodingHarness {
         let mut save_at: Option<tokio::time::Instant> = None;
         let mut memory_saving = false;
         let mut after_compaction: Option<String> = None;
+        let mut mode_notice: Option<String> = None;
+        let mut need_snapshot = !session.started || session.synced == 0;
         let mut cli_window: u64 = 0;
         if matches!(kind, CliKind::Antigravity | CliKind::Devin) {
             session.tool_guide = guide;
@@ -2069,13 +2725,20 @@ impl CodingHarness {
         let mut pending_vault = false;
         let mut pending_custom: Option<crate::agent_tools::CustomTool> = None;
         let mut approval_index = 0usize;
+        let streak: StreakCell = Default::default();
         let mut running: FuturesUnordered<
             std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
         > = FuturesUnordered::new();
         let mut outbox: Vec<String> = Vec::new();
+        let mut report_nudges = 0usize;
         let mut held_envelopes: Vec<String> = Vec::new();
         let mut last_heard = tokio::time::Instant::now();
         let mut stall_restarts = 0u8;
+        let is_desk_inbox = crate::session::is_inbox_session_id(&session_key);
+        let mut desk_cap = super::desk_cap::DeskCap::default();
+        if is_desk_inbox {
+            self.mark_desk_cap_pressure(&session_key, false);
+        }
 
         if state.status == HarnessStatus::Running
             && let Some(text) = state.messages.iter().rev().find_map(|m| match m {
@@ -2083,6 +2746,9 @@ impl CodingHarness {
                 _ => None,
             })
         {
+            if had_initial_request {
+                self.note_turn_start();
+            }
             outbox.push(text);
         }
         if had_initial_request || status_reset || had_interrupted_lanes {
@@ -2113,10 +2779,7 @@ impl CodingHarness {
                             "Saving working state to memory, then compacting the conversation."
                                 .to_string(),
                     });
-                    let save = match kind {
-                        CliKind::ClaudeCode => self.compaction_save_prompt(),
-                        CliKind::Antigravity | CliKind::Devin => Some(self.agy_compaction_prompt()),
-                    };
+                    let save = self.compaction_save_prompt();
                     state.reflected_events = Some(state.events.len());
                     save_at = None;
                     match save {
@@ -2144,6 +2807,9 @@ impl CodingHarness {
                     summary: format!("lane «{}» · {}", request.lane, request.summary),
                     index: 1,
                     total: lane_approvals.len(),
+                    title: None,
+                    reason: None,
+                    rule: None,
                 });
                 state.status = HarnessStatus::WaitingForInput;
                 lane_prompt_shown = true;
@@ -2181,20 +2847,7 @@ impl CodingHarness {
                 }
                 self.persist(&mut state, &lanes).await?;
             }
-            if cli_goal_due(
-                &state,
-                compaction == CliCompaction::Idle && !compact_wanted && pending_approval.is_none(),
-                outbox.is_empty(),
-                once,
-            ) {
-                self.drive_goal_turn(&mut state, &mut vars);
-                if state.status == HarnessStatus::Running
-                    && let Some(HarnessMessage::User { content }) = state.messages.last()
-                {
-                    outbox.push(content.clone());
-                }
-                self.persist(&mut state, &lanes).await?;
-            }
+
             if !outbox.is_empty() {
                 if session.started && session.synced > 0 {
                     let len = state.messages.len();
@@ -2211,7 +2864,10 @@ impl CodingHarness {
                         .context_window_tokens
                         .saturating_mul(self.config.compact_at_pct.clamp(1, 100) as u64)
                         / 100;
-                    let full = (away || once) && threshold > 0 && session.tokens >= threshold;
+                    let full = kind == CliKind::ClaudeCode
+                        && (away || once)
+                        && threshold > 0
+                        && session.tokens >= threshold;
                     let lost = !rewritten
                         && !behind
                         && !full
@@ -2227,6 +2883,9 @@ impl CodingHarness {
                         generation += 1;
                         session.restart();
                         state.last_prompt_tokens = 0;
+                        need_snapshot = true;
+                        last_task_note.clear();
+                        last_vault_line.clear();
                         state.events.push(HarnessEvent::SystemDecision {
                             step: "runtime_reseeded".to_string(),
                             reasoning: if rewritten {
@@ -2240,6 +2899,44 @@ impl CodingHarness {
                             },
                         });
                         self.persist(&mut state, &lanes).await?;
+                    }
+                }
+                let wanted = self.tool_mode();
+                if wanted != bridge_mode && running.is_empty() && pending_approval.is_none() {
+                    let (bridge, scripts) = crate::code_mode::runner::seat_tools(
+                        self.seat_role(!once),
+                        internal_tools.clone(),
+                        wanted,
+                    );
+                    let notice = crate::code_mode::runner::switch_notice(wanted, &bridge);
+                    let guide = tool_guide(kind, &bridge);
+                    if let Ok((url, rx, tx)) =
+                        start_mcp_server(bridge, steers.clone(), parse.served.clone(), true).await
+                    {
+                        let full_notice = if kind.is_acp() {
+                            session.tool_guide = guide.clone();
+                            format!("{notice}\n\n{guide}")
+                        } else {
+                            notice
+                        };
+                        mcp_url = url;
+                        mcp_rx = rx;
+                        mcp_tx = tx;
+                        parse.envelope_marker = crate::antigravity::envelope_marker(&mcp_url);
+                        advertised_tools = scripts.clone();
+                        script_tools = scripts;
+                        bridge_mode = wanted;
+                        mode_notice = Some(full_notice);
+                        if let Some(mut p) = process.take() {
+                            let _ = p.child.start_kill();
+                        }
+                        state.events.push(HarnessEvent::SystemDecision {
+                            step: "tool_mode".to_string(),
+                            reasoning: format!(
+                                "Tools switched to {} mode.",
+                                crate::code_mode::mode::label(wanted)
+                            ),
+                        });
                     }
                 }
                 if let (Some(prov), Some(p)) = (kind.pooled_provider(), process.as_mut())
@@ -2261,9 +2958,20 @@ impl CodingHarness {
                         )
                         .await
                     {
-                        Ok(p) => {
-                            if matches!(kind, CliKind::ClaudeCode | CliKind::Devin) {
-                                session.started = true;
+                        Ok(mut p) => {
+                            session.started = true;
+                            if let Some(reason) = p.reopened.take() {
+                                state.last_prompt_tokens = 0;
+                                need_snapshot = true;
+                                last_task_note.clear();
+                                last_vault_line.clear();
+                                state.events.push(HarnessEvent::SystemDecision {
+                                    step: "runtime_reseeded".to_string(),
+                                    reasoning: format!(
+                                        "{} could not reopen its saved conversation ({reason}), so it starts a fresh conversation from this session's history.",
+                                        kind.label()
+                                    ),
+                                });
                             }
                             process = Some(p);
                         }
@@ -2281,7 +2989,7 @@ impl CodingHarness {
                     }
                 }
                 if let Some(p) = process.as_mut() {
-                    if session_key == crate::mission_control::SESSION_ID {
+                    if session_key == crate::lead::SESSION_ID {
                         let mode = format!(
                             "{} {}",
                             crate::mission_autonomy::clock_line(),
@@ -2306,6 +3014,11 @@ impl CodingHarness {
                     }
                     let note = crate::coordination_tools::task_awareness(&self.context);
                     let mut reminder: Vec<String> = after_compaction.take().into_iter().collect();
+                    if need_snapshot {
+                        need_snapshot = false;
+                        reminder.push(self.workspace_snapshot(kind, &profile, bridge_mode));
+                    }
+                    reminder.extend(mode_notice.take());
                     if note != last_task_note {
                         reminder.push(if note.is_empty() {
                             "You have no open task now.".to_string()
@@ -2340,13 +3053,13 @@ impl CodingHarness {
                             reminder.join("\n\n")
                         );
                     }
-                    session.mark_synced(
-                        &state.messages,
-                        state.compactions,
-                        state.last_prompt_tokens,
-                    );
                     last_heard = tokio::time::Instant::now();
-                    if kind == CliKind::Devin {
+                    if desk_cap.under_pressure() {
+                        self.mark_desk_cap_pressure(&session_key, false);
+                    }
+                    desk_cap.reset();
+                    let mut write_ok = true;
+                    if kind.is_acp() {
                         let combined = std::mem::take(&mut outbox)
                             .into_iter()
                             .map(|t| {
@@ -2359,6 +3072,7 @@ impl CodingHarness {
                         let sid = session.id.clone().unwrap_or_default();
                         let req_id = p.acp_next_id;
                         p.acp_next_id += 1;
+                        parse.active_prompt_id = Some(req_id);
                         let line = json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -2370,6 +3084,7 @@ impl CodingHarness {
                         });
                         let sent = p.stdin.write_all(format!("{line}\n").as_bytes()).await;
                         if sent.is_err() || p.stdin.flush().await.is_err() {
+                            write_ok = false;
                             state.events.push(HarnessEvent::ModelError {
                                 message: format!("{} stopped accepting input", kind.label()),
                             });
@@ -2390,6 +3105,7 @@ impl CodingHarness {
                             let line = user_line_with_attachments(kind, &text);
                             let sent = p.stdin.write_all(format!("{line}\n").as_bytes()).await;
                             if sent.is_err() || p.stdin.flush().await.is_err() {
+                                write_ok = false;
                                 state.events.push(HarnessEvent::ModelError {
                                     message: format!("{} stopped accepting input", kind.label()),
                                 });
@@ -2398,6 +3114,13 @@ impl CodingHarness {
                                 break;
                             }
                         }
+                    }
+                    if write_ok {
+                        session.mark_synced(
+                            &state.messages,
+                            state.compactions,
+                            state.last_prompt_tokens,
+                        );
                     }
                 }
             }
@@ -2452,7 +3175,7 @@ impl CodingHarness {
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status == HarnessStatus::Idle && outbox.is_empty() => {
+                _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status == HarnessStatus::Idle && outbox.is_empty() && lanes.active_count() == 0 => {
                     save_at = None;
                     if super::memory_reflection::reflection_scope(&state).is_some()
                         && session.started
@@ -2472,6 +3195,7 @@ impl CodingHarness {
                 input = input_rx.recv() => {
                     let Some(input) = input else { break };
                     save_at = None;
+                    let (input, source) = input.unwrap_source();
                     match input {
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             let text = text.trim().to_string();
@@ -2482,11 +3206,11 @@ impl CodingHarness {
                                 held_envelopes.push(text);
                                 continue;
                             }
-                            crate::coordination::direct_consumed(&text);
+                            crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             if state.pending_question.is_some() {
                                 let mid_turn = state.status == HarnessStatus::Running && process.is_some();
                                 state.status = HarnessStatus::WaitingForInput;
-                                self.accept_user_message(&mut state, &mut vars, text.clone()).await;
+                                self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let answer = match state.messages.last() {
                                     Some(HarnessMessage::User { content }) => content.clone(),
                                     _ => text,
@@ -2500,7 +3224,9 @@ impl CodingHarness {
                                 }
                             } else if state.status == HarnessStatus::Running {
                                 Self::note_human_wait(&mut state, &text, true);
-                                state.events.push(HarnessEvent::Steer { text: text.clone() });
+                                if !crate::envelope::is(&text, "daemon_restart") {
+                                    state.events.push(HarnessEvent::Steer { text: text.clone() });
+                                }
                                 state.messages.push(HarnessMessage::User { content: text.clone() });
                                 self.bump_activity();
                                 if matches!(kind, CliKind::Antigravity | CliKind::Devin) && process.is_some() {
@@ -2511,7 +3237,8 @@ impl CodingHarness {
                                     outbox.push(text);
                                 }
                             } else {
-                                self.accept_user_message(&mut state, &mut vars, text.clone()).await;
+                                self.note_turn_start();
+                                self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 outbox.push(text);
                             }
                             if state.pending_question.is_none() {
@@ -2524,9 +3251,17 @@ impl CodingHarness {
                             }
                             self.persist(&mut state, &lanes).await?;
                         }
-                        LoopInput::Approve | LoopInput::ApproveAll | LoopInput::Deny => {
+                        LoopInput::Approve | LoopInput::ApproveAll | LoopInput::ApproveRule | LoopInput::Deny => {
+                            let (by, via) = super::events::decision_origin(source.as_ref(), "");
+                            let outcome = match input {
+                                LoopInput::Approve | LoopInput::ApproveRule => "approved",
+                                LoopInput::ApproveAll => "approved_all",
+                                LoopInput::Deny => "denied",
+                                _ => "denied",
+                            };
                             if pending_approval.is_none() && lane_prompt_shown {
                                 if let Some(request) = lane_approvals.pop_front() {
+                                    self.record_decision(&mut state, "approval", outcome, None, &by, &via);
                                     let _ = request.reply.send(!matches!(input, LoopInput::Deny));
                                 }
                                 lane_prompt_shown = false;
@@ -2537,6 +3272,10 @@ impl CodingHarness {
                                 continue;
                             }
                             let Some(call) = pending_approval.take() else { continue };
+                            let granted = matches!(input, LoopInput::ApproveRule)
+                                .then(|| Self::grant_pending_rule(&mut state))
+                                .flatten();
+                            self.record_decision_with_rule(&mut state, "approval", outcome, None, &by, &via, granted);
                             state.status = HarnessStatus::Running;
                             if matches!(input, LoopInput::ApproveAll) && !pending_vault {
                                 state.approval_mode = ApprovalMode::Auto;
@@ -2554,13 +3293,13 @@ impl CodingHarness {
                                     "The user denied this action. Retrying it as-is would just meet the same answer, so adjust your approach or ask what they'd prefer.",
                                 ));
                             } else {
-                                running.push(Box::pin(self.execute_cli_call(call)));
+                                running.push(Box::pin(self.execute_cli_call(call, &streak)));
                             }
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::Interrupt => {
                             if let Some(mut p) = process.take() {
-                                if kind == CliKind::Devin
+                                if kind.is_acp()
                                     && let Some(sid) = session.id.as_deref()
                                 {
                                     let cancel = json!({
@@ -2570,46 +3309,33 @@ impl CodingHarness {
                                     });
                                     let _ = p.stdin.write_all(format!("{cancel}\n").as_bytes()).await;
                                     let _ = p.stdin.flush().await;
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                                 }
                                 let _ = p.child.start_kill();
                             }
+                            parse.active_prompt_id = None;
                             parse.devin_text.clear();
                             parse.devin_tools.clear();
+                            parse.tool_hashes.clear();
                             generation += 1;
                             running.clear();
                             // Already in history; left queued they'd fire after the next, unrelated turn.
                             if let Ok(mut queue) = steers.lock() {
                                 queue.clear();
                             }
-                            pending_approval = None;
+                            let (by, via) = super::events::decision_origin(source.as_ref(), "");
+                            if pending_approval.take().is_some() || lane_prompt_shown {
+                                self.record_outdated_approval(&mut state, &by, &via);
+                                lane_prompt_shown = false;
+                            }
+                            self.record_outdated_question(&mut state, &by, &via);
                             state.pending_question = None;
                             if let Some(s) = sink.as_ref() {
                                 StreamBuffer::clear(s);
                             }
-                            super::runner::pause_goal_on_interrupt(&mut state);
                             state.status = HarnessStatus::Interrupted;
                             self.persist(&mut state, &lanes).await?;
                             state.status = HarnessStatus::Idle;
-                        }
-                        goal_input @ (LoopInput::SetGoal(_) | LoopInput::ResumeGoal | LoopInput::CancelGoal) => {
-                            let mid_turn = state.status == HarnessStatus::Running && process.is_some();
-                            let before = state.messages.len();
-                            self.apply_input(&mut state, goal_input);
-                            if state.messages.len() > before
-                                && let Some(HarnessMessage::User { content }) = state.messages.last()
-                            {
-                                let directive = content.clone();
-                                if mid_turn && matches!(kind, CliKind::Antigravity | CliKind::Devin) {
-                                    if let Ok(mut queue) = steers.lock() {
-                                        queue.push(directive);
-                                    }
-                                } else {
-                                    outbox.push(directive);
-                                }
-                            } else if state.status == HarnessStatus::Running && process.is_none() && outbox.is_empty() {
-                                state.status = HarnessStatus::Idle;
-                            }
-                            self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::SteerQueued(id) => {
                             let Some(text) = take_queued(&mut state, &id) else {
@@ -2618,7 +3344,9 @@ impl CodingHarness {
                             };
                             if state.status == HarnessStatus::Running && process.is_some() {
                                 Self::note_human_wait(&mut state, &text, true);
-                                state.events.push(HarnessEvent::Steer { text: text.clone() });
+                                if !crate::envelope::is(&text, "daemon_restart") {
+                                    state.events.push(HarnessEvent::Steer { text: text.clone() });
+                                }
                                 state.messages.push(HarnessMessage::User { content: text.clone() });
                                 self.bump_activity();
                                 if matches!(kind, CliKind::Antigravity | CliKind::Devin) {
@@ -2632,7 +3360,7 @@ impl CodingHarness {
                                 if state.pending_question.is_some() {
                                     state.status = HarnessStatus::WaitingForInput;
                                 }
-                                self.accept_user_message(&mut state, &mut vars, text.clone()).await;
+                                self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let message = match state.messages.last() {
                                     Some(HarnessMessage::User { content }) => content.clone(),
                                     _ => text,
@@ -2642,7 +3370,9 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::Compact => {
-                            compact_wanted = true;
+                            if kind == CliKind::ClaudeCode {
+                                compact_wanted = true;
+                            }
                         }
                         LoopInput::ContinueLean => {
                             if let Some(text) = self.continue_lean(&mut state) {
@@ -2652,8 +3382,22 @@ impl CodingHarness {
                                 generation += 1;
                                 session.restart();
                                 session.mark_synced(&state.messages, state.compactions, 0);
-                                after_compaction = Some(text);
+                                let mut notice = text;
+                                if let Some(nudge) = self.compaction_progress_nudge() {
+                                    notice.push_str("\n\n");
+                                    notice.push_str(&nudge);
+                                }
+                                after_compaction = Some(notice);
+                                need_snapshot = true;
                                 last_task_note.clear();
+                                last_vault_line.clear();
+                                if kind.is_acp() && !session.tool_guide.is_empty() {
+                                    mode_notice = Some(format!(
+                                        "Current tool mode: {} mode.\n\n{}",
+                                        crate::code_mode::mode::label(bridge_mode),
+                                        session.tool_guide
+                                    ));
+                                }
                             }
                             self.persist(&mut state, &lanes).await?;
                         }
@@ -2661,8 +3405,40 @@ impl CodingHarness {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
                             self.persist(&mut state, &lanes).await?;
                         }
+                        LoopInput::CancelLane {
+                            request_id,
+                            lane_id,
+                            reason,
+                        } => {
+                            if self.cancel_requested_lane(
+                                &mut state,
+                                &mut lanes,
+                                &request_id,
+                                &lane_id,
+                                &reason,
+                            ) {
+                                self.persist(&mut state, &lanes).await?;
+                            }
+                        }
+                        LoopInput::RetryLane {
+                            request_id,
+                            lane_id,
+                        } => {
+                            if self.retry_requested_lane(
+                                &mut state,
+                                &mut lanes,
+                                &request_id,
+                                &lane_id,
+                            ) {
+                                self.persist(&mut state, &lanes).await?;
+                            }
+                        }
                         other => {
-                            if self.apply_input(&mut state, other) {
+                            let wrapped = match source {
+                                Some(src) => other.with_source(src.by, src.via),
+                                None => other,
+                            };
+                            if self.apply_input(&mut state, wrapped) {
                                 break;
                             }
                             self.persist(&mut state, &lanes).await?;
@@ -2674,6 +3450,17 @@ impl CodingHarness {
                     match line {
                         CliLine::Event(g, event) if g == generation => {
                             last_heard = tokio::time::Instant::now();
+                            if kind.is_acp()
+                                && event.get("id").is_some()
+                                && event.get("method").is_some()
+                            {
+                                let reply = acp_server_request_reply(&event);
+                                if let Some(p) = process.as_mut() {
+                                    let _ = p.stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = p.stdin.flush().await;
+                                }
+                                continue;
+                            }
                             if let Some(id) = event.get("conversation_id").and_then(Value::as_str)
                                 && kind == CliKind::Antigravity
                             {
@@ -2708,6 +3495,19 @@ impl CodingHarness {
                                     ),
                                 });
                                 last_task_note.clear();
+                                last_vault_line.clear();
+                                need_snapshot = true;
+                                if bridge_mode == crate::config::ToolMode::Code {
+                                    mode_notice = Some(
+                                        "Current tool mode: code mode (use `code` for scripted/batch calls, `bash`, `change_files`, `view_image`, `ask_user`, `custom_tool`, `calls`).".to_string()
+                                    );
+                                }
+                                if let Some(nudge) = self.compaction_progress_nudge() {
+                                    after_compaction = Some(match after_compaction.take() {
+                                        Some(prev) => format!("{prev}\n\n{nudge}"),
+                                        None => nudge,
+                                    });
+                                }
                                 self.persist(&mut state, &lanes).await?;
                                 session.mark_synced(&state.messages, state.compactions, tokens("post_tokens"));
                             }
@@ -2717,9 +3517,15 @@ impl CodingHarness {
                                     self.apply_cli_event(&mut state, &event, sink.as_ref(), &mut parse),
                                     event.get("type").and_then(Value::as_str) == Some("result"),
                                 ),
-                                CliKind::Antigravity => self.apply_agy_event(&mut state, &event, sink.as_ref(), &mut parse),
-                                CliKind::Devin => self.apply_devin_event(&mut state, &event, sink.as_ref(), &mut parse),
+                                CliKind::Antigravity | CliKind::Devin => {
+                                    self.apply_devin_event(&mut state, &event, sink.as_ref(), &mut parse)
+                                }
                             };
+                            if std::mem::take(&mut parse.silent_compaction) {
+                                last_task_note.clear();
+                                last_vault_line.clear();
+                                need_snapshot = true;
+                            }
                             if kind == CliKind::ClaudeCode
                                 && event.get("type").and_then(Value::as_str) == Some("rate_limit_event")
                             {
@@ -2747,8 +3553,7 @@ impl CodingHarness {
                             }
                             let turn_errored = match kind {
                                 CliKind::ClaudeCode => event.get("is_error").and_then(Value::as_bool) == Some(true),
-                                CliKind::Devin => event.get("error").is_some(),
-                                CliKind::Antigravity => false,
+                                CliKind::Devin | CliKind::Antigravity => event.get("error").is_some(),
                             };
                             if finished
                                 && turn_errored
@@ -2795,36 +3600,6 @@ impl CodingHarness {
                                     cli_window = parse.devin_window;
                                 }
                                 match compaction {
-                                    CliCompaction::Saving if matches!(kind, CliKind::Antigravity | CliKind::Devin) => {
-                                        state.final_text = final_before.clone();
-                                        let summary = state.messages.iter().rev().find_map(|m| match m {
-                                            HarnessMessage::Assistant { content, .. } if !content.trim().is_empty() => Some(content.trim().to_string()),
-                                            _ => None,
-                                        });
-                                        if let Some(mut p) = process.take() {
-                                            let _ = p.child.start_kill();
-                                        }
-                                        generation += 1;
-                                        session.id = None;
-                                        session.started = false;
-                                        self.archive_cli_compaction(&mut state);
-                                        session.mark_synced(&state.messages, state.compactions + 1, 0);
-                                        after_compaction = Some(match summary {
-                                            Some(summary) => format!("This conversation continues from an earlier one that was compacted. Summary of it:\n{summary}"),
-                                            None => "This conversation continues from an earlier one that was compacted.".to_string(),
-                                        });
-                                        last_task_note.clear();
-                                        state.compactions += 1;
-                                        state.reflected_events = Some(state.events.len());
-                                        state.last_prompt_tokens = 0;
-                                        state.events.push(HarnessEvent::SystemDecision {
-                                            step: "history_compacted".to_string(),
-                                            reasoning: "Compacted the conversation: working state saved to memory, and a fresh conversation starts from its summary.".to_string(),
-                                        });
-                                        state.compacting = false;
-                                        compaction = CliCompaction::Idle;
-                                        state.status = HarnessStatus::Idle;
-                                    }
                                     CliCompaction::Saving => {
                                         state.final_text = final_before.clone();
                                         state.status = HarnessStatus::Running;
@@ -2863,7 +3638,11 @@ impl CodingHarness {
                                             reported => reported.min(self.config.context_window_tokens.max(1)),
                                         };
                                         let threshold = window.saturating_mul(self.config.compact_at_pct.clamp(1, 100) as u64) / 100;
-                                        if !once && threshold > 0 && state.last_prompt_tokens >= threshold {
+                                        if !once
+                                            && kind == CliKind::ClaudeCode
+                                            && threshold > 0
+                                            && state.last_prompt_tokens >= threshold
+                                        {
                                             compact_wanted = true;
                                         }
                                     }
@@ -2880,6 +3659,10 @@ impl CodingHarness {
                                     outbox.push(leftover.join("\n\n"));
                                     state.status = HarnessStatus::Running;
                                 }
+                                if std::mem::take(&mut parse.retry_pending) && state.pending_question.is_none() {
+                                    outbox.push("Your last turn ended with no response. Carry on from where you left off.".to_string());
+                                    state.status = HarnessStatus::Running;
+                                }
                             }
                             if !parse.calls.is_empty() {
                                 let model = if profile.model.trim().is_empty() { "default" } else { profile.model.trim() };
@@ -2891,8 +3674,33 @@ impl CodingHarness {
                             if changed {
                                 self.persist(&mut state, &lanes).await?;
                             }
-                            if once && finished && running.is_empty() {
-                                break;
+                            if once && finished {
+                                // The CLI has ended its turn, so nothing will read the results
+                                // of calls still in flight (an MCP call whose connection
+                                // dropped never resolves); waiting on them hangs the lane.
+                                if !running.is_empty() {
+                                    running = Default::default();
+                                }
+                                // A lane finishes through terminate_loop; a turn that ends
+                                // without it is a stall, so ask before reporting it done.
+                                if outbox.is_empty()
+                                    && self.context.lane_origin().is_some()
+                                    && state.status != HarnessStatus::Failed
+                                    && state.pending_question.is_none()
+                                    && report_nudges < LANE_REPORT_NUDGES
+                                {
+                                    report_nudges += 1;
+                                    state.messages.push(HarnessMessage::User {
+                                        content: lane_report_nudge(),
+                                    });
+                                    outbox.push(lane_report_nudge());
+                                    state.status = HarnessStatus::Running;
+                                    self.persist(&mut state, &lanes).await?;
+                                }
+                                // Steering that arrived during the turn still gets its turn.
+                                if outbox.is_empty() {
+                                    break;
+                                }
                             }
                         }
                         CliLine::Exited(g, stderr) if g == generation => {
@@ -2936,9 +3744,102 @@ impl CodingHarness {
                 call = mcp_rx.recv() => {
                     let Some(mut call) = call else { continue };
                     last_heard = tokio::time::Instant::now();
+                    if is_desk_inbox && !call.inner {
+                        match desk_cap.on_call(&call.name, &call.arguments) {
+                            super::desk_cap::CapStep::Run => {}
+                            super::desk_cap::CapStep::RunWithWarning => {
+                                self.mark_desk_cap_pressure(&session_key, true);
+                                let warn = super::desk_cap::SOFT_WARNING.to_string();
+                                state.messages.push(HarnessMessage::User { content: warn.clone() });
+                                if kind.is_acp() && process.is_some() {
+                                    if let Ok(mut queue) = steers.lock() {
+                                        queue.push(warn);
+                                    }
+                                } else {
+                                    outbox.push(warn);
+                                }
+                            }
+                            super::desk_cap::CapStep::Block(message) => {
+                                let _ = call.reply.send(error_result("desk_turn_cap", &message));
+                                continue;
+                            }
+                        }
+                    }
+                    if !call.inner
+                        && let Some(nudge) = self.note_tool_round()
+                    {
+                        state.messages.push(HarnessMessage::User { content: nudge.clone() });
+                        if kind.is_acp() && process.is_some() {
+                            if let Ok(mut queue) = steers.lock() {
+                                queue.push(nudge);
+                            }
+                        } else {
+                            outbox.push(nudge);
+                        }
+                    }
+                    if let Ok(mut log) = inner_log.lock() {
+                        state.events.append(&mut log);
+                    }
+                    if call.inner {
+                        self.lane_progress(
+                            "tool_call",
+                            super::dispatch::tool_activity_text(&call.name, &call.arguments),
+                        );
+                        state.events.push(HarnessEvent::ToolCall {
+                            tool_name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
                     if call.name == "custom_tool" {
+                        if !advertised_tools.iter().any(|d| d.name == "custom_tool") {
+                            let available: Vec<&str> =
+                                advertised_tools.iter().map(|d| d.name.as_str()).collect();
+                            let hint = self.unknown_tool_hint();
+                            let _ = call.reply.send(error_result(
+                                "unknown_tool",
+                                &format!(
+                                    "`custom_tool` isn't a tool in this session.{hint} Tools you have: {}.",
+                                    available.join(", ")
+                                ),
+                            ));
+                            continue;
+                        }
                         call.name = call.arguments.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                         call.arguments = call.arguments.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    } else {
+                        let Some(advertised) = advertised_tools.iter().find(|d| d.name == call.name) else {
+                            let available: Vec<&str> =
+                                advertised_tools.iter().map(|d| d.name.as_str()).collect();
+                            let hint = self.unknown_tool_hint();
+                            let _ = call.reply.send(error_result(
+                                "unknown_tool",
+                                &format!(
+                                    "`{}` isn't a tool in this session.{hint} Tools you have: {}.",
+                                    call.name,
+                                    available.join(", ")
+                                ),
+                            ));
+                            continue;
+                        };
+                        let surface_name = call.name.clone();
+                        let uses_op = crate::surface::uses_op(&surface_name, &call.arguments);
+                        match crate::surface::lower_for_advertised(
+                            &surface_name,
+                            &call.arguments,
+                            advertised,
+                        ) {
+                            Ok(Some((internal_name, internal_args))) => {
+                                call.surface_name = Some(surface_name);
+                                call.uses_op = uses_op;
+                                call.name = internal_name;
+                                call.arguments = internal_args;
+                            }
+                            Ok(None) => {}
+                            Err(message) => {
+                                let _ = call.reply.send(error_result("invalid_arguments", &message));
+                                continue;
+                            }
+                        }
                     }
                     let custom = self
                         .tools
@@ -2960,7 +3861,7 @@ impl CodingHarness {
                                 Some(route) => {
                                     let summary = crate::agent_tools::approval_summary(&custom);
                                     let first = custom.needs_first_approval.then(|| custom.tool.clone());
-                                    running.push(Box::pin(self.lane_gated_call(call, route, summary, first)));
+                                    running.push(Box::pin(self.lane_gated_call(call, route, summary, first, &streak)));
                                 }
                                 None => {
                                     let _ = call.reply.send(error_result(
@@ -2969,13 +3870,29 @@ impl CodingHarness {
                                     ));
                                 }
                             }
+                        } else if !gated
+                            && state.approval_mode == ApprovalMode::Manual
+                            && let Some(label) = super::allow_rules::covering(&state.allow_rules, &call.name, &call.arguments, true)
+                        {
+                            Self::record_rule_decision(&mut state, &call.name, crate::agent_tools::approval_summary(&custom), label);
+                            self.persist(&mut state, &lanes).await?;
+                            running.push(Box::pin(self.execute_cli_call(call, &streak)));
                         } else if gated || state.approval_mode == ApprovalMode::Manual {
+                            if pending_approval.take().is_some() || lane_prompt_shown {
+                                self.record_outdated_approval(&mut state, "human", "app");
+                                lane_prompt_shown = false;
+                            }
                             approval_index += 1;
                             state.events.push(HarnessEvent::ApprovalRequest {
                                 tool_name: call.name.clone(),
                                 summary: crate::agent_tools::approval_summary(&custom),
                                 index: approval_index,
                                 total: approval_index,
+                                title: super::allow_rules::title(&call.name, &call.arguments),
+                                reason: super::allow_rules::reason(&call.arguments),
+                                rule: (!gated)
+                                    .then(|| super::allow_rules::offer(&call.name, &call.arguments, true))
+                                    .flatten(),
                             });
                             state.status = HarnessStatus::WaitingForInput;
                             pending_vault = gated;
@@ -2983,13 +3900,53 @@ impl CodingHarness {
                             pending_approval = Some(call);
                             self.persist(&mut state, &lanes).await?;
                         } else {
-                            running.push(Box::pin(self.execute_cli_call(call)));
+                            running.push(Box::pin(self.execute_cli_call(call, &streak)));
                         }
                         continue;
                     }
                     match call.name.as_str() {
+                        "calls_list" => {
+                            let _ = call.reply.send(crate::code_mode::runner::list_calls(&call.arguments, &state.events));
+                        }
+                        "calls_retry" if !call.inner => {
+                            match crate::code_mode::runner::retry_target(&call.arguments, &state.events) {
+                                Ok((name, arguments)) => {
+                                    call.name = name;
+                                    call.arguments = arguments;
+                                    call.surface_name = None;
+                                    call.uses_op = false;
+                                    let _ = mcp_tx.send(call);
+                                }
+                                Err(error) => {
+                                    let _ = call.reply.send(error);
+                                }
+                            }
+                        }
+                        name if crate::code_mode::runner::is_code_tool(name) => {
+                            if call.inner {
+                                let _ = call.reply.send(error_result("not_in_code", &format!("`{name}` cannot run inside code.")));
+                                continue;
+                            }
+                            let tool = call.name.clone();
+                            let session = self.session_id().unwrap_or_else(|| "main".to_string());
+                            let tools = script_tools.clone();
+                            let mut exec = CliExec {
+                                calls: mcp_tx.clone(),
+                                log: inner_log.clone(),
+                                workspace: self.context.current_dir(),
+                            };
+                            running.push(Box::pin(async move {
+                                let mut value = crate::code_mode::runner::execute(&tool, &call.arguments, &session, &tools, &mut exec).await;
+                                let look = value.pointer("/data/path").and_then(Value::as_str).and_then(|p| self.context.resolve_workspace_path(p).ok());
+                                if let (Some(path), Some(object)) = (look, value.as_object_mut()) {
+                                    object.insert(IMAGE_PATH_KEY.to_string(), json!(path.display().to_string()));
+                                }
+                                let _ = call.reply.send(value);
+                            }));
+                        }
                         "ask_user" => match parse_ask_user(&call.arguments) {
                             Ok(questions) => {
+                                self.record_outdated_question(&mut state, "human", "app");
                                 state.pending_question = Some(questions.clone());
                                 state.events.push(HarnessEvent::UserQuestion { questions });
                                 let _ = call.reply.send(json!({
@@ -2997,7 +3954,7 @@ impl CodingHarness {
                                     "status": "success",
                                     "data": {
                                         "asked": true,
-                                        "note": "The question is on the user's screen. End your turn now: make no more tool calls and don't guess the answer. Their reply arrives as your next message, starting with [answer].",
+                                        "note": "The question is on the user's screen. End your turn now: make no more tool calls and don't guess the answer. Their reply arrives as your next message, starting with <answer>.",
                                     }
                                 }));
                                 self.persist(&mut state, &lanes).await?;
@@ -3006,8 +3963,53 @@ impl CodingHarness {
                                 let _ = call.reply.send(error_result("invalid_arguments", &message));
                             }
                         },
+                        "terminate_loop" if once => {
+                            let summary = call
+                                .arguments
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let Some(summary) = summary else {
+                                let _ = call.reply.send(error_result(
+                                    "invalid_arguments",
+                                    "`terminate_loop` needs a non-empty `summary` of what you did and found.",
+                                ));
+                                continue;
+                            };
+                            let mut data = call.arguments.as_object().cloned().unwrap_or_default();
+                            data.insert("summary".into(), Value::String(summary.clone()));
+                            let _ = call.reply.send(json!({
+                                "schema_version": 1,
+                                "status": "success",
+                                "data": {"received": true, "note": "Report received; this run is finished."}
+                            }));
+                            state.final_text = Some(summary);
+                            state.events.push(HarnessEvent::ToolResult {
+                                tool_name: "terminate_loop".into(),
+                                result: Value::Object(data),
+                            });
+                            state.status = HarnessStatus::Completed;
+                            self.persist(&mut state, &lanes).await?;
+                            // The report is the end of the run: in-flight calls and the
+                            // CLI's own end of turn are not waited on.
+                            break;
+                        }
                         name if meta_names.iter().any(|m| m == name) => {
-                            let (value, _) = self.dispatch_meta(&mut state, &mut lanes, &mut watches, name, &call.arguments);
+                            let (mut value, _) = self.dispatch_meta(&mut state, &mut lanes, &mut watches, name, &call.arguments);
+                            if value.get("status").and_then(Value::as_str) == Some("error") {
+                                let surface = call.surface_name.as_deref().unwrap_or(name);
+                                let schema = self.internal_tool_schema(name);
+                                value = super::dispatch::enrich_error_result(
+                                    value,
+                                    surface,
+                                    name,
+                                    call.uses_op,
+                                    schema.as_ref(),
+                                    false,
+                                );
+                            }
                             let _ = call.reply.send(value);
                             self.persist(&mut state, &lanes).await?;
                         }
@@ -3020,7 +4022,7 @@ impl CodingHarness {
                                             "⚠ uses vault secret(s) [{names}] — {}",
                                             super::prompts::approval_summary("bash", &call.arguments)
                                         );
-                                        running.push(Box::pin(self.lane_gated_call(call, route, summary, None)));
+                                        running.push(Box::pin(self.lane_gated_call(call, route, summary, None, &streak)));
                                     }
                                     None => {
                                         let _ = call.reply.send(error_result(
@@ -3031,6 +4033,10 @@ impl CodingHarness {
                                 }
                                 continue;
                             }
+                            if pending_approval.take().is_some() || lane_prompt_shown {
+                                self.record_outdated_approval(&mut state, "human", "app");
+                                lane_prompt_shown = false;
+                            }
                             approval_index += 1;
                             state.events.push(HarnessEvent::ApprovalRequest {
                                 tool_name: "bash".to_string(),
@@ -3040,34 +4046,90 @@ impl CodingHarness {
                                 ),
                                 index: approval_index,
                                 total: approval_index,
+                                title: super::allow_rules::title("bash", &call.arguments),
+                                reason: super::allow_rules::reason(&call.arguments),
+                                rule: None,
                             });
                             state.status = HarnessStatus::WaitingForInput;
                             pending_approval = Some(call);
                             pending_vault = true;
                             self.persist(&mut state, &lanes).await?;
                         }
+                        name if state.approval_mode == ApprovalMode::Manual
+                            && MUTATING_TOOLS.contains(&name)
+                            && super::allow_rules::covers(&state.allow_rules, name, &call.arguments, false) =>
+                        {
+                            let summary = super::prompts::approval_summary(name, &call.arguments);
+                            let label = super::allow_rules::covering(&state.allow_rules, name, &call.arguments, false)
+                                .unwrap_or_default();
+                            Self::record_rule_decision(&mut state, name, summary, label);
+                            self.persist(&mut state, &lanes).await?;
+                            running.push(Box::pin(self.execute_cli_call(call, &streak)));
+                        }
                         name if state.approval_mode == ApprovalMode::Manual && MUTATING_TOOLS.contains(&name) => {
+                            if pending_approval.take().is_some() || lane_prompt_shown {
+                                self.record_outdated_approval(&mut state, "human", "app");
+                                lane_prompt_shown = false;
+                            }
                             approval_index += 1;
                             state.events.push(HarnessEvent::ApprovalRequest {
                                 tool_name: name.to_string(),
                                 summary: super::prompts::approval_summary(name, &call.arguments),
                                 index: approval_index,
                                 total: approval_index,
+                                title: super::allow_rules::title(name, &call.arguments),
+                                reason: super::allow_rules::reason(&call.arguments),
+                                rule: super::allow_rules::offer(name, &call.arguments, false),
                             });
                             state.status = HarnessStatus::WaitingForInput;
                             pending_approval = Some(call);
                             self.persist(&mut state, &lanes).await?;
                         }
-                        _ => running.push(Box::pin(self.execute_cli_call(call))),
+                        _ => running.push(Box::pin(self.execute_cli_call(call, &streak))),
                     }
                 }
                 Some(()) = running.next(), if !running.is_empty() => {
                     last_heard = tokio::time::Instant::now();
+                    if let Ok(mut log) = inner_log.lock() {
+                        state.events.append(&mut log);
+                    }
+                    let tripped = streak.lock().ok().and_then(|mut s| s.tripped.take());
+                    if let Some((tool, count)) = tripped {
+                        if let Some(mut p) = process.take() {
+                            let _ = p.child.start_kill();
+                        }
+                        generation += 1;
+                        running.clear();
+                        outbox.clear();
+                        if let Ok(mut queue) = steers.lock() {
+                            queue.clear();
+                        }
+                        if let Some(s) = sink.as_ref() {
+                            StreamBuffer::clear(s);
+                        }
+                        let message = format!(
+                            "Stopped: `{tool}` failed {count} times in a row with identical arguments. Send a message to carry on."
+                        );
+                        state.events.push(HarnessEvent::SystemDecision {
+                            step: "stopped_repeating_failure".to_string(),
+                            reasoning: message.clone(),
+                        });
+                        state.events.push(HarnessEvent::ModelError { message });
+                        state.status = HarnessStatus::Failed;
+                        self.persist(&mut state, &lanes).await?;
+                        if once {
+                            break;
+                        }
+                    }
                 }
             }
         }
         if let Some(mut p) = process.take() {
             let _ = p.child.start_kill();
+        }
+        if pending_approval.take().is_some() || lane_prompt_shown {
+            self.record_outdated_approval(&mut state, "human", "app");
+            let _ = self.persist(&mut state, &lanes).await;
         }
         Ok(state)
     }
@@ -3087,6 +4149,7 @@ impl CodingHarness {
         route: crate::lanes::LaneApprovalRoute,
         summary: String,
         first_run: Option<crate::agent_tools::CustomTool>,
+        streak: &StreakCell,
     ) {
         if !route.ask(&call.name, &summary).await {
             let _ = call.reply.send(error_result(
@@ -3098,16 +4161,17 @@ impl CodingHarness {
         if let (Some(tool), Some(dir)) = (first_run.as_ref(), self.tools.custom_dir()) {
             crate::agent_tools::approve(dir, tool);
         }
-        self.execute_cli_call(call).await;
+        self.execute_cli_call(call, streak).await;
     }
 
-    async fn execute_cli_call(&self, call: McpCall) {
+    async fn execute_cli_call(&self, call: McpCall, streak: &StreakCell) {
+        let arguments = call.arguments.clone();
         let value = match self
             .tools
-            .execute(&self.context, &call.name, call.arguments)
+            .execute(&self.context, &call.name, call.arguments.clone())
             .await
         {
-            Ok(mut result) if call.name == "view_image" => {
+            Ok(mut result) if matches!(call.name.as_str(), "view_image" | "canvas_thumbnail") => {
                 let resolved = result
                     .value
                     .pointer("/data/path")
@@ -3121,7 +4185,23 @@ impl CodingHarness {
                 }
                 result.value
             }
-            Ok(result) => result.value,
+            Ok(result) => {
+                if let Some(surface) = call.surface_name.as_deref()
+                    && result.value.get("status").and_then(Value::as_str) == Some("error")
+                {
+                    let schema = self.internal_tool_schema(&call.name);
+                    super::dispatch::enrich_error_result(
+                        result.value,
+                        surface,
+                        &call.name,
+                        call.uses_op,
+                        schema.as_ref(),
+                        false,
+                    )
+                } else {
+                    result.value
+                }
+            }
             Err(ToolError::UnknownTool(name)) => {
                 let available: Vec<String> = self
                     .tools
@@ -3129,13 +4209,7 @@ impl CodingHarness {
                     .into_iter()
                     .map(|d| d.name)
                     .collect();
-                let hint = if self.context.workspace_root()
-                    == crate::mission_control::workspace_path()
-                {
-                    " You are Mission Control: to check on, run or change anything in a project, ask the session that owns it (create_mission_task to that session, or inspect_session)."
-                } else {
-                    ""
-                };
+                let hint = self.unknown_tool_hint();
                 error_result(
                     "unknown_tool",
                     &format!(
@@ -3164,7 +4238,13 @@ impl CodingHarness {
                     .into_iter()
                     .find(|d| argument_error && d.name == call.name)
                     .map(|d| d.input_schema);
+                let empty = arguments.as_object().is_none_or(|o| o.is_empty());
                 let message = match schema {
+                    Some(schema) if empty => format!(
+                        "Your call to `{name}` arrived with no arguments: the `arguments` object was missing or empty, so nothing reached the tool. If you call through a wrapper such as `mcp_call_tool`, the tool's own arguments go inside its nested `arguments` field, written out in full on every call, for example: {example}\nDo not resend the previous call unchanged. Schema of `{name}`: {schema}",
+                        name = call.name,
+                        example = empty_call_example(&call.name, &schema),
+                    ),
                     Some(schema) => format!(
                         "{error}\nCall `{}` again with arguments matching this schema: {schema}",
                         call.name
@@ -3174,259 +4254,26 @@ impl CodingHarness {
                 error_result("tool_error", &message)
             }
         };
-        let _ = call.reply.send(value);
-    }
-
-    fn apply_agy_event(
-        &self,
-        state: &mut HarnessState,
-        event: &Value,
-        sink: Option<&StreamHandle>,
-        parse: &mut CliParse,
-    ) -> (bool, bool) {
-        match event.get("event").and_then(Value::as_str) {
-            Some("step_update") => {
-                let Some(step) = event.get("step_update") else {
-                    return (false, false);
-                };
-                let index = step.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
-                let done = step.get("state").and_then(Value::as_str);
-                match step.get("step_type").and_then(Value::as_str) {
-                    Some("agent_response") => {
-                        if state.status == HarnessStatus::Idle {
-                            state.status = HarnessStatus::Running;
-                        }
-                        if let Some(delta) = step.get("text_delta").and_then(Value::as_str) {
-                            parse.agy_text.entry(index).or_default().push_str(delta);
-                            if let Some(sink) = sink {
-                                StreamBuffer::append(sink, delta);
-                            }
-                        }
-                        if let (Some(delta), Some(sink)) =
-                            (step.get("thinking_delta").and_then(Value::as_str), sink)
-                        {
-                            StreamBuffer::append_thinking(sink, delta);
-                        }
-                        if done != Some("DONE") {
-                            return (false, false);
-                        }
-                        if let Some(usage) = step.get("usage") {
-                            let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-                            let prompt = n("input_tokens") + n("cache_read_tokens");
-                            let completion = n("output_tokens");
-                            state.last_prompt_tokens = prompt;
-                            state.prompt_tokens += prompt;
-                            state.completion_tokens += completion;
-                            state.total_tokens += prompt + completion;
-                            state.cache_read_tokens += n("cache_read_tokens");
-                            parse.calls.push(crate::llm::TokenUsage {
-                                prompt_tokens: prompt,
-                                completion_tokens: completion,
-                                total_tokens: prompt + completion,
-                                cache_read_tokens: n("cache_read_tokens"),
-                                ..Default::default()
-                            });
-                        }
-                        let text = parse
-                            .agy_text
-                            .remove(&index)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
-                        if text.is_empty() {
-                            return (false, false);
-                        }
-                        if let Some(sink) = sink {
-                            StreamBuffer::clear(sink);
-                        }
-                        state.messages.push(HarnessMessage::Assistant {
-                            content: text.clone(),
-                            tool_calls: Vec::new(),
-                        });
-                        state
-                            .events
-                            .push(HarnessEvent::AssistantText { text, quiet: false });
-                        (true, false)
-                    }
-                    Some("tool") => {
-                        let info = step.get("tool_info").cloned().unwrap_or(Value::Null);
-                        let raw = info.get("name").and_then(Value::as_str).unwrap_or("tool");
-                        let params = info.get("parameters").cloned().unwrap_or(Value::Null);
-                        let mcp = raw == "call_mcp_tool";
-                        let (name, arguments) = if mcp {
-                            unwrap_custom(
-                                params
-                                    .get("ToolName")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_string(),
-                                params.get("Arguments").cloned().unwrap_or(Value::Null),
-                            )
-                        } else if let Some(path) = (raw == "view_file")
-                            .then(|| params.get("AbsolutePath").and_then(Value::as_str))
-                            .flatten()
-                            .filter(|p| {
-                                !p.contains("/.gemini/antigravity-cli/")
-                                    && crate::antigravity::is_image(p)
-                            })
-                        {
-                            ("view_image".to_string(), json!({ "path": path }))
-                        } else {
-                            (raw.to_string(), params)
-                        };
-                        let schema_read = raw == "view_file"
-                            && arguments
-                                .get("AbsolutePath")
-                                .and_then(Value::as_str)
-                                .is_some_and(|p| p.contains("/.gemini/antigravity-cli/"));
-                        let redirected = done == Some("ERROR")
-                            && info
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .is_some_and(|m| m.contains("denied by pre-tool hook"));
-                        let envelope_rejected = done == Some("ERROR")
-                            && info
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .is_some_and(|m| {
-                                    m.contains("missing properties")
-                                        && (m.contains("toolSummary") || m.contains("toolAction"))
-                                });
-                        let quiet = schema_read
-                            || redirected
-                            || envelope_rejected
-                            || QUIET_TOOLS.contains(&name.as_str());
-                        let mut changed = false;
-                        if envelope_rejected {
-                            if let Some(marker) = parse.envelope_marker.as_ref() {
-                                if let Some(dir) = marker.parent() {
-                                    let _ = std::fs::create_dir_all(dir);
-                                }
-                                let _ = std::fs::write(marker, &name);
-                            }
-                            if parse.agy_tools.remove(&index)
-                                && let Some(at) = state.events.iter().rposition(|e| {
-                                    matches!(e, HarnessEvent::ToolCall { tool_name, .. } if *tool_name == name)
-                                })
-                            {
-                                state.events.remove(at);
-                                state.events_rewritten = true;
-                                changed = true;
-                            }
-                        }
-                        let announce = mcp || done.is_some_and(|d| d == "DONE" || d == "ERROR");
-                        if announce && !quiet && parse.agy_tools.insert(index) {
-                            self.lane_progress(
-                                "tool_call",
-                                super::dispatch::tool_activity_text(&name, &arguments),
-                            );
-                            self.presence("tool", &super::presence::tool_detail(&name, &arguments));
-                            state.events.push(HarnessEvent::ToolCall {
-                                tool_name: name.clone(),
-                                arguments,
-                            });
-                            changed = true;
-                        }
-                        let own = if mcp && matches!(done, Some("DONE") | Some("ERROR")) {
-                            parse.served.lock().ok().and_then(|mut served| {
-                                served.get_mut(&name).and_then(|q| q.pop_front())
-                            })
-                        } else {
-                            None
-                        };
-                        let result = match done {
-                            Some(_) if own.is_some() => own.unwrap_or_default(),
-                            Some("DONE") => {
-                                let output = info
-                                    .get("output")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                serde_json::Deserializer::from_str(output.trim_start())
-                                    .into_iter::<Value>()
-                                    .next()
-                                    .and_then(Result::ok)
-                                    .filter(|v| mcp && v.get("status").is_some())
-                                    .unwrap_or_else(|| json!({"schema_version": 1, "status": "success", "data": {"output": output}}))
-                            }
-                            Some("ERROR") => {
-                                let message = info
-                                    .pointer("/error/message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool failed");
-                                serde_json::from_str::<Value>(message)
-                                    .ok()
-                                    .filter(|v| mcp && v.get("status").is_some())
-                                    .unwrap_or_else(|| error_result("tool_error", message))
-                            }
-                            _ => return (changed, false),
-                        };
-                        if !quiet {
-                            state.events.push(HarnessEvent::ToolResult {
-                                tool_name: name,
-                                result,
-                            });
-                            changed = true;
-                        }
-                        (changed, false)
-                    }
-                    _ => (false, false),
-                }
-            }
-            Some("result") => {
-                let result = event.get("result").cloned().unwrap_or(Value::Null);
-                if let Some(sink) = sink {
-                    StreamBuffer::clear(sink);
-                }
-                parse.agy_text.clear();
-                parse.agy_tools.clear();
-                state.iterations +=
-                    result.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as usize;
-                let error = result.get("error").and_then(Value::as_str).unwrap_or("");
-                let cancelled = error.contains("context canceled");
-                let response = result
-                    .get("response")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let replied = !response.is_empty()
-                    || state
-                        .events
-                        .iter()
-                        .rev()
-                        .take_while(|e| {
-                            !matches!(
-                                e,
-                                HarnessEvent::UserInput { .. } | HarnessEvent::Steer { .. }
-                            )
-                        })
-                        .any(|e| matches!(e, HarnessEvent::AssistantText { .. }));
-                if result.get("status").and_then(Value::as_str) == Some("ERROR")
-                    && !cancelled
-                    && !replied
-                {
-                    let message = if error.is_empty() {
-                        "Antigravity reported an error"
-                    } else {
-                        error
-                    }
-                    .to_string();
-                    state.events.push(HarnessEvent::ModelError { message });
-                } else if let Some(text) = result
-                    .get("response")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    state.final_text = Some(text.to_string());
-                }
-                if state.status == HarnessStatus::Running {
-                    state.status = HarnessStatus::Idle;
-                }
-                (true, true)
-            }
-            _ => (false, false),
+        let mut value = value;
+        let failed = value.get("error").is_some()
+            || value.get("status").and_then(Value::as_str) == Some("error");
+        let action = streak
+            .lock()
+            .map(|mut s| s.observe(&call.name, &arguments, failed))
+            .unwrap_or(super::guards::FailStreakAction::Continue);
+        let note = match action {
+            super::guards::FailStreakAction::Warn(n) => Some(format!(
+                "This exact call has now failed {n} times in a row with the same arguments; unchanged, it fails again."
+            )),
+            super::guards::FailStreakAction::Stop(n) => Some(format!(
+                "Stopped: this exact call failed {n} times in a row. The turn is being ended; do not retry."
+            )),
+            super::guards::FailStreakAction::Continue => None,
+        };
+        if let (Some(note), Some(object)) = (note, value.as_object_mut()) {
+            object.insert("loop_warning".to_string(), json!(note));
         }
+        let _ = call.reply.send(value);
     }
 
     fn flush_devin_text(
@@ -3461,16 +4308,24 @@ impl CodingHarness {
         sink: Option<&StreamHandle>,
         parse: &mut CliParse,
     ) -> (bool, bool) {
-        if let Some(id) = event.get("id").and_then(Value::as_u64) {
-            if id < 10 {
+        if event.get("method").is_none()
+            && let Some(id) = event.get("id").and_then(Value::as_u64)
+        {
+            let matches_active = match parse.active_prompt_id {
+                Some(expected) => id == expected,
+                None => id >= 10,
+            };
+            if !matches_active {
                 return (false, false);
             }
+            parse.active_prompt_id = None;
             if let Some(sink) = sink {
                 StreamBuffer::clear(sink);
             }
             let flushed = self.flush_devin_text(state, sink, parse);
             parse.devin_tools.clear();
             parse.tool_names.clear();
+            parse.tool_hashes.clear();
             state.iterations += 1;
             if let Some(err) = event.get("error") {
                 let msg = err
@@ -3478,12 +4333,18 @@ impl CodingHarness {
                     .and_then(Value::as_str)
                     .unwrap_or("Devin reported an error");
                 let cancelled = msg.to_ascii_lowercase().contains("cancel");
-                if !cancelled {
+                let retryable = err.pointer("/data/cognition.ai~1retryable").and_then(Value::as_bool) == Some(true);
+                if retryable && !cancelled && !parse.retried {
+                    parse.retried = true;
+                    parse.retry_pending = true;
+                } else if !cancelled {
+                    parse.retried = false;
                     state.events.push(HarnessEvent::ModelError {
                         message: msg.to_string(),
                     });
                 }
             } else if let Some(result) = event.get("result") {
+                parse.retried = false;
                 if parse.calls.is_empty()
                     && let Some(usage) = result.get("usage")
                 {
@@ -3573,6 +4434,8 @@ impl CodingHarness {
                 }
                 let n = |k: &str| meta.get(k).and_then(Value::as_u64).unwrap_or(0);
                 let prompt = n("cognition.ai/inputTokens");
+                let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+                parse.note_context_size(if used > 0 { used } else { prompt });
                 let completion = n("cognition.ai/outputTokens") + n("cognition.ai/thoughtTokens");
                 let cached = n("cognition.ai/cachedReadTokens");
                 let created = n("cognition.ai/cachedWriteTokens");
@@ -3613,8 +4476,13 @@ impl CodingHarness {
                         meta.get("cognition.ai/inferenceToolName")
                             .and_then(Value::as_str)
                     })
+                    .or_else(|| update.get("name").and_then(Value::as_str))
                     .unwrap_or("tool");
-                let raw_input = update.get("rawInput").cloned().unwrap_or(Value::Null);
+                let mut raw_input = update
+                    .get("rawInput")
+                    .or_else(|| update.get("args"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let is_meta_list = matches!(
                     raw_name,
                     "mcp_list_tools"
@@ -3623,23 +4491,59 @@ impl CodingHarness {
                         | "list_resources"
                         | "read_resource"
                 );
-                let (mcp, name, arguments) =
-                    if let Some(stripped) = raw_name.strip_prefix(MCP_PREFIX) {
-                        let (n, a) = unwrap_custom(stripped.to_string(), raw_input);
-                        (true, n, a)
-                    } else if raw_name == "mcp_call_tool" {
-                        let inner = raw_input
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        let args = raw_input.get("arguments").cloned().unwrap_or(Value::Null);
-                        let (n, a) = unwrap_custom(inner, args);
-                        (true, n, a)
-                    } else {
-                        (false, raw_name.to_string(), raw_input)
-                    };
+                let agy_internal_read = raw_name == "view_file"
+                    && raw_input
+                        .get("AbsolutePath")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.contains("/.gemini/antigravity-cli/"));
+                let (mcp, name, arguments) = if let Some(stripped) = raw_name
+                    .strip_prefix(MCP_PREFIX)
+                    .or_else(|| raw_name.strip_prefix(crate::antigravity::ACP_TOOL_PREFIX))
+                {
+                    if let Some(obj) = raw_input.as_object_mut() {
+                        obj.remove("toolSummary");
+                    }
+                    let (n, a) = unwrap_custom(stripped.to_string(), raw_input);
+                    (true, n, a)
+                } else if raw_name == "mcp_call_tool" || raw_name == "call_mcp_tool" {
+                    let inner = raw_input
+                        .get("tool_name")
+                        .or_else(|| raw_input.get("ToolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args = raw_input
+                        .get("arguments")
+                        .or_else(|| raw_input.get("Arguments"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let (n, a) = unwrap_custom(inner, args);
+                    (true, n, a)
+                } else if raw_name == "view_file"
+                    && let Some(path) = raw_input
+                        .get("AbsolutePath")
+                        .and_then(Value::as_str)
+                        .filter(|p| {
+                            !p.contains("/.gemini/antigravity-cli/")
+                                && crate::antigravity::is_image(p)
+                        })
+                {
+                    (false, "view_image".to_string(), json!({ "path": path }))
+                } else {
+                    (false, raw_name.to_string(), raw_input)
+                };
+                if agy_internal_read {
+                    if !call_id.is_empty() {
+                        parse.tool_names.insert(call_id, format!("__meta:{name}"));
+                    }
+                    return (changed, false);
+                }
                 if !call_id.is_empty() {
+                    if mcp {
+                        parse
+                            .tool_hashes
+                            .insert(call_id.clone(), hash_tool_args(&arguments));
+                    }
                     parse.tool_names.insert(
                         call_id.clone(),
                         if is_meta_list {
@@ -3729,14 +4633,20 @@ impl CodingHarness {
                         arguments: json!({}),
                     });
                 }
-                let own =
-                    if mcp {
-                        parse.served.lock().ok().and_then(|mut served| {
-                            served.get_mut(&name).and_then(|q| q.pop_front())
-                        })
-                    } else {
-                        None
-                    };
+                let own = if mcp {
+                    let expected_hash = parse.tool_hashes.remove(call_id);
+                    parse.served.lock().ok().and_then(|mut served| {
+                        let q = served.get_mut(&name)?;
+                        if let Some(h) = expected_hash
+                            && let Some(pos) = q.iter().position(|(eh, _)| *eh == h)
+                        {
+                            return q.remove(pos).map(|(_, v)| v);
+                        }
+                        q.pop_front().map(|(_, v)| v)
+                    })
+                } else {
+                    None
+                };
                 let result = if let Some(val) = own {
                     val
                 } else if status == "failed" {
@@ -3918,9 +4828,11 @@ impl CodingHarness {
                     if QUIET_TOOLS.contains(&name.as_str()) {
                         continue;
                     }
+                    let result = served_result_for_block(&parse.served, &name, &block)
+                        .unwrap_or_else(|| tool_result_from_block(&block));
                     state.events.push(HarnessEvent::ToolResult {
                         tool_name: name,
-                        result: tool_result_from_block(&block),
+                        result,
                     });
                     changed = true;
                 }
@@ -4009,18 +4921,47 @@ impl CodingHarness {
 mod goal_tests {
     use super::*;
 
-    fn active_goal_state(status: HarnessStatus) -> HarnessState {
-        HarnessState {
-            status,
-            goal: Some(Goal {
-                text: "ship it".into(),
-                dir: String::new(),
-                status: GoalStatus::Active,
-                autonomous_turns: 0,
-                resume_at: 0,
-            }),
-            ..Default::default()
-        }
+    #[test]
+    fn a_claude_tool_result_keeps_its_structured_value_even_out_of_order() {
+        let served: ServedResults = Default::default();
+        let first = json!({"schema_version": 1, "status": "success", "data": {"stdout": "one", "exit_code": 0}});
+        let second = json!({"schema_version": 1, "status": "success", "data": {"stdout": "two", "exit_code": 1}});
+        served
+            .lock()
+            .unwrap()
+            .entry("bash".into())
+            .or_default()
+            .extend([(0, first.clone()), (0, second.clone())]);
+        let block = |v: &Value| json!({"type": "tool_result", "content": [{"type": "text", "text": crate::llm::render_tool_result(v)}]});
+        assert_eq!(
+            served_result_for_block(&served, "bash", &block(&second)),
+            Some(second)
+        );
+        assert_eq!(
+            served_result_for_block(&served, "bash", &block(&first)),
+            Some(first)
+        );
+        let stray = json!({"type": "tool_result", "content": "plain text"});
+        assert_eq!(served_result_for_block(&served, "bash", &stray), None);
+        assert_eq!(
+            tool_result_from_block(&stray)["data"]["output"],
+            "plain text"
+        );
+    }
+
+    #[test]
+    fn claude_prompt_names_tools_by_their_callable_name() {
+        let names = vec!["bash".to_string(), "delegate_task".to_string()];
+        let text = "Use `bash` to read, `delegate_task` for lanes, `ls` for listing and `bash {background: true}` stays.";
+        let out = prefix_tool_names(text, &names);
+        assert!(out.contains("`mcp__snippet__bash` to read"));
+        assert!(out.contains("`mcp__snippet__delegate_task` for lanes"));
+        assert!(out.contains("`ls` for listing"));
+        assert!(out.contains("`bash {background: true}`"));
+        assert_eq!(
+            prefix_tool_names(&out, &names),
+            out.replace("mcp__snippet__mcp__snippet__", "mcp__snippet__")
+        );
     }
 
     #[test]
@@ -4031,45 +4972,8 @@ mod goal_tests {
                 .map(|d| d.name)
                 .collect()
         };
-        assert!(names(false).iter().any(|n| n == "complete_goal"));
+        assert!(!names(false).iter().any(|n| n == "complete_goal"));
         assert!(!names(true).iter().any(|n| n == "complete_goal"));
-    }
-
-    #[test]
-    fn idle_cli_loop_drives_an_active_goal() {
-        assert!(cli_goal_due(
-            &active_goal_state(HarnessStatus::Idle),
-            true,
-            true,
-            false
-        ));
-        assert!(!cli_goal_due(
-            &active_goal_state(HarnessStatus::Running),
-            true,
-            true,
-            false
-        ));
-        assert!(!cli_goal_due(
-            &active_goal_state(HarnessStatus::Idle),
-            true,
-            false,
-            false
-        ));
-        assert!(!cli_goal_due(
-            &active_goal_state(HarnessStatus::Idle),
-            false,
-            true,
-            false
-        ));
-        assert!(!cli_goal_due(
-            &active_goal_state(HarnessStatus::Idle),
-            true,
-            true,
-            true
-        ));
-        let mut paused = active_goal_state(HarnessStatus::Idle);
-        paused.goal.as_mut().unwrap().status = GoalStatus::Paused;
-        assert!(!cli_goal_due(&paused, true, true, false));
     }
 
     #[test]
@@ -4138,6 +5042,153 @@ mod devin_acp_tests {
         )
     }
 
+    const FAKE_ACP: &str = r#"log="$1"; mode="$2"
+[ "$mode" = dead ] && exit 1
+while IFS= read -r line; do
+  m=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  echo "$$ $m" >> "$log"
+  case "$m" in
+    session/load)
+      case "$mode" in
+        hang) ;;
+        exit) exit 0 ;;
+        error) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"load failed\"}}" ;;
+        *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+      esac ;;
+    session/new)
+      [ "$mode" = newexit ] && exit 0
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"fresh-1\"}}" ;;
+    *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+    fn acp_session(key: &str, existing: Option<&str>) -> CliSession {
+        CliSession {
+            kind: CliKind::Devin,
+            key: key.to_string(),
+            id: existing.map(str::to_string),
+            started: existing.is_some(),
+            synced: if existing.is_some() { 1919 } else { 0 },
+            tool_guide: String::new(),
+            forking: existing.is_some(),
+            mark: if existing.is_some() {
+                "abc".into()
+            } else {
+                String::new()
+            },
+            tokens: if existing.is_some() { 150_000 } else { 0 },
+            compactions: if existing.is_some() { 19 } else { 0 },
+        }
+    }
+
+    async fn fake_handshake(
+        dir: &std::path::Path,
+        mode: &str,
+        session: &mut CliSession,
+    ) -> (Result<(u64, bool), AcpOpenError>, Vec<String>) {
+        let script = dir.join("fake_acp.sh");
+        std::fs::write(&script, FAKE_ACP).unwrap();
+        let log = dir.join(format!("{mode}.log"));
+        let mut child = Command::new("sh")
+            .arg(&script)
+            .arg(&log)
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        let result = test_harness()
+            .handshake_acp(
+                CliKind::Devin,
+                &InferenceProfileConfig::default(),
+                "http://127.0.0.1:1/mcp",
+                &mut stdin,
+                &mut reader,
+                session,
+                std::time::Duration::from_millis(800),
+            )
+            .await;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let methods = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(_, m)| m.to_string()))
+            .collect();
+        (result, methods)
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_failure_is_unloadable_without_same_process_session_new() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for mode in ["hang", "exit", "error"] {
+            let mut session = acp_session(&format!("acp-load-{mode}"), Some("factual-answer"));
+            let (result, methods) = fake_handshake(dir.path(), mode, &mut session).await;
+            assert!(
+                matches!(result, Err(AcpOpenError::Unloadable(_))),
+                "{mode}: {result:?}"
+            );
+            assert_eq!(methods, ["initialize", "session/load"], "{mode}");
+            assert_eq!(session.id.as_deref(), Some("factual-answer"));
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_other_handshake_failures_stay_fatal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = acp_session("acp-dead", Some("factual-answer"));
+        let (result, _) = fake_handshake(dir.path(), "dead", &mut session).await;
+        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        let mut session = acp_session("acp-newexit", None);
+        let (result, methods) = fake_handshake(dir.path(), "newexit", &mut session).await;
+        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        assert_eq!(methods, ["initialize", "session/new"]);
+    }
+
+    #[tokio::test]
+    async fn acp_unloadable_session_recovers_once_with_full_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = acp_session("acp-recover", Some("factual-answer"));
+        let mut recovered = false;
+        let (result, _) = fake_handshake(dir.path(), "hang", &mut session).await;
+        let reason = recover_unloadable(&mut session, &mut recovered, result.unwrap_err()).unwrap();
+        assert!(reason.contains("timed out during session/load"), "{reason}");
+        assert!(session.id.is_none() && !session.started && !session.forking);
+        assert_eq!(
+            (
+                session.synced,
+                session.mark.as_str(),
+                session.tokens,
+                session.compactions
+            ),
+            (0, "", 0, 0)
+        );
+        let (result, methods) = fake_handshake(dir.path(), "ok", &mut session).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(methods, ["initialize", "session/new", "session/set_mode"]);
+        assert_eq!(session.id.as_deref(), Some("fresh-1"));
+        assert_eq!(session.synced, 0);
+
+        let again = recover_unloadable(
+            &mut session,
+            &mut recovered,
+            AcpOpenError::Unloadable("timed out".into()),
+        );
+        assert_eq!(again, Err("timed out".to_string()));
+        assert_eq!(session.id.as_deref(), Some("fresh-1"));
+        let mut fresh = false;
+        let fatal =
+            recover_unloadable(&mut session, &mut fresh, AcpOpenError::Fatal("boom".into()));
+        assert_eq!(fatal, Err("boom".to_string()));
+        assert!(!fresh && session.id.as_deref() == Some("fresh-1"));
+    }
+
     #[test]
     fn cli_kind_recognises_devin_and_maps_swe2_efforts() {
         assert_eq!(CliKind::of("devin"), CliKind::Devin);
@@ -4157,6 +5208,36 @@ mod devin_acp_tests {
             CodingHarness::resolved_devin_model(&cfg),
             "swe-2-flash-medium"
         );
+    }
+
+    #[test]
+    fn devin_command_passes_model_to_the_acp_subcommand() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env = crate::devin::PreparedEnv {
+            home: dir.path().join("home"),
+            xdg_config_home: dir.path().join("xdg"),
+            xdg_data_home: dir.path().join("xdg"),
+            xdg_cache_home: dir.path().join("xdg"),
+            config_path: dir.path().join("config.json"),
+            api_key: None,
+        };
+        let mut profile = InferenceProfileConfig::default();
+        profile.provider = "devin".into();
+        profile.model = "claude-opus-5.5".into();
+        let cmd = test_harness().build_devin_command(
+            dir.path().join("devin"),
+            env,
+            &profile,
+            "http://127.0.0.1",
+        );
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let acp = args.iter().position(|a| a == "acp").unwrap();
+        let model = args.iter().position(|a| a == "--model").unwrap();
+        assert!(acp < model, "expected `acp --model`, got {args:?}");
     }
 
     #[test]
@@ -4341,6 +5422,214 @@ mod devin_acp_tests {
     }
 
     #[test]
+    fn a_large_context_that_shrinks_reads_as_silent_compaction() {
+        let harness = test_harness();
+        let mut state = HarnessState::blank("/tmp", None);
+        let mut parse = CliParse::default();
+        let usage = |used: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s", "update": {"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
+            })
+        };
+        for used in [20_000, 40_000, 30_000] {
+            harness.apply_devin_event(&mut state, &usage(used), None, &mut parse);
+        }
+        assert!(!parse.silent_compaction, "small contexts never count");
+        harness.apply_devin_event(&mut state, &usage(120_000), None, &mut parse);
+        harness.apply_devin_event(&mut state, &usage(80_000), None, &mut parse);
+        assert!(
+            !parse.silent_compaction,
+            "a modest drop is not a compaction"
+        );
+        harness.apply_devin_event(&mut state, &usage(30_000), None, &mut parse);
+        assert!(parse.silent_compaction);
+        assert_eq!(parse.prev_prompt_tokens, 30_000);
+
+        let mut devin = CliParse::default();
+        let devin_usage = |input: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s", "update": {"sessionUpdate": "usage_update", "_meta": {"cognition.ai/inputTokens": input, "cognition.ai/outputTokens": 10}}}
+            })
+        };
+        harness.apply_devin_event(&mut state, &devin_usage(200_000), None, &mut devin);
+        harness.apply_devin_event(&mut state, &devin_usage(60_000), None, &mut devin);
+        assert!(devin.silent_compaction);
+    }
+
+    #[test]
+    fn apply_acp_event_handles_antigravity_native_mcp_tools_and_usage() {
+        let harness = test_harness();
+        let mut state = HarnessState::default();
+        state.status = HarnessStatus::Running;
+        let mut parse = CliParse::default();
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "name": "mcp_snippet_bash",
+                    "args": {"command": "ls", "label": "list", "toolSummary": "List files"},
+                    "status": "in_progress",
+                    "rawInput": {"command": "ls", "label": "list", "toolSummary": "List files"}
+                }
+            }
+        });
+        let (changed, finished) = harness.apply_devin_event(&mut state, &call, None, &mut parse);
+        assert!(changed && !finished);
+        match state.events.last() {
+            Some(HarnessEvent::ToolCall {
+                tool_name,
+                arguments,
+            }) => {
+                assert_eq!(tool_name, "bash");
+                assert_eq!(arguments.get("command").and_then(Value::as_str), Some("ls"));
+                assert!(arguments.get("toolSummary").is_none());
+            }
+            other => panic!("expected bash ToolCall, got {other:?}"),
+        }
+
+        let done = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "name": "mcp_snippet_bash",
+                    "status": "completed"
+                }
+            }
+        });
+        let (changed, finished) = harness.apply_devin_event(&mut state, &done, None, &mut parse);
+        assert!(changed && !finished);
+
+        let usage = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-1",
+                "update": {"sessionUpdate": "usage_update", "used": 14571, "size": 1048576}
+            }
+        });
+        harness.apply_devin_event(&mut state, &usage, None, &mut parse);
+        assert_eq!(parse.devin_window, 1048576);
+
+        let chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}
+            }
+        });
+        harness.apply_devin_event(&mut state, &chunk, None, &mut parse);
+        let res = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 17102, "outputTokens": 75, "cachedReadTokens": 12900, "cachedWriteTokens": 0, "thoughtTokens": 0, "totalTokens": 30077}}
+        });
+        let (changed, finished) = harness.apply_devin_event(&mut state, &res, None, &mut parse);
+        assert!(changed && finished);
+        assert_eq!(state.final_text.as_deref(), Some("OK"));
+        assert_eq!(state.prompt_tokens, 17102);
+        assert_eq!(state.cache_read_tokens, 12900);
+        assert_eq!(state.completion_tokens, 75);
+    }
+
+    #[test]
+    fn acp_server_requests_and_out_of_order_parallel_mcp_results() {
+        // Permission request picks allow_once; unknown method returns -32601.
+        let perm = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"optionId": "deny", "kind": "reject_once"},
+                    {"optionId": "ok", "kind": "allow_once"}
+                ]
+            }
+        });
+        let reply = acp_server_request_reply(&perm);
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["result"]["outcome"]["optionId"], "ok");
+
+        let unknown =
+            json!({"jsonrpc": "2.0", "id": 43, "method": "fs/read_text_file", "params": {}});
+        let err = acp_server_request_reply(&unknown);
+        assert_eq!(err["error"]["code"], -32601);
+
+        // Out-of-order parallel MCP completions match by args hash (ignoring toolSummary).
+        let harness = test_harness();
+        let mut state = HarnessState::default();
+        state.status = HarnessStatus::Running;
+        let mut parse = CliParse::default();
+        parse.active_prompt_id = Some(15);
+
+        let args_a = json!({"command": "echo A", "label": "a"});
+        let args_b = json!({"command": "echo B", "label": "b"});
+        {
+            let mut served = parse.served.lock().unwrap();
+            let q = served.entry("bash".to_string()).or_default();
+            // Suppose B finished first in the MCP server, then A.
+            q.push_back((
+                hash_tool_args(&args_b),
+                json!({"schema_version": 1, "status": "success", "data": {"output": "B"}}),
+            ));
+            q.push_back((
+                hash_tool_args(&args_a),
+                json!({"schema_version": 1, "status": "success", "data": {"output": "A"}}),
+            ));
+        }
+
+        for (cid, cmd, lbl) in [("c1", "echo A", "a"), ("c2", "echo B", "b")] {
+            let ev = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "agy-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": cid,
+                        "name": "mcp_snippet_bash",
+                        "rawInput": {"command": cmd, "label": lbl, "toolSummary": "ignored"}
+                    }
+                }
+            });
+            harness.apply_devin_event(&mut state, &ev, None, &mut parse);
+        }
+
+        // Now c1 (echo A) completes first in ACP updates: must still get "A", not FIFO "B".
+        let done_a = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "agy-1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}}
+        });
+        harness.apply_devin_event(&mut state, &done_a, None, &mut parse);
+        match state.events.last() {
+            Some(HarnessEvent::ToolResult { result, .. }) => {
+                assert_eq!(result["data"]["output"], "A");
+            }
+            other => panic!("expected ToolResult A, got {other:?}"),
+        }
+
+        // A server request with id=15 does not end the turn because `method` is present.
+        let srv_req = json!({"jsonrpc": "2.0", "id": 15, "method": "session/request_permission", "params": {}});
+        let (changed, finished) = harness.apply_devin_event(&mut state, &srv_req, None, &mut parse);
+        assert!(!changed && !finished);
+        assert_eq!(state.status, HarnessStatus::Running);
+    }
+
+    #[test]
     fn apply_devin_event_surfaces_32011_quota_error_for_rotation() {
         let harness = test_harness();
         let mut state = HarnessState {
@@ -4364,6 +5653,34 @@ mod devin_acp_tests {
         assert!(
             matches!(state.events.last(), Some(HarnessEvent::ModelError { message }) if message == "Quota exhausted.")
         );
+    }
+
+    #[test]
+    fn apply_devin_event_retries_retryable_empty_response_once() {
+        let harness = test_harness();
+        let mut state = HarnessState {
+            status: HarnessStatus::Running,
+            ..Default::default()
+        };
+        let mut parse = CliParse::default();
+        let empty = |id: u64| json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32021,
+                "message": "The model ended its turn without a response. Send a message to continue.",
+                "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": true}
+            }
+        });
+        let (_, finished) = harness.apply_devin_event(&mut state, &empty(10), None, &mut parse);
+        assert!(finished && parse.retry_pending);
+        assert!(!state.events.iter().any(|e| matches!(e, HarnessEvent::ModelError { .. })));
+        parse.retry_pending = false;
+        harness.apply_devin_event(&mut state, &empty(11), None, &mut parse);
+        assert!(!parse.retry_pending);
+        assert!(matches!(state.events.last(), Some(HarnessEvent::ModelError { .. })));
+        harness.apply_devin_event(&mut state, &empty(12), None, &mut parse);
+        assert!(parse.retry_pending);
     }
 
     #[tokio::test]
@@ -4708,7 +6025,7 @@ mod devinrel_tests {
         assert!(late_text.contains("late output"), "{late_text}");
         let served: Vec<String> = state.served.lock().unwrap()["bash"]
             .iter()
-            .map(|v| v["data"]["output"].as_str().unwrap_or("").to_string())
+            .map(|(_, v)| v["data"]["output"].as_str().unwrap_or("").to_string())
             .collect();
         assert_eq!(served.len(), 2, "one served entry per call: {served:?}");
         assert!(served[0].contains("still running"), "{served:?}");
@@ -4716,6 +6033,44 @@ mod devinrel_tests {
             served[1], "ok",
             "the second call records its own value: {served:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn progress_nudges_ride_a_tool_result_without_the_user_wrapper() {
+        let (state, mut calls) = test_mcp_state("tok");
+        let state = std::sync::Arc::new(state);
+        let nudge = progress_nudge(80, 40);
+        assert!(is_system_nudge(&nudge));
+        assert!(!is_system_nudge("<progress is fine>"));
+        assert!(nudge.contains("snippet tool progress.report"), "{nudge}");
+        state
+            .steers
+            .lock()
+            .unwrap()
+            .extend([nudge.clone(), "use the staging db".to_string()]);
+        let st = state.clone();
+        let reply = tokio::spawn(async move { mcp_dispatch(&st, call_request(1)).await });
+        let call = calls.recv().await.unwrap();
+        call.reply
+            .send(json!({"schema_version": 1, "status": "success", "data": {"output": "ok"}}))
+            .unwrap();
+        let reply = reply.await.unwrap().unwrap();
+        let texts: Vec<&str> = reply
+            .pointer("/result/content")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect();
+        let user = texts
+            .iter()
+            .find(|t| t.contains("<user_message_mid_turn>"))
+            .unwrap();
+        assert!(
+            user.contains("use the staging db") && !user.contains("progress_nudge"),
+            "{user}"
+        );
+        assert!(texts.iter().any(|t| *t == nudge), "{texts:?}");
     }
 
     fn get_request(method: &str, token: &str) -> Request {
@@ -4791,5 +6146,114 @@ mod devinrel_tests {
         assert_eq!(stall_action(1, CliKind::Devin), StallAction::Fail);
         assert_eq!(stall_action(1, CliKind::ClaudeCode), StallAction::Fail);
         assert_eq!(stall_action(0, CliKind::Antigravity), StallAction::Fail);
+    }
+}
+
+/// How many times a lane that ends its turn without terminate_loop is asked to go on.
+const LANE_REPORT_NUDGES: usize = 3;
+
+fn lane_report_nudge() -> String {
+    crate::envelope::Envelope::new("lane")
+        .child(
+            "note",
+            "Your turn ended without `terminate_loop`, so this lane is not finished. If work remains, carry on with it now. When it is all done, call `terminate_loop` with `summary`, `findings`, `tests` and `open`; that call is the only way a lane finishes.",
+        )
+        .render()
+}
+
+/// The report a CLI run handed back through terminate_loop, if it did.
+pub(crate) fn cli_closing(events: &[HarnessEvent]) -> Option<Value> {
+    events.iter().rev().find_map(|e| match e {
+        HarnessEvent::ToolResult { tool_name, result } if tool_name == "terminate_loop" => {
+            Some(result.clone())
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod lane_closing_tests {
+    use super::{HarnessEvent, cli_closing, cli_meta_tool_definitions};
+    use serde_json::json;
+
+    #[test]
+    fn the_last_terminate_loop_result_is_the_closing() {
+        let events = vec![
+            HarnessEvent::ToolResult {
+                tool_name: "bash".into(),
+                result: json!({"ok": 1}),
+            },
+            HarnessEvent::ToolResult {
+                tool_name: "terminate_loop".into(),
+                result: json!({"summary": "done", "tests": "ok"}),
+            },
+        ];
+        assert_eq!(cli_closing(&events).unwrap()["summary"], "done");
+        assert!(cli_closing(&events[..1]).is_none());
+    }
+
+    #[test]
+    fn only_headless_runs_are_served_terminate_loop() {
+        let has = |once| {
+            cli_meta_tool_definitions(once, false, &[])
+                .iter()
+                .any(|d| d.name == "terminate_loop")
+        };
+        assert!(has(true));
+        assert!(!has(false));
+    }
+}
+
+#[cfg(test)]
+mod preamble_tests {
+    use super::{CliKind, tool_prompt_preamble};
+
+    #[test]
+    fn each_preamble_names_its_runtime_and_stays_small() {
+        let cases: [(CliKind, &[&str]); 3] = [
+            (
+                CliKind::ClaudeCode,
+                &[
+                    "Claude Code",
+                    "stream-json",
+                    "/compact",
+                    "mcp__snippet__bash",
+                ],
+            ),
+            (
+                CliKind::Devin,
+                &[
+                    "`devin acp`",
+                    "AGENTS.md",
+                    "own context compaction",
+                    "mcp_call_tool",
+                    "arguments",
+                ],
+            ),
+            (
+                CliKind::Antigravity,
+                &[
+                    "`agy acp`",
+                    "own context compaction",
+                    "mcp_snippet_bash",
+                    "view_file",
+                    ".gemini",
+                ],
+            ),
+        ];
+        for (kind, facts) in cases {
+            let text = tool_prompt_preamble(kind);
+            assert!(
+                text.len() <= 1100,
+                "{kind:?} preamble is {} bytes",
+                text.len()
+            );
+            for fact in facts {
+                assert!(
+                    text.contains(fact),
+                    "{kind:?} preamble lacks {fact}: {text}"
+                );
+            }
+        }
     }
 }

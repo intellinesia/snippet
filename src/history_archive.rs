@@ -407,27 +407,224 @@ pub fn render_turn(turn: &ArchivedTurnDetail) -> String {
     format!("{heading}\n{}\n", body.trim_end())
 }
 
+#[derive(Debug, Clone)]
+pub struct EventHit {
+    pub ordinal: i64,
+    pub kind: String,
+    pub created_at: String,
+    pub text: String,
+}
+
+const SEARCHABLE_KINDS: [&str; 5] = [
+    "user_input",
+    "assistant_text",
+    "tool_call",
+    "tool_result",
+    "system_decision",
+];
+
+fn event_text(kind: &str, payload: &Value) -> String {
+    let field = |k: &str| {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    match kind {
+        "tool_call" => format!(
+            "{} {}",
+            field("tool_name"),
+            payload
+                .get("arguments")
+                .map(Value::to_string)
+                .unwrap_or_default()
+        ),
+        "tool_result" => format!(
+            "{} {}",
+            field("tool_name"),
+            payload
+                .get("result")
+                .map(Value::to_string)
+                .unwrap_or_default()
+        ),
+        "system_decision" => format!("{}: {}", field("step"), field("reasoning")),
+        _ => field("text"),
+    }
+}
+
+fn clip_text(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+fn hit_snippet(text: &str, words: &[String]) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = flat.to_lowercase();
+    let at = words
+        .iter()
+        .filter_map(|w| lower.find(w.as_str()))
+        .min()
+        .unwrap_or(0);
+    let starts: Vec<usize> = flat
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= at)
+        .collect();
+    let from = starts
+        .get(starts.len().saturating_sub(60))
+        .copied()
+        .unwrap_or(0);
+    let piece = clip_text(&flat[from..], 220);
+    if from > 0 {
+        format!("…{piece}")
+    } else {
+        piece
+    }
+}
+
+fn like_pattern(word: &str) -> String {
+    let escaped = word
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+pub fn search_events(
+    store: &Store,
+    session_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<EventHit>, StoreError> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kinds = SEARCHABLE_KINDS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sql = format!(
+        "SELECT ordinal, COALESCE(json_extract(payload_json, '$.kind'), ''), created_at, payload_json
+         FROM session_events
+         WHERE session_id = ?1 AND json_extract(payload_json, '$.kind') IN ({kinds})"
+    );
+    for i in 0..words.len() {
+        sql.push_str(&format!(
+            " AND lower(payload_json) LIKE ?{} ESCAPE '\\'",
+            i + 2
+        ));
+    }
+    sql.push_str(
+        " ORDER BY json_extract(payload_json, '$.kind') NOT IN ('user_input', 'assistant_text'), ordinal DESC LIMIT 500",
+    );
+    let mut binds: Vec<String> = vec![session_id.to_string()];
+    binds.extend(words.iter().map(|w| like_pattern(w)));
+    let rows: Vec<(i64, String, String, String)> = store.with_connection(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect()
+    })?;
+    let mut hits = Vec::new();
+    for (ordinal, kind, created_at, raw) in rows {
+        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let text = event_text(&kind, &payload);
+        let lower = text.to_lowercase();
+        if !words.iter().all(|w| lower.contains(w.as_str())) {
+            continue;
+        }
+        hits.push(EventHit {
+            ordinal,
+            kind,
+            created_at,
+            text: hit_snippet(&text, &words),
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+pub fn recall_events(
+    store: &Store,
+    session_id: &str,
+    from: i64,
+    to: i64,
+    limit: usize,
+) -> Result<Vec<EventHit>, StoreError> {
+    let rows: Vec<(i64, String, String, String)> = store.with_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT ordinal, COALESCE(json_extract(payload_json, '$.kind'), ''), created_at, payload_json
+             FROM session_events
+             WHERE session_id = ?1 AND ordinal >= ?2 AND ordinal <= ?3
+             ORDER BY ordinal",
+        )?;
+        let rows = stmt.query_map(params![session_id, from, to], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect()
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, kind, _, _)| SEARCHABLE_KINDS.contains(&kind.as_str()))
+        .take(limit)
+        .map(|(ordinal, kind, created_at, raw)| {
+            let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let max = if kind == "tool_result" { 1_500 } else { 8_000 };
+            EventHit {
+                ordinal,
+                created_at,
+                text: clip_text(event_text(&kind, &payload).trim(), max),
+                kind,
+            }
+        })
+        .collect())
+}
+
+pub fn render_event(hit: &EventHit) -> String {
+    let when = hit
+        .created_at
+        .get(..16)
+        .unwrap_or(&hit.created_at)
+        .replace('T', " ");
+    format!(
+        "e{}  {}  {when}\n{}\n",
+        hit.ordinal,
+        hit.kind,
+        hit.text.trim_end()
+    )
+}
+
+pub const HISTORY_NOTE: &str = "`snippet history search <words>` searches this session's full log, messages first and newest first (`--session <id>` for another session); `snippet history show <id>...` or `--from <id> --to <id>` prints messages in full (bash).";
+
 /// Format the ultra-dense IBM-style micro-pointer manifest.
 /// Produces ~12-15 tokens per turn instead of thousands of tokens of lossy text.
 pub fn render_micro_pointers(goal: &str, turns: &[ArchivedTurnSummary]) -> String {
-    let mut out = String::from("[archived_history]\n");
-    if !goal.trim().is_empty() {
-        let g = goal
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect::<String>();
-        out.push_str(&format!("Initial Goal: {g}\n"));
-    }
-    out.push_str("#id|tool|summary|paths|status\n");
+    let goal = goal
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let mut rows = String::new();
     for turn in turns {
         let tool_or_role = turn.tool_name.as_deref().unwrap_or(&turn.role);
         let safe_sum = turn.summary.replace('|', "/").replace('\n', " ");
         let safe_paths = turn.affected_paths.replace('|', "/");
-        out.push_str(&format!(
+        rows.push_str(&format!(
             "#{id}|{tool}|{summary}|{paths}|{status}\n",
             id = turn.archive_id,
             tool = tool_or_role,
@@ -436,8 +633,15 @@ pub fn render_micro_pointers(goal: &str, turns: &[ArchivedTurnSummary]) -> Strin
             status = turn.status
         ));
     }
-    out.push_str("Search these with `snippet history search 'term'` and read full messages with `snippet history show <id> [<id>...]` or `snippet history show --from <id> --to <id>` (bash).\n");
-    out
+    crate::envelope::Envelope::new("archived_history")
+        .child("initial_goal", goal)
+        .child_with(
+            "turns",
+            &[("columns", "#id|tool|summary|paths|status")],
+            rows,
+        )
+        .child("note", HISTORY_NOTE)
+        .render()
 }
 
 fn sanitize_fts5_query(raw: &str) -> String {
@@ -501,7 +705,7 @@ fn extract_message_metadata(
             } else {
                 let tool_names = tool_calls
                     .iter()
-                    .map(|tc| tc.name.as_str())
+                    .map(|tc| crate::surface::resolve(&tc.name, &tc.arguments))
                     .collect::<Vec<_>>()
                     .join(",");
                 let paths = tool_calls
@@ -740,7 +944,7 @@ mod tests {
 
         // Verify micro-pointer output: old unlabeled bash falls back to command, labeled bash uses label
         let manifest = render_micro_pointers("Fix error E0308", &summaries);
-        assert!(manifest.contains("[archived_history]"));
+        assert!(crate::envelope::is(&manifest, "archived_history"));
         assert!(manifest.contains("#1|user|Please fix compiler error E0308 in auth.rs||ok"));
         assert!(manifest.contains("#2|bash|bash: cargo check||exit 1"));
         assert!(manifest.contains("#3|change_files|edited src/auth.rs (+1 -1)||ok"));
