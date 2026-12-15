@@ -93,13 +93,15 @@ impl CodingHarness {
                         closing,
                     });
                 }
-                StepResult::ModelError { message, retryable } => {
+                StepResult::ModelError {
+                    message,
+                    retryable,
+                    class,
+                } => {
                     state.events.push(HarnessEvent::ModelError {
                         message: message.clone(),
                     });
-                    // Fatal errors (auth/permission/not-found/bad-request) never
-                    // succeed on retry — give up at once instead of recovering.
-                    let recoverable = retryable && !crate::routing::is_limit_error(&message);
+                    let recoverable = retryable && class == crate::routing::ErrorClass::Transient;
                     let action = if recoverable {
                         self.recover(&mut state, &mut consecutive_errors).await
                     } else {
@@ -111,12 +113,8 @@ impl CodingHarness {
                             continue;
                         }
                         RecoveryAction::GiveUp => {
-                            let why = if recoverable {
-                                StatusWhy::GaveUp
-                            } else {
-                                StatusWhy::Fatal
-                            };
-                            transition(&mut state, HarnessStatus::Failed, Some(why));
+                            let why = class.why(None);
+                            transition(&mut state, why.status(), Some(why));
                             self.persist(&mut state, &lanes).await?;
                             return Err(ToolError::msg(message));
                         }
@@ -575,22 +573,20 @@ impl CodingHarness {
                             }
                         }
                     }
-                    StepResult::ModelError { message, retryable } => {
-                        state.events.push(HarnessEvent::ModelError {
-                            message: message.clone(),
-                        });
-                        // Goal mode: a rate limit PAUSES the goal rather than failing
-                        if crate::routing::is_limit_error(&message) {
-                            transition(
-                                &mut state,
-                                HarnessStatus::Idle,
-                                Some(StatusWhy::Limit { resets_at: None }),
-                            );
+                    StepResult::ModelError { message, class, .. } => {
+                        state.events.push(HarnessEvent::ModelError { message });
+                        // A limit pauses the session (and any goal) rather than failing it.
+                        if class == crate::routing::ErrorClass::Limit {
+                            let resets = state
+                                .rate_limit
+                                .as_ref()
+                                .map(|r| crate::routing::reset_from(Some(r)));
+                            transition(&mut state, HarnessStatus::Idle, Some(class.why(resets)));
                             self.persist(&mut state, &lanes).await?;
                             continue;
                         }
-                        if !retryable {
-                            transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::Fatal));
+                        if class != crate::routing::ErrorClass::Transient {
+                            transition(&mut state, HarnessStatus::Failed, Some(class.why(None)));
                             self.persist(&mut state, &lanes).await?;
                             break;
                         }

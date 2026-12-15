@@ -87,7 +87,7 @@ fn notification_label(e: &Value) -> (&'static str, ratatui::style::Color) {
         "waiting" => ("Needs you", text()),
         "done" => ("Finished", success()),
         "error" => ("Failed", danger()),
-        "idle" => ("Stopped", soft()),
+        "idle" => ("Idle", soft()),
         "direct_message.sent" => ("Message", accent()),
         "task.message" => ("Task message", accent()),
         _ => ("Update", soft()),

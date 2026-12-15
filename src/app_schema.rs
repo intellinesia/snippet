@@ -34,7 +34,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE TABLE IF NOT EXISTS control_settings (
              id INTEGER PRIMARY KEY CHECK (id = 1),
              lead_session_id TEXT,
-             notification_policy TEXT NOT NULL
+             notification_policy TEXT NOT NULL,
+             obligation_chase INTEGER NOT NULL DEFAULT 0
          );
 
          CREATE TABLE IF NOT EXISTS mission_autonomy (

@@ -1113,26 +1113,17 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
     Some((index, format!("{tool_name}: {line}")))
 }
 
-/// When an agent-managed session stops, tell the desk that manages it.
-/// A clean stop after a short turn is not worth a desk wake; a question, an
-/// approval, a failure or a turn of [`STOP_NOTIFY_MIN_ROUNDS`] rounds always is.
-/// An untracked session always notifies.
-///
-/// [`STOP_NOTIFY_MIN_ROUNDS`]: crate::coordination::slots::STOP_NOTIFY_MIN_ROUNDS
-pub(crate) fn quiet_stop(
-    store: &crate::store::Store,
-    session_id: &str,
-    status: &str,
-    pending: bool,
-) -> bool {
-    if pending || status == "failed" {
-        return false;
+/// When an agent-managed session stops, tell the desk that manages it. The
+/// session's `why` decides: a reported turn, a user interrupt, a restart, a
+/// stale sweep or a usage limit (routing owns those) stays quiet; a question,
+/// an approval, a failure or a turn that ended without a report does not.
+pub(crate) fn stop_notifies(status: &str, why: Option<&crate::harness::StatusWhy>) -> bool {
+    use crate::harness::StatusWhy as W;
+    match status {
+        "waiting_for_input" | "failed" => true,
+        "idle" => matches!(why, None | Some(W::TurnEnd)),
+        _ => false,
     }
-    store
-        .rounds_since_turn_start(session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|rounds| rounds < crate::coordination::slots::STOP_NOTIFY_MIN_ROUNDS)
 }
 
 pub(crate) fn relay_stop(
@@ -1173,12 +1164,7 @@ pub(crate) fn relay_stop(
         .map(super::autonomy::question_text)
         .filter(|q| !q.trim().is_empty());
     let approval = pending_approval(state);
-    if quiet_stop(
-        store,
-        session_id,
-        status,
-        question.is_some() || approval.is_some(),
-    ) {
+    if question.is_none() && approval.is_none() && !stop_notifies(status, state.why.as_ref()) {
         return;
     }
     let title = row
@@ -1190,6 +1176,14 @@ pub(crate) fn relay_stop(
         .attr("session", session_id)
         .attr("title", title)
         .attr("status", status);
+    if let Some(why) = state
+        .why
+        .as_ref()
+        .and_then(|w| serde_json::to_value(w).ok())
+        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+    {
+        envelope = envelope.attr("why", why);
+    }
     if let Some(text) = last_said {
         envelope = envelope.child("last_said", text);
     }
@@ -4205,10 +4199,10 @@ mod tests {
     }
 
     #[test]
-    fn short_clean_stops_skip_the_desk_but_pending_or_long_ones_do_not() {
+    fn stops_reach_the_desk_by_why_not_by_round_count() {
+        use crate::harness::{HarnessStatus, StatusWhy, transition};
         let store = crate::store::Store::open_in_memory().unwrap();
         let mut idle = crate::harness::HarnessState::blank("/tmp", None);
-        idle.status = crate::harness::HarnessStatus::Idle;
         idle.events.push(E::AssistantText {
             text: "Done.".into(),
             quiet: false,
@@ -4217,7 +4211,6 @@ mod tests {
             .import_session("sess-short", "wk", &idle, &Default::default())
             .unwrap();
         store.set_session_managed_by("sess-short", "agent").unwrap();
-        let now = "2026-11-26T10:00:00Z";
         let stops = |store: &crate::store::Store| {
             let thread = crate::coordination::direct_thread_id(
                 ("agent", "snippet"),
@@ -4228,24 +4221,19 @@ mod tests {
                 .unwrap()
                 .len()
         };
-
-        assert!(
-            !super::quiet_stop(&store, "sess-short", "idle", false),
-            "untracked sessions notify"
-        );
-        store
-            .mark_session_turn_start("sess-short", None, now)
-            .unwrap();
-        for _ in 0..9 {
-            store
-                .record_session_tool_round("sess-short", None, now)
-                .unwrap();
+        for why in [
+            StatusWhy::Reported,
+            StatusWhy::Interrupted,
+            StatusWhy::Limit { resets_at: None },
+        ] {
+            transition(&mut idle, HarnessStatus::Idle, Some(why));
+            super::relay_stop(&store, "sess-short", "idle", &idle);
         }
-        assert!(super::quiet_stop(&store, "sess-short", "idle", false));
-        assert!(!super::quiet_stop(&store, "sess-short", "idle", true));
-        assert!(!super::quiet_stop(&store, "sess-short", "failed", false));
-        super::relay_stop(&store, "sess-short", "idle", &idle);
-        assert_eq!(stops(&store), 0, "9 rounds and nothing pending stays quiet");
+        assert_eq!(
+            stops(&store),
+            0,
+            "reported, interrupted and limited stops stay quiet"
+        );
 
         super::relay_stop(
             &store,
@@ -4259,16 +4247,17 @@ mod tests {
             "a pending question always reaches the desk"
         );
 
-        store
-            .record_session_tool_round("sess-short", None, now)
-            .unwrap();
-        assert!(!super::quiet_stop(&store, "sess-short", "idle", false));
         idle.events.push(E::AssistantText {
-            text: "Shipped.".into(),
+            text: "Stopped mid-way.".into(),
             quiet: false,
         });
+        transition(&mut idle, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
         super::relay_stop(&store, "sess-short", "idle", &idle);
-        assert_eq!(stops(&store), 2, "10 rounds reach the desk");
+        assert_eq!(
+            stops(&store),
+            2,
+            "a turn that ends without a report reaches the desk"
+        );
     }
 
     #[test]

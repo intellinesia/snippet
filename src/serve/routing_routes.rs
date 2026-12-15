@@ -162,6 +162,17 @@ pub(crate) async fn routing_loop(
                 t.notify_once("member_stopped", &message)
             });
         }
+        let _ = d.store.block_tasks_for_session(
+            id,
+            &format!(
+                "profile `{profile}` is limited until {}",
+                routing::reset_label(resets_at)
+            ),
+            crate::coordination::BlockedReason::Limit {
+                resets_at: Some(resets_at),
+            },
+            &chrono::Utc::now().to_rfc3339(),
+        );
         record_notice(
             &d,
             id,

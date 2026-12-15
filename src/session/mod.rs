@@ -1507,16 +1507,27 @@ pub use fork::*;
 /// `report_mission_task` leaves its task looking active forever, so a failure
 /// parks the task here; a silent idle stop is the stall check's to notice.
 pub fn park_failed_session_work(id: &str, prev_status: &str, state: &HarnessState) {
+    use crate::harness::StatusWhy;
     let status = status_str(state.status);
+    let last_error = match state.events.last() {
+        Some(crate::harness::HarnessEvent::ModelError { message }) => Some(message.as_str()),
+        _ => None,
+    };
+    let limited = match &state.why {
+        Some(StatusWhy::Limit { resets_at }) => Some(*resets_at),
+        Some(StatusWhy::TurnEnd) if last_error.is_some_and(crate::routing::is_limit_error) => {
+            Some(None)
+        }
+        _ => None,
+    };
     if prev_status == "running"
-        && matches!(status.as_str(), "idle" | "failed")
-        && let Some(crate::harness::HarnessEvent::ModelError { message }) = state.events.last()
-        && crate::routing::is_limit_error(message)
+        && let Some(resets_at) = limited
     {
         crate::routing::report(crate::routing::LimitHit {
             session_id: id.to_string(),
-            message: message.clone(),
-            resets_at: crate::routing::reset_from(state.rate_limit.as_ref()),
+            message: last_error.unwrap_or("usage limit").to_string(),
+            resets_at: resets_at
+                .unwrap_or_else(|| crate::routing::reset_from(state.rate_limit.as_ref())),
         });
     }
     if status != "failed" || prev_status == "failed" {
@@ -1531,8 +1542,20 @@ pub fn park_failed_session_work(id: &str, prev_status: &str, state: &HarnessStat
             _ => None,
         })
         .unwrap_or("");
+    let class = state.why.as_ref().and_then(|why| {
+        serde_json::to_value(why)
+            .ok()?
+            .get("kind")?
+            .as_str()
+            .map(str::to_string)
+    });
     if let Some(store) = store_for_sessions() {
-        let _ = store.block_tasks_for_failed_session(id, detail, &chrono::Utc::now().to_rfc3339());
+        let _ = store.block_tasks_for_session(
+            id,
+            detail,
+            crate::coordination::BlockedReason::SessionFailed { class },
+            &chrono::Utc::now().to_rfc3339(),
+        );
     }
 }
 
@@ -1972,6 +1995,9 @@ pub fn emit_status_transition(
         });
         if !lanes_running.is_empty() {
             event["lanes_running"] = serde_json::json!(lanes_running);
+        }
+        if let Some(why) = why.and_then(|w| serde_json::to_value(w).ok()) {
+            event["why"] = why;
         }
         emit_device_event(event);
     }

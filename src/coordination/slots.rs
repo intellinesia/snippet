@@ -12,7 +12,6 @@ pub const MAX_PARALLEL: u32 = 6;
 pub const SLOT_GRANT_MINUTES: i64 = 10;
 pub const SLOT_WAIT_HOURS: i64 = 24;
 pub const PROGRESS_EVERY_ROUNDS: u64 = 40;
-pub const STOP_NOTIFY_MIN_ROUNDS: u64 = 10;
 const SLOT_FREE_PRIORITY: i64 = 20;
 pub const SLOTS_PAUSED_PRIORITY: i64 = 60;
 pub const PAUSE_SAFETY_NET_MINUTES: i64 = 10;

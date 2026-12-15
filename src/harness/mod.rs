@@ -857,6 +857,7 @@ enum StepResult {
     ModelError {
         message: String,
         retryable: bool,
+        class: crate::routing::ErrorClass,
     },
 }
 

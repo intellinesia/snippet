@@ -304,9 +304,16 @@ impl CodingHarness {
             } else {
                 line.to_string()
             };
+            let class = crate::routing::classify(
+                error.http_status(),
+                error.provider_code(),
+                error.retryable(),
+                &raw,
+            );
             return Err(StepResult::ModelError {
                 retryable: error.retryable(),
                 message,
+                class,
             });
         }
     }

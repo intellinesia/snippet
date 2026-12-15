@@ -179,6 +179,80 @@ pub fn reset_label(at: i64) -> String {
         .unwrap_or_else(|| "soon".to_string())
 }
 
+/// What a failed model request means for the session: a limit pauses it,
+/// billing and auth walls fail it until someone acts, transient errors retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Limit,
+    Billing,
+    Auth,
+    Transient,
+    Fatal,
+}
+
+const BILLING_CODES: &[&str] = &[
+    "insufficient_quota",
+    "credits_required",
+    "model_requires_usage_credits",
+    "billing_hard_limit_reached",
+    "billing_not_active",
+    "payment_required",
+    "billing_error",
+];
+
+const AUTH_CODES: &[&str] = &[
+    "authentication_failed",
+    "authentication_error",
+    "permission_error",
+    "invalid_api_key",
+];
+
+const LIMIT_CODES: &[&str] = &[
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "rate_limit",
+    "resource_exhausted",
+];
+
+pub fn classify(
+    status: Option<u16>,
+    code: Option<&str>,
+    retryable: bool,
+    message: &str,
+) -> ErrorClass {
+    let code = code.map(str::to_ascii_lowercase);
+    let code = code.as_deref();
+    if status == Some(402) || code.is_some_and(|c| BILLING_CODES.contains(&c)) {
+        return ErrorClass::Billing;
+    }
+    if code.is_some_and(|c| AUTH_CODES.contains(&c)) {
+        return ErrorClass::Auth;
+    }
+    match status {
+        Some(429) => ErrorClass::Limit,
+        Some(401 | 403) => ErrorClass::Auth,
+        Some(_) if retryable => ErrorClass::Transient,
+        Some(_) => ErrorClass::Fatal,
+        None if code.is_some_and(|c| LIMIT_CODES.contains(&c)) => ErrorClass::Limit,
+        None if is_limit_error(message) => ErrorClass::Limit,
+        None if retryable => ErrorClass::Transient,
+        None => ErrorClass::Fatal,
+    }
+}
+
+impl ErrorClass {
+    pub fn why(self, resets_at: Option<i64>) -> crate::harness::StatusWhy {
+        use crate::harness::StatusWhy;
+        match self {
+            Self::Limit => StatusWhy::Limit { resets_at },
+            Self::Billing => StatusWhy::Billing,
+            Self::Auth => StatusWhy::Auth,
+            Self::Transient => StatusWhy::GaveUp,
+            Self::Fatal => StatusWhy::Fatal,
+        }
+    }
+}
+
 pub fn is_limit_error(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     if m.contains("context") && !m.contains("rate") && !m.contains("usage") {
@@ -245,5 +319,48 @@ pub fn subscribe() -> Option<mpsc::UnboundedReceiver<LimitHit>> {
 pub fn report(hit: LimitHit) {
     if let Some(tx) = sender().get() {
         let _ = tx.send(hit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorClass, classify};
+
+    #[test]
+    fn classify_reads_status_and_code_before_prose() {
+        assert_eq!(
+            classify(Some(429), Some("credits_required"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(
+            classify(Some(429), Some("insufficient_quota"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(classify(Some(402), None, false, ""), ErrorClass::Billing);
+        assert_eq!(
+            classify(Some(429), Some("rate_limit"), false, ""),
+            ErrorClass::Limit
+        );
+        assert_eq!(
+            classify(Some(403), None, false, "out of credits"),
+            ErrorClass::Auth
+        );
+        assert_eq!(
+            classify(None, Some("billing_error"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(
+            classify(None, Some("RESOURCE_EXHAUSTED"), true, ""),
+            ErrorClass::Limit
+        );
+        assert_eq!(
+            classify(Some(503), None, true, "rate limit"),
+            ErrorClass::Transient
+        );
+        assert_eq!(classify(Some(400), None, false, ""), ErrorClass::Fatal);
+        assert_eq!(
+            classify(None, None, false, "You've hit your session limit"),
+            ErrorClass::Limit
+        );
     }
 }
