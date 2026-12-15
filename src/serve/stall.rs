@@ -62,12 +62,12 @@ pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
         if item.phase == "checking" {
             let _ = store.expire_open_thread_check(
                 &item.id,
-                item.check_event.as_deref().unwrap_or(""),
+                item.check_inbox_id.as_deref().unwrap_or(""),
                 &stamp,
             );
             continue;
         }
-        let event_id = format!("loose:{}:{}:check", item.id, item.cycle);
+        let event_id = format!("loose:{}:{}:{}", item.id, item.cycle, item.checks + 1);
         let summary = format!(
             "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
             item.id, item.title
@@ -81,7 +81,7 @@ pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
             priority: 10,
             summary,
             payload: Some(
-                serde_json::json!({"open_thread_id":item.id,"version":item.version,"cycle":item.cycle,"check":item.checks+1}),
+                serde_json::json!({"open_thread_id":item.id,"version":item.version+1,"cycle":item.cycle,"check":item.checks+1}),
             ),
             wake: true,
             ..Default::default()
@@ -449,6 +449,55 @@ mod tests {
         store
             .with_connection(|c| c.query_row("SELECT awaiting_reply FROM message_deliveries WHERE event_id = ?1 AND recipient_kind = 'agent' AND read_at IS NULL", [event], |r| r.get(0)))
             .unwrap()
+    }
+
+    #[test]
+    fn open_thread_sweep_issues_three_unique_rows_then_queues_without_duplicates() {
+        let store = Store::open_in_memory().unwrap();
+        let item = store
+            .track_open_thread(
+                "snippet",
+                "check me",
+                None,
+                None,
+                None,
+                "2026-12-15T00:00:00Z",
+                "ot-new",
+            )
+            .unwrap();
+        let mut now = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        for ordinal in 1..=3 {
+            open_thread_sweep(&store, now);
+            let current = store
+                .list_open_threads(Some("snippet"), Some("open"))
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == item.id)
+                .unwrap();
+            assert_eq!(current.checks, ordinal);
+            let id = current.check_inbox_id.as_ref().unwrap();
+            let event = store.get_desk_event("snippet", id).unwrap().unwrap();
+            assert_eq!(
+                event.source_ref.as_deref(),
+                Some(format!("loose:{}:{}:{}", item.id, item.cycle, ordinal).as_str())
+            );
+            now += chrono::Duration::hours(25);
+            open_thread_sweep(&store, now);
+            if ordinal < 3 {
+                now += chrono::Duration::hours(24);
+            }
+        }
+        open_thread_sweep(&store, now);
+        let current = store
+            .list_open_threads(Some("snippet"), Some("open"))
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == item.id)
+            .unwrap();
+        assert_eq!(current.phase, "queued");
+        assert_eq!(current.checks, 3);
     }
 
     #[test]

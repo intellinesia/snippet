@@ -273,25 +273,19 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         return api_error(StatusCode::BAD_REQUEST, "tool name is required");
     }
     let mut re_ids: Vec<String> = Vec::new();
-    let mut track_title: Option<String> = None;
-    let mut track_message_id: Option<String> = None;
-    let pending_key = uuid::Uuid::new_v4().to_string();
     let arguments = match req.arguments {
         Value::Null => json!({}),
         Value::Object(mut map) => {
             if resolved.seat == Seat::Desk {
-                if map.contains_key("re") && !map.contains_key("request_key") {
-                    map.insert("request_key".into(), json!(pending_key));
-                }
                 if let Some(re) = map.remove("re") {
                     re_ids = crate::coordination_tools::parse_event_ids(&re);
                 }
-                track_title = map
-                    .remove("track")
-                    .and_then(|v| v.as_str().map(str::to_string));
-                track_message_id = map
-                    .remove("track_message_id")
-                    .and_then(|v| v.as_str().map(str::to_string));
+                if map.contains_key("track") || map.contains_key("track_message_id") {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "track= shorthand is disabled until replay-safe capture is implemented",
+                    );
+                }
             }
             Value::Object(map)
         }
@@ -307,36 +301,6 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         Ok(None) => (tool_name.to_string(), arguments),
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
-    if !re_ids.is_empty() {
-        let valid = match exec_name.as_str() {
-            "send_agent_message" => exec_args
-                .get("to")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v == "human" || v == "local"),
-            "group_thread" => exec_args.get("action").and_then(Value::as_str) == Some("post"),
-            "start_task" => true,
-            "desk_event_create" => true,
-            _ => false,
-        };
-        if !valid {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "re= is valid only with a message to human, a group post, or task.start",
-            );
-        }
-    }
-    if track_title.is_some() && re_ids.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "track= requires re=<event id>");
-    }
-    if (track_title.is_some() || track_message_id.is_some()) && resolved.seat != Seat::Desk {
-        return api_error(StatusCode::FORBIDDEN, "track= is desk-only");
-    }
-    if track_message_id.is_some() && track_title.is_none() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "track_message_id requires track=<title>",
-        );
-    }
     let is_allowed = if resolved.seat == Seat::Desk {
         !matches!(exec_name.as_str(), "bash" | "change_files" | "view_image")
             && resolved
@@ -361,26 +325,6 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
             ),
         );
     }
-    if !re_ids.is_empty() || track_title.is_some() {
-        if let Some(agent) = resolved.context.agent_id() {
-            let now = chrono::Utc::now().to_rfc3339();
-            let via = match exec_name.as_str() {
-                "send_agent_message" => "message.send",
-                "group_thread" => "message.group",
-                "start_task" => "task.start",
-                other => other,
-            };
-            if let Err(e) = d
-                .store
-                .begin_tool_intent(&pending_key, agent, &re_ids, via, None, &now)
-            {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("could not record pending tool intent: {e}"),
-                );
-            }
-        }
-    }
     match resolved
         .registry
         .execute(&resolved.context, &exec_name, exec_args)
@@ -398,84 +342,16 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
             let mut value = result.value;
             if let Some(agent) = resolved.context.agent_id() {
                 let now = chrono::Utc::now().to_rfc3339();
-                let via = match exec_name.as_str() {
-                    "send_agent_message" => "message.send",
-                    "group_thread" => "message.group",
-                    "start_task" => "task.start",
-                    other => other,
-                };
-                let task_link_owned = (via == "task.start")
-                    .then(|| {
-                        value
-                            .pointer("/data/task_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .flatten();
-                let task_link = task_link_owned.as_deref();
-                let key = pending_key.clone();
-                let settled_events = if !re_ids.is_empty() {
-                    if let Err(e) = d.store.with_connection(|c|{let tx=c.unchecked_transaction()?;let ids_json=serde_json::to_string(&re_ids).unwrap_or_default();let changed=tx.execute("UPDATE desk_inbox SET settled_via=?3,settled_link=COALESCE(?4,settled_link) WHERE agent_id=?1 AND id IN (SELECT value FROM json_each(?2)) AND resolved_at IS NULL",rusqlite::params![agent,ids_json,via,task_link])?;if changed!=re_ids.len(){return Err(rusqlite::Error::QueryReturnedNoRows)}tx.execute("UPDATE tool_intents SET status='completed',result_json=?2,updated_at=?3 WHERE request_key=?1",rusqlite::params![key,value.to_string(),now])?;tx.execute("UPDATE desk_inbox SET resolved_at=?3,resolution='ack',updated_at=?3 WHERE agent_id=?1 AND id IN (SELECT value FROM json_each(?2)) AND resolved_at IS NULL",rusqlite::params![agent,ids_json,now])?;tx.commit()}) {eprintln!("[tools] settlement pending for {agent}: {e}"); if let Some(m)=value.as_object_mut(){m.insert("settlement_pending".into(),json!(true));}                    }
-                    d.store
-                        .get_desk_event(agent, &re_ids[0])
-                        .ok()
-                        .flatten()
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                for ev in &settled_events {
-                    if crate::coordination::desk_inbox::is_relay_kind(&ev.kind) {
-                        if let Some(k) = ev.source_ref.as_deref() {
-                            let _ = d.store.finish_desk_fallback(k, &now);
+                if !re_ids.is_empty() {
+                    match d.store.ack_desk_events(agent, &re_ids, &now) {
+                        Ok(settled) => {
+                            let acked: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
+                            if let Some(map) = value.as_object_mut() {
+                                map.insert("re_acked".into(), json!(acked));
+                            }
                         }
+                        Err(error) => eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}"),
                     }
-                }
-                if let Some(title) = track_title.as_deref() {
-                    let origins = if let Some(message_id) = track_message_id.as_deref() {
-                        vec![message_id.to_string()]
-                    } else {
-                        let matches=d.store.with_connection(|c|{let mut q=c.prepare("SELECT message_id FROM loose_origins WHERE inbox_id IN (SELECT id FROM desk_inbox WHERE agent_id=?1 AND id IN (SELECT value FROM json_each(?2))) AND eligible=1 ORDER BY message_id")?;let rows=q.query_map(rusqlite::params![agent,serde_json::to_string(&re_ids).unwrap_or_default()],|r|r.get::<_,String>(0))?;rows.collect::<Result<Vec<_>,_>>()});
-                        matches.unwrap_or_default()
-                    };
-                    if origins.len() != 1 {
-                        return api_error(
-                            StatusCode::BAD_REQUEST,
-                            "track= requires exactly one eligible human origin; use track_message_id when ambiguous",
-                        );
-                    }
-                    if let Err(e) = d.store.track_open_thread_origin(
-                        agent,
-                        title,
-                        None,
-                        &origins[0],
-                        &key,
-                        &now,
-                    ) {
-                        return api_error(StatusCode::BAD_REQUEST, e.to_string());
-                    }
-                }
-                match d
-                    .store
-                    .settle_desk_events_with_provenance(agent, &[], via, task_link, &now)
-                {
-                    Ok(settled) => {
-                        let acked: Vec<String> = if !re_ids.is_empty() {
-                            re_ids.clone()
-                        } else {
-                            settled.iter().map(|e| e.id.clone()).collect()
-                        };
-                        if let Some(map) = value.as_object_mut() {
-                            map.insert("re_acked".into(), json!(acked));
-                        }
-                    }
-                    Err(error) => eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}"),
-                }
-                if re_ids.is_empty() {
-                    let _ = d
-                        .store
-                        .finish_tool_intent(&key, "completed", &value.to_string(), &now);
                 }
             }
             (StatusCode::OK, Json(value)).into_response()
@@ -537,6 +413,49 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn track_shorthand_is_rejected_before_tool_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let state = crate::harness::HarnessState::blank(workspace.display().to_string(), None);
+        d.store
+            .import_session(
+                "inbox-scout",
+                "project",
+                &state,
+                &crate::conversations::SessionExtras {
+                    agent_id: Some("scout".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let event = d
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "scout".into(),
+                    kind: "dm".into(),
+                    summary: "human [msg:m1]: track".into(),
+                    payload: Some(json!({"origin_message_id":"m1","open_thread_eligible":true})),
+                    ..Default::default()
+                },
+                "2026-12-15T10:00:00Z",
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let response=app.oneshot(Request::post("/api/tools/run?token=secret-token").header("content-type","application/json").body(Body::from(json!({"session_id":"inbox-scout","tool":"event.create","arguments":{"summary":"reminder","track":"line","re":event.id}}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            d.store
+                .list_open_threads(Some("scout"), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(d.store.list_open_desk_events("scout", 10).unwrap().len(), 1);
     }
 
     #[tokio::test]

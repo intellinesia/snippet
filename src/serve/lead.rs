@@ -1159,9 +1159,9 @@ pub async fn dispatch_loop(daemon: Shared) {
             }
         }
         let sweep_now = chrono::Utc::now();
-        let last_sweep =
-            SEAT_SWEEP_AT.swap(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);
+        let last_sweep = SEAT_SWEEP_AT.load(std::sync::atomic::Ordering::Relaxed);
         if last_sweep == 0 || sweep_now.timestamp() - last_sweep >= 60 {
+            SEAT_SWEEP_AT.store(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);
             super::stall::seat_sweep(&daemon.store, sweep_now);
             super::stall::open_thread_sweep(&daemon.store, sweep_now);
         }

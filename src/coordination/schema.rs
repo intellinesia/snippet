@@ -458,10 +458,13 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              phase TEXT NOT NULL DEFAULT 'scheduled',
              snoozes INTEGER NOT NULL DEFAULT 0,
              check_event TEXT,
+             check_inbox_id TEXT,
+             check_version INTEGER,
              asked_message TEXT,
              chase_due_at TEXT,
              action_requested INTEGER NOT NULL DEFAULT 0,
              detail TEXT,
+             completion_note TEXT,
              created_at TEXT NOT NULL,
              updated_at TEXT
          );
@@ -478,7 +481,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE TABLE IF NOT EXISTS loose_changes (
              item_id TEXT NOT NULL, version INTEGER NOT NULL, cycle INTEGER NOT NULL,
              actor TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL,
-             request_key TEXT NOT NULL UNIQUE, PRIMARY KEY(item_id,version)
+             request_key TEXT NOT NULL UNIQUE, payload_hash TEXT, PRIMARY KEY(item_id,version)
          );
          CREATE TABLE IF NOT EXISTS loose_origins (
              inbox_id TEXT NOT NULL, message_id TEXT NOT NULL, owner TEXT NOT NULL,
