@@ -25,6 +25,7 @@ pub mod watches;
 pub use turns::SessionMember;
 mod identity;
 pub mod leases;
+pub mod obligations;
 pub mod origin;
 pub mod reach;
 pub mod schema;
@@ -51,9 +52,10 @@ pub use groups::{
 pub use identity::{AgentHome, IdentityError};
 pub use task_state::{Decision, PendingReport, StatePatch, TaskState, VerifyMethod, VerifyMode};
 pub use tasks::{
-    HandoffMode, NotificationMarker, Task, TaskAgent, TaskFilter, TaskHandoff, TaskLink,
-    TaskLinkKind, TaskResult, TaskStatus, TaskSubStatus, WorkStep, offer_marker, plan_counts,
-    progress_stamp, stall_marker_for_current_spell, stall_threshold_minutes, stalled_minutes,
+    ALL_STATUSES, BlockedReason, HandoffMode, NotificationMarker, OPEN_STATUSES, Task, TaskAgent,
+    TaskFilter, TaskHandoff, TaskLink, TaskLinkKind, TaskMove, TaskResult, TaskStatus,
+    TaskSubStatus, WorkStep, offer_marker, plan_counts, progress_stamp,
+    stall_marker_for_current_spell, stall_threshold_minutes, stalled_minutes,
 };
 
 /// The built-in general coding agent. Lead dispatches to it unless a

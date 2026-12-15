@@ -506,7 +506,11 @@ pub(crate) async fn interrupt_session(
         && working
         && let Some(mut state) = crate::session::read_session_state(&sp)
     {
-        state.status = crate::harness::HarnessStatus::Idle;
+        crate::harness::transition(
+            &mut state,
+            crate::harness::HarnessStatus::Idle,
+            Some(crate::harness::StatusWhy::Restarted),
+        );
         if crate::session::write_session_state(&sp, &state).is_ok() {
             return Json(serde_json::json!({"stopped": true, "was": status, "note": "cleared a run left over from a restart"}))
                     .into_response();

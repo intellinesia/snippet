@@ -137,7 +137,73 @@ pub struct Task {
     /// The board event carrying the mirrored card, when one was posted.
     #[serde(default)]
     pub origin_attention_event: Option<String>,
+    /// Why a `Blocked` task is blocked; cleared whenever it leaves `Blocked`.
+    #[serde(default)]
+    pub blocked_reason: Option<BlockedReason>,
+    /// The progress stamp of the quiet spell a stall notice was raised for.
+    #[serde(default)]
+    pub stalled_spell: Option<String>,
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlockedReason {
+    WorkerReport,
+    SessionFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+    },
+    Limit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<i64>,
+    },
+    DispatchFailed,
+    Dependency,
+    Paths,
+    Paused,
+    Manual,
+}
+
+/// One allowed status move: from any of `from`, to `to`, by `actor`.
+pub struct TaskMove<'a> {
+    pub from: &'a [TaskStatus],
+    pub to: TaskStatus,
+    pub actor: &'a str,
+    pub reason: Option<BlockedReason>,
+}
+
+impl<'a> TaskMove<'a> {
+    pub fn new(from: &'a [TaskStatus], to: TaskStatus, actor: &'a str) -> Self {
+        Self {
+            from,
+            to,
+            actor,
+            reason: None,
+        }
+    }
+
+    pub fn because(mut self, reason: BlockedReason) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+}
+
+pub const ALL_STATUSES: &[TaskStatus] = &[
+    TaskStatus::Todo,
+    TaskStatus::InProgress,
+    TaskStatus::Blocked,
+    TaskStatus::InReview,
+    TaskStatus::Done,
+    TaskStatus::Failed,
+    TaskStatus::Cancelled,
+];
+
+pub const OPEN_STATUSES: &[TaskStatus] = &[
+    TaskStatus::Todo,
+    TaskStatus::InProgress,
+    TaskStatus::Blocked,
+    TaskStatus::InReview,
+];
 
 /// One step of a task's working plan.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -268,13 +334,15 @@ pub fn stalled_minutes(
     (age >= limit).then_some(age)
 }
 
-/// The stall notice raised for the current quiet spell, if any. Its text carries
-/// the progress stamp, so new progress retires it without clearing anything.
-pub fn stall_marker_for_current_spell(task: &Task) -> Option<&NotificationMarker> {
+/// Whether a stall notice was already raised for the current quiet spell. New
+/// progress moves the stamp, which retires it without clearing anything.
+pub fn stall_marker_for_current_spell(task: &Task) -> bool {
     let stamp = progress_stamp(task);
-    task.notifications
-        .iter()
-        .find(|n| n.kind == "stalled" && n.message.contains(stamp))
+    task.stalled_spell.as_deref() == Some(stamp)
+        || task
+            .notifications
+            .iter()
+            .any(|n| n.kind == "stalled" && n.message.contains(stamp))
 }
 
 /// Pure, so the rules are testable. `path_owners` are other in-progress tasks
@@ -296,13 +364,18 @@ pub fn board_reason(
     let reason = match task.status {
         TaskStatus::InReview => "in_review",
         TaskStatus::InProgress
-            if stall_marker_for_current_spell(task).is_some()
+            if stall_marker_for_current_spell(task)
                 || stalled_minutes(task, chrono::Utc::now(), false).is_some() =>
         {
             "stalled"
         }
         TaskStatus::InProgress => "working",
-        TaskStatus::Blocked if task.dispatch_failures > 0 => "dispatch_failed",
+        TaskStatus::Blocked
+            if task.dispatch_failures > 0
+                || task.blocked_reason == Some(BlockedReason::DispatchFailed) =>
+        {
+            "dispatch_failed"
+        }
         TaskStatus::Blocked => "blocked",
         _ if !path_owners.is_empty() => "awaiting_paths",
         _ if task
@@ -433,6 +506,8 @@ impl Task {
             origin_thread: None,
             origin_attention: None,
             origin_attention_event: None,
+            blocked_reason: None,
+            stalled_spell: None,
         }
     }
 
@@ -481,6 +556,8 @@ impl Task {
             origin_thread: None,
             origin_attention: None,
             origin_attention_event: None,
+            blocked_reason: None,
+            stalled_spell: None,
         }
     }
 }
@@ -612,6 +689,10 @@ pub(super) fn task_from_row(row: &rusqlite::Row<'_>) -> Result<Task, rusqlite::E
         origin_thread: row.get(26)?,
         origin_attention: row.get(27)?,
         origin_attention_event: row.get(28)?,
+        blocked_reason: row
+            .get::<_, Option<String>>(29)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+        stalled_spell: row.get(30)?,
     })
 }
 
@@ -632,7 +713,8 @@ pub(super) const TASK_COLUMNS: &str = "id, title, description, status, priority,
      created_by_id, created_at, updated_at, completed_at, thread_id, session_id,
      handoff_json, handoff_mode, reporting_session, dispatch_failures, result_json,
      notifications_json, owned_paths_json, profile, plan, work_plan_json, superseded_by, goal_id,
-     last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event";
+     last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event,
+     blocked_reason, stalled_spell";
 
 /// Persist every mutable column of a task. Takes the connection so it composes
 /// into the read-modify-write transaction in `update_task_in` — a separate
@@ -665,7 +747,9 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             expected_minutes = ?21,
             origin_thread = ?22,
             origin_attention = ?23,
-            origin_attention_event = ?24
+            origin_attention_event = ?24,
+            blocked_reason = ?25,
+            stalled_spell = ?26
          WHERE id = ?1",
         params![
             task.id,
@@ -692,9 +776,17 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             task.origin_thread,
             task.origin_attention,
             task.origin_attention_event,
+            blocked_reason_text(task),
+            task.stalled_spell,
         ],
     )?;
     Ok(())
+}
+
+fn blocked_reason_text(task: &Task) -> Option<String> {
+    task.blocked_reason
+        .as_ref()
+        .and_then(|r| serde_json::to_string(r).ok())
 }
 
 impl Store {
@@ -721,8 +813,9 @@ impl Store {
                     completed_at, thread_id, session_id, handoff_json, handoff_mode,
                     reporting_session, dispatch_failures, result_json,
                     notifications_json, owned_paths_json, profile, plan, superseded_by, goal_id,
-                    last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+                    last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event,
+                    blocked_reason, stalled_spell)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
                 params![
                     task.id,
                     task.title,
@@ -752,6 +845,8 @@ impl Store {
                     task.origin_thread,
                     task.origin_attention,
                     task.origin_attention_event,
+                    blocked_reason_text(task),
+                    task.stalled_spell,
                 ],
             )?;
             tx.execute(
@@ -866,6 +961,43 @@ impl Store {
         now: &str,
         f: impl FnOnce(&mut Task),
     ) -> Result<Task, StoreError> {
+        self.update_task_by(id, now, "unattributed", f)
+    }
+
+    /// The single owner of task status moves: applies `mv` only when the task
+    /// is in one of `mv.from`, then runs `f` on the moved task. Returns the
+    /// task, the status it was in, and whether it moved.
+    pub fn transition_task(
+        &self,
+        id: &str,
+        now: &str,
+        mv: TaskMove<'_>,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<(Task, TaskStatus, bool), StoreError> {
+        let mut was = None;
+        let mut moved = false;
+        let task = self.update_task_by(id, now, mv.actor, |task| {
+            was = Some(task.status.clone());
+            if !mv.from.contains(&task.status) {
+                return;
+            }
+            moved = true;
+            task.status = mv.to.clone();
+            task.blocked_reason = mv.reason.clone();
+            f(task);
+        })?;
+        let was = was.unwrap_or_else(|| task.status.clone());
+        Ok((task, was, moved))
+    }
+
+    /// A status write that cannot be one fixed move; still recorded with `actor`.
+    pub fn update_task_by(
+        &self,
+        id: &str,
+        now: &str,
+        actor: &str,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<Task, StoreError> {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             let mut task: Task = tx
@@ -876,13 +1008,30 @@ impl Store {
                 )
                 .optional()?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let was_running = task.status == TaskStatus::InProgress;
+            let from = task.status.clone();
             f(&mut task);
-            if !was_running && task.status == TaskStatus::InProgress {
+            if from != TaskStatus::InProgress && task.status == TaskStatus::InProgress {
                 task.last_progress_at = Some(now.to_string());
+            }
+            if task.status != TaskStatus::Blocked {
+                task.blocked_reason = None;
             }
             task.updated_at = now.to_string();
             write_task(&tx, &task)?;
+            if from != task.status {
+                tx.execute(
+                    "INSERT INTO task_transitions (task_id, from_status, to_status, actor, reason_json, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        task.id,
+                        status_text(&from),
+                        status_text(&task.status),
+                        actor,
+                        blocked_reason_text(&task),
+                        now
+                    ],
+                )?;
+            }
             tx.commit()?;
             Ok(task)
         })
@@ -896,13 +1045,11 @@ impl Store {
     /// the task unchanged when it is already claimed lets the loser exit without
     /// delivering a second envelope.
     pub fn claim_task_for_dispatch(&self, id: &str, now: &str) -> Result<Task, StoreError> {
-        self.update_task_in(id, now, |task| {
-            if task.status != TaskStatus::Todo {
-                return;
-            }
-            task.status = TaskStatus::InProgress;
+        let mv = TaskMove::new(&[TaskStatus::Todo], TaskStatus::InProgress, "dispatch");
+        self.transition_task(id, now, mv, |task| {
             task.reporting_session = Some(task.session_id.clone());
         })
+        .map(|(task, _, _)| task)
     }
 
     /// Move a task to a terminal status with its result.
@@ -926,13 +1073,8 @@ impl Store {
             TaskStatus::Cancelled => "cancelled",
             _ => "info",
         };
-        let mut already_terminal = None;
-        let task = self.update_task_in(id, now, |task| {
-            if task.status.is_terminal() {
-                already_terminal = Some(task.status.clone());
-                return;
-            }
-            task.status = status.clone();
+        let mv = TaskMove::new(OPEN_STATUSES, status.clone(), "complete");
+        let (task, was, moved) = self.transition_task(id, now, mv, |task| {
             task.completed_at = Some(now.to_string());
             task.result = Some(result.clone());
             task.owned_paths.clear();
@@ -946,10 +1088,10 @@ impl Store {
                 origin_reported: false,
             });
         })?;
-        if let Some(existing) = already_terminal {
+        if !moved {
             return Err(StoreError::AlreadyTerminal {
                 id: id.to_string(),
-                status: format!("{existing:?}"),
+                status: format!("{was:?}"),
             });
         }
         let done = task.status == TaskStatus::Done;
@@ -972,24 +1114,19 @@ impl Store {
     /// Reopen a done task in the session that did it: back to in progress with
     /// that session bound to report again. The caller records the revision.
     pub fn reopen_for_revision(&self, id: &str, now: &str) -> Result<Task, StoreError> {
-        let mut refused = None;
-        let task = self.update_task_in(id, now, |task| {
-            if task.status != TaskStatus::Done {
-                refused = Some(task.status.clone());
-                return;
-            }
-            task.status = TaskStatus::InProgress;
+        let mv = TaskMove::new(&[TaskStatus::Done], TaskStatus::InProgress, "reopen");
+        let (task, was, moved) = self.transition_task(id, now, mv, |task| {
             task.completed_at = None;
             task.result = None;
             task.reporting_session = Some(task.session_id.clone());
         })?;
-        match refused {
-            Some(status) => Err(StoreError::NotRevisable {
+        if !moved {
+            return Err(StoreError::NotRevisable {
                 id: id.to_string(),
-                status: status.to_string(),
-            }),
-            None => Ok(task),
+                status: was.to_string(),
+            });
         }
+        Ok(task)
     }
 
     /// Re-queue unfinished work so dispatch delivers it again: blocked, failed,
@@ -1015,13 +1152,23 @@ impl Store {
                 session: session.to_string(),
             });
         }
-        let mut refused = None;
-        let task = self.update_task_in(id, now, |task| {
-            if !reopen && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-                refused = Some(task.status.clone());
-                return;
-            }
-            task.status = TaskStatus::Todo;
+        let from: &[TaskStatus] = if reopen {
+            ALL_STATUSES
+        } else {
+            &[
+                TaskStatus::Todo,
+                TaskStatus::InProgress,
+                TaskStatus::Blocked,
+                TaskStatus::InReview,
+                TaskStatus::Failed,
+            ]
+        };
+        let mv = TaskMove::new(
+            from,
+            TaskStatus::Todo,
+            if reopen { "move" } else { "retry" },
+        );
+        let (task, was, moved) = self.transition_task(id, now, mv, |task| {
             task.dispatch_failures = 0;
             task.reporting_session = None;
             task.completed_at = None;
@@ -1033,10 +1180,10 @@ impl Store {
                 ) && !n.target.starts_with("offer:")
             });
         })?;
-        if let Some(status) = refused {
+        if !moved {
             return Err(StoreError::NotRetryable {
                 id: id.to_string(),
-                status: status.to_string(),
+                status: was.to_string(),
             });
         }
         self.with_connection(|conn| {
@@ -1073,22 +1220,18 @@ impl Store {
                 status: status.to_string(),
             }),
             TaskStatus::Blocked => {
-                let mut finished = None;
-                let task = self.update_task_in(id, now, |task| {
-                    if task.status.is_terminal() {
-                        finished = Some(task.status.clone());
-                        return;
-                    }
-                    task.status = TaskStatus::Blocked;
+                let mv = TaskMove::new(OPEN_STATUSES, TaskStatus::Blocked, "move")
+                    .because(BlockedReason::Manual);
+                let (task, was, moved) = self.transition_task(id, now, mv, |task| {
                     task.reporting_session = None;
                 })?;
-                match finished {
-                    Some(from) => Err(StoreError::AlreadyTerminal {
+                if !moved {
+                    return Err(StoreError::AlreadyTerminal {
                         id: id.to_string(),
-                        status: from.to_string(),
-                    }),
-                    None => Ok(task),
+                        status: was.to_string(),
+                    });
                 }
+                Ok(task)
             }
             terminal => self.complete_task(
                 id,
@@ -1183,12 +1326,9 @@ impl Store {
             if !all_released {
                 continue;
             }
-            let updated = self.update_task_in(&task.id, now, |t| {
-                if t.status == TaskStatus::Blocked {
-                    t.status = TaskStatus::Todo;
-                }
-            })?;
-            if updated.status == TaskStatus::Todo {
+            let mv = TaskMove::new(&[TaskStatus::Blocked], TaskStatus::Todo, "dependency");
+            let (_, _, moved) = self.transition_task(&task.id, now, mv, |_| {})?;
+            if moved {
                 unblocked.push(task.id);
             }
         }
@@ -1522,7 +1662,7 @@ impl Store {
             current_step: current_step(task),
             stalled_minutes: stalled_minutes(task, chrono::Utc::now(), false).or_else(|| {
                 stall_marker_for_current_spell(task)
-                    .map(|_| minutes_since(progress_stamp(task), chrono::Utc::now()))
+                    .then(|| minutes_since(progress_stamp(task), chrono::Utc::now()))
             }),
             lease: self.lease_of(&task.id).ok().flatten(),
             handover: self
@@ -1938,12 +2078,10 @@ impl Store {
                 continue;
             }
             let id = task.id.clone();
+            let mv = TaskMove::new(&[TaskStatus::InProgress], TaskStatus::Blocked, "system")
+                .because(BlockedReason::SessionFailed { class: None });
             if self
-                .update_task_in(&id, now, |t| {
-                    if t.status != TaskStatus::InProgress {
-                        return;
-                    }
-                    t.status = TaskStatus::Blocked;
+                .transition_task(&id, now, mv, |t| {
                     t.reporting_session = None;
                     let target = t.notification_target();
                     t.notifications.push(NotificationMarker {

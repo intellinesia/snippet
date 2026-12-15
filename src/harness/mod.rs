@@ -337,16 +337,14 @@ pub struct HarnessOutcome {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessStatus {
-    /// No active turn; awaiting the next user input or lane report.
+    /// No active turn; `HarnessState::why` says how the last one ended.
     #[default]
+    #[serde(alias = "completed", alias = "interrupted")]
     Idle,
     Running,
-    /// Paused on an `ask_user` question; awaiting the user's answer.
+    /// Paused on a question, approval or vault prompt.
     WaitingForInput,
-    /// The user cancelled the run.
-    Interrupted,
-    /// One-shot run finished via `complete`.
-    Completed,
+    /// Stays failed until the next input.
     Failed,
 }
 
@@ -497,6 +495,10 @@ pub struct HarnessState {
     /// must not force a full rewrite of the event log.
     #[serde(skip)]
     pub events_rewritten: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<StatusWhy>,
+    #[serde(skip)]
+    pub transitions: Vec<StatusChange>,
 }
 
 impl HarnessState {
@@ -558,7 +560,7 @@ impl HarnessState {
         self.compacting_started_at = None;
         self.turn_started_at = None;
         self.queued_inputs.clear();
-        self.status = HarnessStatus::Idle;
+        transition(self, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
         Ok(cp.label)
     }
 

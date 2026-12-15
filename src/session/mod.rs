@@ -689,7 +689,11 @@ fn start_session_with_role(
             if let Err(error) = &result
                 && let Some(mut state) = read_session_state(&sp)
             {
-                state.status = crate::harness::HarnessStatus::Failed;
+                crate::harness::transition(
+                    &mut state,
+                    crate::harness::HarnessStatus::Failed,
+                    Some(crate::harness::StatusWhy::ProcessExited),
+                );
                 state.events.push(crate::harness::HarnessEvent::ModelError {
                     message: format!("CLI driver stopped: {error}"),
                 });
@@ -1682,6 +1686,9 @@ pub fn write_session_state(state_path: &Path, state: &HarnessState) -> Result<()
         )
         .map_err(|e| format!("save session: {e}"))?;
     store
+        .append_session_transitions(&id, &state.transitions)
+        .map_err(|e| format!("save transitions: {e}"))?;
+    store
         .replace_conversation_messages(&id, &state.messages, &state.updated_at)
         .map_err(|e| format!("save messages: {e}"))?;
     store
@@ -1928,7 +1935,11 @@ fn notification_allowed(
     }
 }
 
-fn notify_kind(prev: &str, status: &str) -> Option<&'static str> {
+fn notify_kind(
+    prev: &str,
+    status: &str,
+    why: Option<&crate::harness::StatusWhy>,
+) -> Option<&'static str> {
     if prev == status {
         return None;
     }
@@ -1936,7 +1947,7 @@ fn notify_kind(prev: &str, status: &str) -> Option<&'static str> {
         "running" => Some("running"),
         "waiting_for_input" => Some("waiting"),
         "failed" => Some("error"),
-        "completed" => Some("done"),
+        "idle" if why == Some(&crate::harness::StatusWhy::Reported) => Some("done"),
         "idle" if prev == "running" => Some("idle"),
         _ => None,
     }
@@ -1946,11 +1957,12 @@ pub fn emit_status_transition(
     session_id: &str,
     prev_status: &str,
     status: &str,
+    why: Option<&crate::harness::StatusWhy>,
     title: Option<&str>,
     workspace: &str,
     lanes_running: &[String],
 ) {
-    if let Some(kind) = notify_kind(prev_status, status) {
+    if let Some(kind) = notify_kind(prev_status, status, why) {
         let mut event = serde_json::json!({
             "session": session_id,
             "title": title.unwrap_or_default(),

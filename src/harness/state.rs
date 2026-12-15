@@ -23,10 +23,105 @@ pub fn state_from_scalar(
     messages: Vec<HarnessMessage>,
     events: Vec<HarnessEvent>,
 ) -> Result<HarnessState, String> {
-    let mut state: HarnessState =
+    let raw: Value =
         serde_json::from_str(scalar).map_err(|e| format!("deserialize session scalar: {e}"))?;
+    let legacy = match raw.get("status").and_then(Value::as_str) {
+        Some("completed") => Some(StatusWhy::Reported),
+        Some("interrupted") => Some(StatusWhy::Interrupted),
+        _ => None,
+    };
+    let mut state: HarnessState =
+        serde_json::from_value(raw).map_err(|e| format!("deserialize session scalar: {e}"))?;
+    if state.why.is_none() {
+        state.why = legacy;
+    }
     state.messages = messages;
     state.events = events;
     state.history_rewritten = false;
     Ok(state)
+}
+
+/// Why a session left `running`; the status it implies is fixed per variant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatusWhy {
+    Question,
+    Approval,
+    Vault,
+    TurnEnd,
+    Reported,
+    Interrupted,
+    Limit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<i64>,
+    },
+    Restarted,
+    Stale,
+    WaitingOn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+    },
+    Billing,
+    Auth,
+    Fatal,
+    GaveUp,
+    ProcessExited,
+}
+
+impl StatusWhy {
+    pub fn status(&self) -> HarnessStatus {
+        match self {
+            Self::Question | Self::Approval | Self::Vault => HarnessStatus::WaitingForInput,
+            Self::TurnEnd
+            | Self::Reported
+            | Self::Interrupted
+            | Self::Limit { .. }
+            | Self::Restarted
+            | Self::Stale
+            | Self::WaitingOn { .. } => HarnessStatus::Idle,
+            Self::Billing | Self::Auth | Self::Fatal | Self::GaveUp | Self::ProcessExited => {
+                HarnessStatus::Failed
+            }
+        }
+    }
+}
+
+/// One status change, written to `session_transitions` on the next save.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusChange {
+    pub from: HarnessStatus,
+    pub to: HarnessStatus,
+    pub why: Option<StatusWhy>,
+    pub at: String,
+}
+
+impl HarnessStatus {
+    /// Not running and not waiting on anyone: ready for the next input.
+    pub fn is_parked(self) -> bool {
+        matches!(self, HarnessStatus::Idle | HarnessStatus::Failed)
+    }
+}
+
+/// The only writer of `HarnessState::status`. `why` must belong to `to`
+/// (none for `running`); a mismatch is a bug and is dropped from the record.
+pub fn transition(state: &mut HarnessState, to: HarnessStatus, why: Option<StatusWhy>) -> bool {
+    let valid = match (&why, to) {
+        (None, HarnessStatus::Running) => true,
+        (Some(w), to) => w.status() == to,
+        (None, _) => false,
+    };
+    debug_assert!(valid, "status {to:?} with why {why:?}");
+    let why = if valid { why } else { None };
+    if state.status == to && state.why == why {
+        return false;
+    }
+    state.transitions.push(StatusChange {
+        from: state.status,
+        to,
+        why: why.clone(),
+        at: Utc::now().to_rfc3339(),
+    });
+    state.status = to;
+    state.why = why;
+    true
 }

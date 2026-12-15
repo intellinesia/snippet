@@ -650,11 +650,10 @@ impl Store {
         let task_ids: Vec<String> = paused.iter().flat_map(|c| c.task_ids.clone()).collect();
         let session_ids: Vec<String> = paused.iter().map(|c| c.session_id.clone()).collect();
         for task in &task_ids {
-            self.update_task_in(task, &now, |t| {
-                if t.status == super::tasks::TaskStatus::InProgress {
-                    t.status = super::tasks::TaskStatus::Blocked;
-                }
-            })?;
+            use super::tasks::{BlockedReason, TaskMove, TaskStatus};
+            let mv = TaskMove::new(&[TaskStatus::InProgress], TaskStatus::Blocked, "system")
+                .because(BlockedReason::Paused);
+            self.transition_task(task, &now, mv, |_| {})?;
         }
         let reasoning = format!(
             "provider_change: {from_profile} -> {to_profile}, desk cap now {cap}; this session was paused to fit it"

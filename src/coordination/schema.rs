@@ -177,12 +177,25 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              origin_attention TEXT,
              -- The board event carrying that mirrored card, so its outcome can
              -- be stamped without a payload scan.
-             origin_attention_event TEXT
+             origin_attention_event TEXT,
+             blocked_reason TEXT,
+             stalled_spell TEXT
          );
          CREATE INDEX IF NOT EXISTS tasks_status_priority
              ON tasks(status, priority DESC, created_at);
          CREATE INDEX IF NOT EXISTS tasks_thread
              ON tasks(thread_id);
+
+         CREATE TABLE IF NOT EXISTS task_transitions (
+             task_id TEXT NOT NULL,
+             from_status TEXT NOT NULL,
+             to_status TEXT NOT NULL,
+             actor TEXT NOT NULL,
+             reason_json TEXT,
+             at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS task_transitions_task
+             ON task_transitions(task_id, at);
 
          -- A goal is the user's whole outcome; tasks link to it by goal_id.
          CREATE TABLE IF NOT EXISTS goals (
@@ -465,10 +478,15 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              action_requested INTEGER NOT NULL DEFAULT 0,
              detail TEXT,
              completion_note TEXT,
+             kind TEXT NOT NULL DEFAULT 'thread',
+             ref TEXT,
+             rung INTEGER NOT NULL DEFAULT 0,
+             last_error TEXT,
              created_at TEXT NOT NULL,
              updated_at TEXT
          );
          CREATE UNIQUE INDEX IF NOT EXISTS open_threads_origin ON open_threads(origin_message) WHERE origin_message IS NOT NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS open_threads_kind_ref ON open_threads(kind, ref) WHERE kind <> 'thread';
          CREATE INDEX IF NOT EXISTS open_threads_due ON open_threads(state, next_check_at);
          CREATE INDEX IF NOT EXISTS open_threads_task ON open_threads(task_id);
          CREATE INDEX IF NOT EXISTS open_threads_owner_state ON open_threads(owner,state);

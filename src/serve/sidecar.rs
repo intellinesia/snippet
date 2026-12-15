@@ -569,6 +569,7 @@ fn apply_wire_frame(
                     // by re-serializing through a value merge is messy — copy fields
                     // the UI cares about from `partial` (which has empty events).
                     acc.status = partial.status;
+                    acc.why = partial.why;
                     acc.final_text = partial.final_text;
                     acc.approval_mode = partial.approval_mode;
                     acc.allow_rules = partial.allow_rules;

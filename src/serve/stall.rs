@@ -11,6 +11,7 @@ use crate::store::Store;
 /// What the session behind a task is doing: its status and, if paused, the question.
 pub(super) struct SessionProbe {
     pub status: String,
+    pub why: Option<crate::harness::StatusWhy>,
     pub question: Option<String>,
     pub last_said: Option<String>,
 }
@@ -34,6 +35,7 @@ pub(super) fn probe_session(session_id: &str) -> Option<SessionProbe> {
         .flatten();
     Some(SessionProbe {
         status: crate::session::status_str(state.status),
+        why: state.why.clone(),
         question,
         last_said,
     })
@@ -129,13 +131,16 @@ pub(super) fn sweep(
         let Some(age) = stalled_minutes(&task, now, question.is_some() || idle) else {
             continue;
         };
-        if stall_marker_for_current_spell(&task).is_some() {
+        if stall_marker_for_current_spell(&task) {
             continue;
         }
         let stamp = progress_stamp(&task).to_string();
         let last_said = session.as_ref().and_then(|s| s.last_said.clone());
         let state = session
-            .map(|s| s.status)
+            .map(|s| match (s.status.as_str(), s.why) {
+                ("failed", Some(why)) => format!("failed ({})", why_label(&why)),
+                _ => s.status,
+            })
             .unwrap_or_else(|| "missing".into());
         let detail = match (question, last_said) {
             (Some(q), _) => format!(
@@ -153,6 +158,7 @@ pub(super) fn sweep(
         let message = format!("stalled {age} min: no progress since {stamp}; {detail}");
         if store
             .update_task_in(&task.id, &now.to_rfc3339(), |t| {
+                t.stalled_spell = Some(stamp.clone());
                 t.notify_once("stalled", &message)
             })
             .is_ok()
@@ -161,6 +167,13 @@ pub(super) fn sweep(
         }
     }
     flagged
+}
+
+fn why_label(why: &crate::harness::StatusWhy) -> String {
+    serde_json::to_value(why)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+        .unwrap_or_default()
 }
 
 const NOT_STARTED_FIRST_SECS: i64 = 120;
@@ -256,7 +269,7 @@ pub(super) fn not_started_sweep(
             "not started {minutes} min after it was accepted: {why}. Check with read.session, then keep waiting (event.noop), move the work to a free session, or cancel it; do not file a duplicate while this one is open."
         );
         if store
-            .update_task_in(&task.id, &now.to_rfc3339(), |t| {
+            .update_task_by(&task.id, &now.to_rfc3339(), "stall", |t| {
                 if redeliver && t.status == TaskStatus::InProgress {
                     t.status = TaskStatus::Todo;
                     t.reporting_session = None;
@@ -602,6 +615,7 @@ mod tests {
     fn idle(_: &str) -> Option<SessionProbe> {
         Some(SessionProbe {
             status: "idle".into(),
+            why: None,
             question: None,
             last_said: None,
         })
@@ -610,6 +624,7 @@ mod tests {
     fn running(_: &str) -> Option<SessionProbe> {
         Some(SessionProbe {
             status: "running".into(),
+            why: None,
             question: None,
             last_said: None,
         })
@@ -623,6 +638,7 @@ mod tests {
         let said = |_: &str| {
             Some(SessionProbe {
                 status: "idle".into(),
+                why: None,
                 question: None,
                 last_said: Some("please log in".into()),
             })
@@ -685,6 +701,7 @@ mod tests {
         let waiting = |_: &str| {
             Some(SessionProbe {
                 status: "waiting_for_input".into(),
+                why: None,
                 question: Some("- which db?".into()),
                 last_said: None,
             })
