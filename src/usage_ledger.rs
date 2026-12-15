@@ -232,16 +232,6 @@ impl Store {
         })
     }
 
-    pub fn last_turn_at(&self, session_id: &str) -> Result<Option<i64>, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT MAX(at) FROM usage_ledger WHERE session_id = ?1 AND purpose = ?2",
-                params![session_id, PURPOSE_TURN],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-        })
-    }
-
     /// The latest turn that touched this session's cache and its context size,
     /// which a full resume re-reads.
     pub fn cache_touch(&self, session_id: &str) -> Result<(Option<i64>, Option<u64>), StoreError> {
