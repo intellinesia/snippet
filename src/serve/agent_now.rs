@@ -77,9 +77,9 @@ fn extract_question_detail(state_json: &str) -> String {
     String::new()
 }
 
-fn awaiting_verdict(store: &Store, task: &Task, state: Option<&TaskState>) -> Option<VerifyMode> {
+fn is_awaiting_human_review(store: &Store, task: &Task, state: Option<&TaskState>) -> bool {
     if task.status != TaskStatus::InReview {
-        return None;
+        return false;
     }
     let default_state;
     let st = match state {
@@ -93,10 +93,10 @@ fn awaiting_verdict(store: &Store, task: &Task, state: Option<&TaskState>) -> Op
             &default_state
         }
     };
-    match crate::review_tools::review_route(store, task, st) {
-        mode @ (VerifyMode::Lead | VerifyMode::User) => Some(mode),
-        _ => None,
-    }
+    matches!(
+        crate::review_tools::review_route(store, task, st),
+        VerifyMode::MissionControl | VerifyMode::User
+    )
 }
 
 #[derive(Clone)]
@@ -132,95 +132,7 @@ fn push_candidate(best: &mut Option<Candidate>, cand: Candidate) {
     }
 }
 
-/// The desk's own question to the user still waiting on them: its latest post in
-/// their direct thread is a `question` and the user has not written since.
-pub fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value> {
-    let thread = crate::coordination::direct_thread_id(
-        ("agent", agent_id),
-        ("human", crate::coordination::LOCAL_HUMAN_ID),
-    );
-    let events = store.recent_direct_thread_events(&thread, 30).ok()?;
-    let last = events
-        .iter()
-        .rev()
-        .find(|e| e.actor_kind == "human" || (e.actor_kind == "agent" && e.actor_id == agent_id))?;
-    let asked = last.actor_kind == "agent"
-        && last.payload.get("kind").and_then(|k| k.as_str()) == Some("question")
-        && last.payload.get("auto").is_none();
-    asked.then(|| {
-        serde_json::json!({
-            "event_id": last.event_id,
-            "thread_id": thread,
-            "text": last.payload.get("body").cloned().unwrap_or_default(),
-            "at": last.created_at,
-        })
-    })
-}
-
-/// The question or approval a waiting session shows the user, if it has one.
-pub fn visible_session_ask(store: &Store, session_id: &str) -> Option<Value> {
-    store.current_attention(session_id).ok().flatten()
-}
-
-/// A session parked on the user with nothing the user can see or answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvisibleAsk {
-    pub session_id: String,
-    pub title: String,
-    pub desk: String,
-    pub updated_at: String,
-    pub mark: i64,
-}
-
-/// Waiting sessions with no visible ask, each with the desk that owns it and
-/// the last event ordinal, which names this waiting spell.
-pub fn invisible_asks(store: &Store) -> Vec<InvisibleAsk> {
-    let rows: Vec<(String, String, String, String, i64)> = store
-        .with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT s.id, COALESCE(NULLIF(s.title, ''), s.id), COALESCE(s.agent_id, ''), s.updated_at,
-                        COALESCE((SELECT MAX(ordinal) FROM session_events e WHERE e.session_id = s.id), 0)
-                 FROM sessions s
-                 WHERE s.status = 'waiting_for_input'
-                   AND s.settled_at IS NULL
-                   AND s.id NOT LIKE '%/lanes/%'",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?;
-            mapped.collect()
-        })
-        .unwrap_or_default();
-    rows.into_iter()
-        .filter_map(|(session_id, title, agent_id, updated_at, mark)| {
-            let desk = session_id
-                .strip_prefix("inbox-")
-                .map(str::to_string)
-                .unwrap_or(agent_id);
-            if desk.is_empty() || desk == crate::lead::SESSION_ID {
-                return None;
-            }
-            store.get_agent(&desk).ok().flatten()?;
-            if visible_session_ask(store, &session_id).is_some() {
-                return None;
-            }
-            Some(InvisibleAsk {
-                session_id,
-                title,
-                desk,
-                updated_at,
-                mark,
-            })
-        })
-        .collect()
-}
-
-/// Compute `(presence, needs_you)` for `agent_id`. `needs_you` counts only asks
-/// the user can open: a session's current question or approval, a review
-/// routed to the user, and the desk's own open question.
-///
-/// A waiting session with no visible ask is left out; the stall sweep tells its
-/// desk instead.
+/// Compute `(presence, needs_you)` for `agent_id`.
 pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentPresence>, u64) {
     let mut best: Option<Candidate> = None;
     let mut question_sessions = std::collections::HashSet::<String>::new();
@@ -231,7 +143,8 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
     for (session_id, p) in &live {
         let belongs = p.agent.as_deref() == Some(agent_id)
             || session_id.strip_prefix("inbox-") == Some(agent_id)
-            || (agent_id == crate::lead::SESSION_ID && session_id == crate::lead::SESSION_ID);
+            || (agent_id == crate::mission_control::SESSION_ID
+                && session_id == crate::mission_control::SESSION_ID);
         if !belongs {
             continue;
         }
@@ -266,7 +179,7 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                  WHERE s.settled_at IS NULL
                    AND (s.agent_id = ?1
                         OR s.id = ('inbox-' || ?1)
-                        OR (?1 = 'lead' AND s.id = 'lead')
+                        OR (?1 = 'mission-control' AND s.id = 'mission-control')
                         OR EXISTS (
                             SELECT 1 FROM task_agents ta
                             JOIN tasks t ON t.id = ta.task_id
@@ -283,26 +196,19 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
         .unwrap_or_default();
 
     for (session_id, status, updated_at, state_json) in rows {
-        let since_secs = secs_from_rfc3339(&updated_at);
-        if status == "waiting_for_input" {
-            let Some(attention) = visible_session_ask(store, &session_id) else {
-                continue;
-            };
+        let q_detail = extract_question_detail(&state_json);
+        let has_question = status == "waiting_for_input" || !q_detail.is_empty();
+        if has_question {
             question_sessions.insert(session_id.clone());
-            let q_detail = extract_question_detail(&state_json);
+        }
+        let since_secs = secs_from_rfc3339(&updated_at);
+        if has_question {
             let detail = if !q_detail.is_empty() {
                 q_detail
             } else {
-                attention
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .filter(|t| !t.trim().is_empty())
-                    .or_else(|| {
-                        live.get(&session_id)
-                            .map(|p| p.detail.clone())
-                            .filter(|d| !d.is_empty() && d != "user")
-                    })
+                live.get(&session_id)
+                    .map(|p| p.detail.clone())
+                    .filter(|d| !d.is_empty() && d != "user")
                     .unwrap_or_default()
             };
             push_candidate(
@@ -392,10 +298,8 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                         session,
                     },
                 );
-            } else if let Some(mode) = awaiting_verdict(store, &task, t_state.as_ref()) {
-                if mode == VerifyMode::User {
-                    review_tasks.insert(task.id.clone());
-                }
+            } else if is_awaiting_human_review(store, &task, t_state.as_ref()) {
+                review_tasks.insert(task.id.clone());
                 let detail = t_state
                     .as_ref()
                     .and_then(|s| s.pending_report.as_ref())
@@ -406,7 +310,7 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                 push_candidate(
                     &mut best,
                     Candidate {
-                        state: "reviewing",
+                        state: "waiting",
                         detail,
                         since_rfc,
                         since_secs,
@@ -449,12 +353,26 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
         }
     }
 
-    let own_ask = u64::from(open_desk_ask(store, agent_id).is_some());
-    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask;
+    let needs_you = (question_sessions.len() + review_tasks.len()) as u64;
     (best.map(Candidate::into_presence), needs_you)
 }
 
 fn task_step_summary(task: &Task, state: Option<&TaskState>) -> String {
+    let plan_step = task
+        .work_plan
+        .iter()
+        .find(|s| s.status == "in_progress")
+        .or_else(|| {
+            task.work_plan
+                .iter()
+                .find(|s| s.status != "done" && s.status != "completed")
+        })
+        .map(|s| s.step.as_str());
+    if let Some(step) = plan_step
+        && !step.trim().is_empty()
+    {
+        return trim_detail(step);
+    }
     if let Some(st) = state {
         if !st.current_step.trim().is_empty() {
             return trim_detail(&st.current_step);
@@ -697,38 +615,6 @@ mod tests {
     use crate::coordination::{BoardEntryKind, NewBoardEntry, PendingReport, WorkStep};
     use crate::llm::HarnessMessage;
 
-    #[test]
-    fn a_desk_question_needs_the_user_until_they_write() {
-        let store = Store::open_in_memory().unwrap();
-        let say = |from: (&str, &str), to: (&str, &str), key: &str, kind: Option<&str>| {
-            let mut extra = serde_json::Map::new();
-            if let Some(kind) = kind {
-                extra.insert("kind".into(), kind.into());
-            }
-            store
-                .send_direct_message_typed(
-                    from,
-                    to,
-                    "text",
-                    key,
-                    "2026-01-01T00:00:00Z",
-                    None,
-                    None,
-                    None,
-                    extra,
-                )
-                .unwrap();
-        };
-        let desk = ("agent", "scout");
-        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
-        say(desk, human, "a", Some("result"));
-        assert!(open_desk_ask(&store, "scout").is_none());
-        say(desk, human, "b", Some("question"));
-        assert!(open_desk_ask(&store, "scout").is_some());
-        say(human, desk, "c", None);
-        assert!(open_desk_ask(&store, "scout").is_none());
-    }
-
     fn test_daemon() -> Shared {
         std::sync::Arc::new(crate::serve::Daemon {
             config: std::sync::Mutex::new(crate::config::SnippetConfig::default()),
@@ -741,13 +627,10 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
-            lead_root: tempfile::tempdir().expect("tempdir").keep(),
+            mission_control_root: tempfile::tempdir().expect("tempdir").keep(),
             store: Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
             recurring_root: tempfile::tempdir().expect("tempdir").keep(),
-            canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().expect("tempdir").keep(),
-            )),
         })
     }
 
@@ -779,7 +662,7 @@ mod tests {
         make_agent(&d.store, "ag-busy");
 
         // ag-busy has an open question in session s-wait and a running tool in s-work;
-        // also an in-review task awaiting the user's verdict.
+        // also an in-review task awaiting human (mission_control).
         crate::harness::presence::record_session_presence(
             "s-work",
             Some("ag-busy".into()),
@@ -807,15 +690,6 @@ mod tests {
         d.store
             .set_session_role("s-wait", "standard", Some("ag-busy"))
             .unwrap();
-        d.store
-            .append_conversation_events(
-                "s-wait",
-                &[crate::harness::HarnessEvent::UserQuestion {
-                    questions: json!({"questions": [{"text": "May I release the machine now?"}]}),
-                }],
-                "2026-11-12T18:58:00Z",
-            )
-            .unwrap();
 
         let mut task = Task::filed_by_human(
             "t-rev".into(),
@@ -841,7 +715,7 @@ mod tests {
             .unwrap();
         d.store
             .modify_task_state("t-rev", "2026-11-12T18:30:00Z", |s| {
-                s.verify_mode = Some(VerifyMode::User);
+                s.verify_mode = Some(VerifyMode::MissionControl);
                 s.pending_report = Some(PendingReport {
                     summary: "v5 ready".into(),
                     artifacts: vec![],
@@ -870,140 +744,6 @@ mod tests {
         assert_eq!(busy["presence"]["state"], "waiting");
         assert_eq!(busy["presence"]["detail"], "May I release the machine now?");
         assert_eq!(busy["presence"]["session"], "s-wait");
-    }
-
-    #[test]
-    fn a_waiting_session_needs_the_user_only_with_a_visible_ask() {
-        let store = Store::open_in_memory().unwrap();
-        make_agent(&store, "w");
-        let wait = |id: &str, scalar: Value, event: Option<crate::harness::HarnessEvent>| {
-            store
-                .save_session_scalar(
-                    id,
-                    "wk",
-                    "/tmp",
-                    None,
-                    "waiting_for_input",
-                    &scalar.to_string(),
-                    "2026-12-08T09:00:00Z",
-                    "2026-12-08T09:00:00Z",
-                )
-                .unwrap();
-            store.set_session_role(id, "standard", Some("w")).unwrap();
-            if let Some(event) = event {
-                store
-                    .append_conversation_events(id, &[event], "2026-12-08T09:00:00Z")
-                    .unwrap();
-            }
-        };
-        wait("s-hidden", json!({}), None);
-        let (presence, needs_you) = agent_presence_and_needs(&store, "w");
-        assert_eq!(needs_you, 0);
-        assert!(presence.is_none_or(|p| p.state != "waiting"));
-        assert_eq!(invisible_asks(&store).len(), 1);
-
-        let questions = json!({"questions": [{"text": "Ship it?"}]});
-        wait(
-            "s-asks",
-            json!({"pending_question": questions}),
-            Some(crate::harness::HarnessEvent::UserQuestion {
-                questions: questions.clone(),
-            }),
-        );
-        wait(
-            "s-approval",
-            json!({}),
-            Some(crate::harness::HarnessEvent::ApprovalRequest {
-                tool_name: "bash".into(),
-                summary: "rm -rf build".into(),
-                index: 1,
-                total: 1,
-                title: None,
-                reason: None,
-                rule: None,
-            }),
-        );
-        let (presence, needs_you) = agent_presence_and_needs(&store, "w");
-        assert_eq!(needs_you, 2);
-        assert_eq!(presence.unwrap().state, "waiting");
-        let hidden: Vec<_> = invisible_asks(&store)
-            .into_iter()
-            .map(|a| a.session_id)
-            .collect();
-        assert_eq!(hidden, vec!["s-hidden".to_string()]);
-    }
-
-    #[test]
-    fn unposted_open_thread_asks_do_not_count_as_needs_you() {
-        let store = Store::open_in_memory().unwrap();
-        make_agent(&store, "w");
-        let item = store
-            .track_open_thread(
-                "w",
-                "unposted",
-                None,
-                None,
-                None,
-                "2026-12-08T09:00:00Z",
-                "unposted-key",
-            )
-            .unwrap();
-        store
-            .with_connection(|c| {
-                c.execute(
-                    "UPDATE open_threads SET state='asked' WHERE id=?1",
-                    [item.id.as_str()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let (_, needs_you) = agent_presence_and_needs(&store, "w");
-        assert_eq!(needs_you, 0);
-    }
-
-    #[tokio::test]
-    async fn lead_review_after_send_back_is_not_needs_you() {
-        crate::harness::presence::clear_presence_for_test();
-        let d = test_daemon();
-        make_agent(&d.store, "snippet");
-        let mut task = Task::filed_by_human(
-            "be3d5d06".into(),
-            "Implement vault approval sheet".into(),
-            "desc".into(),
-            "s-vault".into(),
-            0,
-            "2026-12-06T10:00:00Z".into(),
-        );
-        task.status = TaskStatus::InReview;
-        task.updated_at = "2026-12-06T11:00:00Z".into();
-        d.store.create_task(&task).unwrap();
-        d.store
-            .add_task_agent_full(
-                "be3d5d06",
-                "snippet",
-                "implementer",
-                Some("s-vault"),
-                "",
-                "active",
-                "2026-12-06T10:00:00Z",
-            )
-            .unwrap();
-        d.store
-            .modify_task_state("be3d5d06", "2026-12-06T11:00:00Z", |s| {
-                s.verify_mode = Some(VerifyMode::Reviewer);
-                s.review_rounds = 1;
-            })
-            .unwrap();
-        let state = d.store.task_state("be3d5d06").unwrap().unwrap();
-        let task = d.store.get_task("be3d5d06").unwrap().unwrap();
-        assert_eq!(
-            crate::review_tools::review_route(&d.store, &task, &state),
-            VerifyMode::Lead
-        );
-
-        let (presence, needs_you) = agent_presence_and_needs(&d.store, "snippet");
-        assert_eq!(needs_you, 0);
-        assert_eq!(presence.unwrap().state, "reviewing");
     }
 
     #[tokio::test]
@@ -1050,7 +790,7 @@ mod tests {
             .unwrap();
         d.store
             .modify_task_state("eb1b9fce", "2026-11-11T12:31:00Z", |s| {
-                s.verify_mode = Some(VerifyMode::Lead);
+                s.verify_mode = Some(VerifyMode::MissionControl);
                 s.current_step = "v5 delivered".into();
                 s.review_started_at = "2026-11-11T12:31:00Z".into();
                 s.pending_report = Some(PendingReport {
@@ -1101,11 +841,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_json(resp).await;
         assert_eq!(body["agent_id"], "snippet");
-        assert_eq!(body["presence"]["state"], "reviewing");
+        assert_eq!(body["presence"]["state"], "waiting");
         assert_eq!(body["current_task"]["id"], "eb1b9fce");
         assert_eq!(body["current_task"]["status"], "in_review");
         assert_eq!(body["current_task"]["step"], "v5 delivered");
-        assert_eq!(body["current_task"]["verify_mode"], "lead");
+        assert_eq!(body["current_task"]["verify_mode"], "mission_control");
 
         let sessions = body["sessions"].as_array().unwrap();
         assert_eq!(sessions.len(), 1);

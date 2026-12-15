@@ -576,14 +576,14 @@ pub(super) fn holds(device: &str) -> bool {
     book().holds(device) || crate::mission_autonomy::user_call().is_some()
 }
 
-/// Whether a line said during a pending or tracked call may go to Lead.
+/// Whether a line said during a pending or tracked call may go to Mission Control.
 pub(super) fn reaches_assistant(device: &str, v: &Verdict, wake: bool) -> bool {
     wake || (clearly_for_assistant(v, false) && !book().deaf_to_assistant(device, now_ms()))
 }
 
 static DAEMON: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
 
-/// Start recording the conversation on the listening device. Lead calls this when the user asks.
+/// Start recording the conversation on the listening device. Mission Control calls this when the user asks.
 pub(crate) async fn voice_start() -> Result<Value, String> {
     let d = DAEMON.get().ok_or("the daemon is still starting")?;
     let device = book()
@@ -860,7 +860,7 @@ async fn apply(d: &Shared, fx: Vec<Effect>) {
                 crate::session::emit_device_event(auto_event(&call_id, &label));
                 super::agent_routes::record_agent_message(
                     d,
-                    crate::lead::SESSION_ID,
+                    crate::mission_control::SESSION_ID,
                     "voice classifier",
                     &auto_note(&label),
                     false,
@@ -875,7 +875,7 @@ async fn apply(d: &Shared, fx: Vec<Effect>) {
             Effect::Note(text) => {
                 super::agent_routes::record_agent_message(
                     d,
-                    crate::lead::SESSION_ID,
+                    crate::mission_control::SESSION_ID,
                     "voice classifier",
                     &text,
                     false,
@@ -1016,7 +1016,7 @@ fn transcript_to(lines: &[Heard], cap: Option<usize>) -> String {
             .unwrap_or_default();
         let row = format!("[{at}] {who}{}\n", line.text.trim());
         if cap.is_some_and(|cap| out.len() + row.len() > cap) {
-            out.push_str("<transcript_cut reason=\"too long\"/>\n");
+            out.push_str("[transcript cut here: too long]\n");
             break;
         }
         out.push_str(&row);
@@ -1034,7 +1034,7 @@ async fn summarise(d: &Shared, call: Call, ended_at: i64) {
         let body = format!("Said on a call ({who}): {}", line.text.trim());
         super::agent_routes::record_agent_message(
             d,
-            crate::lead::SESSION_ID,
+            crate::mission_control::SESSION_ID,
             "voice classifier",
             &body,
             false,
@@ -1054,7 +1054,7 @@ async fn summarise(d: &Shared, call: Call, ended_at: i64) {
     let _ = super::ambient_room::deliver(d, &call.device).await;
 }
 
-/// Saves the recording, hands it to Lead and marks the call summarised.
+/// Saves the recording, hands it to Mission Control and marks the call summarised.
 async fn deliver_ended(
     d: &Shared,
     id: &str,
@@ -1080,7 +1080,7 @@ async fn deliver_ended(
         }
     };
     let msg = ended_message(id, device, started_at, ended_at, lines, path.as_deref());
-    super::autonomy::deliver_to_lead(d, msg).await;
+    super::autonomy::deliver_to_mission_control(d, msg).await;
     set_row_state(d, id, "summarised");
     crate::session::emit_device_event(state_event(id, "summarised"));
 }
@@ -1114,7 +1114,7 @@ fn ended_message(
         })
         .unwrap_or_default();
     format!(
-        "<call_ended id=\"{}\" device=\"{}\" started=\"{}\" ended=\"{}\" lines=\"{}\"{attr}>The user asked Snippet to take notes on this conversation, and it has ended.{saved} Speaker labels, where present, are best-effort voice matching (You is the user); names not in the transcript are unknown. The notes are expected in this chat as text: a short summary, the decisions, and action items with owners and dates where stated, or one line if nothing of substance was said. Commitments the user made are worth remembering.\n<transcript>\n{}</transcript></call_ended>",
+        "<call_ended id=\"{}\" device=\"{}\" started=\"{}\" ended=\"{}\" lines=\"{}\"{attr}>The user asked Snippet to take notes on this conversation and it has ended.{saved} Speaker labels, where present, are best-effort voice matching (You is the user); otherwise infer who said what only where the content makes it clear, and never invent names. Reply in this chat in text only, without speaking: a short summary, the decisions made, and the action items with owners and dates where they were stated. Keep commitments the user made the way you keep other remembered notes. If nothing of substance was said, say so in one line.\n<transcript>\n{}</transcript></call_ended>",
         super::ambient_watch::escape(id),
         super::ambient_watch::escape(device),
         iso(started_at),
@@ -1231,19 +1231,6 @@ pub(crate) fn sweep(
         .unwrap_or_default();
     store.write(|c| {
         for id in &old {
-            let mut stmt =
-                c.prepare("SELECT event_ids FROM ambient_call_lines WHERE call_id = ?1")?;
-            let rows = stmt
-                .query_map([id], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut seen = std::collections::HashSet::new();
-            for j in &rows {
-                for e in serde_json::from_str::<Vec<String>>(j).unwrap_or_default() {
-                    if seen.insert(e.clone()) {
-                        scrub_row(c, &e)?;
-                    }
-                }
-            }
             c.execute("DELETE FROM ambient_call_lines WHERE call_id = ?1", [id])?;
             c.execute("DELETE FROM ambient_calls WHERE id = ?1", [id])?;
         }

@@ -35,6 +35,9 @@ fn turn_page_start(events: &[crate::harness::HarnessEvent]) -> usize {
     start.min(len.saturating_sub(MIN_EVENTS))
 }
 
+const WIRE_STRING_LIMIT: usize = 500;
+const WIRE_ARRAY_LIMIT: usize = 30;
+
 pub(crate) fn clip_json(
     value: &mut serde_json::Value,
     string_limit: usize,
@@ -68,55 +71,41 @@ pub(crate) fn clip_json(
     }
 }
 
-pub(crate) fn wire_events(events: &[crate::harness::HarnessEvent]) -> serde_json::Value {
-    wire_events_slice(events, 0)
-}
-
-pub(crate) fn wire_events_slice(
-    all: &[crate::harness::HarnessEvent],
-    start: usize,
+pub(crate) fn wire_events(
+    events: &[crate::harness::HarnessEvent],
+    compact: bool,
 ) -> serde_json::Value {
-    let mut pending: std::collections::VecDeque<(String, String)> =
-        std::collections::VecDeque::new();
-    let mut out = Vec::with_capacity(all.len().saturating_sub(start));
-    for (idx, event) in all.iter().enumerate() {
-        let mut rewritten: Option<(String, Option<serde_json::Value>, String)> = None;
-        match event {
-            crate::harness::HarnessEvent::ToolCall {
-                tool_name,
-                arguments,
-            } => {
-                if let Ok(Some((internal, lowered))) = crate::surface::lower(tool_name, arguments)
-                    && internal != *tool_name
-                {
-                    pending.push_back((tool_name.clone(), internal.clone()));
-                    rewritten = Some((internal, Some(lowered), tool_name.clone()));
-                }
-            }
-            crate::harness::HarnessEvent::ToolResult { tool_name, .. }
-            | crate::harness::HarnessEvent::InvalidToolCall { tool_name, .. } => {
-                if let Some(pos) = pending.iter().position(|(s, _)| s == tool_name)
-                    && let Some((surface, internal)) = pending.remove(pos)
-                {
-                    rewritten = Some((internal, None, surface));
-                }
-            }
-            _ => {}
-        }
-        if idx < start {
-            continue;
-        }
-        let mut v = serde_json::to_value(event).unwrap_or_default();
-        if let (Some((internal, lowered_args, surface)), Some(o)) = (rewritten, v.as_object_mut()) {
-            o.insert("tool_name".into(), serde_json::Value::String(internal));
-            if let Some(args) = lowered_args {
-                o.insert("arguments".into(), args);
-            }
-            o.insert("surface_tool".into(), serde_json::Value::String(surface));
-        }
-        out.push(v);
+    if !compact {
+        return serde_json::to_value(events).unwrap_or_default();
     }
-    serde_json::Value::Array(out)
+    serde_json::Value::Array(
+        events
+            .iter()
+            .map(|event| {
+                let mut v = serde_json::to_value(event).unwrap_or_default();
+                match event {
+                    crate::harness::HarnessEvent::ToolResult { .. } => {
+                        if let Some(o) = v.as_object_mut()
+                            && let Some(result) = o.get_mut("result")
+                            && clip_json(result, WIRE_STRING_LIMIT, WIRE_ARRAY_LIMIT)
+                        {
+                            o.insert("result_clipped".into(), serde_json::json!(true));
+                        }
+                    }
+                    crate::harness::HarnessEvent::ToolCall { .. } => {
+                        if let Some(o) = v.as_object_mut()
+                            && let Some(args) = o.get_mut("arguments")
+                            && clip_json(args, WIRE_STRING_LIMIT, WIRE_ARRAY_LIMIT)
+                        {
+                            o.insert("result_clipped".into(), serde_json::json!(true));
+                        }
+                    }
+                    _ => {}
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 const TASK_SUMMARY_TEXT_LIMIT: usize = 280;
@@ -305,32 +294,10 @@ pub(crate) async fn bg_log(Query(req): Query<BgReq>) -> Response {
     let Some(id) = req.id.as_deref() else {
         return api_error(StatusCode::BAD_REQUEST, "id required");
     };
-    if !crate::bg::valid_id(id) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid id");
-    }
-    const MAX_LOG_WINDOW: u64 = 256 * 1024;
-    let mut sought = false;
-    let text = match std::fs::File::open(crate::bg::log_path(&dir, id)) {
-        Ok(mut f) => {
-            use std::io::{Read, Seek, SeekFrom};
-            if let Ok(meta) = f.metadata()
-                && meta.len() > MAX_LOG_WINDOW
-                && f.seek(SeekFrom::End(-(MAX_LOG_WINDOW as i64))).is_ok()
-            {
-                sought = true;
-            }
-            let mut buf = Vec::new();
-            let _ = f.take(MAX_LOG_WINDOW + 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-        Err(_) => String::new(),
-    };
-    let mut lines: Vec<&str> = text.lines().collect();
-    if sought && !lines.is_empty() {
-        lines.remove(0);
-    }
+    let text = std::fs::read_to_string(crate::bg::log_path(&dir, id)).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(req.tail.unwrap_or(400));
-    Json(serde_json::json!({ "log": lines[start..].join("\n"), "truncated": sought || start > 0 }))
+    Json(serde_json::json!({ "log": lines[start..].join("\n"), "truncated": start > 0 }))
         .into_response()
 }
 
@@ -443,43 +410,6 @@ pub(crate) struct InterruptReq {
     session: String,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    actor_kind: Option<String>,
-    #[serde(default)]
-    actor_id: Option<String>,
-}
-
-fn stop_decision(
-    actor_kind: Option<&str>,
-    actor_id: Option<&str>,
-    reason: &str,
-) -> (String, String) {
-    let kind = actor_kind.map(str::trim).filter(|kind| !kind.is_empty());
-    let id = actor_id.map(str::trim).filter(|id| !id.is_empty());
-    match kind {
-        Some("desk") => {
-            let who = id
-                .map(|id| format!("desk {id}"))
-                .unwrap_or_else(|| "desk".to_string());
-            (
-                "stopped_by_desk".to_string(),
-                format!("Stopped by {who}: {reason}"),
-            )
-        }
-        Some("lead") => (
-            "stopped_by_lead".to_string(),
-            format!("Stopped by Lead: {reason}"),
-        ),
-        Some("human") | Some("user") => (
-            "stopped_by_user".to_string(),
-            format!("Stopped by user: {reason}"),
-        ),
-        Some("system") => (
-            "stopped_by_system".to_string(),
-            format!("Stopped by system: {reason}"),
-        ),
-        _ => ("stopped".to_string(), format!("Stopped: {reason}")),
-    }
 }
 
 pub(crate) async fn interrupt_session(
@@ -523,11 +453,12 @@ pub(crate) async fn interrupt_session(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let (step, reasoning) =
-            stop_decision(req.actor_kind.as_deref(), req.actor_id.as_deref(), reason);
         d.deliver(
             &req.session,
-            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
+            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision {
+                step: "stopped_by_mission_control".to_string(),
+                reasoning: format!("Stopped by Mission Control: {reason}"),
+            }),
         )
         .await;
     }
@@ -572,12 +503,8 @@ pub(crate) struct ForkReq {
     #[serde(default)]
     checkpoint: Option<String>,
     /// Inclusive event index to keep through (snapped to a provider-safe boundary).
-    /// When omitted alongside `checkpoint`, forks the full conversation.
     #[serde(default)]
     event_index: Option<usize>,
-    /// Optional custom title for the forked conversation.
-    #[serde(default)]
-    title: Option<String>,
 }
 
 // POST /session/fork {session, checkpoint?|event_index?} — branch a NEW conversation
@@ -622,16 +549,7 @@ pub(crate) async fn fork_session(State(d): State<Shared>, Json(req): Json<ForkRe
     };
 
     match crate::session::write_forked_conversation(&sp, &state, point) {
-        Ok(mut forked) => {
-            if let Some(custom) = req
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && crate::session::set_session_title(&forked.state_path, custom).is_ok()
-            {
-                forked.title = custom.to_string();
-            }
+        Ok(forked) => {
             crate::harness::fork_cli_conversations(
                 &crate::session::session_id_for_state_path(&sp),
                 &crate::session::session_id_for_state_path(&forked.state_path),
@@ -654,13 +572,9 @@ pub(crate) async fn fork_session(State(d): State<Shared>, Json(req): Json<ForkRe
 pub(crate) struct AttachQuery {
     pub(crate) session: String,
     #[serde(default)]
+    pub(crate) compact: Option<String>,
+    #[serde(default)]
     pub(crate) stream_delta: Option<String>,
-    #[serde(default)]
-    pub(crate) enc: Option<String>,
-    #[serde(default)]
-    pub(crate) from: Option<usize>,
-    #[serde(default)]
-    pub(crate) at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -713,248 +627,7 @@ pub(crate) async fn lane_detail(Query(q): Query<LaneQuery>) -> Response {
         return api_error(StatusCode::NOT_FOUND, "no such session");
     };
     match state.lanes.into_iter().find(|l| l.id == q.id) {
-        Some(lane) => {
-            let mut v = serde_json::to_value(&lane).unwrap_or_default();
-            crate::lanes::attach_recent(&mut v, &lane);
-            Json(v).into_response()
-        }
+        Some(lane) => Json(lane).into_response(),
         None => api_error(StatusCode::NOT_FOUND, "no such lane"),
-    }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LaneControlReq {
-    session: String,
-    #[serde(alias = "id")]
-    lane: String,
-}
-
-const LANE_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
-
-fn lane_control_error(msg: String) -> Response {
-    let status = if msg.starts_with("no delegated task") {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::BAD_REQUEST
-    };
-    api_error(status, msg)
-}
-
-async fn run_live_lane_control(
-    tx: UnboundedSender<LoopInput>,
-    request_id: String,
-    input: LoopInput,
-) -> Result<String, Response> {
-    let rx = crate::lanes::register_control(&request_id);
-    if tx.send(input).is_err() {
-        crate::lanes::complete_control(&request_id, Err("session closed".into()));
-        return Err(api_error(StatusCode::GONE, "session closed"));
-    }
-    match tokio::time::timeout(LANE_CONTROL_TIMEOUT, rx).await {
-        Ok(Ok(Ok(val))) => Ok(val),
-        Ok(Ok(Err(msg))) => Err(lane_control_error(msg)),
-        Ok(Err(_)) | Err(_) => {
-            crate::lanes::complete_control(&request_id, Err("timed out".into()));
-            Err(api_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "session loop did not answer",
-            ))
-        }
-    }
-}
-
-/// POST /session/lane/cancel {session, lane} — stop a running or paused lane.
-pub(crate) async fn cancel_lane(
-    State(d): State<Shared>,
-    Json(req): Json<LaneControlReq>,
-) -> Response {
-    let Some(sp) = state_path_for_id(&req.session) else {
-        return api_error(StatusCode::NOT_FOUND, "no such session");
-    };
-    let live_tx = {
-        let sessions = d.sessions.lock().await;
-        sessions
-            .get(&req.session)
-            .filter(|s| !s.join.is_finished())
-            .map(|s| s.input_tx.clone())
-    };
-    let reason = "stopped by the user";
-    if let Some(tx) = live_tx {
-        let request_id = format!("lc-{}", uuid::Uuid::new_v4().simple());
-        return match run_live_lane_control(
-            tx,
-            request_id.clone(),
-            LoopInput::CancelLane {
-                request_id,
-                lane_id: req.lane.clone(),
-                reason: reason.to_string(),
-            },
-        )
-        .await
-        {
-            Ok(title) => Json(serde_json::json!({
-                "cancelled": true,
-                "id": req.lane,
-                "title": title,
-            }))
-            .into_response(),
-            Err(resp) => resp,
-        };
-    }
-
-    let lane_id = req.lane.clone();
-    let offline = tokio::task::spawn_blocking(move || {
-        let Some(mut state) = crate::session::read_session_state(&sp) else {
-            return Err(api_error(StatusCode::NOT_FOUND, "no such session"));
-        };
-        let Some(record) = state.lanes.iter_mut().find(|l| l.id == lane_id) else {
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                format!("no delegated task `{lane_id}` is known in this conversation."),
-            ));
-        };
-        let title = crate::lanes::cancel_record(record, reason).map_err(lane_control_error)?;
-        state
-            .events
-            .push(crate::harness::HarnessEvent::LaneCancelled {
-                id: lane_id.clone(),
-                title: title.clone(),
-                reason: reason.to_string(),
-            });
-        crate::session::write_session_state(&sp, &state)
-            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(title)
-    })
-    .await;
-    match offline {
-        Ok(Ok(title)) => Json(serde_json::json!({
-            "cancelled": true,
-            "id": req.lane,
-            "title": title,
-        }))
-        .into_response(),
-        Ok(Err(resp)) => resp,
-        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "cancel task failed"),
-    }
-}
-
-/// POST /session/lane/retry {session, lane} — re-run a failed or cancelled lane.
-pub(crate) async fn retry_lane(
-    State(d): State<Shared>,
-    Json(req): Json<LaneControlReq>,
-) -> Response {
-    if state_path_for_id(&req.session).is_none() {
-        return api_error(StatusCode::NOT_FOUND, "no such session");
-    }
-    let Some((tx, _, _)) = d.ensure_live(&req.session).await else {
-        return api_error(StatusCode::BAD_REQUEST, "session cannot be resumed");
-    };
-    let request_id = format!("lr-{}", uuid::Uuid::new_v4().simple());
-    match run_live_lane_control(
-        tx,
-        request_id.clone(),
-        LoopInput::RetryLane {
-            request_id,
-            lane_id: req.lane.clone(),
-        },
-    )
-    .await
-    {
-        Ok(new_id) => Json(serde_json::json!({
-            "id": new_id,
-            "retry_of": req.lane,
-        }))
-        .into_response(),
-        Err(resp) => resp,
-    }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SeenReq {
-    session: String,
-}
-
-/// POST /session/seen {session} — record that the user viewed this session.
-pub(crate) async fn seen_session(State(d): State<Shared>, Json(req): Json<SeenReq>) -> Response {
-    let id = state_path_for_id(&req.session)
-        .map(|p| session_id_for_state_path(&p))
-        .unwrap_or_else(|| crate::conversations::canonical_session_id(&req.session));
-    let now = crate::session::now_unix_secs();
-    match d.store.set_session_user_seen(&id, now) {
-        Ok(true) => Json(serde_json::json!({ "ok": true, "session": id, "user_seen_at": now }))
-            .into_response(),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "no such session"),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[cfg(test)]
-mod wire_surface_tests {
-    use super::*;
-    use crate::harness::HarnessEvent;
-    use serde_json::json;
-
-    #[test]
-    fn wire_events_rewrites_surface_calls_and_results() {
-        let events = vec![
-            HarnessEvent::ToolCall {
-                tool_name: "web".into(),
-                arguments: json!({"action": "search", "query": "rust"}),
-            },
-            HarnessEvent::ToolResult {
-                tool_name: "web".into(),
-                result: json!({"status": "success", "data": {"count": 2}}),
-            },
-            HarnessEvent::ToolCall {
-                tool_name: "bash".into(),
-                arguments: json!({"command": "ls"}),
-            },
-            HarnessEvent::ToolResult {
-                tool_name: "bash".into(),
-                result: json!({"status": "success", "data": {"exit_code": 0}}),
-            },
-        ];
-
-        {
-            let wired = wire_events(&events);
-            let arr = wired.as_array().unwrap();
-            assert_eq!(arr[0]["tool_name"], "web_search");
-            assert_eq!(arr[0]["arguments"], json!({"query": "rust"}));
-            assert_eq!(arr[0]["surface_tool"], "web");
-            assert_eq!(arr[1]["tool_name"], "web_search");
-            assert_eq!(arr[1]["surface_tool"], "web");
-            assert_eq!(arr[2]["tool_name"], "bash");
-            assert!(arr[2].get("surface_tool").is_none());
-            assert_eq!(arr[3]["tool_name"], "bash");
-            assert!(arr[3].get("surface_tool").is_none());
-        }
-
-        // Delta slice containing only ToolResult still resolves its preceding ToolCall.
-        let delta = wire_events_slice(&events, 1);
-        let arr = delta.as_array().unwrap();
-        assert_eq!(arr[0]["tool_name"], "web_search");
-        assert_eq!(arr[0]["surface_tool"], "web");
-    }
-
-    #[test]
-    fn stop_decision_uses_the_actor_that_requested_the_stop() {
-        assert_eq!(
-            stop_decision(Some("desk"), Some("snippet"), "done"),
-            (
-                "stopped_by_desk".to_string(),
-                "Stopped by desk snippet: done".to_string(),
-            )
-        );
-        assert_eq!(
-            stop_decision(Some("lead"), None, "done"),
-            (
-                "stopped_by_lead".to_string(),
-                "Stopped by Lead: done".to_string(),
-            )
-        );
-        assert_eq!(
-            stop_decision(None, None, "done"),
-            ("stopped".to_string(), "Stopped: done".to_string())
-        );
     }
 }

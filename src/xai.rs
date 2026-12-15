@@ -432,7 +432,7 @@ fn build_responses_request(
                 instructions = content.clone();
                 if config.x_search {
                     instructions.push_str(
-                        "\n\nYou have `search_x` for X (Twitter): it searches posts, accounts and threads live and returns each post's author, time, status URL and text. Call it whenever you need anything from X, including recent posts in a time window; never assume X search is unavailable. Use `web.search` for the open web, and browser tools only for logged-in sites.",
+                        "\n\nYou have `search_x` for X (Twitter): it searches posts, accounts and threads live and returns each post's author, time, status URL and text. Call it whenever you need anything from X, including recent posts in a time window; never assume X search is unavailable. Use `web_search` for the open web, and browser tools only for logged-in sites.",
                     );
                 }
             }
@@ -481,12 +481,12 @@ fn build_responses_request(
                 if tool_call_id.is_empty() {
                     input.push(message_item(
                         "user",
-                        &crate::harness::tool_result_envelope(tool_name, &output),
+                        &format!("[tool_result]\ntool = \"{tool_name}\"\noutput = {output}\n[/tool_result]"),
                     ));
                 } else if !seen_calls.contains(tool_call_id) {
                     input.push(message_item(
                         "user",
-                        &crate::harness::tool_result_envelope(tool_name, &output),
+                        &format!("[tool_result {tool_name}]\n{output}\n[/tool_result]"),
                     ));
                 } else {
                     input.push(json!({
@@ -511,7 +511,7 @@ fn build_responses_request(
             HarnessMessage::Summary { kind, content } => {
                 input.push(message_item(
                     "user",
-                    &crate::harness::summary_envelope(kind, content),
+                    &format!("[summary:{kind}]\n{content}\n[/summary]"),
                 ));
             }
         }
@@ -942,16 +942,8 @@ async fn parse_responses_sse(
             return;
         };
 
-        // Catch top-level error object or Responses `type: "error"` event
-        if let Some(err) = chunk
-            .pointer("/error/message")
-            .or_else(|| {
-                (chunk.get("type").and_then(Value::as_str) == Some("error"))
-                    .then(|| chunk.get("message"))
-                    .flatten()
-            })
-            .and_then(Value::as_str)
-        {
+        // Catch top-level error object (xAI error envelope)
+        if let Some(err) = chunk.pointer("/error/message").and_then(Value::as_str) {
             failure = Some(err.to_string());
             return;
         }
@@ -1267,7 +1259,8 @@ async fn parse_responses_sse(
     }
 
     if let Some(err) = failure
-        && (!incomplete || (text.is_empty() && calls.is_empty()))
+        && text.is_empty()
+        && calls.is_empty()
     {
         return Err(ToolError::model_request(format!("xAI: {err}"), false));
     }

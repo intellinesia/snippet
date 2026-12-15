@@ -70,12 +70,12 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              last_active INTEGER,
              -- Per-conversation model override (profile name). Was `.profile`.
              profile TEXT,
-             -- 'lead' | 'standard'. Was `.role`.
+             -- 'mission_control' | 'standard'. Was `.role`.
              role TEXT NOT NULL DEFAULT 'standard',
              -- The agent working this session, if any. Was `.role`'s agent_id.
              agent_id TEXT,
              -- What kind of session this is: 'default' | 'conversation' |
-             -- 'inbox' | 'lead'. This used to be parsed out of the
+             -- 'inbox' | 'mission_control'. This used to be parsed out of the
              -- id's suffix, which is the coupling opaque ids remove.
              kind TEXT NOT NULL DEFAULT 'conversation',
              -- Unix seconds when the session was settled (parked: not routed to,
@@ -92,16 +92,7 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              -- JSON {files, added, removed} summed over every turn since the session began.
              total_changes TEXT,
              -- Fresh token while the session is stopped idle; cleared by user input.
-             stop_identity TEXT,
-             -- Unix seconds when the user last viewed or sent input in this session.
-             user_seen_at INTEGER,
-             -- Unix seconds when a turn last ended with a result.
-             finished_at INTEGER,
-             -- First line of the done/idle result body, trimmed to 200 chars.
-             result_summary TEXT,
-             -- Queued hand-off JSON ({to_agent, note, by, at}) applied at turn end.
-             pending_handoff TEXT,
-             managed_by TEXT NOT NULL DEFAULT 'human'
+             stop_identity TEXT
          );
          CREATE INDEX IF NOT EXISTS sessions_workspace
              ON sessions(workspace_key, updated_at DESC);
@@ -126,9 +117,6 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              created_at TEXT NOT NULL,
              PRIMARY KEY (session_id, ordinal)
          );
-         -- Per-kind reads (plan summaries on every session list) otherwise scan every payload.
-         CREATE INDEX IF NOT EXISTS session_events_kind
-             ON session_events(json_extract(payload_json, '$.kind'), session_id, ordinal);
 
          -- Client request ids accepted by the daemon. Kept independently of a
          -- session row so pre-migration file sessions also get replay protection.
@@ -179,11 +167,11 @@ pub struct SessionRow {
     pub last_active: Option<i64>,
     /// Per-conversation model override (profile name). Was `.profile`.
     pub profile: Option<String>,
-    /// `lead` or `standard`. Was `.role`.
+    /// `mission_control` or `standard`. Was `.role`.
     pub role: String,
     /// The agent working this session. Was `.role`'s `agent_id`.
     pub agent_id: Option<String>,
-    /// `default` | `conversation` | `inbox` | `lead`.
+    /// `default` | `conversation` | `inbox` | `mission_control`.
     pub kind: String,
     /// When the session was settled, unix seconds; `None` while awake.
     pub settled_at: Option<i64>,
@@ -195,15 +183,6 @@ pub struct SessionRow {
     pub last_changes: Option<String>,
     /// JSON lifetime totals over all turns that changed files.
     pub total_changes: Option<String>,
-    /// Unix seconds when the user last saw or interacted with this session.
-    pub user_seen_at: Option<i64>,
-    /// Unix seconds when a turn last finished with a result.
-    pub finished_at: Option<i64>,
-    /// First line of the finished turn's result, trimmed to 200 chars.
-    pub result_summary: Option<String>,
-    /// Queued hand-off payload JSON while waiting for turn end / input resolution.
-    pub pending_handoff: Option<String>,
-    pub managed_by: String,
 }
 
 /// Session metadata that used to live in sidecar files.
@@ -217,11 +196,10 @@ pub struct SessionExtras {
     pub last_active: Option<i64>,
     /// Model override (profile name). Was `.profile`.
     pub profile: Option<String>,
-    /// `lead` or `standard`. Was `.role`.
+    /// `mission_control` or `standard`. Was `.role`.
     pub role: Option<String>,
     /// The agent working this session. Was `.role`'s `agent_id`.
     pub agent_id: Option<String>,
-    pub managed_by: Option<String>,
 }
 
 /// A session's live approval/question request in raw form — what
@@ -517,22 +495,6 @@ impl Store {
         })
     }
 
-    /// Mark a stale running session idle in-place without rewriting its
-    /// transcript, guarded by `status = 'running'` and `last_active <= cutoff`.
-    pub fn mark_stale_running_idle(&self, id: &str, cutoff: i64) -> Result<bool, StoreError> {
-        let _signal = SessionChangeSignal;
-        self.with_connection(|conn| {
-            let updated = conn.execute(
-                "UPDATE sessions
-                 SET status = 'idle',
-                     state_json = json_set(state_json, '$.status', 'idle')
-                 WHERE id = ?1 AND status = 'running' AND last_active <= ?2",
-                params![id, cutoff],
-            )?;
-            Ok(updated == 1)
-        })
-    }
-
     /// Delete a session and its transcript.
     pub fn delete_conversation(&self, id: &str) -> Result<bool, StoreError> {
         let _signal = SessionChangeSignal;
@@ -540,14 +502,6 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute(
                 "DELETE FROM request_nonces WHERE session_id = ?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM tool_modes WHERE scope = 'session' AND id = ?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM session_progress WHERE session_id = ?1",
                 params![id],
             )?;
             let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])? == 1;
@@ -725,86 +679,6 @@ impl Store {
         })
     }
 
-    pub fn set_session_managed_by(&self, id: &str, managed_by: &str) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            Ok(conn.execute(
-                "UPDATE sessions SET managed_by = ?2 WHERE id = ?1",
-                params![id, managed_by],
-            )? == 1)
-        })
-    }
-
-    pub fn session_managed_by(&self, id: &str) -> Result<Option<String>, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT managed_by FROM sessions WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-        })
-    }
-
-    pub fn set_session_user_seen(&self, id: &str, seen_at: i64) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            Ok(conn.execute(
-                "UPDATE sessions SET user_seen_at = ?2 WHERE id = ?1",
-                params![id, seen_at],
-            )? == 1)
-        })
-    }
-
-    pub fn set_session_finished(
-        &self,
-        id: &str,
-        finished_at: i64,
-        result_summary: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE sessions SET finished_at = ?2, result_summary = ?3 WHERE id = ?1",
-                params![id, finished_at, result_summary],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn set_pending_handoff(
-        &self,
-        id: &str,
-        pending_json: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE sessions SET pending_handoff = ?2 WHERE id = ?1",
-                params![id, pending_json],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn take_pending_handoff(&self, id: &str) -> Result<Option<String>, StoreError> {
-        self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT pending_handoff FROM sessions WHERE id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map(Option::flatten)?;
-            if current.is_some() {
-                tx.execute(
-                    "UPDATE sessions SET pending_handoff = NULL WHERE id = ?1",
-                    params![id],
-                )?;
-            }
-            tx.commit()?;
-            Ok(current)
-        })
-    }
-
     /// Import a whole session — scalar state plus both logs — in one transaction.
     ///
     /// Unlike [`Self::create_conversation`] this takes the session's real scalar
@@ -834,8 +708,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO sessions (id, workspace_key, workspace, title, status,
                     created_at, updated_at, tags_json, state_json,
-                    last_active, profile, role, agent_id, managed_by)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8,?9,?10,?11,?12,?13)
+                    last_active, profile, role, agent_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8,?9,?10,?11,?12)
                  ON CONFLICT(id) DO UPDATE SET
                     workspace_key = excluded.workspace_key,
                     workspace = excluded.workspace,
@@ -860,7 +734,6 @@ impl Store {
                     extras.profile,
                     role,
                     extras.agent_id,
-                    extras.managed_by.as_deref().unwrap_or("human"),
                 ],
             )?;
             // Replace rather than append: an import states the whole truth, so a
@@ -886,8 +759,7 @@ impl Store {
 }
 
 const SESSION_COLUMNS: &str = "id, workspace_key, workspace, title, status, created_at, \
-     updated_at, last_active, profile, role, agent_id, kind, settled_at, keep_awake, resume_mode, last_changes, total_changes, \
-     user_seen_at, finished_at, result_summary, pending_handoff, managed_by";
+     updated_at, last_active, profile, role, agent_id, kind, settled_at, keep_awake, resume_mode, last_changes, total_changes";
 
 impl Store {
     /// Save a session's scalar state, creating the row on first write.
@@ -929,8 +801,8 @@ impl Store {
                     created_at,
                     now,
                     scalar_json,
-                    if crate::lead::is_session_id(id) {
-                        "lead"
+                    if crate::mission_control::is_session_id(id) {
+                        "mission_control"
                     } else {
                         "standard"
                     }
@@ -1089,120 +961,6 @@ impl Store {
         })
     }
 
-    /// `(ordinal, kind, payload_json)` for a session's event log at or after
-    /// `from_ordinal`, in order — the raw rows card-outcome stamping reads.
-    pub fn session_events_from(
-        &self,
-        session_id: &str,
-        from_ordinal: i64,
-    ) -> Result<Vec<(i64, String, String)>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ordinal, COALESCE(json_extract(payload_json, '$.kind'), ''), payload_json
-                 FROM session_events
-                 WHERE session_id = ?1 AND ordinal >= ?2
-                 ORDER BY ordinal",
-            )?;
-            let rows = stmt.query_map(params![session_id, from_ordinal], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            rows.collect()
-        })
-    }
-
-    /// Latest persisted event id (`"{ordinal}:{created_at}"`) and raw payload
-    /// for `event_kind` (`"approval_request"` or `"user_question"`).
-    pub fn latest_attention_request_meta(
-        &self,
-        session_id: &str,
-        event_kind: &str,
-    ) -> Result<Option<(String, serde_json::Value)>, StoreError> {
-        self.with_connection(|conn| {
-            let row = conn
-                .query_row(
-                    "SELECT ordinal, created_at, payload_json
-                     FROM session_events
-                     WHERE session_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
-                     ORDER BY ordinal DESC
-                     LIMIT 1",
-                    params![session_id, event_kind],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            Ok(row.map(|(ordinal, created_at, payload)| {
-                (
-                    format!("{ordinal}:{created_at}"),
-                    serde_json::from_str(&payload).unwrap_or_default(),
-                )
-            }))
-        })
-    }
-
-    /// Attach persisted `decision` payloads onto desk/group approval and
-    /// question cards so restarted clients render them as decided.
-    pub fn attach_desk_decisions(
-        &self,
-        events: &mut [crate::coordination::types::CoordinationEvent],
-    ) {
-        let mut sessions = std::collections::BTreeSet::new();
-        for event in events.iter() {
-            if let Some((session, request_id)) = desk_card_target(&event.payload)
-                && !session.is_empty()
-                && !request_id.is_empty()
-            {
-                sessions.insert(session);
-            }
-        }
-        if sessions.is_empty() {
-            return;
-        }
-        let Ok(decisions) = self.with_connection(|conn| {
-            let mut map = std::collections::HashMap::new();
-            let mut stmt = conn.prepare(
-                "SELECT payload_json FROM session_events
-                 WHERE session_id = ?1 AND json_extract(payload_json, '$.kind') = 'decision'
-                 ORDER BY ordinal ASC",
-            )?;
-            for session_id in &sessions {
-                let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
-                for raw in rows {
-                    let raw = raw?;
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                        continue;
-                    };
-                    let Some(request_id) = val.get("request_id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if !request_id.is_empty() {
-                        map.insert((session_id.clone(), request_id.to_string()), val);
-                    }
-                }
-            }
-            Ok(map)
-        }) else {
-            return;
-        };
-        if decisions.is_empty() {
-            return;
-        }
-        for event in events.iter_mut() {
-            let Some((session, request_id)) = desk_card_target(&event.payload) else {
-                continue;
-            };
-            if let Some(decision) = decisions.get(&(session, request_id))
-                && let Some(obj) = event.payload.as_object_mut()
-            {
-                obj.insert("decision".to_string(), decision.clone());
-            }
-        }
-    }
-
     /// The agent's last words this turn, for the notification when it stops.
     pub fn last_assistant_excerpt(&self, id: &str) -> Result<Option<String>, StoreError> {
         self.with_connection(|conn| {
@@ -1258,18 +1016,14 @@ impl Store {
                 .query_row(
                     "SELECT s.updated_at,
                             COALESCE((SELECT ordinal + 1 FROM session_messages WHERE session_id = s.id ORDER BY ordinal DESC LIMIT 1), 0),
-                            COALESCE((SELECT ordinal + 1 FROM session_events WHERE session_id = s.id ORDER BY ordinal DESC LIMIT 1), 0),
-                            COALESCE(s.last_changes, ''),
-                            COALESCE(s.total_changes, '')
+                            COALESCE((SELECT ordinal + 1 FROM session_events WHERE session_id = s.id ORDER BY ordinal DESC LIMIT 1), 0)
                      FROM sessions s WHERE s.id = ?1",
                     params![id],
                     |row| {
                         let updated: String = row.get(0)?;
                         let messages: i64 = row.get(1)?;
                         let events: i64 = row.get(2)?;
-                        let last_changes: String = row.get(3)?;
-                        let total_changes: String = row.get(4)?;
-                        Ok(format!("{updated}|{messages}|{events}|{last_changes}|{total_changes}"))
+                        Ok(format!("{updated}|{messages}|{events}"))
                     },
                 )
                 .optional()
@@ -1313,33 +1067,12 @@ impl Store {
         let _signal = SessionChangeSignal;
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            // Unchanged rows keep their original time, so a rewind or a title edit
-            // does not restamp the whole history with "now".
-            let prior: std::collections::HashMap<i64, (String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT ordinal, payload_json, created_at FROM session_events
-                     WHERE session_id = ?1",
-                )?;
-                stmt.query_map(params![session_id], |row| {
-                    Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-                })?
-                .collect::<Result<_, _>>()?
-            };
             tx.execute(
                 "DELETE FROM session_events WHERE session_id = ?1",
                 params![session_id],
             )?;
             for (ordinal, event) in events.iter().enumerate() {
-                let ordinal = ordinal as i64;
-                let stamp = match prior.get(&ordinal) {
-                    Some((payload, at))
-                        if serde_json::to_string(event).ok().as_deref() == Some(payload) =>
-                    {
-                        at.as_str()
-                    }
-                    _ => now,
-                };
-                insert_event(&tx, session_id, ordinal, event, stamp)?;
+                insert_event(&tx, session_id, ordinal as i64, event, now)?;
             }
             tx.commit()?;
             Ok(())
@@ -1404,39 +1137,6 @@ impl Store {
             }
             tx.commit()?;
             Ok(())
-        })
-    }
-
-    /// Write time (unix ms) of each event ordinal in `[start, end)`; `None`
-    /// where the row is missing or its stamp is not RFC 3339.
-    pub fn event_times(
-        &self,
-        session_id: &str,
-        start: usize,
-        end: usize,
-    ) -> Result<Vec<Option<i64>>, StoreError> {
-        let mut out = vec![None; end.saturating_sub(start)];
-        if out.is_empty() {
-            return Ok(out);
-        }
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ordinal, created_at FROM session_events
-                 WHERE session_id = ?1 AND ordinal >= ?2 AND ordinal < ?3",
-            )?;
-            let rows = stmt.query_map(params![session_id, start as i64, end as i64], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (ordinal, at) = row?;
-                if let (Some(slot), Ok(t)) = (
-                    out.get_mut((ordinal as usize).wrapping_sub(start)),
-                    chrono::DateTime::parse_from_rfc3339(&at),
-                ) {
-                    *slot = Some(t.timestamp_millis());
-                }
-            }
-            Ok(out)
         })
     }
 
@@ -1523,125 +1223,6 @@ impl Store {
             Ok((rows.collect::<Result<Vec<HarnessEvent>, _>>()?, start, end))
         })
     }
-
-    /// Latest `PlanUpdated` summary per session without loading full transcripts.
-    pub fn session_plans(&self) -> std::collections::HashMap<String, crate::session::SessionPlan> {
-        #[derive(serde::Deserialize)]
-        struct PlanPayload {
-            #[serde(default)]
-            steps: Vec<crate::harness::PlanStep>,
-        }
-        let mut by_session: std::collections::HashMap<
-            String,
-            Vec<(Vec<crate::harness::PlanStep>, Option<i64>)>,
-        > = std::collections::HashMap::new();
-        let _ = self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT session_id, payload_json, created_at
-                 FROM session_events INDEXED BY session_events_kind
-                 WHERE json_extract(payload_json, '$.kind') = 'plan_updated'
-                 ORDER BY session_id, ordinal DESC",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let sid: String = row.get(0)?;
-                let payload_raw: String = row.get(1)?;
-                let created_at: String = row.get(2)?;
-                let Ok(payload) = serde_json::from_str::<PlanPayload>(&payload_raw) else {
-                    continue;
-                };
-                let ts = chrono::DateTime::parse_from_rfc3339(&created_at)
-                    .ok()
-                    .map(|dt| dt.timestamp());
-                by_session.entry(sid).or_default().push((payload.steps, ts));
-            }
-            Ok(())
-        });
-        by_session
-            .into_iter()
-            .filter_map(|(sid, events)| {
-                crate::session::compute_session_plan(&events).map(|p| (sid, p))
-            })
-            .collect()
-    }
-
-    /// Running delegated lanes per session (capped at 3 items; `running` holds full count).
-    pub fn session_running_lanes(
-        &self,
-    ) -> std::collections::HashMap<String, crate::session::SessionLanes> {
-        #[derive(serde::Deserialize)]
-        struct LaneRow {
-            id: String,
-            title: String,
-            #[serde(default)]
-            status: crate::lanes::LaneStatus,
-            #[serde(default)]
-            agent: Option<String>,
-            #[serde(default)]
-            activity: Option<String>,
-        }
-        let mut out = std::collections::HashMap::new();
-        let _ = self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, json_extract(state_json, '$.lanes')
-                 FROM sessions
-                 WHERE json_extract(state_json, '$.lanes') IS NOT NULL",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let sid: String = row.get(0)?;
-                let raw: Option<String> = row.get(1)?;
-                let Some(raw) = raw else { continue };
-                let Ok(lanes) = serde_json::from_str::<Vec<LaneRow>>(&raw) else {
-                    continue;
-                };
-                let running_lanes: Vec<LaneRow> = lanes
-                    .into_iter()
-                    .filter(|l| l.status == crate::lanes::LaneStatus::Running)
-                    .collect();
-                if running_lanes.is_empty() {
-                    continue;
-                }
-                let running = running_lanes.len();
-                let items = running_lanes
-                    .into_iter()
-                    .take(3)
-                    .map(|l| crate::session::SessionLaneItem {
-                        id: l.id,
-                        title: l.title,
-                        agent: l.agent.filter(|s| !s.trim().is_empty()),
-                        activity: l.activity.filter(|s| !s.trim().is_empty()),
-                    })
-                    .collect();
-                out.insert(sid, crate::session::SessionLanes { running, items });
-            }
-            Ok(())
-        });
-        out
-    }
-
-    /// Earliest pending `schedule_wake` unix timestamp per session.
-    pub fn session_next_wakes(&self) -> std::collections::HashMap<String, i64> {
-        let mut out: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        let _ = self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT session_id, due_at FROM session_followups WHERE delivered_at IS NULL",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let sid: String = row.get(0)?;
-                let due_at: String = row.get(1)?;
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&due_at) {
-                    let ts = dt.timestamp();
-                    out.entry(sid)
-                        .and_modify(|cur| *cur = (*cur).min(ts))
-                        .or_insert(ts);
-                }
-            }
-            Ok(())
-        });
-        out
-    }
 }
 
 fn insert_event(
@@ -1680,11 +1261,6 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Err
         resume_mode: row.get(14)?,
         last_changes: row.get(15)?,
         total_changes: row.get(16)?,
-        user_seen_at: row.get(17)?,
-        finished_at: row.get(18)?,
-        result_summary: row.get(19)?,
-        pending_handoff: row.get(20)?,
-        managed_by: row.get(21)?,
     })
 }
 
@@ -1745,11 +1321,6 @@ mod tests {
             resume_mode: "ask".into(),
             last_changes: None,
             total_changes: None,
-            user_seen_at: None,
-            finished_at: None,
-            result_summary: None,
-            pending_handoff: None,
-            managed_by: "human".into(),
         }
     }
 
@@ -1875,34 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn event_times_survive_a_rewrite_of_unchanged_rows() {
-        let db = db();
-        db.create_conversation(&session("s1"), &[user("a")], "[]")
-            .unwrap();
-        let ev = |t: &str| HarnessEvent::UserInput { text: t.into() };
-        db.append_conversation_events("s1", &[ev("one")], "2026-01-01T00:00:01Z")
-            .unwrap();
-        db.append_conversation_events("s1", &[ev("two")], "2026-01-01T00:00:05Z")
-            .unwrap();
-        assert_eq!(
-            db.event_times("s1", 0, 3).unwrap(),
-            [Some(1_767_225_601_000), Some(1_767_225_605_000), None]
-        );
-
-        db.replace_conversation_events("s1", &[ev("one"), ev("changed")], "2026-01-01T00:00:09Z")
-            .unwrap();
-        assert_eq!(
-            db.event_times("s1", 0, 2).unwrap(),
-            [Some(1_767_225_601_000), Some(1_767_225_609_000)],
-            "the unchanged row keeps its time; the changed one is restamped"
-        );
-        assert_eq!(
-            db.event_times("s1", 1, 2).unwrap(),
-            [Some(1_767_225_609_000)]
-        );
-    }
-
-    #[test]
     fn deleting_a_session_takes_its_events_too() {
         // `create_conversation` writes messages but no events, so the event-log
         // cascade is only exercised by a full import — which is also the path the
@@ -1937,208 +1480,6 @@ mod tests {
         db.import_session("s1", "wk1", &state, &SessionExtras::default())
             .unwrap();
         assert_eq!(db.conversation_message_count("s1").unwrap(), 1);
-    }
-
-    #[test]
-    fn attach_desk_decisions_enriches_approval_and_question_cards_and_serializes_decision_shape() {
-        let db = db();
-        let s = session("s-dec");
-        db.create_conversation(&s, &[], "[]").unwrap();
-        db.append_conversation_events(
-            &s.id,
-            &[
-                crate::harness::HarnessEvent::ApprovalRequest {
-                    tool_name: "bash".into(),
-                    summary: "git push --force-with-lease".into(),
-                    index: 1,
-                    total: 1,
-                    title: None,
-                    reason: None,
-                    rule: None,
-                },
-                crate::harness::HarnessEvent::Decision {
-                    request: "approval".into(),
-                    request_id: "0:2026-11-16T09:52:00Z".into(),
-                    outcome: "approved".into(),
-                    answer: None,
-                    tool_name: Some("bash".into()),
-                    summary: Some("git push --force-with-lease".into()),
-                    by: "human".into(),
-                    via: "desk".into(),
-                    at: 1763286720,
-                    rule: None,
-                },
-                crate::harness::HarnessEvent::UserQuestion {
-                    questions: serde_json::json!({"questions": [{"id": "q1", "text": "Which?"}]}),
-                },
-                crate::harness::HarnessEvent::Decision {
-                    request: "question".into(),
-                    request_id: "2:2026-11-16T09:53:00Z".into(),
-                    outcome: "answered".into(),
-                    answer: Some("Blue".into()),
-                    tool_name: None,
-                    summary: None,
-                    by: "human".into(),
-                    via: "app".into(),
-                    at: 1763286780,
-                    rule: None,
-                },
-            ],
-            "2026-11-16T09:52:00Z",
-        )
-        .unwrap();
-
-        let (id, payload) = db
-            .latest_attention_request_meta(&s.id, "approval_request")
-            .unwrap()
-            .unwrap();
-        assert_eq!(id, "0:2026-11-16T09:52:00Z");
-        assert_eq!(payload["tool_name"], "bash");
-
-        let mut cards = vec![
-            crate::coordination::types::CoordinationEvent {
-                event_id: "e1".into(),
-                thread_id: "direct:1".into(),
-                partition_key: "p".into(),
-                sequence: 1,
-                event_type: "message".into(),
-                actor_kind: "agent".into(),
-                actor_id: "builder".into(),
-                payload_version: 1,
-                payload: serde_json::json!({
-                    "approval": {
-                        "session": "s-dec",
-                        "approval_id": "0:2026-11-16T09:52:00Z",
-                        "summary": "git push --force-with-lease"
-                    }
-                }),
-                causation_id: None,
-                correlation_id: None,
-                idempotency_key: "k1".into(),
-                created_at: "2026-11-16T09:52:01Z".into(),
-            },
-            crate::coordination::types::CoordinationEvent {
-                event_id: "e2".into(),
-                thread_id: "direct:1".into(),
-                partition_key: "p".into(),
-                sequence: 2,
-                event_type: "message".into(),
-                actor_kind: "agent".into(),
-                actor_id: "builder".into(),
-                payload_version: 1,
-                payload: serde_json::json!({
-                    "question": {
-                        "session": "s-dec",
-                        "question_id": "2:2026-11-16T09:53:00Z",
-                        "questions": []
-                    }
-                }),
-                causation_id: None,
-                correlation_id: None,
-                idempotency_key: "k2".into(),
-                created_at: "2026-11-16T09:53:01Z".into(),
-            },
-        ];
-        db.attach_desk_decisions(&mut cards);
-        assert_eq!(cards[0].payload["decision"]["kind"], "decision");
-        assert_eq!(cards[0].payload["decision"]["outcome"], "approved");
-        assert_eq!(cards[0].payload["decision"]["via"], "desk");
-        assert!(
-            cards[0].payload["decision"]
-                .get("answer")
-                .unwrap()
-                .is_null()
-        );
-        assert_eq!(cards[1].payload["decision"]["outcome"], "answered");
-        assert_eq!(cards[1].payload["decision"]["answer"], "Blue");
-    }
-
-    #[test]
-    fn session_plans_backfill_and_read_through_the_kind_index() {
-        use crate::harness::{PlanStatus, PlanStep};
-        let plan = |steps: &[(&str, PlanStatus)]| HarnessEvent::PlanUpdated {
-            steps: steps
-                .iter()
-                .map(|(s, st)| PlanStep {
-                    step: (*s).into(),
-                    status: *st,
-                })
-                .collect(),
-            explanation: None,
-        };
-        let text = |t: &str| HarnessEvent::AssistantText {
-            text: t.into(),
-            quiet: false,
-        };
-        let db = db();
-        db.create_conversation(&session("a"), &[user("go")], "[]")
-            .unwrap();
-        db.create_conversation(&session("b"), &[user("go")], "[]")
-            .unwrap();
-        db.create_conversation(&session("c"), &[user("go")], "[]")
-            .unwrap();
-        db.with_connection(|c| c.execute_batch("DROP INDEX session_events_kind"))
-            .unwrap();
-        db.append_conversation_events(
-            "a",
-            &[
-                plan(&[
-                    ("one", PlanStatus::InProgress),
-                    ("two", PlanStatus::Pending),
-                ]),
-                text("mentions \"plan_updated\" in prose"),
-            ],
-            "2026-01-01T00:00:00Z",
-        )
-        .unwrap();
-        db.append_conversation_events(
-            "a",
-            &[plan(&[
-                ("one", PlanStatus::InProgress),
-                ("two", PlanStatus::Pending),
-            ])],
-            "2026-01-01T00:01:00Z",
-        )
-        .unwrap();
-        db.append_conversation_events("b", &[text("no plan")], "2026-01-01T00:00:00Z")
-            .unwrap();
-        db.append_conversation_events(
-            "c",
-            &[plan(&[("x", PlanStatus::Done)]), plan(&[])],
-            "2026-01-01T00:00:00Z",
-        )
-        .unwrap();
-        db.with_connection(ensure_schema).unwrap();
-        db.append_conversation_events(
-            "a",
-            &[plan(&[
-                ("one", PlanStatus::Done),
-                ("two", PlanStatus::InProgress),
-            ])],
-            "2026-01-01T00:02:00Z",
-        )
-        .unwrap();
-
-        let plans = db.session_plans();
-        assert_eq!(plans.len(), 1);
-        let a = &plans["a"];
-        assert_eq!((a.done, a.total, a.current.as_deref()), (1, 2, Some("two")));
-        assert_eq!(a.step_started_at, Some(1767225720));
-
-        let detail: String = db
-            .with_connection(|c| {
-                c.query_row(
-                    "EXPLAIN QUERY PLAN SELECT session_id FROM session_events
-                     WHERE json_extract(payload_json, '$.kind') = 'plan_updated'",
-                    [],
-                    |row| row.get(3),
-                )
-            })
-            .unwrap();
-        assert!(
-            detail.contains("USING INDEX session_events_kind"),
-            "{detail}"
-        );
     }
 }
 
@@ -2240,26 +1581,4 @@ fn attention_detail(attention: &mut serde_json::Value, payload: &serde_json::Val
     if !choices.is_empty() {
         attention["choices"] = choices.into();
     }
-}
-
-fn desk_card_target(payload: &serde_json::Value) -> Option<(String, String)> {
-    if let Some(approval) = payload.get("approval").and_then(|v| v.as_object()) {
-        let session = approval.get("session").and_then(|v| v.as_str())?.trim();
-        let id = approval.get("approval_id").and_then(|v| v.as_str())?.trim();
-        if !session.is_empty() && !id.is_empty() {
-            return Some((session.to_string(), id.to_string()));
-        }
-    }
-    if let Some(question) = payload.get("question").and_then(|v| v.as_object()) {
-        let session = question.get("session").and_then(|v| v.as_str())?.trim();
-        let id = question
-            .get("question_id")
-            .or_else(|| question.get("request_id"))
-            .and_then(|v| v.as_str())?
-            .trim();
-        if !session.is_empty() && !id.is_empty() {
-            return Some((session.to_string(), id.to_string()));
-        }
-    }
-    None
 }

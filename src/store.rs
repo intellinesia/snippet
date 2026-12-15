@@ -50,7 +50,7 @@ pub enum StoreError {
 ///
 /// Top-level on purpose: this is the general-purpose store for the whole device
 /// (coordination, sessions, conversations), not a file belonging to any one
-/// subsystem. It used to live under `lead/` only because the
+/// subsystem. It used to live under `mission-control/` only because the
 /// coordination plane grew out of that store.
 ///
 /// Under `cfg(test)` this resolves to a per-process temp path instead. `cargo
@@ -87,7 +87,6 @@ fn cached_stores() -> &'static Mutex<HashMap<PathBuf, Store>> {
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
-    path: Option<PathBuf>,
 }
 
 impl Store {
@@ -127,7 +126,6 @@ impl Store {
         migrate(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
-            path: Some(path.to_path_buf()),
         })
     }
 
@@ -137,12 +135,7 @@ impl Store {
         migrate(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
-            path: None,
         })
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     pub fn with_connection<T>(
@@ -194,8 +187,6 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::app_schema::ensure(connection)?;
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;
-    crate::lane_offers::ensure_schema(connection)?;
-    crate::reflection::ensure_schema(connection)?;
     Ok(())
 }
 
@@ -289,40 +280,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-    }
-
-    #[test]
-    fn migrating_sessions_leaves_came_back_fields_null() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("snippet.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    workspace_key TEXT NOT NULL,
-                    workspace TEXT NOT NULL,
-                    title TEXT,
-                    status TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                INSERT INTO sessions (id, workspace_key, workspace, title, status, created_at, updated_at)
-                VALUES ('legacy-1', 'wk', '/tmp/w', 'old', 'idle', 't0', 't0');",
-            )
-            .unwrap();
-        }
-        let db = Store::open(&path).unwrap();
-        let row = db.get_session_row("legacy-1").unwrap().unwrap();
-        assert_eq!(row.user_seen_at, None);
-        assert_eq!(row.finished_at, None);
-        assert_eq!(row.result_summary, None);
-        assert!(!crate::session::compute_came_back(
-            &row.id,
-            &row.status,
-            row.finished_at,
-            row.user_seen_at
-        ));
     }
 
     #[test]

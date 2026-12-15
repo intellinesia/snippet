@@ -277,37 +277,28 @@ pub(crate) fn turn_tools(app: &App) -> Vec<(String, Value, Option<Value>)> {
         .iter()
         .rposition(|e| matches!(e, HarnessEvent::UserInput { .. }))
         .unwrap_or(0);
-    let mut out: Vec<(String, String, Value, Option<Value>)> = Vec::new();
+    let mut out: Vec<(String, Value, Option<Value>)> = Vec::new();
     for event in &state.events[start..] {
         match event {
             HarnessEvent::ToolCall {
                 tool_name,
                 arguments,
-            } => {
-                let (resolved_name, resolved_args) =
-                    match crate::surface::lower(tool_name, arguments).ok().flatten() {
-                        Some((n, a)) => (n, a),
-                        None => (tool_name.clone(), arguments.clone()),
-                    };
-                if !HIDDEN_TOOL_ROWS.contains(&resolved_name.as_str()) {
-                    out.push((tool_name.clone(), resolved_name, resolved_args, None));
-                }
+            } if !HIDDEN_TOOL_ROWS.contains(&tool_name.as_str()) => {
+                out.push((tool_name.clone(), arguments.clone(), None));
             }
             HarnessEvent::ToolResult { tool_name, result } => {
                 if let Some(slot) = out
                     .iter_mut()
                     .rev()
-                    .find(|(raw, _, _, r)| raw == tool_name && r.is_none())
+                    .find(|(name, _, r)| name == tool_name && r.is_none())
                 {
-                    slot.3 = Some(result.clone());
+                    slot.2 = Some(result.clone());
                 }
             }
             _ => {}
         }
     }
-    out.into_iter()
-        .map(|(_, resolved, args, res)| (resolved, args, res))
-        .collect()
+    out
 }
 
 fn tool_row(
@@ -633,7 +624,7 @@ pub(crate) const PALETTE_ACTIONS: [(&str, &str); 25] = [
     ("procs", "Background processes"),
     ("git", "Git changes"),
     ("files", "Browse files"),
-    ("lead", "Open Lead"),
+    ("mission", "Open Mission Control"),
     ("agents", "Agents"),
     ("tasks", "Task board"),
     ("jobs", "Scheduled jobs"),
@@ -650,7 +641,7 @@ fn palette_meta(id: &str) -> (&'static str, &'static str) {
     let section = match id {
         "new" | "sessions" | "model" | "mode" | "compact" | "steps" | "term" => "Session",
         "tools" | "plan" | "lanes" | "checkpoints" | "procs" | "git" | "files" => "This session",
-        "lead" | "agents" | "tasks" | "jobs" | "inbox" | "usage" | "vault" => "Workspace",
+        "mission" | "agents" | "tasks" | "jobs" | "inbox" | "usage" | "vault" => "Workspace",
         _ => "App",
     };
     let shortcut = match id {
@@ -663,7 +654,7 @@ fn palette_meta(id: &str) -> (&'static str, &'static str) {
         "model" => "/model",
         "new" => "/new",
         "compact" => "/compact",
-        "lead" => "/lead",
+        "mission" => "/mission",
         _ => "",
     };
     (section, shortcut)
@@ -862,7 +853,7 @@ impl App {
             "plan" => self.open_pane(PaneTab::Plan),
             "lanes" => self.open_pane(PaneTab::Lanes),
             "checkpoints" => self.open_pane(PaneTab::Checkpoints),
-            "lead" => self.open_lead(),
+            "mission" => self.open_mission_control(),
             "agents" => self.open_pane(PaneTab::Agents),
             "tasks" => self.open_pane(PaneTab::Tasks),
             "jobs" => self.open_pane(PaneTab::Jobs),

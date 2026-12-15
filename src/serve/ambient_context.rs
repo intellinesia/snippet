@@ -23,7 +23,7 @@ fn redact(text: &str) -> String {
             let known = ["sk-", "ghp_", "gho_", "xox", "AIza", "AKIA", "eyJ"]
                 .iter()
                 .any(|p| w.starts_with(p));
-            if long || known { "<redacted/>" } else { w }
+            if long || known { "[redacted]" } else { w }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -62,24 +62,19 @@ fn plain_text(content: &str) -> String {
 }
 
 fn summarize_tool(tc: &crate::llm::ToolCallRecord) -> Option<String> {
-    let lowered = crate::surface::lower(&tc.name, &tc.arguments)
-        .ok()
-        .flatten();
-    let (name, args) = match lowered.as_ref() {
-        Some((n, a)) => (n.as_str(), a),
-        None => (tc.name.as_str(), &tc.arguments),
-    };
     let s = |k: &str| {
-        args.get(k)
+        tc.arguments
+            .get(k)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|v| !v.is_empty())
     };
-    let summary = match name {
+    let summary = match tc.name.as_str() {
         "speak" => return None,
         "create_mission_task" | "update_mission_task" => {
             format!(
-                "{name}: {}",
+                "{}: {}",
+                tc.name,
                 clip(
                     s("title").or_else(|| s("task_id")).unwrap_or("task"),
                     80,
@@ -89,7 +84,8 @@ fn summarize_tool(tc: &crate::llm::ToolCallRecord) -> Option<String> {
         }
         "inspect_session" | "stop_session" | "create_mission_session" => {
             format!(
-                "{name}: {}",
+                "{}: {}",
+                tc.name,
                 clip(
                     s("session_id").or_else(|| s("title")).unwrap_or("session"),
                     80,
@@ -108,7 +104,7 @@ fn summarize_tool(tc: &crate::llm::ToolCallRecord) -> Option<String> {
             clip(s("note").unwrap_or(""), 70, false)
         ),
         "ping_user" => format!("ping_user: {}", clip(s("title").unwrap_or(""), 70, false)),
-        "list_mission_tasks" | "list_sessions" | "ambient_search" => name.to_string(),
+        "list_mission_tasks" | "list_sessions" | "ambient_search" => tc.name.clone(),
         other => format!("{other}"),
     };
     Some(redact(&summary))
@@ -132,11 +128,11 @@ fn quiet_voice_reply(before: &[crate::conversations::StoredMessage]) -> bool {
     false
 }
 
-pub(crate) fn lead(d: &Shared) -> Value {
+pub(crate) fn mission_control(d: &Shared) -> Value {
     let now = chrono::Utc::now();
     let rows = d
         .store
-        .load_recent_conversation(crate::lead::SESSION_ID, 64)
+        .load_recent_conversation(crate::mission_control::SESSION_ID, 64)
         .unwrap_or_default();
     let mut chat: Vec<Value> = Vec::new();
     let mut tools: Vec<Value> = Vec::new();
@@ -224,7 +220,7 @@ pub(crate) fn lead(d: &Shared) -> Value {
     }
     chat.reverse();
     tools.reverse();
-    let pending = crate::session::state_path_for_id(crate::lead::SESSION_ID)
+    let pending = crate::session::state_path_for_id(crate::mission_control::SESSION_ID)
         .and_then(|p| crate::session::read_session_meta(&p))
         .and_then(|s| s.pending_question)
         .map(|q| redact(&clip(&super::autonomy::question_text(&q), 300, false)));

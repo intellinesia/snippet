@@ -26,9 +26,23 @@ pub fn ledger_block(store: &Store, task: &Task, full: bool) -> String {
             } else {
                 String::new()
             };
-            format!("{}{}{log}", state.render(full), memory_line(task),)
+            format!(
+                "{}{}{}{log}",
+                state.render(full),
+                memory_line(task),
+                goal_part(store, task, full)
+            )
         }
         _ => String::new(),
+    }
+}
+
+fn goal_part(store: &Store, task: &Task, full: bool) -> String {
+    let block = crate::coordination::goals::goal_block(store, task, full);
+    if block.is_empty() {
+        block
+    } else {
+        format!("\n{}", block.trim_end())
     }
 }
 
@@ -68,9 +82,10 @@ pub fn dispatch_ledger(
         state.brief.clear();
     }
     format!(
-        "{}{}{}",
+        "{}{}{}{}",
         state.render(true),
         memory_line(task),
+        goal_part(store, task, true),
         crate::progress::ledger_log(store, &task.id),
     )
 }
@@ -182,6 +197,13 @@ pub fn api_fields(store: &Store, task: &Task) -> serde_json::Map<String, Value> 
             "waived": (!s.waiver.is_empty()).then(|| s.waiver.clone()),
         }))),
     );
+    out.insert("goal_id".into(), json!(task.goal_id));
+    let goal_title = task
+        .goal_id
+        .as_deref()
+        .and_then(|id| store.get_goal(id).ok().flatten())
+        .map(|g| g.title);
+    out.insert("goal_title".into(), json!(goal_title));
     out.insert("ledger".into(), json!(state));
     out
 }
@@ -358,13 +380,13 @@ pub fn post_state_event(
     }
 }
 
-fn is_lead(ctx: &ToolContext) -> bool {
-    ctx.agent_id() == Some(crate::lead::SESSION_ID)
+fn is_mission_control(ctx: &ToolContext) -> bool {
+    ctx.agent_id() == Some(crate::mission_control::SESSION_ID)
 }
 
 fn author_of(ctx: &ToolContext) -> String {
-    if is_lead(ctx) {
-        return crate::lead::SESSION_ID.to_string();
+    if is_mission_control(ctx) {
+        return crate::mission_control::SESSION_ID.to_string();
     }
     crate::coordination_tools::speaks_as(ctx)
         .map(|(_, id)| id)
@@ -372,7 +394,7 @@ fn author_of(ctx: &ToolContext) -> String {
 }
 
 /// The task a call is about: the one named, or the task in progress in this
-/// session. Lead may name any task; a worker only its own.
+/// session. Mission Control may name any task; a worker only its own.
 fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<Task, ToolError> {
     let session = ctx
         .durable_session_id()
@@ -390,7 +412,7 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
         .get_task(&id)
         .map_err(|e| ToolError::msg(format!("load task: {e}")))?
         .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-    if !is_lead(ctx) {
+    if !is_mission_control(ctx) {
         let seated = session.is_some_and(|s| {
             store
                 .member_by_session(s)
@@ -408,7 +430,7 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
             });
         if !mine {
             return Err(ToolError::msg(
-                "that task is not yours; only the session doing it or Lead may use its ledger",
+                "that task is not yours; only the session doing it or Mission Control may use its ledger",
             ));
         }
     }
@@ -439,7 +461,7 @@ impl Tool for UpdateTaskState {
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: UpdateStateArgs = serde_json::from_value(arguments)
-            .map_err(|e| ToolError::msg(format!("task.update arguments: {e}")))?;
+            .map_err(|e| ToolError::msg(format!("update_task_state arguments: {e}")))?;
         let patch: StatePatch = serde_json::from_value(args.patch)
             .map_err(|e| ToolError::msg(format!("patch: {e}")))?;
         let store = ctx

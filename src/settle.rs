@@ -25,10 +25,10 @@ pub fn idle_secs(now: i64, last_active: i64) -> i64 {
     (now - last_active).max(0)
 }
 
-/// Lead and agent desks are conversations the user keeps coming back
+/// Mission Control and agent desks are conversations the user keeps coming back
 /// to; they are never offered a cold resume.
 pub fn never_cold(id: &str) -> bool {
-    crate::lead::is_session_id(id) || crate::session::is_inbox_session_id(id)
+    crate::mission_control::is_session_id(id) || crate::session::is_inbox_session_id(id)
 }
 
 pub fn cache_state(idle: i64, ttl: i64) -> &'static str {
@@ -107,6 +107,7 @@ pub struct SettleFacts {
     pub settled: bool,
     pub keep_awake: bool,
     pub live_busy: bool,
+    pub has_goal: bool,
     pub has_open_task: bool,
     pub has_lanes_or_watches: bool,
     pub has_queued_input: bool,
@@ -116,8 +117,11 @@ pub struct SettleFacts {
 /// Why a session must not be settled, or `None` when it may.
 pub fn refusal(f: &SettleFacts) -> Option<String> {
     let no = |why: &str| Some(format!("not settled: {why}"));
-    if crate::lead::is_session_id(&f.id) || f.role == "lead" || f.kind == "lead" {
-        return no("it is the Lead session");
+    if crate::mission_control::is_session_id(&f.id)
+        || f.role == "mission_control"
+        || f.kind == "mission_control"
+    {
+        return no("it is the Mission Control session");
     }
     if crate::session::is_inbox_session_id(&f.id) || f.kind == "inbox" {
         return no("it is an agent inbox");
@@ -127,6 +131,9 @@ pub fn refusal(f: &SettleFacts) -> Option<String> {
     }
     if f.live_busy || matches!(f.status.as_str(), "running" | "waiting_for_input") {
         return no("it is running or waiting for the user (question or approval pending)");
+    }
+    if f.has_goal {
+        return no("it has an ongoing goal");
     }
     if f.has_open_task {
         return no("a task assigned to it is not finished");
@@ -266,13 +273,14 @@ mod tests {
     fn eligibility_rules() {
         assert!(refusal(&facts()).is_none());
         let cases: Vec<Box<dyn Fn(&mut SettleFacts)>> = vec![
-            Box::new(|f| f.id = crate::lead::SESSION_ID.into()),
-            Box::new(|f| f.role = "lead".into()),
+            Box::new(|f| f.id = crate::mission_control::SESSION_ID.into()),
+            Box::new(|f| f.role = "mission_control".into()),
             Box::new(|f| f.kind = "inbox".into()),
             Box::new(|f| f.id = "inbox-agent".into()),
             Box::new(|f| f.live_busy = true),
             Box::new(|f| f.status = "running".into()),
             Box::new(|f| f.status = "waiting_for_input".into()),
+            Box::new(|f| f.has_goal = true),
             Box::new(|f| f.has_open_task = true),
             Box::new(|f| f.has_lanes_or_watches = true),
             Box::new(|f| f.has_queued_input = true),
@@ -322,11 +330,6 @@ mod tests {
             resume_mode: "ask".into(),
             last_changes: None,
             total_changes: None,
-            user_seen_at: None,
-            finished_at: None,
-            result_summary: None,
-            pending_handoff: None,
-            managed_by: "human".into(),
         }
     }
 
@@ -612,8 +615,8 @@ mod tests {
     }
 
     #[test]
-    fn lead_and_desks_are_never_cold() {
-        assert!(never_cold(crate::lead::SESSION_ID));
+    fn mission_control_and_desks_are_never_cold() {
+        assert!(never_cold(crate::mission_control::SESSION_ID));
         assert!(never_cold("inbox-snippet"));
         assert!(!never_cold("snippet-mobile-8f8d298804"));
     }

@@ -149,7 +149,7 @@ impl Reach {
         channels.insert(
             Channel::Voice,
             ChannelState {
-                enabled: agent_id == crate::lead::SESSION_ID,
+                enabled: agent_id == crate::mission_control::SESSION_ID,
                 quiet_hours: true,
             },
         );
@@ -363,17 +363,9 @@ pub(crate) fn reach_with_key(
     let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_in(store);
     let decision = decide(&cfg, kind, quiet, on_call, urgent);
     let ping_kind = kind.ping_kind(urgent);
-    let notify_key = uuid::Uuid::new_v4().to_string();
 
     if decision.held.contains(&Channel::Push) {
-        let _ = crate::mission_autonomy::hold_ping_in(
-            store,
-            agent_id,
-            title,
-            body,
-            ping_kind,
-            Some(&notify_key),
-        );
+        let _ = crate::mission_autonomy::hold_ping_in(store, agent_id, title, body, ping_kind);
     }
 
     for &channel in &decision.used {
@@ -381,7 +373,6 @@ pub(crate) fn reach_with_key(
             Channel::Chat => {
                 let mut extra = payload_extra.clone();
                 extra.insert("channel".into(), json!("chat"));
-                extra.insert("notify_key".into(), json!(notify_key));
                 extra.insert("kind".into(), json!(kind.as_str()));
                 if urgent {
                     extra.insert("urgency".into(), json!("urgent"));
@@ -414,13 +405,7 @@ pub(crate) fn reach_with_key(
             }
             Channel::Push => {
                 let _ = crate::mission_autonomy::send_ping_in(
-                    store,
-                    agent_id,
-                    title,
-                    body,
-                    ping_kind,
-                    urgent,
-                    Some(&notify_key),
+                    store, agent_id, title, body, ping_kind, urgent,
                 );
             }
             Channel::TaskRoom | Channel::Voice => {}
@@ -437,8 +422,6 @@ pub(crate) fn apply_outbound_human(
     extra: &mut Map<String, Value>,
 ) -> Decision {
     extra.insert("channel".into(), json!("chat"));
-    let notify_key = uuid::Uuid::new_v4().to_string();
-    extra.insert("notify_key".into(), json!(notify_key));
     let payload = Value::Object(extra.clone());
     let awaiting = matches!(
         payload.get("kind").and_then(Value::as_str),
@@ -466,25 +449,11 @@ pub(crate) fn apply_outbound_human(
         );
     }
     if decision.held.contains(&Channel::Push) {
-        let _ = crate::mission_autonomy::hold_ping_in(
-            store,
-            agent_id,
-            &title,
-            body,
-            ping_kind,
-            Some(&notify_key),
-        );
+        let _ = crate::mission_autonomy::hold_ping_in(store, agent_id, &title, body, ping_kind);
     }
     if decision.used.contains(&Channel::Push) {
-        let _ = crate::mission_autonomy::send_ping_in(
-            store,
-            agent_id,
-            &title,
-            body,
-            ping_kind,
-            urgent,
-            Some(&notify_key),
-        );
+        let _ =
+            crate::mission_autonomy::send_ping_in(store, agent_id, &title, body, ping_kind, urgent);
     }
     decision
 }
@@ -515,9 +484,7 @@ pub fn deliver_channel(
         }
     }
     let cfg = load(store, sender.1);
-    let notify_key = uuid::Uuid::new_v4().to_string();
     if channel == Channel::Push {
-        extra.insert("notify_key".into(), json!(notify_key));
         let enabled = cfg
             .channels
             .get(&Channel::Push)
@@ -542,24 +509,11 @@ pub fn deliver_channel(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| sender.1.to_string());
         if quiet_gated && (quiet || on_call) {
-            let _ = crate::mission_autonomy::hold_ping_in(
-                store,
-                sender.1,
-                &title,
-                body,
-                "result",
-                Some(&notify_key),
-            );
+            let _ = crate::mission_autonomy::hold_ping_in(store, sender.1, &title, body, "result");
             extra.insert("held".into(), json!(["push"]));
         } else {
             let _ = crate::mission_autonomy::send_ping_in(
-                store,
-                sender.1,
-                &title,
-                body,
-                "result",
-                false,
-                Some(&notify_key),
+                store, sender.1, &title, body, "result", false,
             );
         }
     }
@@ -866,10 +820,13 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(load(&store, "scout"), Reach::default_for("scout"));
         assert!(!Reach::default_for("scout").channels[&Channel::Voice].enabled);
-        assert!(Reach::default_for(crate::lead::SESSION_ID).channels[&Channel::Voice].enabled);
+        assert!(
+            Reach::default_for(crate::mission_control::SESSION_ID).channels[&Channel::Voice]
+                .enabled
+        );
         assert_eq!(
-            load(&store, crate::lead::SESSION_ID),
-            Reach::default_for(crate::lead::SESSION_ID)
+            load(&store, crate::mission_control::SESSION_ID),
+            Reach::default_for(crate::mission_control::SESSION_ID)
         );
 
         let mut custom = Reach::default_for("scout");

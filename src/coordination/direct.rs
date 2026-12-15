@@ -100,7 +100,7 @@ pub struct InboxEntry {
     pub created_at: String,
 }
 
-/// The text a person reads, with any envelope stripped.
+/// The text a person reads, with any `[envelope]` stripped.
 pub(super) fn envelope_text(body: &str) -> String {
     parse_envelope(body).3
 }
@@ -108,21 +108,47 @@ pub(super) fn envelope_text(body: &str) -> String {
 /// Splits an envelope into its name, task, title and the text a person reads.
 fn parse_envelope(body: &str) -> (Option<String>, Option<String>, Option<String>, String) {
     let body = body.trim();
-    let Some(name) = crate::envelope::kind(body) else {
+    let Some((first, rest)) = body.split_once('\n') else {
         return (None, None, None, body.to_string());
     };
-    let text = ["scope", "briefing", "body", "summary", "note"]
-        .iter()
-        .find_map(|c| crate::envelope::child(body, c))
+    let name = first.strip_prefix('[').and_then(|f| f.strip_suffix(']'));
+    let Some(name) =
+        name.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    else {
+        return (None, None, None, body.to_string());
+    };
+    let (mut task_id, mut title) = (None, None);
+    let mut lines = rest.lines().peekable();
+    let mut text = String::new();
+    while let Some(line) = lines.peek().copied() {
+        let Some((key, value)) = line.split_once(':') else {
+            break;
+        };
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            break;
+        }
+        lines.next();
+        match key {
+            "task_id" => task_id = Some(value.trim().to_string()),
+            "title" => title = Some(value.trim().to_string()),
+            "briefing" => break,
+            "scope" => {
+                text.push_str(value.trim());
+                text.push('\n');
+                break;
+            }
+            _ => {}
+        }
+    }
+    text.push_str(&lines.collect::<Vec<_>>().join("\n"));
+    let closing = format!("[/{name}]");
+    let text = text
+        .split(closing.as_str())
+        .next()
         .unwrap_or_default()
         .trim()
         .to_string();
-    (
-        Some(name.to_string()),
-        crate::envelope::attr(body, "task_id"),
-        crate::envelope::attr(body, "title"),
-        text,
-    )
+    (Some(name.to_string()), task_id, title, text)
 }
 
 /// One message awaiting delivery to one recipient.
@@ -550,7 +576,6 @@ impl Store {
                      OR (e.event_type = 'message.posted' AND EXISTS (
                             SELECT 1 FROM json_each(e.payload_json, '$.to') j
                             WHERE j.value = ?1)))
-                   AND json_extract(e.payload_json, '$.unsent') IS NULL
                    AND (?2 IS NULL OR e.rowid < ?2)
                    AND (?3 IS NULL OR json_extract(e.payload_json, '$.body') LIKE ?3 ESCAPE '\\')
                    AND (?4 IS NULL
@@ -846,13 +871,14 @@ impl Store {
     }
 
     /// Mark one event read for every agent recipient, the first time only.
-    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<usize, StoreError> {
+    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE message_deliveries SET read_at = ?1
                  WHERE event_id = ?2 AND recipient_kind = 'agent' AND read_at IS NULL",
                 params![at, event_id],
-            )
+            )?;
+            Ok(())
         })
     }
 
@@ -913,28 +939,6 @@ impl Store {
             ))?;
             let rows = stmt.query_map(params![thread_id, after_sequence, limit], event_from_row)?;
             rows.collect()
-        })
-    }
-
-    /// The newest `limit` messages of a direct thread below `before_sequence`,
-    /// oldest first; `None` reads from the newest message.
-    pub fn direct_thread_events_before(
-        &self,
-        thread_id: &str,
-        before_sequence: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<CoordinationEvent>, StoreError> {
-        let before = before_sequence.map_or(i64::MAX, |s| s as i64);
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {EVENT_COLUMNS} FROM board_events
-                 WHERE thread_id = ?1 AND sequence < ?2
-                 ORDER BY sequence DESC LIMIT ?3"
-            ))?;
-            let rows = stmt.query_map(params![thread_id, before, limit], event_from_row)?;
-            let mut events: Vec<CoordinationEvent> = rows.collect::<Result<_, _>>()?;
-            events.reverse();
-            Ok(events)
         })
     }
 

@@ -243,7 +243,11 @@ impl CodingHarness {
             .session_id()
             .map(|id| format!("snippet://session/{id}"))
             .unwrap_or_else(|| "snippet://session".to_string());
-        let definitions = self.definitions_for(true, false);
+        let goal_active = state
+            .goal
+            .as_ref()
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        let definitions = self.definitions_for(true, goal_active);
         let mut messages = state.messages.clone();
         messages.push(HarnessMessage::User {
             content: reflection_instruction(&repos, &since),
@@ -392,29 +396,23 @@ pub(super) const REFLECTION_READS: usize = 2;
 
 pub(super) fn reflection_instruction(repos: &[crate::memory::MemoryRepo], since: &str) -> String {
     let scope = if since.is_empty() {
-        ""
+        String::new()
     } else {
-        "\n\nCover everything since memory was last curated: from the user's message in `since` to now, including requests too small to have been reflected on."
-    };
-    crate::envelope::Envelope::new("reflection")
-        .child("note", format!("{REFLECTION_INSTRUCTION}{scope}"))
-        .child("since", since)
-        .child_with(
-            "memory",
-            &[("by", "each repo's MEMORY.md and index")],
-            render_indexes(repos),
+        format!(
+            "\n\nCover everything since memory was last curated: from the user's message that begins \"{since}\" to now, including requests too small to have been reflected on."
         )
-        .render()
+    };
+    format!(
+        "{REFLECTION_INSTRUCTION}{scope}\n\nMemory now, by each repo's MEMORY.md and index:\n{}",
+        render_indexes(repos)
+    )
 }
 
 pub(super) fn reflection_opened(repos: &[crate::memory::MemoryRepo], files: &[Value]) -> String {
-    crate::envelope::Envelope::new("reflection")
-        .child("files", read_topic_files(repos, files))
-        .child(
-            "note",
-            "Now reply with only the {\"changes\": [...]} object.",
-        )
-        .render()
+    format!(
+        "[reflection] The files you asked for:\n{}\nNow reply with only the {{\"changes\": [...]}} object.",
+        read_topic_files(repos, files)
+    )
 }
 
 pub(super) fn opened_names(files: &[Value]) -> String {
@@ -497,13 +495,10 @@ pub(super) fn unseen_files(
 }
 
 pub(super) fn reflection_held(repos: &[crate::memory::MemoryRepo], files: &[Value]) -> String {
-    crate::envelope::Envelope::new("reflection")
-        .child("files", read_topic_files(repos, files))
-        .child(
-            "note",
-            "Some changes go to files whose entries you hadn't seen, so nothing was applied yet; they are in files. Send the complete {\"changes\": [...]} again: replace or remove the entries these files already have where your new ones change or contradict them, and add only what's new.",
-        )
-        .render()
+    format!(
+        "[reflection] Some changes go to files whose entries you hadn't seen, so nothing was applied yet. Here they are:\n{}\nSend the complete {{\"changes\": [...]}} again: replace or remove the entries these files already have where your new ones change or contradict them, and add only what's new.",
+        read_topic_files(repos, files)
+    )
 }
 
 /// The files a reflection reply asks to open first, from `{"read": [...]}`.
@@ -520,23 +515,19 @@ pub(super) fn parse_reflection_read(text: &str) -> Option<Vec<Value>> {
 }
 
 pub(super) fn reflection_retry(applied: &[(String, String)], errors: &[String]) -> String {
-    let applied = if applied.is_empty() {
-        "(nothing)".to_string()
-    } else {
-        applied
-            .iter()
-            .map(|(_, l)| l.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    crate::envelope::Envelope::new("reflection")
-        .child("applied", applied)
-        .child("rejected", errors.join("\n"))
-        .child(
-            "note",
-            "Already applied (do not resend); rejected: fix those and resend only them as the same JSON, or send {\"changes\": []} to drop them.",
-        )
-        .render()
+    format!(
+        "[reflection] Already applied (do not resend):\n{}\n\nRejected; fix these and resend only them as the same JSON, or send {{\"changes\": []}} to drop them:\n{}",
+        if applied.is_empty() {
+            "(nothing)".to_string()
+        } else {
+            applied
+                .iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+        errors.join("\n")
+    )
 }
 
 /// The `{"changes": [...]}` object in a reflection reply, fenced or bare.

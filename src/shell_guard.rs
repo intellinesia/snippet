@@ -23,16 +23,7 @@ fn unquote(token: &str) -> &str {
 /// tools.
 fn is_tracked_write_target(target: &str) -> bool {
     let t = unquote(target);
-    if t.is_empty()
-        || t.contains('\n')
-        || t.contains('(')
-        || t.contains(')')
-        || t.contains('[')
-        || t.contains(']')
-        || t.contains('=')
-        || t.ends_with(':')
-        || t.chars().all(|c| c.is_ascii_digit())
-    {
+    if t.is_empty() {
         return false;
     }
     if t.starts_with("/tmp")
@@ -46,41 +37,6 @@ fn is_tracked_write_target(target: &str) -> bool {
         return false;
     }
     true
-}
-
-/// Remove heredoc bodies (`<<EOF ... EOF`) so embedded Python/JS/data lines
-/// containing `>` comparisons are not misparsed as shell file redirections.
-fn strip_heredoc_bodies(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut end_marker: Option<String> = None;
-    for line in command.lines() {
-        if let Some(marker) = &end_marker {
-            if line.trim() == marker {
-                end_marker = None;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-        if let Some(pos) = line.find("<<") {
-            let after = line[pos + 2..].trim_start();
-            // Skip here-strings (`<<<`).
-            if after.starts_with('<') {
-                continue;
-            }
-            let after = after.strip_prefix('-').unwrap_or(after).trim_start();
-            let raw = after.split_whitespace().next().unwrap_or("");
-            let delim = raw.trim_matches(|c| c == '\'' || c == '"' || c == '\\');
-            if !delim.is_empty()
-                && delim
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                end_marker = Some(delim.to_string());
-            }
-        }
-    }
-    out
 }
 
 // Redirect (`>`, `>>`, `&>`, `N>`) to a tracked target. Skips fd dups
@@ -164,10 +120,7 @@ fn segments(command: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
-        let next = chars.get(i + 1).copied();
-        let single_bg = c == '&' && !matches!(prev, Some('>' | '<')) && next != Some('>');
-        if c == '|' || c == ';' || c == '\n' || single_bg {
+        if c == '|' || c == ';' || c == '\n' {
             out.push(std::mem::take(&mut cur));
             i += 1;
             continue;
@@ -188,24 +141,6 @@ fn tokens(segment: &str) -> Vec<String> {
         .map(|t| unquote(t).to_string())
         .filter(|t| !t.is_empty())
         .collect()
-}
-
-/// First git subcommand after skipping global options like `-C <dir>`, `-c <k=v>`.
-fn git_subcommand(toks: &[String]) -> Option<&str> {
-    let mut i = 1;
-    while i < toks.len() {
-        let t = toks[i].as_str();
-        if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return Some(t);
-    }
-    None
 }
 
 /// `sed -i` / `sed --in-place` (in-place file edit) in any form.
@@ -305,16 +240,19 @@ const WRITE_GIT: &[&str] = &[
 /// as targets (possibly none: `git commit` writes without naming a file).
 /// `None` for a read. Writes only to throwaway sinks (`/tmp`, `/dev/null`) are reads.
 pub fn shell_writes(command: &str) -> Option<Vec<String>> {
-    let stripped = strip_heredoc_bodies(command);
     let mut targets: Vec<String> = Vec::new();
     let mut writes = false;
-    for seg in segments(&stripped) {
+    for seg in segments(command) {
         let toks = tokens(&seg);
         let Some(verb) = toks.first().map(String::as_str) else {
             continue;
         };
-        let git_write =
-            verb == "git" && git_subcommand(&toks).is_some_and(|sub| WRITE_GIT.contains(&sub));
+        let git_write = verb == "git"
+            && toks
+                .iter()
+                .skip(1)
+                .find(|t| !t.starts_with('-'))
+                .is_some_and(|sub| WRITE_GIT.contains(&sub.as_str()));
         if git_write {
             writes = true;
         } else if is_sed_inplace(&toks) {

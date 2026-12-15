@@ -46,9 +46,6 @@ struct GroupUpdateReq {
     add_members: Option<Vec<String>>,
     #[serde(default)]
     remove_members: Option<Vec<String>>,
-    /// Scopes by agent id; null or blank clears one.
-    #[serde(default)]
-    roles: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -82,22 +79,14 @@ fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response 
     }
 }
 
-/// `id` names a real agent, or Lead's fixed session id.
+/// `id` names a real agent, or Mission Control's fixed session id.
 fn known_agent(d: &Shared, id: &str) -> bool {
-    id == crate::lead::SESSION_ID || d.store.get_agent(id).ok().flatten().is_some()
+    id == crate::mission_control::SESSION_ID || d.store.get_agent(id).ok().flatten().is_some()
 }
 
-#[derive(Deserialize)]
-struct GroupListQuery {
-    #[serde(default)]
-    include_archived: bool,
-}
-
-/// GET /groups?include_archived= — the groups the human belongs to, with
-/// unread counts. Archived groups (the human left) are listed only with
-/// `include_archived=true`, each carrying `status` `archived`.
-async fn list_groups(State(d): State<Shared>, Query(q): Query<GroupListQuery>) -> Response {
-    match d.store.list_groups(q.include_archived) {
+/// GET /groups — every group thread with the human's unread count.
+async fn list_groups(State(d): State<Shared>) -> Response {
+    match d.store.list_groups() {
         Ok(groups) => Json(groups).into_response(),
         Err(error) => store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -186,16 +175,16 @@ fn group_added_envelope(group: &crate::coordination::GroupSummary) -> String {
         .filter(|m| m.kind == "agent")
         .map(|m| m.id.as_str())
         .collect();
-    crate::envelope::Envelope::new("group_added")
-        .attr("thread_id", &group.id)
-        .attr("title", &group.title)
-        .attr("members", members.join(", "))
-        .attr("lead", group.lead.as_deref().unwrap_or("none"))
-        .child(
-            "note",
-            "you were added to this group chat. Nothing is asked of you now and no post is expected. Posts reach you as <group_message>; message.group (op: post) answers.",
-        )
-        .render()
+    format!(
+        "[group_added]\nthread_id: {}\ntitle: {}\nmembers: {}\nlead: {}\n\
+         note: you were added to this group chat. Nothing to do now: do not post and write \
+         nothing, just end your turn. Posts reach you as [group_message]; answer with group_thread post.\n\
+         [/group_added]",
+        group.id,
+        group.title,
+        members.join(", "),
+        group.lead.as_deref().unwrap_or("none"),
+    )
 }
 
 /// Tell each newly added agent's desk it joined the group, in the background.
@@ -207,7 +196,7 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
     let envelope = group_added_envelope(group);
     tokio::spawn(async move {
         for agent_id in agents {
-            if agent_id != crate::lead::SESSION_ID
+            if agent_id != crate::mission_control::SESSION_ID
                 && let Err(error) = super::direct::ensure_agent_inbox(&d, &agent_id).await
             {
                 eprintln!("[coordination] group notice for {agent_id} not delivered: {error}");
@@ -229,45 +218,24 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
     });
 }
 
-/// PUT /groups/:id — rename, re-lead, add or remove members. Removing
-/// `human` is leaving: the group is archived. Adding `human` rejoins it.
-/// Answers the updated group object.
+/// PUT /groups/:id — rename, re-lead, add or remove members. Answers the
+/// updated group object.
 async fn update_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<GroupUpdateReq>,
 ) -> Response {
-    let Some(group) = d.store.get_group(&id).ok().flatten() else {
+    let Some(_) = d.store.get_group(&id).ok().flatten() else {
         return api_error(StatusCode::NOT_FOUND, "no such group");
     };
-    let is_human = |m: &String| m.trim() == "human";
-    let rejoin = req.add_members.iter().flatten().any(is_human);
-    let leave = req.remove_members.iter().flatten().any(is_human);
-    if rejoin && leave {
-        return api_error(StatusCode::BAD_REQUEST, "cannot both leave and rejoin");
-    }
-    let other_edits = req.title.is_some()
-        || req.lead.is_some()
-        || req.roles.is_some()
-        || req.add_members.iter().flatten().any(|m| !is_human(m))
-        || req.remove_members.iter().flatten().any(|m| !is_human(m));
-    if group.archived_at.is_some() && !rejoin && other_edits {
-        return api_error(
-            StatusCode::CONFLICT,
-            "this group is archived; rejoin it (add_members: [\"human\"]) before editing",
-        );
-    }
-    if rejoin && let Err(error) = d.store.rejoin_group(&id) {
-        return store_error(StatusCode::INTERNAL_SERVER_ERROR, error);
-    }
-    for member in req.add_members.iter().flatten().filter(|m| !is_human(m)) {
+    for member in req.add_members.iter().flatten() {
         let member = member.trim();
         if !member.is_empty() && !known_agent(&d, member) {
             return api_error(StatusCode::BAD_REQUEST, format!("unknown agent `{member}`"));
         }
     }
     let mut added = Vec::new();
-    for member in req.add_members.iter().flatten().filter(|m| !is_human(m)) {
+    for member in req.add_members.iter().flatten() {
         let member = member.trim();
         if member.is_empty()
             || d.store
@@ -281,10 +249,13 @@ async fn update_group(
         }
         added.push(member.to_string());
     }
-    for member in req.remove_members.iter().flatten().filter(|m| !is_human(m)) {
+    for member in req.remove_members.iter().flatten() {
         let member = member.trim();
         if member.is_empty() {
             continue;
+        }
+        if member == "human" {
+            return api_error(StatusCode::BAD_REQUEST, "the human cannot leave a group");
         }
         if let Err(error) = d.store.remove_group_member(&id, member) {
             return store_error(StatusCode::CONFLICT, error);
@@ -295,15 +266,6 @@ async fn update_group(
     {
         return store_error(StatusCode::BAD_REQUEST, error);
     }
-    let now = chrono::Utc::now().to_rfc3339();
-    for (agent, scope) in req.roles.iter().flatten() {
-        if let Err(error) =
-            d.store
-                .set_group_role(&id, agent.trim(), scope.as_deref(), "human", &now)
-        {
-            return store_error(StatusCode::BAD_REQUEST, error);
-        }
-    }
     if let Some(title) = req
         .title
         .as_deref()
@@ -312,9 +274,6 @@ async fn update_group(
         && let Err(error) = d.store.set_group_title(&id, title)
     {
         return store_error(StatusCode::CONFLICT, error);
-    }
-    if leave && let Err(error) = d.store.leave_group(&id, &chrono::Utc::now().to_rfc3339()) {
-        return store_error(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
     match d.store.get_group(&id) {
         Ok(Some(group)) => {
@@ -331,8 +290,7 @@ async fn update_group(
 }
 
 /// GET /groups/:id/events?after=<sequence>&limit= — one page of the group's
-/// posts, oldest first, each woken-for post with its `receipts`. Reading the
-/// page marks it read for the human.
+/// posts, oldest first. Reading the page marks it read for the human.
 async fn group_events(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -344,32 +302,10 @@ async fn group_events(
     let after = q.after.unwrap_or(0);
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     match d.store.events_for_thread(&id, after, limit) {
-        Ok(mut events) => {
-            d.store.attach_desk_decisions(&mut events);
+        Ok(events) => {
             let up_to = events.last().map(|e| e.sequence).unwrap_or(after);
             let now = chrono::Utc::now().to_rfc3339();
             let _ = d.store.mark_group_read(&id, up_to, &now);
-            let ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
-            let mut receipts = match d.store.group_receipts(&ids) {
-                Ok(receipts) => receipts,
-                Err(error) => {
-                    return api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("group receipts: {error}"),
-                    );
-                }
-            };
-            let events: Vec<serde_json::Value> = events
-                .into_iter()
-                .map(|event| {
-                    let found = receipts.remove(&event.event_id);
-                    let mut value = serde_json::to_value(event).unwrap_or_default();
-                    if let (Some(map), Some(found)) = (value.as_object_mut(), found) {
-                        map.insert("receipts".into(), serde_json::json!(found));
-                    }
-                    value
-                })
-                .collect();
             Json(events).into_response()
         }
         Err(error) => api_error(
@@ -450,7 +386,7 @@ async fn post_group(
     }
 }
 
-/// The `<group_message>` envelope handed to a woken agent. `history` is the
+/// The `[group_message]` envelope handed to a woken agent. `history` is the
 /// prior slice of the thread, rendered by the same digest the DM envelope uses.
 /// `members` pairs each agent in the group with the one-line summary of what
 /// it is for, so a woken agent can tell who is better placed for what.
@@ -488,74 +424,87 @@ fn group_message_envelope(
         .flatten()
         .filter_map(|v| v.as_str())
         .collect();
-    let member_line: Vec<String> = members
-        .iter()
-        .map(|(id, summary)| {
-            let summary: String = summary.chars().take(120).collect();
-            if summary.is_empty() {
-                id.clone()
-            } else {
-                format!("{id}: {summary}")
-            }
-        })
-        .collect();
-    let mut envelope = crate::envelope::Envelope::new("group_message")
-        .attr("event_id", &event.event_id)
-        .attr("thread_id", &event.thread_id)
-        .attr("title", title)
-        .attr("from", format!("{}:{}", event.actor_kind, event.actor_id))
-        .attr("mentions", mentions.join(", "))
-        .attr_opt(
-            "in_reply_to",
-            event.payload.get("in_reply_to").and_then(|v| v.as_str()),
-        )
-        .attr(
-            "reply_expected",
-            if reply_expected { "true" } else { "false" },
-        )
-        .child("members", member_line.join("; "));
-    envelope = match lead {
-        Some((_, true)) => envelope.child_with(
-            "lead",
-            &[("agent", "you")],
-            "You lead this round: you own what it commits to (a schedule, a follow-up, the summary the user gets). Say so in your post when you take one on, and see it through.",
-        ),
-        Some((lead, false)) => envelope.child_with(
-            "lead",
-            &[("agent", lead)],
-            "owns this round's follow-ups and the summary to the user",
-        ),
-        None => envelope,
-    };
-    let note = if wake == GroupWakeKind::Peer {
-        "another member just posted this. You are not asked to answer. Plain text is visible only in this session; message.group (op: post) reaches the group."
-    } else if !replies.is_empty() {
-        "this post has already been answered (replies below). message.group (op: post) reaches the group; plain text is visible only in this session."
-    } else if reply_expected {
-        "this post is waiting on the group. message.group (op: post) with in_reply_to set to the event answers it; plain text is visible only in this session. Other members may be answering the same post."
-    } else {
-        "a member posted this to the group. message.group (op: post) reaches the group; plain text is visible only in this session. Other members may be answering the same post."
-    };
-    envelope = envelope.child(
-        "note",
-        format!("{note} Recent history only; use read.thread for more."),
+    let mut envelope = format!(
+        "[group_message]\nthread_id: {}\ntitle: {}\nfrom: {}:{}\n",
+        event.thread_id, title, event.actor_kind, event.actor_id
     );
-    envelope = super::direct::with_history(envelope, history).child("body", body);
-    let mut answered = String::new();
-    for reply in replies {
-        let text = reply
-            .payload
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let text: String = text.chars().take(400).collect();
-        answered.push_str(&format!(
-            "- {}: {}\n",
-            reply.actor_id,
-            text.replace('\n', " ")
-        ));
+    if !members.is_empty() {
+        let line: Vec<String> = members
+            .iter()
+            .map(|(id, summary)| {
+                let summary: String = summary.chars().take(120).collect();
+                if summary.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{id} ({summary})")
+                }
+            })
+            .collect();
+        envelope.push_str(&format!("members: {}\n", line.join("; ")));
     }
-    envelope.child("replies_so_far", answered).render()
+    if !mentions.is_empty() {
+        envelope.push_str(&format!("mentions: {}\n", mentions.join(", ")));
+    }
+    if let Some(post_id) = event.payload.get("in_reply_to").and_then(|v| v.as_str()) {
+        envelope.push_str(&format!("in_reply_to: {post_id}\n"));
+    }
+    match lead {
+        Some((_, true)) => envelope.push_str(
+            "lead: you. You lead this round: you own what it commits to (a schedule, a \
+             follow-up, the summary the user gets). Say so in your post when you take one on, \
+             and see it through.\n",
+        ),
+        Some((lead, false)) => envelope.push_str(&format!(
+            "lead: {lead} (owns this round's follow-ups and the summary to the user)\n"
+        )),
+        None => {}
+    }
+    let digest = super::direct::history_digest(history);
+    let mut answered = String::new();
+    if !replies.is_empty() {
+        answered.push_str("replies so far:\n");
+        for reply in replies {
+            let text = reply
+                .payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let text: String = text.chars().take(400).collect();
+            answered.push_str(&format!(
+                "- {}: {}\n",
+                reply.actor_id,
+                text.replace('\n', " ")
+            ));
+        }
+    }
+    envelope.push_str(&format!(
+        "reply_expected: {}\nnote: {} Recent history only; use read_chat for more.\n\
+         {digest}body: {body}\n{answered}[/group_message]",
+        if reply_expected { "true" } else { "false" },
+        if wake == GroupWakeKind::Peer {
+            "another member just posted this. You are not asked to answer. If it covers \
+             what you were doing or about to say, stop and end your turn quietly. If you \
+             are still working on something it does not cover, you may post one line saying \
+             what (a heartbeat), or add what only you know. Otherwise end your turn without \
+             writing anything."
+        } else if !replies.is_empty() {
+            "this post has already been answered (replies below). Read them; post only if \
+             you add something they do not cover, and do not redo work someone has taken. \
+             Otherwise end your turn without writing anything, not even that you are staying quiet."
+        } else if reply_expected {
+            "this post is waiting on the group; answer in the thread with \
+             group_thread post, setting in_reply_to to the event you answer. \
+             One reply per agent per post. Before doing work from it, say in one line \
+             what you are taking; hand the parts another member is better placed for \
+             to them by naming them, instead of doing everything yourself."
+        } else {
+            "join only if you add something: an answer, a relevant view, a correction. \
+             If someone has already answered or said they are taking this, do not redo it; \
+             take only what is yours and say so in one line first. \
+             Otherwise end your turn without writing anything, not even that you are staying quiet."
+        }
+    ));
+    envelope
 }
 
 /// The nudge the lead gets when a human's post has had no reply from anyone
@@ -569,17 +518,13 @@ fn group_unanswered_envelope(
         .get("body")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    crate::envelope::Envelope::new("owed_reply")
-        .attr("from", format!("{}:{}", event.actor_kind, event.actor_id))
-        .attr("thread_id", &event.thread_id)
-        .attr("event_id", &event.event_id)
-        .attr("waiting_minutes", waiting_minutes.to_string())
-        .child(
-            "note",
-            "nobody in the group has answered this post and you lead the group. message.group (op: post, in_reply_to this event) answers it.",
-        )
-        .child("body", body)
-        .render()
+    format!(
+        "[owed_reply]\nfrom: {}:{}\nthread_id: {}\nevent_id: {}\nwaiting_minutes: {waiting_minutes}\n\
+         note: nobody in the group has answered this post and you lead the group. \
+         Answer it with group_thread post (in_reply_to this event), or name in one line \
+         the member who should and mention them.\nbody: {body}\n[/owed_reply]",
+        event.actor_kind, event.actor_id, event.thread_id, event.event_id
+    )
 }
 
 /// What a deferred wake did: handed over, found moot, or pushed back because
@@ -617,14 +562,6 @@ async fn first_responder_busy(d: &Shared, event_id: &str) -> bool {
     false
 }
 
-/// A member as group envelopes name it: `mobile-design (Sashy)`.
-fn member_label(id: &str, nickname: Option<&str>) -> String {
-    match nickname.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(nick) => format!("{id} ({nick})"),
-        None => id.to_string(),
-    }
-}
-
 /// Hand one scheduled group wake to its agent's session. A deferred wake
 /// whose post already has a reply is skipped — that is the claim window.
 async fn deliver_group(
@@ -633,55 +570,17 @@ async fn deliver_group(
 ) -> Result<GroupWake, String> {
     let event = &pending.event;
     let agent_id = pending.recipient_id.as_str();
-    let now = chrono::Utc::now().to_rfc3339();
-    if d.store.group_wake_snoozed(pending, &now).unwrap_or(false)
-        || d.store
-            .get_group(&event.thread_id)
-            .ok()
-            .flatten()
-            .is_none_or(|group| group.archived_at.is_some())
-    {
-        return Ok(GroupWake::Skipped);
-    }
     if pending.recipient_kind == "group_unanswered" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
+        if d.store.group_has_replies(&event.event_id).unwrap_or(false) {
             return Ok(GroupWake::Skipped);
         }
         let waiting = chrono::DateTime::parse_from_rfc3339(&event.created_at)
             .map(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_minutes())
             .unwrap_or_default();
-        if agent_id != crate::lead::SESSION_ID {
-            let body = event
-                .payload
-                .get("body")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
-                agent_id: agent_id.to_string(),
-                kind: "group".to_string(),
-                thread_id: Some(event.thread_id.clone()),
-                reply_thread: Some(event.thread_id.clone()),
-                source_ref: Some(format!("unanswered:{}", event.event_id)),
-                priority: 30,
-                is_mention: true,
-                summary: format!(
-                    "Unanswered in group for {waiting}m [msg:{}]: {body}",
-                    event.event_id
-                ),
-                payload: Some(serde_json::json!({
-                    "event_id": event.event_id,
-                    "group_id": event.thread_id,
-                    "unanswered_minutes": waiting,
-                })),
-                deadline_at: None,
-                wake: true,
-            };
-            d.store
-                .enqueue_desk_event(&desk_event, &now)
-                .map_err(|e| format!("enqueue group_unanswered for `{agent_id}`: {e}"))?;
-            return Ok(GroupWake::Delivered);
-        }
         let envelope = group_unanswered_envelope(event, waiting);
+        if agent_id != crate::mission_control::SESSION_ID {
+            super::direct::ensure_agent_inbox(d, agent_id).await?;
+        }
         let session_id = super::direct::recipient_session_id(agent_id);
         let Some((tx, _path, _stream)) = d.ensure_live(&session_id).await else {
             return Err(format!("could not start inbox session `{session_id}`"));
@@ -690,10 +589,14 @@ async fn deliver_group(
         super::direct::deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
         return Ok(GroupWake::Delivered);
     }
-    if pending.recipient_kind == "group_deferred" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
-            return Ok(GroupWake::Skipped);
-        }
+    let replies = if pending.recipient_kind == "group_deferred" {
+        d.store
+            .group_post_replies(&event.event_id)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if pending.recipient_kind == "group_deferred" && replies.is_empty() {
         let age = chrono::DateTime::parse_from_rfc3339(&event.created_at)
             .map(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds())
             .unwrap_or(i64::MAX);
@@ -712,8 +615,7 @@ async fn deliver_group(
         .as_ref()
         .map(|group| group.title.clone())
         .unwrap_or_default();
-    let root = crate::coordination::agents_root(&d.lead_root);
-    let nicknames = d.store.agent_nicknames().unwrap_or_default();
+    let root = crate::coordination::agents_root(&d.mission_control_root);
     let members: Vec<(String, String)> = group
         .as_ref()
         .map(|group| {
@@ -722,19 +624,12 @@ async fn deliver_group(
                 .iter()
                 .filter(|m| m.kind == "agent")
                 .map(|m| {
-                    let summary = match group.roles.iter().find(|r| r.agent_id == m.id) {
-                        Some(role) => format!("scope: {}", role.scope),
-                        None => crate::coordination::AgentHome::new(root.clone(), &m.id)
-                            .ok()
-                            .and_then(|home| home.read_identity().ok())
-                            .map(|text| crate::coordination_tools::identity_summary(&text))
-                            .unwrap_or_default(),
-                    };
-                    let mut label = member_label(&m.id, nicknames.get(&m.id).map(String::as_str));
-                    if group.lead.as_deref() == Some(m.id.as_str()) {
-                        label.push_str(" [group lead]");
-                    }
-                    (label, summary)
+                    let summary = crate::coordination::AgentHome::new(root.clone(), &m.id)
+                        .ok()
+                        .and_then(|home| home.read_identity().ok())
+                        .map(|text| crate::coordination_tools::identity_summary(&text))
+                        .unwrap_or_default();
+                    (m.id.clone(), summary)
                 })
                 .collect()
         })
@@ -754,107 +649,12 @@ async fn deliver_group(
         "group_peer" => GroupWakeKind::Peer,
         _ => GroupWakeKind::Optional,
     };
-    let lead = d
-        .store
-        .open_group_round(&event.thread_id)
-        .ok()
-        .flatten()
-        .map(|round| round.lead_agent)
-        .or_else(|| d.store.group_round_lead(&event.thread_id).ok().flatten());
+    let lead = d.store.group_round_lead(&event.thread_id).ok().flatten();
     let lead = lead.as_deref().map(|lead| (lead, lead == agent_id));
-    if agent_id != crate::lead::SESSION_ID {
-        let body = event
-            .payload
-            .get("body")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let sender = match event.actor_kind.as_str() {
-            "human" => "human".to_string(),
-            "agent" => event.actor_id.clone(),
-            other => format!("{other}:{}", event.actor_id),
-        };
-        let explicitly_mentioned = event
-            .payload
-            .get("mentions")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().filter_map(serde_json::Value::as_str).any(|m| {
-                    let norm = m.trim().trim_start_matches('@');
-                    norm.eq_ignore_ascii_case(agent_id) || norm.eq_ignore_ascii_case("everyone")
-                })
-            })
-            || body
-                .to_ascii_lowercase()
-                .contains(&format!("@{}", agent_id.to_ascii_lowercase()))
-            || body.to_ascii_lowercase().contains("@everyone");
-        let is_lead = lead.is_some_and(|(_, mine)| mine);
-        let context_only = wake != GroupWakeKind::Asked;
-        let lead_tag = if is_lead {
-            " (you lead)"
-        } else if context_only {
-            " (context: not asked of you; react or stay silent unless you add something new)"
-        } else {
-            ""
-        };
-        let priority = match wake {
-            GroupWakeKind::Asked if event.actor_kind == "human" => 30,
-            GroupWakeKind::Asked => 25,
-            GroupWakeKind::Peer | GroupWakeKind::Optional => 10,
-        };
-        let summary = if let Some(reaction) = event
-            .payload
-            .get("reaction")
-            .and_then(serde_json::Value::as_str)
-        {
-            format!(
-                "[{title}] {sender} reacted :{reaction} [msg:{}]",
-                event.event_id
-            )
-        } else {
-            format!(
-                "[{title}] {sender} [msg:{}]{lead_tag}: {body}",
-                event.event_id
-            )
-        };
-        let mut payload = serde_json::json!({
-            "event_id": event.event_id,
-            "from": format!("{}:{}", event.actor_kind, event.actor_id),
-            "group_id": event.thread_id,
-            "is_lead": is_lead,
-            "open_thread_owner": agent_id,
-        });
-        payload["origin_message_id"] = serde_json::json!(event.event_id);
-        payload["open_thread_eligible"] = serde_json::json!(
-            wake == GroupWakeKind::Asked
-                && event.actor_kind == "human"
-                && event.payload.get("reaction").is_none_or(|r| r.is_null())
-                && !crate::coordination::unsend::is_unsent(&event.payload)
-        );
-        if wake == GroupWakeKind::Asked
-            && event.actor_kind == "human"
-            && event.payload.get("reaction").is_none_or(|r| r.is_null())
-        {
-            payload["awaits_reply"] = serde_json::json!(true);
-        }
-        let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
-            agent_id: agent_id.to_string(),
-            kind: "group".to_string(),
-            thread_id: Some(event.thread_id.clone()),
-            reply_thread: Some(event.thread_id.clone()),
-            source_ref: Some(event.event_id.clone()),
-            priority,
-            is_mention: wake == GroupWakeKind::Asked && explicitly_mentioned,
-            summary,
-            payload: Some(payload),
-            deadline_at: None,
-            wake: !context_only,
-        };
-        d.store
-            .enqueue_desk_event(&desk_event, &now)
-            .map_err(|e| format!("enqueue group desk event for `{agent_id}`: {e}"))?;
-        return Ok(GroupWake::Delivered);
+    let envelope = group_message_envelope(event, &title, wake, &history, &members, &replies, lead);
+    if agent_id != crate::mission_control::SESSION_ID {
+        super::direct::ensure_agent_inbox(d, agent_id).await?;
     }
-    let envelope = group_message_envelope(event, &title, wake, &history, &members, &[], lead);
     let session_id = super::direct::recipient_session_id(agent_id);
     let Some((tx, _path, _stream)) = d.ensure_live(&session_id).await else {
         return Err(format!("could not start inbox session `{session_id}`"));
@@ -875,229 +675,11 @@ async fn deliver_group(
     Ok(GroupWake::Delivered)
 }
 
-const ROUND_FAILOVER_PRIORITY: i64 = 40;
-const ROUND_CHECK_EVERY_TICKS: u64 = 10;
-
-/// Why a round's lead is passed over, or None while it still has time.
-fn round_failover_reason(
-    round: &crate::coordination::GroupRound,
-    lead_limited: bool,
-    lead_snoozed: bool,
-    picked_up: bool,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<&'static str> {
-    if lead_limited {
-        return Some("is rate-limited");
-    }
-    if lead_snoozed {
-        return Some("has snoozed this group");
-    }
-    let opened = chrono::DateTime::parse_from_rfc3339(&round.opened_at).ok()?;
-    let waited = (now - opened.with_timezone(&chrono::Utc)).num_seconds();
-    if picked_up {
-        return (waited >= crate::coordination::groups::GROUP_UNANSWERED_SECONDS)
-            .then_some("did not answer within 10 min");
-    }
-    (waited >= crate::coordination::GROUP_ROUND_ACK_SECONDS)
-        .then_some("did not pick it up within 90s")
-}
-
-/// The members after `lead` in rotation order, the lead itself last out.
-fn rotation_after(agents: &[String], lead: &str) -> Vec<String> {
-    let start = agents.iter().position(|a| a == lead).map_or(0, |i| i + 1);
-    agents[start..]
-        .iter()
-        .chain(agents[..start].iter())
-        .filter(|a| a.as_str() != lead)
-        .cloned()
-        .collect()
-}
-
-/// Who may take a passed-over round, in order: whoever assigned it first,
-/// then the rotation. None once the round has failed over once per member.
-fn failover_order(
-    agents: &[String],
-    round: &crate::coordination::GroupRound,
-) -> Option<Vec<String>> {
-    let assigner = round
-        .assigned_by
-        .clone()
-        .filter(|by| by != &round.lead_agent && agents.contains(by));
-    if round.failover_count >= agents.len() as i64 {
-        return None;
-    }
-    let rest = rotation_after(agents, &round.lead_agent)
-        .into_iter()
-        .filter(|a| Some(a) != assigner.as_ref());
-    Some(assigner.clone().into_iter().chain(rest).collect())
-}
-
-/// Per-round lead failover: a round whose lead is rate-limited, has snoozed
-/// the group, or has not engaged within
-/// [`crate::coordination::GROUP_ROUND_ACK_SECONDS`], passes to the next
-/// available member for that round only. When nobody can take it, the round
-/// stalls with one notice in the group.
-async fn check_round_failovers(d: &Shared) {
-    let rounds = match d.store.list_unacked_group_rounds() {
-        Ok(rounds) => rounds,
-        Err(error) => {
-            eprintln!("[coordination] list group rounds: {error}");
-            return;
-        }
-    };
-    for round in rounds {
-        let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
-            continue;
-        };
-        if d.store
-            .has_agent_reply_after(&round.thread_id, post.sequence)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let limited = super::routing_routes::is_desk_profile_limited(d, &round.lead_agent).await;
-        let now = chrono::Utc::now();
-        let snoozed = d
-            .store
-            .group_wake_snoozed(
-                &crate::coordination::PendingDirectMessage {
-                    event: post.clone(),
-                    recipient_kind: "group".into(),
-                    recipient_id: round.lead_agent.clone(),
-                },
-                &now.to_rfc3339(),
-            )
-            .unwrap_or(false);
-        let picked_up = d
-            .store
-            .desk_picked_up_group(&round.lead_agent, &round.thread_id, &round.opened_at)
-            .unwrap_or(false);
-        let Some(reason) = round_failover_reason(&round, limited, snoozed, picked_up, now) else {
-            continue;
-        };
-        let Some(group) = d.store.get_group(&round.thread_id).ok().flatten() else {
-            continue;
-        };
-        let agents: Vec<String> = group
-            .members
-            .iter()
-            .filter(|m| m.kind == "agent")
-            .map(|m| m.id.clone())
-            .collect();
-        let now_s = now.to_rfc3339();
-        let mut next = None;
-        if let Some(order) = failover_order(&agents, &round) {
-            for candidate in order {
-                if candidate == crate::lead::SESSION_ID
-                    || d.store
-                        .is_group_snoozed(&candidate, &round.thread_id, &now_s)
-                        .unwrap_or(true)
-                    || d.store
-                        .get_agent(&candidate)
-                        .ok()
-                        .flatten()
-                        .is_none_or(|a| {
-                            matches!(
-                                a.status,
-                                crate::coordination::types::AgentStatus::Paused
-                                    | crate::coordination::types::AgentStatus::Disabled
-                            )
-                        })
-                    || super::routing_routes::is_desk_profile_limited(d, &candidate).await
-                {
-                    continue;
-                }
-                next = Some(candidate);
-                break;
-            }
-        }
-        match next {
-            Some(next) => {
-                if !d
-                    .store
-                    .failover_group_round(&round.round_id, &round.lead_agent, &next, &now_s)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let event = crate::coordination::desk_inbox::NewDeskEvent {
-                    agent_id: next.clone(),
-                    kind: "round".into(),
-                    thread_id: Some(round.thread_id.clone()),
-                    reply_thread: Some(round.thread_id.clone()),
-                    priority: ROUND_FAILOVER_PRIORITY,
-                    is_mention: true,
-                    summary: format!(
-                        "You lead this round in \"{}\" ({} {reason}). Answer post {} via message.group, or event.release.",
-                        group.title.chars().take(30).collect::<String>(),
-                        round.lead_agent,
-                        post.event_id
-                    ),
-                    payload: Some(serde_json::json!({
-                        "round_id": round.round_id,
-                        "from_lead": round.lead_agent,
-                        "reason": reason,
-                        "event_id": post.event_id,
-                    })),
-                    wake: true,
-                    ..Default::default()
-                };
-                if let Err(error) = d.store.enqueue_desk_event(&event, &now_s) {
-                    eprintln!("[coordination] round failover event for {next}: {error}");
-                }
-            }
-            None => {
-                if !d
-                    .store
-                    .stall_group_round(&round.round_id, &round.lead_agent)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                post_round_stalled_notice(d, &round, limited);
-            }
-        }
-    }
-}
-
-/// The one notice a round gets when its lead is passed over and no other
-/// member can take it.
-fn post_round_stalled_notice(d: &Shared, round: &crate::coordination::GroupRound, limited: bool) {
-    let body = if limited {
-        "Every agent in this group is rate-limited or unavailable right now, so this round is on hold. Post again or @mention an agent once a limit resets."
-    } else {
-        "Nobody in this group has picked up this round and no other agent is available to take it. Post again or @mention an agent to retry."
-    };
-    let posted = d.store.post_group_card(
-        &round.thread_id,
-        ("agent", round.lead_agent.as_str()),
-        body,
-        Some(serde_json::json!({"notice": "round_stalled", "round_id": round.round_id})),
-        &format!("round-stalled:{}", round.round_id),
-        &chrono::Utc::now().to_rfc3339(),
-    );
-    match posted {
-        Ok(saved) => {
-            let _ = d.coordination_events.send(saved.clone());
-            crate::session::emit_device_event(serde_json::json!({
-                "kind": "coordination_event",
-                "event": saved,
-            }));
-        }
-        Err(error) => eprintln!("[coordination] round stalled notice: {error}"),
-    }
-}
-
 /// Deliver every scheduled-but-undelivered group wake. Same shape as the
 /// direct-message loop: read the pending set, hand each over, record the
 /// outcome durably.
 pub async fn group_dispatch_loop(d: Shared) {
-    let mut ticks = 0u64;
     loop {
-        if ticks.is_multiple_of(ROUND_CHECK_EVERY_TICKS) {
-            check_round_failovers(&d).await;
-        }
-        ticks = ticks.wrapping_add(1);
         let now = chrono::Utc::now().to_rfc3339();
         match d
             .store
@@ -1108,26 +690,8 @@ pub async fn group_dispatch_loop(d: Shared) {
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_group(&d, &message).await {
                         Ok(GroupWake::Postponed) => {}
-                        Ok(GroupWake::Delivered) => {
+                        Ok(GroupWake::Delivered | GroupWake::Skipped) => {
                             let _ = d.store.mark_direct_delivered(
-                                &message.event.event_id,
-                                &message.recipient_kind,
-                                &message.recipient_id,
-                                &at,
-                            );
-                            crate::session::emit_device_event(serde_json::json!({
-                                "kind": "coordination_event",
-                                "event": {
-                                    "event_type": "group_message.delivered",
-                                    "event_id": message.event.event_id,
-                                    "thread_id": message.event.thread_id,
-                                    "agent_id": message.recipient_id,
-                                    "at": at,
-                                },
-                            }));
-                        }
-                        Ok(GroupWake::Skipped) => {
-                            let _ = d.store.mark_group_wake_skipped(
                                 &message.event.event_id,
                                 &message.recipient_kind,
                                 &message.recipient_id,
@@ -1157,72 +721,6 @@ pub async fn group_dispatch_loop(d: Shared) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_round_fails_over_on_limit_snooze_or_timeout_only() {
-        let now = chrono::Utc::now();
-        let round = |opened: chrono::DateTime<chrono::Utc>| crate::coordination::GroupRound {
-            round_id: "r".into(),
-            thread_id: "group:g".into(),
-            lead_agent: "a".into(),
-            opened_at: opened.to_rfc3339(),
-            latest_event_id: "e".into(),
-            lead_acked_at: None,
-            lead_decision: None,
-            failover_count: 0,
-            status: "open".into(),
-            assigned_by: None,
-        };
-        let fresh = round(now - chrono::Duration::seconds(10));
-        assert_eq!(
-            super::round_failover_reason(&fresh, false, false, false, now),
-            None
-        );
-        assert_eq!(
-            super::round_failover_reason(&fresh, true, false, false, now),
-            Some("is rate-limited")
-        );
-        assert_eq!(
-            super::round_failover_reason(&fresh, false, true, false, now),
-            Some("has snoozed this group")
-        );
-        let stale = round(now - chrono::Duration::seconds(91));
-        assert!(super::round_failover_reason(&stale, false, false, false, now).is_some());
-        assert_eq!(
-            super::round_failover_reason(&stale, false, false, true, now),
-            None
-        );
-    }
-
-    #[test]
-    fn an_assigned_round_fails_back_to_its_assigner_first() {
-        let agents: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
-        let mut round = crate::coordination::GroupRound {
-            round_id: "r".into(),
-            thread_id: "group:g".into(),
-            lead_agent: "b".into(),
-            opened_at: chrono::Utc::now().to_rfc3339(),
-            latest_event_id: "e".into(),
-            lead_acked_at: None,
-            lead_decision: None,
-            failover_count: 0,
-            status: "open".into(),
-            assigned_by: None,
-        };
-        assert_eq!(
-            super::failover_order(&agents, &round).unwrap(),
-            ["c", "d", "a"]
-        );
-        round.assigned_by = Some("d".into());
-        assert_eq!(
-            super::failover_order(&agents, &round).unwrap(),
-            ["d", "c", "a"]
-        );
-        round.failover_count = 4;
-        assert!(
-            super::failover_order(&agents, &round).is_none(),
-            "an assigned round is capped like any other"
-        );
-    }
 
     #[test]
     fn group_added_notice_names_members_and_says_no_reply() {
@@ -1248,14 +746,12 @@ mod tests {
             last_event_at: None,
             unread: 0,
             last_message: None,
-            status: "active",
-            archived_at: None,
-            roles: Vec::new(),
         };
         let e = super::group_added_envelope(&group);
-        assert!(e.starts_with("<group_added thread_id=\"group:1\" title=\"jh\" members=\"x-scout, snippet\" lead=\"snippet\">"));
-        assert!(e.contains("no post is expected"));
-        assert!(e.ends_with("</group_added>"));
+        assert!(e.starts_with("[group_added]\nthread_id: group:1\ntitle: jh\n"));
+        assert!(e.contains("members: x-scout, snippet\nlead: snippet\n"));
+        assert!(e.contains("do not post"));
+        assert!(e.ends_with("[/group_added]"));
     }
 
     use super::*;
@@ -1436,8 +932,8 @@ mod tests {
         assert!(env.contains("already been answered"));
         assert!(env.contains("- snippet: I'll take the scripts"));
         let peer = group_message_envelope(&reply, "t", GroupWakeKind::Peer, &[], &[], &[], None);
-        assert!(peer.contains("reply_expected=\"false\""));
-        assert!(peer.contains("not asked to answer"));
+        assert!(peer.contains("reply_expected: false"));
+        assert!(peer.contains("heartbeat"));
     }
 
     #[test]
@@ -1477,15 +973,15 @@ mod tests {
             None,
         );
         for field in [
-            "thread_id=\"group:x\"",
-            "title=\"build\"",
-            "<members>a: Reviews Rust PRs.; b</members>",
-            "from=\"human:human\"",
-            "mentions=\"b\"",
-            "in_reply_to=\"p0\"",
-            "reply_expected=\"true\"",
-            "waiting on the group",
-            "<body>hi</body>",
+            "thread_id: group:x",
+            "title: build",
+            "members: a (Reviews Rust PRs.); b",
+            "from: human:human",
+            "mentions: b",
+            "in_reply_to: p0",
+            "reply_expected: true",
+            "say in one line what you are taking",
+            "body: hi",
         ] {
             assert!(expected.contains(field), "missing {field} in {expected}");
         }
@@ -1499,8 +995,8 @@ mod tests {
             None,
         );
         assert!(!deferred.contains("members:"));
-        assert!(deferred.contains("a member posted this to the group"));
-        assert!(deferred.contains("reply_expected=\"false\""));
+        assert!(deferred.contains("do not redo it"));
+        assert!(deferred.contains("reply_expected: false"));
         assert!(!deferred.contains("lead:"));
         let led = group_message_envelope(
             &event,
@@ -1511,7 +1007,7 @@ mod tests {
             &[],
             Some(("b", true)),
         );
-        assert!(led.contains("<lead agent=\"you\">You lead this round"));
+        assert!(led.contains("lead: you. You lead this round"));
         let other = group_message_envelope(
             &event,
             "build",
@@ -1521,7 +1017,12 @@ mod tests {
             &[],
             Some(("b", false)),
         );
-        assert!(other.contains("<lead agent=\"b\">owns this round's follow-ups"));
+        assert!(other.contains("lead: b (owns this round's follow-ups"));
+        assert!(
+            deferred.contains(
+                "join only if you add something: an answer, a relevant view, a correction."
+            )
+        );
     }
 
     /// The wake carries the thread's recent history like a DM wake does, with
@@ -1579,20 +1080,20 @@ mod tests {
             &[],
             None,
         );
-        assert!(env.contains("<history messages=\"2\" order=\"oldest first\">"));
-        assert!(env.contains("1 agent:a: first post"));
-        assert!(env.contains("2 human:human: second post"));
+        assert!(env.contains("history: last 2 message(s), oldest first"));
+        assert!(env.contains("  1 [agent] a: first post"));
+        assert!(env.contains("  2 [human] human: second post"));
         assert!(!env.contains("auto ack"));
-        assert!(env.contains("Recent history only; use read.thread for more."));
-        let digest_at = env.find("<history").expect("digest present");
-        let body_at = env.find("<body>wake body</body>").expect("body present");
+        assert!(env.contains("Recent history only; use read_chat for more."));
+        let digest_at = env.find("history:").expect("digest present");
+        let body_at = env.find("body: wake body").expect("body present");
         assert!(digest_at < body_at, "body must stay last: {env}");
-        assert!(env.ends_with("</group_message>"));
+        assert!(env.ends_with("[/group_message]"));
 
         let env =
             group_message_envelope(&event, "build", GroupWakeKind::Asked, &[], &[], &[], None);
-        assert!(env.contains("<history>(first message in this conversation)</history>"));
-        assert!(env.find("<history").unwrap() < env.find("<body>wake body</body>").unwrap());
+        assert!(env.contains("history: (first message in this conversation)"));
+        assert!(env.find("history:").unwrap() < env.find("body: wake body").unwrap());
     }
 
     #[test]

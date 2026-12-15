@@ -56,8 +56,6 @@ pub struct HeldPing {
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -95,33 +93,17 @@ pub struct UserCall {
     pub until: i64,
 }
 
-fn default_answer_by() -> String {
-    crate::lead::SESSION_ID.to_string()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueuedAnswer {
     pub session_id: String,
     pub answer: String,
-    #[serde(default = "default_answer_by")]
-    pub by: String,
 }
 
-pub fn queue_answer(session_id: &str, answer: &str, by: &str) -> Result<(), String> {
-    queue_answer_in(&store()?, session_id, answer, by)
-}
-
-pub fn queue_answer_in(
-    store: &Store,
-    session_id: &str,
-    answer: &str,
-    by: &str,
-) -> Result<(), String> {
-    update_in(store, |state| {
+pub fn queue_answer(session_id: &str, answer: &str) -> Result<(), String> {
+    update(|state| {
         state.answers.push(QueuedAnswer {
             session_id: session_id.to_string(),
             answer: answer.to_string(),
-            by: by.to_string(),
         })
     })
 }
@@ -201,7 +183,7 @@ fn user_state_line() -> String {
             format!(" ({})", call.about)
         };
         return format!(
-            " THE USER IS ON A CALL{about}, {} minutes in, held for {} more unless they say it ended (then ambient.on_call ended). Their speech reaches you only when they use your wake word, speak is off, and pings wait unless urgent. Hold new work for a worker until they ask for it.",
+            " THE USER IS ON A CALL{about}, {} minutes in, held for {} more unless they say it ended (then user_on_call ended). Their speech reaches you only when they use your wake word, speak is off, and pings wait unless urgent. Hold new work for a worker until they ask for it.",
             (now - call.since) / 60,
             (call.until - now) / 60
         );
@@ -214,8 +196,27 @@ fn user_state_line() -> String {
     }
 }
 
+const STANDING_RULES: &str = "## Standing rules";
+
+/// The brief's standing rules, which travel in every briefing so a worker can't miss a correction.
+pub fn standing_rules_note() -> String {
+    let brief = read_brief();
+    let Some(start) = brief.find(STANDING_RULES) else {
+        return String::new();
+    };
+    let body = &brief[start + STANDING_RULES.len()..];
+    let body = body.split("\n## ").next().unwrap_or("").trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let body: String = body.chars().take(2500).collect();
+    format!("\n\nThe user's standing rules (these apply to this work):\n{body}")
+}
+
 pub fn brief_path() -> PathBuf {
-    crate::config::snippet_home().join("lead").join("brief.md")
+    crate::config::snippet_home()
+        .join("mission-control")
+        .join("brief.md")
 }
 
 pub fn read_brief() -> String {
@@ -248,7 +249,7 @@ pub fn user_now(settings: &AutonomySettings) -> chrono::DateTime<chrono::FixedOf
     chrono::Utc::now().with_timezone(&offset_or_local(settings.utc_offset_minutes))
 }
 
-/// The user's UTC offset as set in Lead's settings, if any.
+/// The user's UTC offset as set in Mission Control's settings, if any.
 pub fn user_offset_minutes() -> Option<i32> {
     load().settings.utc_offset_minutes
 }
@@ -304,39 +305,25 @@ pub fn quiet_ends_after(
     }
 }
 
-fn emit(
-    title: &str,
-    message: &str,
-    kind: &str,
-    urgent: bool,
-    agent: &str,
-    source_key: Option<&str>,
-) {
-    let mut event = json!({
+fn emit(title: &str, message: &str, kind: &str, urgent: bool, agent: &str) {
+    crate::session::emit_device_event(json!({
         "kind": "ping",
-        "session": crate::lead::SESSION_ID,
+        "session": crate::mission_control::SESSION_ID,
         "agent": agent,
         "channel": "push",
         "title": title,
         "message": message,
         "ping_kind": kind,
         "urgent": urgent || kind == "urgent",
-    });
-    if let Some(key) = source_key {
-        event["source_key"] = json!(key);
-    }
-    crate::session::emit_device_event(event);
+    }));
 }
 
-/// `source_key` ties a ping to the message it announces, so unsending that
-/// message can withdraw it.
 pub fn hold_ping_in(
     store: &Store,
     agent: &str,
     title: &str,
     message: &str,
     kind: &str,
-    source_key: Option<&str>,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
     update_in(store, |state| {
@@ -346,17 +333,8 @@ pub fn hold_ping_in(
             kind: kind.to_string(),
             at: now,
             agent: Some(agent.to_string()),
-            source_key: source_key.map(str::to_string),
         });
     })
-}
-
-pub fn drop_held_pings_in(store: &Store, source_key: &str) {
-    let _ = update_in(store, |state| {
-        state
-            .held_pings
-            .retain(|p| p.source_key.as_deref() != Some(source_key));
-    });
 }
 
 pub fn send_ping_in(
@@ -366,19 +344,18 @@ pub fn send_ping_in(
     message: &str,
     kind: &str,
     urgent: bool,
-    source_key: Option<&str>,
 ) -> Result<(), String> {
     update_in(store, |state| {
         state.pings_sent += 1;
     })?;
-    emit(title, message, kind, urgent, agent, source_key);
+    emit(title, message, kind, urgent, agent);
     Ok(())
 }
 
 pub fn ping(title: &str, message: &str, kind: &str) -> Result<&'static str, String> {
     let s = store()?;
     let now = chrono::Utc::now().timestamp();
-    let agent = crate::lead::SESSION_ID;
+    let agent = crate::mission_control::SESSION_ID;
     update_in(&s, |state| {
         let call = state.user_call.as_ref().is_some_and(|c| c.until > now);
         if kind != "urgent" && (call || in_quiet_hours(&state.settings)) {
@@ -388,12 +365,11 @@ pub fn ping(title: &str, message: &str, kind: &str) -> Result<&'static str, Stri
                 kind: kind.to_string(),
                 at: now,
                 agent: Some(agent.to_string()),
-                source_key: None,
             });
             "held"
         } else {
             state.pings_sent += 1;
-            emit(title, message, kind, kind == "urgent", agent, None);
+            emit(title, message, kind, kind == "urgent", agent);
             "sent"
         }
     })
@@ -412,14 +388,16 @@ pub fn release_held_pings() {
     match held.len() {
         0 => {}
         1 => {
-            let agent = held[0].agent.as_deref().unwrap_or(crate::lead::SESSION_ID);
+            let agent = held[0]
+                .agent
+                .as_deref()
+                .unwrap_or(crate::mission_control::SESSION_ID);
             emit(
                 &held[0].title,
                 &held[0].message,
                 &held[0].kind,
                 held[0].kind == "urgent",
                 agent,
-                held[0].source_key.as_deref(),
             );
         }
         n => {
@@ -429,8 +407,7 @@ pub fn release_held_pings() {
                 &lines.join("\n"),
                 "update",
                 false,
-                crate::lead::SESSION_ID,
-                None,
+                crate::mission_control::SESSION_ID,
             );
         }
     }
@@ -556,7 +533,7 @@ fn mode_status() -> String {
         _ => String::new(),
     };
     format!(
-        "Automated wakes are on: you're woken every {} minutes{quiet} (in quiet hours only when something changed).{} The user may be away and doesn't watch this chat: reach them with message.push to keep working while they think, or ask_user when nothing worthwhile can move without their answer (it blocks you and your wakes until they reply). When they message you directly they are here, so answer in your reply as usual.",
+        "Automated wakes are on: you're woken every {} minutes{quiet} (in quiet hours only when something changed).{} The user may be away and doesn't watch this chat: reach them with ping_user to keep working while they think, or ask_user when nothing worthwhile can move without their answer (it blocks you and your wakes until they reply). When they message you directly they are here, so answer in your reply as usual.",
         settings.round_minutes,
         next_wake_status(&state)
     )

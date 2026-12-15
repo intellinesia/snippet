@@ -36,7 +36,7 @@ fn durable_notification_journal_deduplicates_and_survives_reopen() {
 
 #[test]
 fn notification_policy_pagination_expiry_and_legacy_filtering() {
-    let mut settings = crate::lead::ControlSettings::default();
+    let mut settings = crate::mission_control::ControlSettings::default();
     settings.notification_policy = "all_sessions".into();
     let future = chrono::Utc::now().timestamp() + 100;
     let row = |id, expiry| json!({"event_id":id,"notification_id":"uuid","expires_at":expiry,"destination":{"type":"session","id":"worker"}});
@@ -55,9 +55,9 @@ fn notification_policy_pagination_expiry_and_legacy_filtering() {
     assert_eq!(page["next_cursor"], 4);
     assert_eq!(page["has_more"], false);
     assert!(page["events"].as_array().unwrap().is_empty());
-    settings.notification_policy = "lead_only".into();
+    settings.notification_policy = "mission_control_only".into();
     assert!(!notification_allowed(&settings, &rows[2]));
-    settings.lead_session_id = Some("worker".into());
+    settings.mission_control_session_id = Some("worker".into());
     assert!(notification_allowed(&settings, &rows[2]));
 }
 
@@ -89,7 +89,7 @@ fn actionable_candidates_do_not_include_ui_only_events() {
     );
     assert_eq!(mention["title"], "scout mentioned you");
     assert!(notification_allowed(
-        &crate::lead::ControlSettings::default(),
+        &crate::mission_control::ControlSettings::default(),
         &mention
     ));
     for payload in [
@@ -122,58 +122,4 @@ fn finished_notifications_skip_inbox_sessions_and_their_lanes() {
         notification_candidate(&json!({"kind": "idle", "session": "project-1/conversations/abc"}))
             .is_some()
     );
-}
-
-#[test]
-fn finished_notifications_skip_project_lanes() {
-    let lane = "project-1/conversations/abc/lanes/lane-355";
-    for kind in ["done", "idle"] {
-        assert!(
-            notification_candidate(&json!({"kind": kind, "session": lane})).is_none(),
-            "{kind}"
-        );
-    }
-}
-
-#[test]
-fn unsend_frames_never_notify_and_revoked_rows_leave_replay() {
-    let unsent = json!({"kind": "coordination_event", "event": {
-        "event_id": "e1", "thread_id": "group:g", "event_type": "group_message",
-        "payload": {"body": "", "from_kind": "agent", "from_id": "a", "mentions": ["human"],
-                    "unsent": {"at": "t", "by_kind": "agent", "by_id": "a"}}}});
-    assert!(notification_candidate(&unsent).is_none());
-    assert!(notification_candidate(&json!({"kind": "message_unsent", "event_id": "e1"})).is_none());
-    assert!(
-        notification_candidate(&json!({"kind": "notification_revoked", "notification_ids": ["n"]}))
-            .is_none()
-    );
-
-    let store = crate::store::Store::open_in_memory().unwrap();
-    let mut settings = crate::lead::ControlSettings::default();
-    settings.notification_policy = "all_sessions".into();
-    let shown = store
-        .append_notification_event(
-            json!({"kind": "group_mention", "body": "secret", "source_key": "e1",
-            "destination": {"type": "conversation", "id": "group:g"}}),
-            86400,
-        )
-        .unwrap();
-    let before = notification_page_from_store(&store, &settings, 0, 10).unwrap();
-    assert_eq!(before["events"].as_array().unwrap().len(), 1);
-    store
-        .with_connection(|conn| {
-            conn.execute(
-                "UPDATE notification_journal SET payload_json = json_set(json_remove(payload_json, '$.body'), '$.revoked_at', 1)",
-                [],
-            )
-        })
-        .unwrap();
-    for page in [
-        notification_page_from_store(&store, &settings, 0, 10).unwrap(),
-        notification_tuple_page(&store, &settings, 0, 0, 10).unwrap(),
-    ] {
-        assert!(page["events"].as_array().unwrap().is_empty());
-        assert_eq!(page["revoked"], json!([shown["notification_id"]]));
-        assert!(!page.to_string().contains("secret"));
-    }
 }

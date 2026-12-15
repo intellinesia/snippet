@@ -63,13 +63,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // While a live mutating tool waits for approval (manual mode), keys are y/n/Esc only,
-    // leaving Ctrl chords (Ctrl+C/Ctrl+Q) and disconnected sessions unblocked.
-    if app.screen == Screen::Main
-        && app.agent_alive()
-        && app.pending_approval().is_some()
-        && !key.modifiers.contains(KeyModifiers::CONTROL)
-    {
+    // While a mutating tool waits for approval (manual mode), keys are y/n/Esc only.
+    if app.screen == Screen::Main && app.pending_approval().is_some() {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 let _ = app.send_loop_input(LoopInput::Approve);
@@ -85,11 +80,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
                     .unwrap_or(false);
                 if multi {
                     let _ = app.send_loop_input(LoopInput::ApproveAll);
-                }
-            }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                if app.pending_rule_label().is_some() {
-                    let _ = app.send_loop_input(LoopInput::ApproveRule);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {

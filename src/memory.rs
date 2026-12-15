@@ -130,9 +130,11 @@ impl MemoryRepo {
             kind: ScopeKind::Agent,
             key: format!("agent:{agent_id}"),
             label: agent_id.to_string(),
-            root: crate::coordination::agents_root(&crate::config::snippet_home().join("lead"))
-                .join(agent_id)
-                .join("memory"),
+            root: crate::coordination::agents_root(
+                &crate::config::snippet_home().join("mission-control"),
+            )
+            .join(agent_id)
+            .join("memory"),
         })
     }
 
@@ -198,7 +200,7 @@ impl MemoryRepo {
                 out.push(Self::project_dir(&dir, root));
             }
         }
-        let agents = crate::coordination::agents_root(&home.join("lead"));
+        let agents = crate::coordination::agents_root(&home.join("mission-control"));
         for entry in read_dirs(&agents) {
             if entry.join("memory").is_dir()
                 && let Some(repo) = entry
@@ -591,7 +593,7 @@ impl MemoryRepo {
             return Ok(());
         }
         let line = match title {
-            Some(title) => format!("- {link}: {title}"),
+            Some(title) => format!("- {link} — {title}"),
             None => format!("- {link}"),
         };
         let updated = if text.contains(INDEX_HEADING) {
@@ -616,9 +618,9 @@ pub fn scopes_for(workspace: Option<&Path>, agent: Option<&str>) -> Vec<MemoryRe
     repos
 }
 
-/// The `<memory>` block appended to the system prompt.
+/// The `[memory]` block appended to the system prompt.
 pub fn render_prompt(repos: &[MemoryRepo]) -> String {
-    let mut out = String::from("<memory>\n");
+    let mut out = String::from("[memory]\n");
     for repo in repos {
         let scope = match repo.kind {
             ScopeKind::Global => "Global".to_string(),
@@ -628,13 +630,13 @@ pub fn render_prompt(repos: &[MemoryRepo]) -> String {
             ScopeKind::Task => format!("Task ({})", repo.label),
         };
         out.push_str(&format!(
-            "\n### {scope} memory: {}\nHolds {}.\n\n{}\n",
+            "\n### {scope} memory — {}\nHolds {}.\n\n{}\n",
             repo.root.display(),
             repo.kind.purpose(),
             clip(repo.entry_point().trim(), ENTRY_PROMPT_CHARS)
         ));
     }
-    format!("{}\n</memory>", out.trim_end())
+    out.trim_end().to_string()
 }
 
 /// The project memory folder for a workspace, keyed by its repository so every

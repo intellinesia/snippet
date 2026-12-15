@@ -30,12 +30,7 @@ fn git(workspace: &std::path::Path, args: &[&str]) -> String {
 
 /// The brief a reviewer starts from: the ledger, what the worker claims, which
 /// commits and files changed, where to read the details and what to check.
-pub(super) fn review_brief(
-    task: &Task,
-    state: &TaskState,
-    workspace: &std::path::Path,
-    seated: bool,
-) -> String {
+pub(super) fn review_brief(task: &Task, state: &TaskState, workspace: &std::path::Path) -> String {
     let base = if state.dispatch_rev.is_empty() {
         "HEAD"
     } else {
@@ -45,29 +40,19 @@ pub(super) fn review_brief(
     let commits = git(workspace, &["log", "--oneline", &format!("{base}..HEAD")]);
     let untracked = git(workspace, &["ls-files", "--others", "--exclude-standard"]);
     let report = state.pending_report.clone().unwrap_or_default();
-    let review_tool = if seated {
-        "task.review"
-    } else {
-        "submit_review"
-    };
-    let room = if seated {
-        format!("read.room with thread_id `task:{}`", task.id)
-    } else {
-        format!("message_parent asking for the room of task `{}`", task.id)
-    };
     format!(
         "Review task \"{title}\" (task {id}) before it is accepted. You are read-only: do not change files. The worker says it is done; your job is to find out whether that is true.\n\n\
          {ledger}\n\n\
          worker's report:\n{summary}\n\n\
          workspace: {workspace}\ncommits since dispatch ({base}):\n{commits}\nfiles changed:\n{stat}\nnew untracked files:\n{untracked}\n\n\
-         Read the work yourself: `git -C {workspace} diff {base} -- <path>` for the changes, and {room} for the conversation behind them, including decisions and clarifications made along the way. Don't rely on the report alone.\n\n\
+         Read the work yourself: `git -C {workspace} diff {base} -- <path>` for the changes, and read_coordination_thread with thread_id `task:{id}` for the conversation behind them, including decisions and clarifications made along the way. Don't rely on the report alone.\n\n\
          Checklist:\n\
          1. Is the report true? Re-run what it cites and compare, open any artifact, look at any screenshot with view_image.\n\
          2. Is the scope delivered, and only that? A scope change or something left out needs a good reason in the report or the room. Flag unrelated files, leftovers and anything half-done.\n\
          3. Are there tests for new behaviour, and do they pass?\n\
          4. Anything unsafe, hard-coded or fragile; any claim in the report the diff does not support.\n\
          5. Content work: does it fit the audience, length, tone and definition of good in the ledger? Would its real reader accept it? For ideas and proposals, is each one specific and worth paying for?\n\n\
-         Finish by calling {review_tool} (task_id {id}): verdict approve only if the scope is delivered and the report holds up, and say what you ran; otherwise changes with one finding per problem (file:line, what is wrong, what to do).",
+         Finish by calling submit_review (task_id {id}): verdict approve only if the scope is delivered and the report holds up, and say what you ran; otherwise changes with one finding per problem (file:line, what is wrong, what to do).",
         title = task.title,
         id = task.id,
         ledger = state.render(true),
@@ -76,11 +61,11 @@ pub(super) fn review_brief(
     )
 }
 
-/// review_due envelopes Lead gets before the task goes to the user.
+/// review_due envelopes Mission Control gets before the task goes to the user.
 const MAX_REVIEW_NUDGES: u32 = 3;
 
-/// What the review clock owes a Lead or user verdict: one
-/// `<review_due>` envelope per further timeout (at most three), then the user.
+/// What the review clock owes a Mission Control or user verdict: one
+/// `[review_due]` envelope per further timeout (at most three), then the user.
 /// `None` while the current window is still open or the task was escalated.
 pub(super) fn review_due_action(
     state: &crate::coordination::TaskState,
@@ -111,9 +96,9 @@ pub(super) enum ReviewDue {
     Escalate,
 }
 
-/// Start a reviewer for every task waiting on one, drive the Lead
+/// Start a reviewer for every task waiting on one, drive the Mission Control
 /// and user verdicts on their clock, and hand tasks whose reviewer went quiet
-/// to Lead.
+/// to Mission Control.
 pub(super) async fn drive_reviews(d: &Shared) {
     let Ok(tasks) = d.store.list_tasks(None, Some(&TaskStatus::InReview)) else {
         return;
@@ -134,7 +119,7 @@ pub(super) async fn drive_reviews(d: &Shared) {
                     continue;
                 }
             }
-            VerifyMode::Lead | VerifyMode::User => {
+            VerifyMode::MissionControl | VerifyMode::User => {
                 review_due(d, &task, &state, now).await;
                 continue;
             }
@@ -156,14 +141,14 @@ pub(super) async fn drive_reviews(d: &Shared) {
             crate::review_tools::escalate(
                 &d.store,
                 &task.id,
-                "the reviewer gave no verdict in time; check the work and tasks.review yourself",
+                "the reviewer gave no verdict in time; check the work and submit_review yourself",
                 &stamp,
             );
         }
     }
 }
 
-/// One step of the Lead / user review clock: nag Lead
+/// One step of the Mission Control / user review clock: nag Mission Control
 /// with the report, or after the last nudge put the question to the user.
 async fn review_due(
     d: &Shared,
@@ -183,69 +168,29 @@ async fn review_due(
     let age_minutes = chrono::DateTime::parse_from_rfc3339(&state.review_started_at)
         .map(|at| (now - at.with_timezone(&chrono::Utc)).num_minutes())
         .unwrap_or(0);
-    let owner = task.notification_target();
-    let desk_owned = owner != crate::lead::SESSION_ID;
     match action {
         ReviewDue::Nudge => {
             let nudges = state.review_nudges + 1;
             let _ = d
                 .store
                 .modify_task_state(&task.id, &stamp, |s| s.review_nudges = nudges);
-            let tool = if desk_owned {
-                "task.review"
-            } else {
-                "tasks.review"
-            };
-            let envelope = crate::envelope::Envelope::new("review_due")
-                .attr("task_id", &task.id)
-                .attr("title", &task.title)
-                .attr("in_review_minutes", age_minutes.to_string())
-                .child("report", report)
-                .child("note", format!("No verdict has arrived. {tool} takes verdict approve, or changes with findings."))
-                .render();
-            if desk_owned {
-                tell_review_owner(
-                    d,
-                    task,
-                    &owner,
-                    &envelope,
-                    &format!("review-due:{}:{nudges}", task.id),
-                );
-            } else {
-                super::autonomy::deliver_to_lead(d, envelope).await;
-            }
-        }
-        ReviewDue::Escalate if desk_owned => {
-            let _ = d
-                .store
-                .modify_task_state(&task.id, &stamp, |s| s.review_escalated = true);
-            let envelope = crate::envelope::Envelope::new("review_due")
-                .attr("task_id", &task.id)
-                .attr("title", &task.title)
-                .attr("in_review_minutes", age_minutes.to_string())
-                .attr("escalated", "true")
-                .child("report", report)
-                .child("note", "Still no verdict after every reminder. Decide now with task.review, or ask the user in your own words if only they can.")
-                .render();
-            tell_review_owner(
-                d,
-                task,
-                &owner,
-                &envelope,
-                &format!("review-escalated:{}", task.id),
+            let envelope = format!(
+                "[review_due]\ntask_id: {}\ntitle: {}\nin review for: {age_minutes} minutes\nworker's report:\n{report}\nNo verdict has arrived. Call submit_review with verdict approve, or changes with findings; if neither fits, hand it to the user.\n[/review_due]",
+                task.id, task.title
             );
+            super::autonomy::deliver_to_mission_control(d, envelope).await;
         }
         ReviewDue::Escalate => {
             let _ = d
                 .store
                 .modify_task_state(&task.id, &stamp, |s| s.review_escalated = true);
             let body = format!(
-                "\"{}\" has been in review for {age_minutes} minutes with no verdict from Lead.\n\nWorker's report:\n{report}\n\nApprove it or send it back?",
+                "\"{}\" has been in review for {age_minutes} minutes with no verdict from Mission Control.\n\nWorker's report:\n{report}\n\nApprove it or send it back?",
                 task.title
             );
             crate::coordination::reach::reach(
                 &d.store,
-                crate::lead::SESSION_ID,
+                crate::mission_control::SESSION_ID,
                 crate::coordination::reach::Kind::Question,
                 &task.title,
                 &body,
@@ -254,31 +199,6 @@ async fn review_due(
                 Some(&task.id),
             );
         }
-    }
-}
-
-/// A desk-owned task's review clock reaches its desk, never the user directly.
-fn tell_review_owner(d: &Shared, task: &Task, desk: &str, body: &str, key: &str) {
-    let mut extra = serde_json::Map::new();
-    extra.insert("kind".into(), serde_json::json!("status"));
-    extra.insert("auto".into(), serde_json::json!("review_due"));
-    let from = if task.session_id.trim().is_empty() {
-        ("agent", crate::lead::SESSION_ID)
-    } else {
-        ("session", task.session_id.as_str())
-    };
-    if let Err(error) = d.store.send_direct_message_typed(
-        from,
-        ("agent", desk),
-        body,
-        key,
-        &chrono::Utc::now().to_rfc3339(),
-        None,
-        None,
-        Some(&task.id),
-        extra,
-    ) {
-        eprintln!("[review] review_due for {} to {desk}: {error}", task.id);
     }
 }
 
@@ -302,20 +222,19 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
                 let _ = d
                     .store
                     .modify_task_state(&task.id, now, |s| s.review_started_at = now.to_string());
-                let brief = review_brief(task, state, &workspace, true);
-                let envelope = crate::envelope::Envelope::new("review_request")
-                    .attr("task_id", &task.id)
-                    .attr("round", (state.review_rounds + 1).to_string())
-                    .child("note", "You are the reviewer seated on this task, in your own conversation. Only your approval finishes the work. The worker is reachable in the room with message.task (`to`).")
-                    .child("brief", &brief)
-                    .render();
+                let brief = review_brief(task, state, &workspace);
+                let envelope = format!(
+                    "[review_request]\ntask_id: {}\nround: {}\nYou are the reviewer seated on this task, in your own conversation. Only your approval finishes the work. Ask the worker anything you need in the room (post_task_coordination with `to`).\n\n{brief}\n[/review_request]",
+                    task.id,
+                    state.review_rounds + 1,
+                );
                 d.deliver(&session, LoopInput::UserMessage(envelope)).await;
             }
             Err(error) => crate::review_tools::escalate(
                 &d.store,
                 &task.id,
                 &format!(
-                    "the seated reviewer {} couldn't start: {error}; check the work and tasks.review yourself.",
+                    "the seated reviewer {} couldn't start: {error}; check the work and submit_review yourself.",
                     member.agent_id
                 ),
                 now,
@@ -327,7 +246,7 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
         crate::review_tools::escalate(
             &d.store,
             &task.id,
-            "this task has no agent to review it; check the work and tasks.review yourself",
+            "this task has no agent to review it; check the work and submit_review yourself",
             now,
         );
         return;
@@ -335,11 +254,10 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
     let profile = d.store.agent_profile(&reviewer).ok().flatten();
     let spec = LaneSpawn {
         title: format!("Review: {}", task.title),
-        brief: review_brief(task, state, &workspace, false),
+        brief: review_brief(task, state, &workspace),
         read_only: true,
         agent: Some(reviewer),
         profile,
-        paths: Vec::new(),
     };
     let _ = d
         .store
@@ -390,13 +308,13 @@ mod tests {
             summary: "changed a".into(),
             artifacts: vec![],
         });
-        let brief = review_brief(&task, &state, dir.path(), true);
+        let brief = review_brief(&task, &state, dir.path());
         for needle in [
-            "<task_ledger version=\"1\">",
+            "[task_ledger v1]",
             "worker's report:\nchanged a",
             "a.txt",
             "thread_id `task:r1`",
-            "task.review (task_id r1)",
+            "submit_review (task_id r1)",
             "Checklist",
         ] {
             assert!(brief.contains(needle), "missing {needle}: {brief}");

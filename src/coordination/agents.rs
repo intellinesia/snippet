@@ -11,7 +11,7 @@ use super::{
 pub enum AgentRemoval {
     Removed,
     NotFound,
-    Lead,
+    MissionControl,
     OnOpenTasks(Vec<String>),
 }
 
@@ -64,7 +64,7 @@ impl Store {
 
     /// Create the agent, or refresh it if the id already exists.
     ///
-    /// The daemon registers its built-in agents (Lead) on every boot,
+    /// The daemon registers its built-in agents (Mission Control) on every boot,
     /// so this has to be idempotent — `create_agent` is a plain INSERT and would
     /// hit the primary key on the second start. The DESCRIPTIVE fields are
     /// refreshed so a changed display name lands; `created_at` is
@@ -111,7 +111,7 @@ impl Store {
         })
     }
 
-    /// Remove an agent for good. Lead cannot be removed, and an agent
+    /// Remove an agent for good. Mission Control cannot be removed, and an agent
     /// still on an unfinished task is refused so that work is not orphaned.
     /// Its finished task memberships, coordination notes and undelivered
     /// messages go with it.
@@ -131,8 +131,8 @@ impl Store {
             let Some(kind) = kind else {
                 return Ok(AgentRemoval::NotFound);
             };
-            if kind == enum_text(&AgentKind::Lead) {
-                return Ok(AgentRemoval::Lead);
+            if kind == enum_text(&AgentKind::MissionControl) {
+                return Ok(AgentRemoval::MissionControl);
             }
             let open: Vec<String> = {
                 let mut stmt = conn.prepare(
@@ -158,10 +158,6 @@ impl Store {
             tx.execute("DELETE FROM agent_colors WHERE agent_id = ?1", params![id])?;
             tx.execute("DELETE FROM agent_shapes WHERE agent_id = ?1", params![id])?;
             tx.execute(
-                "DELETE FROM agent_characters WHERE agent_id = ?1",
-                params![id],
-            )?;
-            tx.execute(
                 "DELETE FROM agent_nicknames WHERE agent_id = ?1",
                 params![id],
             )?;
@@ -178,30 +174,14 @@ impl Store {
                 params![id],
             )?;
             tx.execute(
-                "DELETE FROM tool_modes WHERE scope = 'agent' AND id = ?1",
-                params![id],
-            )?;
-            tx.execute(
                 "DELETE FROM agent_channels WHERE agent_id = ?1",
                 params![id],
             )?;
-            tx.execute("DELETE FROM desk_overflow WHERE agent_id = ?1", params![id])?;
             tx.execute(
                 "DELETE FROM agent_reach_policy WHERE agent_id = ?1",
                 params![id],
             )?;
             tx.execute("DELETE FROM agent_watches WHERE owner = ?1", params![id])?;
-            tx.execute("DELETE FROM desk_inbox WHERE agent_id = ?1", params![id])?;
-            tx.execute("DELETE FROM slot_claims WHERE agent_id = ?1", params![id])?;
-            tx.execute(
-                "DELETE FROM agent_desk_settings WHERE agent_id = ?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM agent_reflections WHERE agent_id = ?1",
-                params![id],
-            )?;
-            tx.execute("DELETE FROM group_snoozes WHERE agent_id = ?1", params![id])?;
             tx.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
             tx.commit()?;
             Ok(AgentRemoval::Removed)
@@ -252,16 +232,6 @@ impl Store {
     pub fn agent_shapes(&self) -> Result<std::collections::HashMap<String, String>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare("SELECT agent_id, shape FROM agent_shapes")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<Result<_, _>>()
-        })
-    }
-
-    pub fn agent_characters(
-        &self,
-    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare("SELECT agent_id, character FROM agent_characters")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<_, _>>()
         })
@@ -419,47 +389,6 @@ impl Store {
         })
     }
 
-    /// Stored tool modes for a session, its agent and everyone (`all`), as (scope, mode).
-    pub fn tool_modes_for(
-        &self,
-        session: Option<&str>,
-        agent: Option<&str>,
-    ) -> Result<Vec<(String, String)>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT scope, mode FROM tool_modes
-                 WHERE (scope = 'session' AND id = ?1) OR (scope = 'agent' AND id = ?2) OR scope = 'all'",
-            )?;
-            let rows = stmt.query_map(params![session.unwrap_or(""), agent.unwrap_or("")], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            rows.collect::<Result<_, _>>()
-        })
-    }
-
-    /// Set or clear (`None`) one scope's tool mode.
-    pub fn set_tool_mode(
-        &self,
-        scope: &str,
-        id: &str,
-        mode: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            match mode {
-                Some(mode) => conn.execute(
-                    "INSERT INTO tool_modes (scope, id, mode) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(scope, id) DO UPDATE SET mode = excluded.mode",
-                    params![scope, id, mode],
-                )?,
-                None => conn.execute(
-                    "DELETE FROM tool_modes WHERE scope = ?1 AND id = ?2",
-                    params![scope, id],
-                )?,
-            };
-            Ok(())
-        })
-    }
-
     pub fn set_agent_color(&self, id: &str, color: Option<&str>) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             let exists: bool = conn.query_row(
@@ -503,35 +432,6 @@ impl Store {
                 None => {
                     conn.execute("DELETE FROM agent_shapes WHERE agent_id = ?1", params![id])?
                 }
-            };
-            Ok(true)
-        })
-    }
-
-    pub fn set_agent_character(
-        &self,
-        id: &str,
-        character: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
-                params![id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Ok(false);
-            }
-            match character {
-                Some(character) => conn.execute(
-                    "INSERT INTO agent_characters (agent_id, character) VALUES (?1, ?2)
-                     ON CONFLICT(agent_id) DO UPDATE SET character = excluded.character",
-                    params![id, character],
-                )?,
-                None => conn.execute(
-                    "DELETE FROM agent_characters WHERE agent_id = ?1",
-                    params![id],
-                )?,
             };
             Ok(true)
         })
@@ -669,32 +569,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_character_is_set_cleared_and_removed_with_the_agent() {
-        let db = Store::open_in_memory().unwrap();
-        db.create_agent(&agent("a1", "A")).unwrap();
-        assert!(
-            !db.set_agent_character("ghost-agent", Some("04")).unwrap(),
-            "unknown agent"
-        );
-        assert!(db.set_agent_character("a1", Some("04")).unwrap());
-        assert!(db.set_agent_character("a1", Some("19")).unwrap());
-        assert_eq!(
-            db.agent_characters().unwrap().get("a1").map(String::as_str),
-            Some("19")
-        );
-        assert!(db.set_agent_character("a1", None).unwrap());
-        assert!(db.agent_characters().unwrap().is_empty());
-        db.set_agent_character("a1", Some("14")).unwrap();
-        db.delete_agent("a1").unwrap();
-        assert!(db.agent_characters().unwrap().is_empty());
-    }
-
-    #[test]
     fn upsert_agent_is_idempotent_and_refreshes_descriptors() {
         // The daemon registers its built-in agents on EVERY boot, so a plain
         // INSERT would hit the primary key on the second start.
         let db = Store::open_in_memory().unwrap();
-        let first = agent("lead", "Lead");
+        let first = agent("mission-control", "Mission Control");
         db.upsert_agent(&first).unwrap();
         db.upsert_agent(&first).unwrap();
 
@@ -704,19 +583,20 @@ mod tests {
         // rewritten, so the row keeps its history.
         let renamed = Agent {
             display_name: "Coordinator".into(),
-            kind: AgentKind::Lead,
-            ..agent("lead", "Coordinator")
+            kind: AgentKind::MissionControl,
+            ..agent("mission-control", "Coordinator")
         };
         db.upsert_agent(&renamed).unwrap();
 
-        let stored = db.get_agent("lead").unwrap().unwrap();
+        let stored = db.get_agent("mission-control").unwrap().unwrap();
         assert_eq!(stored.display_name, "Coordinator");
 
         // A boot or rebuild must not resume a paused agent.
-        db.set_agent_status("lead", &AgentStatus::Paused).unwrap();
+        db.set_agent_status("mission-control", &AgentStatus::Paused)
+            .unwrap();
         db.upsert_agent(&renamed).unwrap();
-        assert!(!db.agent_takes_work("lead").unwrap());
-        assert_eq!(stored.kind, AgentKind::Lead);
+        assert!(!db.agent_takes_work("mission-control").unwrap());
+        assert_eq!(stored.kind, AgentKind::MissionControl);
         assert_eq!(db.list_agents().unwrap().len(), 1, "still one row");
     }
 

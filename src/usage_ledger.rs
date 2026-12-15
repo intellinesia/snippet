@@ -51,6 +51,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 pub const PURPOSE_TURN: &str = "turn";
+pub const PURPOSE_KEEP_WARM: &str = "keep_warm";
 
 fn add_to_rollup(
     conn: &Connection,
@@ -120,7 +121,7 @@ impl Store {
         self.record_usage_for(session_id, provider, model, usage, PURPOSE_TURN)
     }
 
-    /// Record a call under `purpose`.
+    /// Record a call under `purpose`, so keep-warm spend stays apart from turns.
     pub fn record_usage_for(
         &self,
         session_id: &str,
@@ -214,6 +215,7 @@ impl Store {
 }
 
 impl Store {
+    /// When the session last made a model call for a real turn (not keep-warm).
     /// Tokens not served from cache, across these sessions since a unix time.
     pub fn fresh_tokens_for_sessions(
         &self,
@@ -232,13 +234,23 @@ impl Store {
         })
     }
 
-    /// The latest turn that touched this session's cache and its context size,
-    /// which a full resume re-reads.
+    pub fn last_turn_at(&self, session_id: &str) -> Result<Option<i64>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT MAX(at) FROM usage_ledger WHERE session_id = ?1 AND purpose = ?2",
+                params![session_id, PURPOSE_TURN],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+        })
+    }
+
+    /// The latest model call that touched this session's cache (a turn or a keep-warm
+    /// ping) and the context size of its last turn, which a full resume re-reads.
     pub fn cache_touch(&self, session_id: &str) -> Result<(Option<i64>, Option<u64>), StoreError> {
         self.with_connection(|conn| {
             let at = conn.query_row(
-                "SELECT MAX(at) FROM usage_ledger WHERE session_id = ?1 AND purpose = ?2",
-                params![session_id, PURPOSE_TURN],
+                "SELECT MAX(at) FROM usage_ledger WHERE session_id = ?1 AND purpose IN (?2, ?3)",
+                params![session_id, PURPOSE_TURN, PURPOSE_KEEP_WARM],
                 |row| row.get::<_, Option<i64>>(0),
             )?;
             let context = conn
@@ -254,23 +266,6 @@ impl Store {
         })
     }
 
-    pub fn context_used_pct(&self, session_id: &str) -> Option<u64> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT (SELECT prompt_tokens FROM usage_ledger
-                         WHERE session_id = ?1 AND purpose = ?2 ORDER BY at DESC, id DESC LIMIT 1),
-                        (SELECT json_extract(state_json, '$.context_window') FROM sessions WHERE id = ?1)",
-                params![session_id, PURPOSE_TURN],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-        })
-        .ok()
-        .and_then(|(prompt, window)| match (prompt, window) {
-            (Some(p), Some(w)) if w > 0 => Some((p.max(0) as u64 * 100 / w as u64).min(100)),
-            _ => None,
-        })
-    }
-
     /// Whether the session went to sleep after its last turn. Its memory was saved then,
     /// so it resumes lean instead of being offered a cold resume.
     pub fn slept_since_turn(&self, session_id: &str) -> Result<bool, StoreError> {
@@ -283,11 +278,36 @@ impl Store {
             )
         })
     }
+
+    /// Keep-warm calls and their tokens since `since`, per session.
+    pub fn keep_warm_totals(&self, since: i64) -> Result<Vec<serde_json::Value>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, provider, model, COUNT(*), SUM(prompt_tokens),
+                        SUM(completion_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens)
+                 FROM usage_ledger WHERE purpose = ?1 AND at >= ?2
+                 GROUP BY session_id, provider, model ORDER BY session_id",
+            )?;
+            let rows = stmt.query_map(params![PURPOSE_KEEP_WARM, since], |row| {
+                Ok(serde_json::json!({
+                    "session_id": row.get::<_, String>(0)?,
+                    "provider": row.get::<_, String>(1)?,
+                    "model": row.get::<_, String>(2)?,
+                    "calls": row.get::<_, i64>(3)?,
+                    "prompt_tokens": row.get::<_, i64>(4)?,
+                    "completion_tokens": row.get::<_, i64>(5)?,
+                    "cache_read_tokens": row.get::<_, i64>(6)?,
+                    "cache_creation_tokens": row.get::<_, i64>(7)?,
+                }))
+            })?;
+            rows.collect::<Result<_, _>>()
+        })
+    }
 }
 
 fn bucket_floor(since: Option<i64>) -> i64 {
     since
-        .map(|at| at.saturating_sub(at.rem_euclid(BUCKET_SECS)))
+        .map(|at| at - at.rem_euclid(BUCKET_SECS))
         .unwrap_or(i64::MIN)
 }
 
@@ -382,6 +402,28 @@ impl AgentModel for MeteredModel {
     fn context_settings(&self) -> Option<(u64, u8)> {
         self.context.or_else(|| self.inner.context_settings())
     }
+
+    fn keep_warm_support(&self) -> Result<(), String> {
+        self.inner.keep_warm_support().map_err(|inner| {
+            crate::keep_warm::reason_for(&self.provider).map_or(inner, str::to_string)
+        })
+    }
+
+    async fn keep_warm(
+        &mut self,
+        messages: &[HarnessMessage],
+        tools: &[NativeToolDefinition],
+    ) -> Result<TokenUsage, ToolError> {
+        let usage = self.inner.keep_warm(messages, tools).await?;
+        record_for(
+            &self.session_id,
+            &self.provider,
+            &self.model,
+            &usage,
+            PURPOSE_KEEP_WARM,
+        );
+        Ok(usage)
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +437,33 @@ mod tests {
             cache_read_tokens: read,
             ..TokenUsage::default()
         }
+    }
+
+    #[test]
+    fn keep_warm_calls_are_tagged_apart_from_turns() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_usage("inbox-researcher", "anthropic", "sonnet", &usage(0))
+            .unwrap();
+        let turn_at = store.last_turn_at("inbox-researcher").unwrap().unwrap();
+        store
+            .record_usage_for(
+                "inbox-researcher",
+                "anthropic",
+                "sonnet",
+                &usage(49_000),
+                PURPOSE_KEEP_WARM,
+            )
+            .unwrap();
+        assert_eq!(
+            store.last_turn_at("inbox-researcher").unwrap(),
+            Some(turn_at)
+        );
+        assert_eq!(store.last_turn_at("other").unwrap(), None);
+        let spend = store.keep_warm_totals(0).unwrap();
+        assert_eq!(spend.len(), 1);
+        assert_eq!(spend[0]["calls"], 1);
+        assert_eq!(spend[0]["cache_read_tokens"], 49_000);
     }
 
     #[test]

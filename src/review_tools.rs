@@ -10,13 +10,13 @@ use crate::llm::NativeToolDefinition;
 use crate::store::Store;
 use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
 
-/// Reviews that may send work back before every later report goes to Lead.
+/// Reviews that may send work back before every later report goes to Mission Control.
 pub const REVIEW_CHANGE_ROUNDS: u32 = 1;
 
-/// Rounds with a seated reviewer before the disagreement goes to Lead.
+/// Rounds with a seated reviewer before the disagreement goes to Mission Control.
 pub const SEATED_REVIEW_ROUNDS: u32 = 4;
 
-/// A reviewer silent for this long is replaced by Lead.
+/// A reviewer silent for this long is replaced by Mission Control.
 pub const REVIEW_TIMEOUT_SECS: i64 = 45 * 60;
 
 fn clip(text: &str, max: usize) -> String {
@@ -31,7 +31,9 @@ fn clip(text: &str, max: usize) -> String {
 /// Who verifies the next report on this task.
 pub fn route(state: &crate::coordination::TaskState) -> VerifyMode {
     match state.effective_mode() {
-        VerifyMode::Reviewer if state.review_rounds >= REVIEW_CHANGE_ROUNDS => VerifyMode::Lead,
+        VerifyMode::Reviewer if state.review_rounds >= REVIEW_CHANGE_ROUNDS => {
+            VerifyMode::MissionControl
+        }
         mode => mode,
     }
 }
@@ -65,7 +67,7 @@ pub fn review_route(
         };
     }
     if state.review_rounds >= SEATED_REVIEW_ROUNDS {
-        VerifyMode::Lead
+        VerifyMode::MissionControl
     } else {
         VerifyMode::Reviewer
     }
@@ -93,14 +95,14 @@ pub fn submit_for_review(
     artifacts: &[String],
     now: &str,
 ) -> Result<Task, ToolError> {
-    let by_mc = matches!(mode, VerifyMode::Lead | VerifyMode::User);
+    let by_mc = matches!(mode, VerifyMode::MissionControl | VerifyMode::User);
     store
         .modify_task_state(&task.id, now, |s| {
             s.pending_report = Some(PendingReport {
                 summary: summary.to_string(),
                 artifacts: artifacts.to_vec(),
             });
-            // Lead and user reviews have no reviewer lane to start
+            // Mission Control and user reviews have no reviewer lane to start
             // the clock, so it starts here; the reviewer path stamps it when
             // the reviewer actually starts.
             s.review_started_at = if by_mc {
@@ -125,7 +127,7 @@ pub fn submit_for_review(
                 t.notify_once(
                     "in_review",
                     &format!(
-                        "{summary}\nVerification is yours ({}): {ask}, then tasks.review.",
+                        "{summary}\nVerification is yours ({}): {ask}, then submit_review.",
                         mode.as_str()
                     ),
                 );
@@ -238,7 +240,7 @@ pub fn supersede_report(
     Ok(updated)
 }
 
-/// Hand a review the reviewer cannot give to Lead. The task stays in
+/// Hand a review the reviewer cannot give to Mission Control. The task stays in
 /// review with its report, because silence is not a verdict.
 pub fn escalate(store: &Store, task_id: &str, reason: &str, now: &str) {
     let state = store
@@ -315,32 +317,18 @@ pub fn revision_envelope(
     feedback: &str,
     by: &str,
 ) -> String {
-    let envelope = crate::envelope::Envelope::new("lead_task")
-        .attr("task_id", &task.id)
-        .attr("title", &task.title)
-        .attr("revision", state.revision.to_string())
-        .attr(
-            "requested_by",
-            format!("agent {by} (your finished work reopened, same session)"),
-        )
-        .child(
-            "previous_result",
-            state
-                .previous_result
-                .as_ref()
-                .map(|p| p.summary.as_str())
-                .unwrap_or(""),
-        )
-        .child("feedback", feedback)
-        .child(
-            "note",
-            format!(
-                "The task is back with you in this session. task.report (task_id {}) reports it again, with evidence for each acceptance criterion.",
-                task.id
-            ),
-        )
-        .render();
-    crate::envelope::insert_before_child(&envelope, "note", &state.render(false))
+    format!(
+        "[mission_control_task]\ntask_id: {id}\ntitle: {title}\nrevision: {n}\nrequested_by: agent {by} (your finished work reopened, same session)\nprevious result:\n{prev}\nfeedback:\n{feedback}\n{ledger}\n\nChange what the feedback names, in this session, then report again with report_mission_task (task_id {id}) and evidence for each acceptance criterion.\n[/mission_control_task]",
+        id = task.id,
+        title = task.title,
+        n = state.revision,
+        prev = state
+            .previous_result
+            .as_ref()
+            .map(|p| p.summary.as_str())
+            .unwrap_or(""),
+        ledger = state.render(false),
+    )
 }
 
 /// Reopen a done task in its own session with the reviewer's or Mission
@@ -449,15 +437,8 @@ impl Tool for SubmitReview {
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let tool_name = if ctx.is_lead() {
-            "tasks.review"
-        } else if ctx.lane_origin().is_some() {
-            "submit_review"
-        } else {
-            "task.review"
-        };
         let args: SubmitReviewArgs = serde_json::from_value(arguments)
-            .map_err(|e| ToolError::msg(format!("{tool_name} arguments: {e}")))?;
+            .map_err(|e| ToolError::msg(format!("submit_review arguments: {e}")))?;
         let approve = match args.verdict.as_str() {
             "approve" => true,
             "changes" => false,
@@ -480,10 +461,10 @@ impl Tool for SubmitReview {
             .store()
             .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
         let canonical = |id: &str| crate::conversations::canonical_session_id(id);
-        let is_mc = ctx.agent_id() == Some(crate::lead::SESSION_ID)
+        let is_mc = ctx.agent_id() == Some(crate::mission_control::SESSION_ID)
             || ctx
                 .durable_session_id()
-                .is_some_and(|s| canonical(s) == crate::lead::SESSION_ID);
+                .is_some_and(|s| canonical(s) == crate::mission_control::SESSION_ID);
         let seat = ctx
             .durable_session_id()
             .filter(|_| ctx.lane_origin().is_none())
@@ -541,8 +522,8 @@ impl Tool for SubmitReview {
                     &store,
                     &task,
                     &state,
-                    crate::lead::SESSION_ID,
-                    &format!("approved by Lead.{note}"),
+                    crate::mission_control::SESSION_ID,
+                    &format!("approved by Mission Control.{note}"),
                     now,
                 )?;
                 return Ok(ToolResult::success(
@@ -558,11 +539,11 @@ impl Tool for SubmitReview {
             .as_ref()
             .filter(|m| m.task_id == task.id && m.status != "active");
         let reviewer = if is_mc {
-            crate::lead::SESSION_ID.to_string()
+            crate::mission_control::SESSION_ID.to_string()
         } else if let Some(member) = seated_here {
             if review_route(&store, &task, &state) != VerifyMode::Reviewer {
                 return Err(ToolError::msg(
-                    "this review has used its rounds and is with Lead now",
+                    "this review has used its rounds and is with Mission Control now",
                 ));
             }
             member.agent_id.clone()
@@ -572,7 +553,7 @@ impl Tool for SubmitReview {
                 .is_some_and(|(s, _)| canonical(s) == canonical(&task.session_id));
             if !lane_of_worker || review_route(&store, &task, &state) != VerifyMode::Reviewer {
                 return Err(ToolError::msg(
-                    "only the reviewer of this task, or Lead when it holds the verification, may give a verdict",
+                    "only the reviewer of this task, or Mission Control when it holds the verification, may give a verdict",
                 ));
             }
             ctx.agent_id().unwrap_or("reviewer").to_string()
@@ -607,7 +588,7 @@ pub fn apply_verdict(
     reviewer: &str,
     now: String,
 ) -> Result<Task, ToolError> {
-    if reviewer != crate::lead::SESSION_ID {
+    if reviewer != crate::mission_control::SESSION_ID {
         let verdict = if approve { "approved" } else { "sent back" };
         let summary = format!(
             "{} {verdict}: {} {}",
@@ -627,29 +608,6 @@ pub fn apply_verdict(
             },
         );
     }
-    let by = if reviewer == "user" {
-        "human"
-    } else {
-        reviewer
-    };
-    let at = chrono::DateTime::parse_from_rfc3339(&now)
-        .map(|at| at.timestamp())
-        .unwrap_or(0);
-    room_event(
-        store,
-        task,
-        "task.verdict",
-        if reviewer == "user" { "human" } else { "agent" },
-        by,
-        json!({
-            "verdict": if approve { "approved" } else { "sent_back" },
-            "by": by,
-            "task_id": task.id,
-            "findings_count": findings.len(),
-            "at": at,
-        }),
-        &now,
-    );
     if approve {
         let note = if findings.is_empty() {
             String::new()
@@ -698,32 +656,22 @@ pub fn apply_verdict(
             findings.join("\n")
         ),
     );
-    let envelope = crate::envelope::Envelope::new("review_findings")
-        .attr("task_id", &task.id)
-        .attr("title", &task.title)
-        .attr("reviewer", reviewer)
-        .attr("round", rounds.to_string())
-        .child(
-            "findings",
-            findings
-                .iter()
-                .map(|f| format!("- {f}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .child(
-            "note",
-            format!(
-                "The review sent this task back. task.report (task_id {}) reports it again.",
-                task.id
-            ),
-        )
-        .render();
-    let envelope = {
-        let mut ledger = state.clone();
-        ledger.review_findings.clear();
-        crate::envelope::insert_before_child(&envelope, "note", &ledger.render(false))
-    };
+    let envelope = format!(
+        "[review_findings]\ntask_id: {}\ntitle: {}\nreviewer: {reviewer}\nround: {rounds}\nThe review sent this task back. Fix every finding, then report again with report_mission_task (task_id {}).\nfindings:\n{}\n{}\n[/review_findings]",
+        task.id,
+        task.title,
+        task.id,
+        findings
+            .iter()
+            .map(|f| format!("  - {f}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        {
+            let mut ledger = state.clone();
+            ledger.review_findings.clear();
+            ledger.render(false)
+        },
+    );
     store
         .send_task_notice(
             ("agent", reviewer),
@@ -764,7 +712,13 @@ mod tests {
             ..Default::default()
         };
         store
-            .patch_task_state("rv1", &patch, None, "lead", "2026-01-01T00:00:01Z")
+            .patch_task_state(
+                "rv1",
+                &patch,
+                None,
+                "mission-control",
+                "2026-01-01T00:00:01Z",
+            )
             .unwrap();
         (store, task)
     }
@@ -794,7 +748,7 @@ mod tests {
             })
             .unwrap();
         let state = store.task_state("rv1").unwrap().unwrap();
-        assert_eq!(route(&state), VerifyMode::Lead);
+        assert_eq!(route(&state), VerifyMode::MissionControl);
         let bare = crate::coordination::TaskState::default();
         assert_eq!(bare.effective_mode(), VerifyMode::SelfCheck);
     }
@@ -809,11 +763,17 @@ mod tests {
             .with_store_path(dir.path().join("snippet.db"));
         let report = |how: &str| json!({"task_id": "rv1", "status": "done", "scope": "fix a", "done": "all of it", "how": how});
         let refused = crate::mission_tools::ReportMissionTask
-            .execute(&worker, json!({"task_id": "rv1", "status": "done"}))
+            .execute(&worker, report(" "))
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("say what happened"), "{refused}");
+        assert!(refused.contains("`how` is missing"), "{refused}");
+        let refused = crate::mission_tools::ReportMissionTask
+            .execute(&worker, report(&"x".repeat(401)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("`how` is 401 characters"), "{refused}");
         let held = crate::mission_tools::ReportMissionTask
             .execute(&worker, report("ran the tests"))
             .await
@@ -828,7 +788,7 @@ mod tests {
             .execute(&worker, report("re-ran everything"))
             .await
             .unwrap();
-        assert_eq!(again.value["data"]["in_review"], "lead");
+        assert_eq!(again.value["data"]["in_review"], "mission_control");
         assert_eq!(
             store.get_task("rv1").unwrap().unwrap().status,
             TaskStatus::InReview
@@ -856,10 +816,16 @@ How: re-ran everything"
         let dir = tempfile::tempdir().unwrap();
         let (store, task) = seed(dir.path(), "s1");
         assert!(
-            revise_task(&store, "rv1", "tighten it", "lead", "2026-01-02T00:00:00Z")
-                .unwrap_err()
-                .to_string()
-                .contains("only a done task")
+            revise_task(
+                &store,
+                "rv1",
+                "tighten it",
+                "mission-control",
+                "2026-01-02T00:00:00Z"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("only a done task")
         );
         store
             .complete_task(
@@ -873,12 +839,12 @@ How: re-ran everything"
                 "2026-01-02T00:00:00Z",
             )
             .unwrap();
-        assert!(revise_task(&store, "rv1", " ", "lead", "t").is_err());
+        assert!(revise_task(&store, "rv1", " ", "mission-control", "t").is_err());
         let back = revise_task(
             &store,
             "rv1",
             "tighten the intro",
-            "lead",
+            "mission-control",
             "2026-01-03T00:00:00Z",
         )
         .unwrap();
@@ -904,22 +870,17 @@ How: re-ran everything"
                 .iter()
                 .any(|d| d.text.contains("revision 1 requested: tighten the intro"))
         );
-        let envelope = revision_envelope(&back, &state, "tighten the intro", "lead");
-        assert_eq!(
-            crate::envelope::attr(&envelope, "revision").as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            crate::envelope::child(&envelope, "previous_result").as_deref(),
-            Some("first cut")
-        );
-        assert_eq!(
-            crate::envelope::child(&envelope, "feedback").as_deref(),
-            Some("tighten the intro")
-        );
-        assert!(envelope.contains("task.report (task_id rv1)"), "{envelope}");
+        let envelope = revision_envelope(&back, &state, "tighten the intro", "mission-control");
+        for needle in [
+            "revision: 1",
+            "previous result:\nfirst cut",
+            "feedback:\ntighten the intro",
+            "report_mission_task (task_id rv1)",
+        ] {
+            assert!(envelope.contains(needle), "{needle}: {envelope}");
+        }
         let _ = task;
-        assert!(revise_task(&store, "rv1", "again", "lead", "t").is_err());
+        assert!(revise_task(&store, "rv1", "again", "mission-control", "t").is_err());
     }
 
     #[tokio::test]
@@ -982,16 +943,17 @@ How: re-ran everything"
         assert_eq!(back.status, TaskStatus::InProgress);
         let state = store.task_state("rv1").unwrap().unwrap();
         assert_eq!((state.review_rounds, state.review_findings.len()), (1, 1));
-        assert_eq!(
-            crate::envelope::child_attrs(&state.render(false), "review_findings"),
-            [("round".to_string(), "1".to_string())]
+        assert!(
+            state
+                .render(false)
+                .contains("review findings to fix (round 1)")
         );
-        assert_eq!(route(&state), VerifyMode::Lead);
+        assert_eq!(route(&state), VerifyMode::MissionControl);
         submit_for_review(
             &worker,
             &store,
             &back,
-            VerifyMode::Lead,
+            VerifyMode::MissionControl,
             "fixed",
             &[],
             "2026-01-03T00:00:00Z",
@@ -1008,7 +970,7 @@ How: re-ran everything"
         );
         let mc = ToolContext::new(dir.path())
             .unwrap()
-            .with_agent_id(crate::lead::SESSION_ID)
+            .with_agent_id(crate::mission_control::SESSION_ID)
             .with_store_path(dir.path().join("snippet.db"));
         SubmitReview
             .execute(&mc, json!({"task_id": "rv1", "verdict": "approve"}))
@@ -1019,37 +981,5 @@ How: re-ran everything"
             (done.status, done.result.unwrap().summary.as_str()),
             (TaskStatus::Done, "fixed")
         );
-    }
-
-    #[test]
-    fn a_verdict_posts_a_task_verdict_event_to_the_room() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, task) = seed(dir.path(), "s1");
-        let ctx = ToolContext::new(dir.path())
-            .unwrap()
-            .with_store_path(dir.path().join("snippet.db"));
-        let state = store.task_state("rv1").unwrap().unwrap();
-        apply_verdict(
-            &ctx,
-            &store,
-            &task,
-            &state,
-            false,
-            &["src/a.rs:3 unchecked unwrap".to_string()],
-            "reviewer-1",
-            "2026-01-04T00:00:00Z".to_string(),
-        )
-        .unwrap();
-        let events = store.events_for_thread(&task.thread_id, 0, 100).unwrap();
-        let verdict = events
-            .iter()
-            .find(|e| e.event_type == "task.verdict")
-            .expect("the room hears the verdict");
-        assert_eq!(verdict.payload["verdict"], "sent_back");
-        assert_eq!(verdict.payload["by"], "reviewer-1");
-        assert_eq!(verdict.payload["task_id"], "rv1");
-        assert_eq!(verdict.payload["findings_count"], 1);
-        assert_eq!(verdict.actor_kind, "agent");
-        assert_eq!(verdict.actor_id, "reviewer-1");
     }
 }

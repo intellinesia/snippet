@@ -45,16 +45,10 @@ impl CodingHarness {
             state.history_rewritten = true;
         }
         repair_unanswered_tool_events(&mut state.events, 0);
-        if Self::has_pending_approval_event(&state)
-            && state.status != HarnessStatus::WaitingForInput
-        {
-            self.record_outdated_approval(&mut state, "human", "app");
-        }
         if let Some(request) = initial_request
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
         {
-            self.record_outdated_question(&mut state, "human", "app");
             state.status = HarnessStatus::Running;
             state.final_text = None;
             state.pending_question = None;
@@ -117,6 +111,7 @@ impl CodingHarness {
             updated_at: now.clone(),
             workspace: self.context.workspace_root().display().to_string(),
             title,
+            goal: None,
             compacting: false,
             turn_started_at: if matches!(status, HarnessStatus::Running) {
                 Some(now.clone())
@@ -136,7 +131,6 @@ impl CodingHarness {
             } else {
                 ApprovalMode::Auto
             },
-            allow_rules: Vec::new(),
             total_tokens: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -201,11 +195,9 @@ impl CodingHarness {
     /// The memory repos this session reads and writes, most general first. A
     /// lane shares its parent session's memory.
     pub(super) fn memory_scopes(&self) -> Vec<crate::memory::MemoryRepo> {
-        let agent = self
-            .context
-            .agent_id()
-            .map(str::to_string)
-            .or_else(|| (self.context.owner() == "lead").then(|| "lead".to_string()));
+        let agent = self.context.agent_id().map(str::to_string).or_else(|| {
+            (self.context.owner() == "mission_control").then(|| "mission-control".to_string())
+        });
         let workspace = self.context.workspace_root();
         let project = !workspace.starts_with(crate::config::snippet_home());
         let mut repos = crate::memory::scopes_for(project.then_some(workspace), agent.as_deref());
@@ -344,7 +336,6 @@ impl CodingHarness {
                     .await?;
                 }
             }
-            let mut has_new_decision = false;
             if events_rewritten {
                 on_busy(|| store.replace_conversation_events(&id, &state.events, &now)).await?;
             } else {
@@ -360,26 +351,17 @@ impl CodingHarness {
                                 | HarnessEvent::AssistantText { .. }
                         )
                     });
-                    has_new_decision = state.events[from..]
-                        .iter()
-                        .any(|e| matches!(e, HarnessEvent::Decision { .. }));
                     on_busy(|| store.append_conversation_events(&id, &state.events[from..], &now))
                         .await?;
                 }
-            }
-            if has_new_decision {
-                crate::session::emit_device_event(serde_json::json!({
-                    "kind": "session_decision",
-                    "session": id,
-                }));
             }
             if active {
                 let ts = Utc::now().timestamp();
                 let _ = on_busy(|| store.set_session_last_active(&id, ts)).await;
             }
-            // Only Lead's session is a user thread; other agents' previews come from DMs.
+            // Only Mission Control's session is a user thread; other agents' previews come from DMs.
             if let Some(text) = turn_text
-                && id == crate::lead::SESSION_ID
+                && id == crate::mission_control::SESSION_ID
             {
                 let _ =
                     store.note_agent_last_message(&id, &text, &Utc::now().to_rfc3339(), "agent");
@@ -405,7 +387,6 @@ impl CodingHarness {
                     if status == "waiting_for_input" && state.pending_question.is_some() {
                         crate::serve::relay_question(&store, &id, state);
                     }
-                    crate::serve::relay_stop(&store, &id, &status, state);
                     // The scalar written above still carries the wait; left there, a
                     // restart reads it and announces a reply that already went out.
                     if had_waiting
@@ -440,9 +421,6 @@ impl CodingHarness {
                         .map(|lane| lane.title.clone())
                         .collect::<Vec<_>>(),
                 );
-                if !matches!(status.as_str(), "running" | "waiting_for_input") {
-                    crate::serve::handoff::apply_pending_handoff_if_due(&id);
-                }
                 Ok(())
             }
             Err(error) => Err(ToolError::msg(format!("persist session: {error}"))),

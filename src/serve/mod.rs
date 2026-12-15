@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{InferenceProfileConfig, SnippetConfig, save_config, workspaces_root};
 use crate::harness::{HarnessEvent, LoopInput};
-use crate::lead as mc;
+use crate::mission_control as mc;
 use crate::session::{
     SessionRole, list_device_sessions, read_session_meta, read_session_profile,
     read_session_sidecar, read_session_state, read_session_state_tail, replay_notification_events,
@@ -54,41 +54,36 @@ mod coordination;
 pub use coordination::{COORDINATION_THREAD, queue_coordination_wake};
 mod direct;
 pub(crate) use direct::{
-    desk_answer, human_dm_thread, post_to_human, relay_desk_reply, relay_question, relay_restart,
-    relay_stop,
+    human_dm_thread, post_to_human, relay_desk_reply, relay_question, relay_restart,
 };
 mod artifact_routes;
 pub(crate) mod attention;
 mod autonomy;
-mod canvas_routes;
-mod canvas_share_routes;
 mod fs;
 mod git;
 mod github_routes;
 mod lifecycle;
 pub mod maintenance;
 mod memory_routes;
-mod references;
-mod unified;
 pub(crate) use maintenance::*;
-mod lead;
-pub use lead::{mission_error, validated_owned_paths};
+mod mission_control;
+pub use mission_control::{mission_error, validated_owned_paths};
 mod agent_wakes;
-mod followups;
+mod goals;
 mod groups;
-pub(crate) mod handoff;
+mod keep_warm;
 mod recurring;
 mod review;
 mod routing_routes;
 pub mod session_routes;
 mod settle_routes;
-mod stall;
 mod theme_routes;
+mod stall;
 pub(crate) mod watches;
+mod followups;
 use crate::term::SessionTerms;
 pub(crate) use session_routes::*;
 pub mod sidecar;
-mod tool_routes;
 mod transcribe;
 mod tunnel;
 pub(crate) use tunnel::find_cloudflared;
@@ -202,12 +197,11 @@ pub(crate) struct Daemon {
     /// for every connected client; the harness later persists the real removal.
     queue_hidden: std::sync::Mutex<HashMap<String, Vec<String>>>,
     queue_revision: AtomicU64,
-    lead_root: PathBuf,
+    mission_control_root: PathBuf,
     store: crate::store::Store,
     coordination_events:
         tokio::sync::broadcast::Sender<crate::coordination::types::CoordinationEvent>,
     recurring_root: PathBuf,
-    pub(crate) canvas: Arc<crate::canvas::CanvasService>,
 }
 
 /// The machine's hostname, used as the app's default instance name.
@@ -223,12 +217,6 @@ fn machine_hostname() -> String {
 }
 
 type Shared = Arc<Daemon>;
-
-static LIVE_DAEMON: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
-
-pub(crate) fn live_daemon() -> Option<&'static Shared> {
-    LIVE_DAEMON.get()
-}
 
 /// Working directory for daemon-wide shells.
 ///
@@ -256,11 +244,13 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 /// Inputs that put a settled session back to work: a message, an answer, or a goal (recurring runs set one).
 pub(crate) fn wakes_settled(input: &LoopInput) -> bool {
     matches!(
-        input.inner(),
+        input,
         LoopInput::UserMessage(_)
             | LoopInput::Answer(_)
             | LoopInput::Queue(_)
             | LoopInput::SteerQueued(_)
+            | LoopInput::SetGoal(_)
+            | LoopInput::ResumeGoal
     )
 }
 
@@ -350,7 +340,7 @@ impl Daemon {
             w
         };
         // Role-aware resume. ONE place decides the role — see `start_role_aware`.
-        // A session opened as Lead must come back with the MC
+        // A session opened as Mission Control must come back with the MC
         // prompt/tools/lane restrictions, and an agent session with its
         // specialized identity, rather than silently downgrading either.
         let handle = self.start_role_aware(&cfg, sp.clone(), None).await;
@@ -366,7 +356,7 @@ impl Daemon {
     /// The single place that decides role. Two callers need it and previously
     /// only one had it: `ensure_live` dispatched on the `.role` sidecar, while
     /// `set_session_model` always started a plain session. Switching the model
-    /// mid-conversation therefore DOWNGRADED a Lead or agent session
+    /// mid-conversation therefore DOWNGRADED a Mission Control or agent session
     /// to an ordinary one — losing the MC prompt/tools/lane restrictions until
     /// the next daemon restart restored them from the sidecar.
     ///
@@ -389,17 +379,16 @@ impl Daemon {
         // One reader, one shape. The arms are on the enum rather than on a
         // hand-parsed string, so a grammar this function does not know about is
         // now impossible to write.
-        let sidecar = crate::session::read_session_sidecar_in(&self.store, &sp)
-            .or_else(|| read_session_sidecar(&sp));
+        let sidecar = read_session_sidecar(&sp);
         if let Some(sidecar) = sidecar.as_ref()
-            && sidecar.role == SessionRole::Lead
+            && sidecar.role == SessionRole::MissionControl
         {
-            return crate::session::start_lead_session(
+            return crate::session::start_mission_control_session(
                 cfg,
                 sp,
                 initial,
                 true,
-                Some(crate::speech::lead_stream()),
+                Some(crate::speech::mission_control_stream()),
             );
         }
         let session_id = session_id_for_state_path(&sp);
@@ -409,7 +398,7 @@ impl Daemon {
                 .and_then(|s| s.agent_id.clone())
                 .unwrap_or_else(|| session_id.trim_start_matches("inbox-").to_string());
             let identity = crate::coordination::AgentHome::new(
-                crate::coordination::agents_root(&self.lead_root),
+                crate::coordination::agents_root(&self.mission_control_root),
                 &agent_id,
             )
             .ok()
@@ -434,7 +423,7 @@ impl Daemon {
             // Identity revision is re-read on every resume, so an agent whose
             // identity was updated comes back with the new guidance.
             match crate::coordination::AgentHome::new(
-                crate::coordination::agents_root(&self.lead_root),
+                crate::coordination::agents_root(&self.mission_control_root),
                 agent_id,
             ) {
                 Ok(home) => match crate::session::start_specialized_agent_session(
@@ -475,12 +464,12 @@ impl Daemon {
     /// - `POST /session/model` — the user is pinning THIS chat to a model. The
     ///   choice outlives the run, so it is written to `sessions.profile` and
     ///   survives a daemon restart or a resume.
-    /// - A dispatch — Lead is choosing a model for ONE assignment.
+    /// - A dispatch — Mission Control is choosing a model for ONE assignment.
     ///   The next task may want a different one, and the session's own default
     ///   is not the dispatcher's to overwrite. So the profile is in-memory only:
     ///   it drives this run, and a later start falls back to whatever the
     ///   session was already set to.
-    pub(crate) fn active_task_profile(&self, id: &str) -> Option<String> {
+    pub(crate) fn resume_profile(&self, id: &str, sp: &std::path::Path) -> Option<String> {
         self.store
             .list_tasks(None, Some(&crate::coordination::TaskStatus::InProgress))
             .ok()
@@ -490,229 +479,43 @@ impl Daemon {
                     .filter(|t| t.session_id == id)
                     .find_map(|t| self.task_profile(&t))
             })
-    }
-
-    pub(crate) fn pinned_session_profile(&self, id: &str, sp: &std::path::Path) -> Option<String> {
-        // A desk runs on its agent's profile and keeps no pin of its own.
-        if is_agent_desk(id) {
-            return None;
-        }
-        self.store
-            .get_session_row(id)
-            .ok()
-            .flatten()
-            .and_then(|r| r.profile)
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .or_else(|| read_session_profile(sp))
-    }
-
-    pub(crate) fn owner_agent_profile(&self, id: &str) -> Option<String> {
-        if mc::is_session_id(id) || is_agent_desk(id) || crate::session::is_lane_session_id(id) {
-            return None;
-        }
-        let row_agent = self
-            .store
-            .get_session_row(id)
-            .ok()
-            .flatten()
-            .and_then(|r| r.agent_id);
-        let owner = crate::session::owner_agent_id_for(id, row_agent.as_deref());
-        self.agent_profile(&owner)
-    }
-
-    pub(crate) fn resume_profile(&self, id: &str, sp: &std::path::Path) -> Option<String> {
-        self.active_task_profile(id)
-            .or_else(|| self.pinned_session_profile(id, sp))
-            .or_else(|| self.owner_agent_profile(id))
+            // A desk runs on its agent's profile and keeps no pin of its own.
+            .or_else(|| {
+                (!is_agent_desk(id))
+                    .then(|| read_session_profile(sp))
+                    .flatten()
+            })
             .or_else(|| self.routed_profile(id))
     }
 
-    fn session_busy_for_profile_follow(&self, id: &str, sp: &std::path::Path) -> bool {
-        if let Ok(Some(row)) = self.store.get_session_row(id) {
-            return matches!(row.status.as_str(), "running" | "waiting_for_input");
-        }
-        read_session_meta(sp).is_some_and(|s| {
-            matches!(
-                s.status,
-                crate::harness::HarnessStatus::Running
-                    | crate::harness::HarnessStatus::WaitingForInput
-            )
-        }) || recurring::session_busy_for_recurring(id)
-    }
-
-    /// Moves a live desk and any unpinned live sessions owned by `agent_id` onto
-    /// the agent's current profile once any turn in flight has finished.
-    pub(crate) fn follow_agent_profile(self: &Arc<Self>, agent_id: &str, desk_only: bool) {
-        let agent_id = agent_id.to_string();
+    /// Moves a live desk onto its agent's current profile once any turn in
+    /// flight has finished.
+    pub(crate) fn follow_agent_profile(self: &Arc<Self>, agent_id: &str) {
+        let desk = format!("inbox-{agent_id}");
         let d = self.clone();
         tokio::spawn(async move {
-            let mut targets = vec![format!("inbox-{agent_id}")];
-            let live_ids: Vec<String> = d
-                .sessions
-                .lock()
-                .await
-                .iter()
-                .filter(|(id, live)| {
-                    !live.join.is_finished()
-                        && !mc::is_session_id(id)
-                        && !is_agent_desk(id)
-                        && !crate::session::is_lane_session_id(id)
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in live_ids {
-                let row_agent = d
-                    .store
-                    .get_session_row(&id)
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.agent_id);
-                if crate::session::owner_agent_id_for(&id, row_agent.as_deref()) == agent_id {
-                    targets.push(id);
-                }
-            }
             for _ in 0..1800 {
-                let mut next = Vec::new();
-                for id in targets {
-                    let live_info = d
-                        .sessions
-                        .lock()
-                        .await
-                        .get(&id)
-                        .filter(|l| !l.join.is_finished())
-                        .map(|l| (l.profile.clone(), l.state_path.clone()));
-                    let Some((current, sp)) = live_info else {
-                        if is_agent_desk(&id) && !desk_only {
-                            let target = d.agent_profile(&agent_id).unwrap_or_default();
-                            d.on_desk_provider_changed(&agent_id, "", &target, false);
-                        }
-                        continue;
-                    };
-                    if !is_agent_desk(&id) && d.pinned_session_profile(&id, &sp).is_some() {
-                        continue;
-                    }
-                    let target = if is_agent_desk(&id) {
-                        match d.routed_profile(&id) {
-                            Some(t) => Some(t),
-                            None => continue,
-                        }
-                    } else {
-                        d.resume_profile(&id, &sp)
-                    };
-                    if current == target {
-                        continue;
-                    }
-                    if !d.session_busy_for_profile_follow(&id, &sp) {
-                        match d
-                            .restart_session_with_profile(&id, target.as_deref(), false, None, None)
-                            .await
-                        {
-                            Ok(()) => {
-                                config_routes::notify_models(Some(&id));
-                                if is_agent_desk(&id) && !desk_only {
-                                    d.on_desk_provider_changed(
-                                        &agent_id,
-                                        current.as_deref().unwrap_or(""),
-                                        target.as_deref().unwrap_or(""),
-                                        false,
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("[agents] session `{id}` stayed on its model: {error}")
-                            }
-                        }
-                    } else {
-                        next.push(id);
-                    }
-                }
-                if next.is_empty() {
+                let current = match d.sessions.lock().await.get(&desk) {
+                    Some(live) => live.profile.clone(),
+                    None => return,
+                };
+                let Some(target) = d.routed_profile(&desk) else {
+                    return;
+                };
+                if current.as_deref() == Some(target.as_str()) {
                     return;
                 }
-                targets = next;
+                if !recurring::session_busy_for_recurring(&desk) {
+                    match d.run_session_on_profile(&desk, &target, false).await {
+                        Ok(()) => config_routes::notify_models(Some(&desk)),
+                        Err(error) => {
+                            eprintln!("[agents] desk `{desk}` stayed on its model: {error}")
+                        }
+                    }
+                    return;
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        });
-    }
-
-    /// A desk moved provider: reset its cap to auto for the new window and
-    /// park the work over it behind a `slots_paused` desk event.
-    pub(crate) fn on_desk_provider_changed(
-        self: &Arc<Self>,
-        agent_id: &str,
-        from_profile: &str,
-        to_profile: &str,
-        desk_only: bool,
-    ) -> Option<crate::coordination::slots::ProviderChangeOutcome> {
-        let window = {
-            let cfg = self.config.lock().unwrap();
-            crate::coordination_tools::profile_slot_window(
-                Some(&cfg),
-                &self.store,
-                agent_id,
-                Some(to_profile).filter(|p| !p.is_empty()),
-            )
-        };
-        let now = chrono::Utc::now().to_rfc3339();
-        let outcome = match self.store.apply_desk_provider_change(
-            agent_id,
-            from_profile,
-            to_profile,
-            window,
-            desk_only,
-            &now,
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                eprintln!("[slots] provider change for {agent_id}: {error}");
-                return None;
-            }
-        };
-        for paused in &outcome.paused {
-            self.pause_session_gracefully(
-                &paused.session_id,
-                from_profile,
-                to_profile,
-                outcome.parallelism.max_parallel,
-            );
-        }
-        Some(outcome)
-    }
-
-    fn pause_session_gracefully(self: &Arc<Self>, id: &str, from: &str, to: &str, cap: u32) {
-        const GRACE_POLLS: u32 = 40;
-        let running = |d: &Daemon, id: &str| {
-            d.store
-                .get_session_row(id)
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.status == "running")
-        };
-        if !running(self, id) {
-            return;
-        }
-        let steer = crate::envelope::Envelope::new("slot_paused")
-            .attr("reason", "provider_change")
-            .attr("from", from)
-            .attr("to", to)
-            .attr("cap", cap.to_string())
-            .child(
-                "note",
-                format!("Your desk moved from {from} to {to} and now runs at most {cap} work sessions, so this one is paused. Save your state now (commit or note work in progress, report progress) and end this turn cleanly. Your desk resumes the task when a slot frees."),
-            )
-            .render();
-        let d = self.clone();
-        let id = id.to_string();
-        tokio::spawn(async move {
-            d.deliver(&id, LoopInput::UserMessage(steer)).await;
-            for _ in 0..GRACE_POLLS {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                if !running(&d, &id) {
-                    return;
-                }
-            }
-            d.deliver(&id, LoopInput::Interrupt).await;
         });
     }
 
@@ -755,8 +558,8 @@ impl Daemon {
         known.then_some(profile)
     }
 
-    /// The profile a task runs on: its own override first, then the session's
-    /// pin, then the profile of the agent doing the work.
+    /// The profile a task runs on: its own override first, then the profile of
+    /// the agent doing the work.
     pub(crate) fn task_profile(&self, task: &crate::coordination::Task) -> Option<String> {
         if let Some(profile) = task
             .profile
@@ -765,11 +568,6 @@ impl Daemon {
             .filter(|p| !p.is_empty())
         {
             return Some(profile.to_string());
-        }
-        if let Some(pin) = crate::session::state_path_for_id(&task.session_id)
-            .and_then(|sp| self.pinned_session_profile(&task.session_id, &sp))
-        {
-            return Some(pin);
         }
         let roster = self.store.list_task_agents(&task.id).ok()?;
         let worker = roster
@@ -786,8 +584,8 @@ impl Daemon {
         {
             return Some(profile);
         }
-        let route = if id == crate::lead::SESSION_ID {
-            crate::routing::Route::Lead
+        let route = if id == crate::mission_control::SESSION_ID {
+            crate::routing::Route::Mission
         } else if crate::session::is_inbox_session_id(id) {
             crate::routing::Route::Inbox
         } else {
@@ -797,86 +595,46 @@ impl Daemon {
         crate::routing::candidates(&c, route).into_iter().next()
     }
 
-    pub(crate) fn load_session_workspace_in(
-        &self,
-        session: &str,
-    ) -> Result<(PathBuf, PathBuf), String> {
-        if let Ok(Some(row)) = self.store.get_session_row(session) {
-            let sp =
-                state_path_for_id(&row.id).ok_or_else(|| format!("unknown session `{session}`"))?;
-            let folder = PathBuf::from(&row.workspace);
-            if row.workspace.is_empty() || !folder.is_dir() {
-                return Err("session workspace missing".into());
-            }
-            return Ok((sp, folder));
-        }
-        load_session_workspace(session).map_err(|_| format!("unknown session `{session}`"))
-    }
-
-    /// Abort any live loop for `session`, optionally persist an event, and
-    /// restart role-aware on `profile` (or the default model when `None`).
-    pub(crate) async fn restart_session_with_profile(
-        &self,
-        session: &str,
-        profile: Option<&str>,
-        persist: bool,
-        event: Option<HarnessEvent>,
-        initial: Option<String>,
-    ) -> Result<(), String> {
-        self.reload_config().await; // a profile added in the TUI must be usable
-        let model_cfg = match profile {
-            Some(name) => {
-                let c = self.config.lock().unwrap();
-                let m = c
-                    .setups
-                    .as_ref()
-                    .and_then(|m| m.get(name))
-                    .cloned()
-                    .ok_or_else(|| format!("no such profile `{name}`"))?;
-                Some((name.to_string(), m))
-            }
-            None => None,
-        };
-        let (sp, folder) = self.load_session_workspace_in(session)?;
-        let cfg = {
-            let c = self.config.lock().unwrap();
-            let mut w = c.for_workspace(folder);
-            if let Some((name, m)) = model_cfg {
-                w.model = m;
-                w.active_setup = Some(name);
-            }
-            w
-        };
-        let mut sessions = self.sessions.lock().await;
-        if let Some(old) = sessions.remove(session) {
-            old.join.abort();
-        }
-        if let Some(ev) = event {
-            let now = chrono::Utc::now().to_rfc3339();
-            self.store
-                .append_conversation_events(session, &[ev], &now)
-                .map_err(|e| e.to_string())?;
-        }
-        // Role-aware restart keeps Lead and agent identities intact.
-        let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
-        if persist && let Some(name) = profile {
-            crate::session::write_session_profile_in(&self.store, &sp, name);
-        }
-        sessions.insert(
-            session.to_string(),
-            live_from_handle(handle, profile.map(str::to_string)),
-        );
-        Ok(())
-    }
-
     pub(crate) async fn run_session_on_profile(
         &self,
         session: &str,
         profile: &str,
         persist: bool,
     ) -> Result<(), String> {
-        self.restart_session_with_profile(session, Some(profile), persist, None, None)
-            .await
+        self.reload_config().await; // a profile added in the TUI must be usable
+        let model_cfg = {
+            let c = self.config.lock().unwrap();
+            c.setups
+                .as_ref()
+                .and_then(|m| m.get(profile))
+                .cloned()
+                .ok_or_else(|| format!("no such profile `{profile}`"))?
+        };
+        let (sp, folder) =
+            load_session_workspace(session).map_err(|_| format!("unknown session `{session}`"))?;
+        let cfg = {
+            let c = self.config.lock().unwrap();
+            let mut w = c.for_workspace(folder);
+            w.model = model_cfg;
+            w.active_setup = Some(profile.to_string());
+            w
+        };
+        let mut sessions = self.sessions.lock().await;
+        if let Some(old) = sessions.remove(session) {
+            old.join.abort();
+        }
+        // Role-aware restart. Switching the model must NOT downgrade the
+        // session: a Mission Control or agent session keeps its prompt, tools,
+        // and lane limits, which a plain restart would silently drop.
+        let handle = self.start_role_aware(&cfg, sp.clone(), None).await;
+        if persist {
+            write_session_profile(&sp, profile); // outlives this run
+        }
+        sessions.insert(
+            session.to_string(),
+            live_from_handle(handle, Some(profile.to_string())),
+        );
+        Ok(())
     }
 
     /// The provider actually driving a session: its per-chat profile's provider
@@ -932,7 +690,7 @@ impl Daemon {
             old.join.abort();
         }
         // ONE resolver for every role. This path used to handle only
-        // `lead`, so a config reload silently rebuilt a specialized
+        // `mission_control`, so a config reload silently rebuilt a specialized
         // agent as an ordinary session — losing its identity, prompt and tool
         // set, with nothing logged. Routing both readers through
         // `start_role_aware` makes that asymmetry unrepresentable.
@@ -995,7 +753,7 @@ impl Daemon {
     /// A wake with nobody there to choose: the session's resume mode decides
     /// whether a lapsed cache continues lean first.
     pub(crate) async fn deliver_wake(&self, id: &str, input: LoopInput) {
-        let lean = match input.inner() {
+        let lean = match &input {
             LoopInput::UserMessage(text) => !skip_lean_for_voice(text) && resume_lean(id, false),
             _ => false,
         };
@@ -1006,7 +764,7 @@ impl Daemon {
     }
 
     pub(crate) async fn deliver(&self, id: &str, input: LoopInput) {
-        match input.inner() {
+        match &input {
             LoopInput::Unqueue(queue_id) | LoopInput::SteerQueued(queue_id) => {
                 self.hide_queued(id, queue_id).await
             }
@@ -1015,8 +773,7 @@ impl Daemon {
         if wakes_settled(&input) {
             crate::session::wake_settled(id);
         }
-        let (inner, source) = input.unwrap_source();
-        let inner = match inner {
+        let input = match input {
             LoopInput::UserMessage(text) => {
                 LoopInput::UserMessage(self.with_transcripts(text).await)
             }
@@ -1025,10 +782,6 @@ impl Daemon {
                 LoopInput::Queue(item)
             }
             other => other,
-        };
-        let input = match source {
-            Some(src) => inner.with_source(src.by, src.via),
-            None => inner,
         };
         let mut sessions = self.sessions.lock().await;
         if let Some(s) = sessions.get(id)
@@ -1044,6 +797,10 @@ impl Daemon {
         // is FORWARDED to it. Previously everything but text was dropped here, so a
         // phone-triggered compaction (or /goal, mode/title change) on a not-yet-live
         // session silently did nothing.
+        let initial = match &input {
+            LoopInput::UserMessage(t) | LoopInput::Answer(t) => Some(t.clone()),
+            _ => None,
+        };
         let (sp, profile) = match sessions.get(id) {
             Some(s) => (s.state_path.clone(), s.profile.clone()),
             None => match state_path_for_id(id) {
@@ -1057,15 +814,6 @@ impl Daemon {
         let Some(state) = read_session_meta(&sp) else {
             return;
         };
-        let initial =
-            if state.pending_question.is_some() || matches!(input.inner(), LoopInput::Answer(_)) {
-                None
-            } else {
-                match input.inner() {
-                    LoopInput::UserMessage(t) => Some(t.clone()),
-                    _ => None,
-                }
-            };
         let folder = PathBuf::from(&state.workspace);
         if state.workspace.is_empty() || !folder.is_dir() {
             return;
@@ -1196,16 +944,14 @@ pub async fn run_serve(
         seen_nonces: std::sync::Mutex::new(HashMap::new()),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
-        lead_root: mc::LeadStore::default_root(None),
+        mission_control_root: mc::MissionControlStore::default_root(None),
         store,
         coordination_events: tokio::sync::broadcast::channel(256).0,
         recurring_root: crate::recurring::default_root(),
-        canvas: crate::canvas::CanvasService::default_instance(),
     });
 
-    let _ = LIVE_DAEMON.set(daemon.clone());
     // Register the built-in agents before anything can address them.
-    lead::register_builtin_agents(&daemon);
+    mission_control::register_builtin_agents(&daemon);
     ambient_routes::resume(daemon.clone());
     ambient_room::init(daemon.clone());
     call_track::recover(daemon.clone());
@@ -1231,7 +977,7 @@ pub async fn run_serve(
             handle.spawn(async move {
                 agent_routes::record_agent_message(
                     &d,
-                    crate::lead::SESSION_ID,
+                    crate::mission_control::SESSION_ID,
                     "ambient mode",
                     &body,
                     false,
@@ -1267,12 +1013,7 @@ pub async fn run_serve(
     }
     {
         let d = daemon.clone();
-        tokio::spawn(async move { idle_takeover_loop(d).await });
-    }
-    tokio::spawn(github_routes::pr_refresh_loop());
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { lead::dispatch_loop(d).await });
+        tokio::spawn(async move { mission_control::dispatch_loop(d).await });
     }
     {
         let d = daemon.clone();
@@ -1286,16 +1027,16 @@ pub async fn run_serve(
         tokio::spawn(async move { groups::group_dispatch_loop(groups_d).await });
         let followups_d = watches_d.clone();
         tokio::spawn(async move { watches::watch_loop(watches_d).await });
-        let fallback_d = followups_d.clone();
         tokio::spawn(async move { followups::followup_loop(followups_d).await });
-        let restart_d = fallback_d.clone();
-        tokio::spawn(async move { direct::desk_fallback_loop(fallback_d).await });
-        tokio::spawn(async move { direct::restart_continuation(restart_d).await });
         tokio::spawn(crate::bg::watch_loop());
     }
     {
         let d = daemon.clone();
         tokio::spawn(async move { recurring::tick_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { keep_warm::tick_loop(d).await });
     }
     {
         let d = daemon.clone();
@@ -1332,7 +1073,6 @@ pub async fn run_serve(
         .route("/agents/{agent_id}/status", post(set_agent_status))
         .route("/agents/{agent_id}/color", post(set_agent_color))
         .route("/agents/{agent_id}/shape", post(set_agent_shape))
-        .route("/agents/{agent_id}/character", post(set_agent_character))
         .route("/agents/{agent_id}/nickname", post(set_agent_nickname))
         .route("/agents/{agent_id}/profile", post(set_agent_profile))
         .route(
@@ -1342,10 +1082,6 @@ pub async fn run_serve(
         .route(
             "/agents/{agent_id}/context",
             post(agent_routes::set_agent_context),
-        )
-        .route(
-            "/agents/{agent_id}/overflow",
-            post(agent_routes::set_agent_overflow),
         )
         .route(
             "/agents/{agent_id}/reach",
@@ -1367,21 +1103,20 @@ pub async fn run_serve(
             get(direct::direct_list_threads),
         )
         .route("/coordination/direct/read", post(direct::direct_mark_read))
-        .route(
-            "/coordination/messages/{event_id}/unsend",
-            post(direct::unsend_message),
-        )
         .route("/coordination/direct/answer", post(direct::direct_answer))
         .route("/sessions", get(list_sessions).post(open_session))
+        .route("/sessions/counts", get(session_counts))
         .route("/usage", get(usage_summary))
         .route("/notifications", get(notification_replay))
+        .merge(recurring::router())
         .merge(agent_wakes::router())
+        .merge(watches::router())
+        .merge(keep_warm::router())
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
-        .merge(canvas_routes::router())
-        .merge(references::router())
         .merge(github_routes::router())
-        .merge(lead::router())
+        .merge(mission_control::router())
+        .merge(goals::router())
         .merge(theme_routes::router())
         .route("/fs", get(browse_fs))
         .route("/fs/file", get(read_fs_file))
@@ -1393,18 +1128,14 @@ pub async fn run_serve(
         .route("/fs/write", post(write_fs_file))
         .route("/fs/mkdir", post(make_fs_dir))
         .route("/fs/delete", post(delete_fs_path))
-        .route("/fs/rename", post(rename_fs_path))
         .route("/fs/download", get(download_fs_file))
         .route("/attach", get(attach_ws))
         .route("/shells", get(shells_ws))
         .route("/events", get(events_ws))
         .route("/config", get(get_config))
         .route("/config/profile", put(put_profile).delete(delete_profile))
+        .route("/config/active", post(set_active))
         .route("/config/keep_task_profile", post(set_keep_task_profile))
-        .route(
-            "/config/tool_mode",
-            post(config_routes::set_universal_tool_mode),
-        )
         .route("/config/manual_approval", post(set_manual_approval))
         .route("/config/voice", post(config_routes::set_voice))
         .route("/config/web_search", post(config_routes::set_web_search))
@@ -1416,6 +1147,7 @@ pub async fn run_serve(
         )
         .route("/ambient/events", get(ambient_routes::list))
         .route("/ambient/stream", get(ambient_stream::stream))
+        .route("/ambient/stats", get(ambient_routes::stats))
         .route("/ambient/lease", post(ambient_routes::lease))
         .route(
             "/ambient/recording",
@@ -1462,10 +1194,6 @@ pub async fn run_serve(
         .route("/session/settle", post(settle_routes::settle_route))
         .route("/session/keep_awake", post(settle_routes::keep_awake_route))
         .route(
-            "/session/tool_mode",
-            get(config_routes::get_session_tool_mode).post(config_routes::set_session_tool_mode),
-        )
-        .route(
             "/session/resume_mode",
             post(settle_routes::resume_mode_route),
         )
@@ -1476,8 +1204,6 @@ pub async fn run_serve(
             post(session_routes::interrupt_session),
         )
         .route("/session/rename", post(rename_session))
-        .route("/session/seen", post(session_routes::seen_session))
-        .route("/session/handoff", post(handoff::handoff_route))
         .route("/git/worktrees", get(git_worktrees))
         .route("/git/status", get(git_status))
         .route("/git/diff", get(git_diff))
@@ -1496,11 +1222,7 @@ pub async fn run_serve(
         .route("/git/discard", post(git_discard))
         .route("/session/checkpoint-stats", post(checkpoint_stats))
         .route("/session/lane", get(session_routes::lane_detail))
-        .route("/session/lane/cancel", post(session_routes::cancel_lane))
-        .route("/session/lane/retry", post(session_routes::retry_lane))
         .route("/git/init", post(git_init))
-        .route("/api/tools", get(tool_routes::list_tools))
-        .route("/api/tools/run", post(tool_routes::run_tool))
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
             require_token,
@@ -1547,27 +1269,15 @@ pub async fn run_serve(
         },
         _ = shutdown_signal() => Ok(()),
     };
-    let interrupted = tokio::time::timeout(
-        Duration::from_secs(2),
-        snapshot_interrupted_sessions(&daemon),
-    )
-    .await
-    .unwrap_or_default();
+    let _ = tokio::time::timeout(Duration::from_secs(3), announce_restart(&daemon)).await;
     server.abort();
     running.stop().await;
-    // Append daemon_restart AFTER running.stop() so shutdown tool_result and
-    // turn_changes events flush first and daemon_restart stays the final event.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        announce_restart(&daemon, interrupted),
-    )
-    .await;
     let _ = std::fs::remove_file(state_json_path());
     let _ = std::fs::remove_file(pid_path());
     result
 }
 
-async fn snapshot_interrupted_sessions(d: &Shared) -> Vec<(String, crate::harness::HarnessState)> {
+async fn announce_restart(d: &Shared) {
     let live: Vec<(String, PathBuf)> = d
         .sessions
         .lock()
@@ -1576,26 +1286,16 @@ async fn snapshot_interrupted_sessions(d: &Shared) -> Vec<(String, crate::harnes
         .filter(|(_, l)| !l.join.is_finished())
         .map(|(id, l)| (id.clone(), l.state_path.clone()))
         .collect();
-    let mut out = Vec::new();
     for (id, path) in live {
         let Some(meta) = read_session_meta(&path) else {
             continue;
         };
-        if meta.status == crate::harness::HarnessStatus::Running
-            || meta.status == crate::harness::HarnessStatus::WaitingForInput
-            || !meta.human_waiting.is_empty()
-        {
-            out.push((id, meta));
+        if meta.status != crate::harness::HarnessStatus::Running && meta.human_waiting.is_empty() {
+            continue;
         }
-    }
-    out
-}
-
-async fn announce_restart(d: &Shared, interrupted: Vec<(String, crate::harness::HarnessState)>) {
-    for (id, meta) in interrupted {
         let event = crate::harness::HarnessEvent::SystemDecision {
             step: "daemon_restart".to_string(),
-            reasoning: "Snippet restarted mid-turn; resuming automatically".to_string(),
+            reasoning: "Snippet restarted while this turn was running; continuing is up to the next message".to_string(),
         };
         let _ = d
             .store
@@ -1657,8 +1357,6 @@ pub(crate) async fn settle_stale_running(d: &Shared) {
         .filter(|(_, l)| !l.join.is_finished())
         .map(|(id, _)| id.clone())
         .collect();
-    let store = d.store.clone();
-    let cutoff = now - STALE_RUNNING_SECS;
     let _ = tokio::task::spawn_blocking(move || {
         for s in list_device_sessions() {
             if s.status != "running"
@@ -1667,7 +1365,13 @@ pub(crate) async fn settle_stale_running(d: &Shared) {
             {
                 continue;
             }
-            let _ = store.mark_stale_running_idle(&s.id, cutoff);
+            if let Some(sp) = state_path_for_id(&s.id)
+                && let Some(mut st) = crate::session::read_session_state(&sp)
+                && st.status == crate::harness::HarnessStatus::Running
+            {
+                st.status = crate::harness::HarnessStatus::Idle;
+                let _ = crate::session::write_session_state(&sp, &st);
+            }
         }
     })
     .await;
@@ -1693,7 +1397,6 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
         sessions.truncate(n);
     }
     crate::session_stats::attach_git(&mut sessions);
-    github_routes::attach_cached_prs(&mut sessions);
     let live = d.sessions.lock().await;
     let out: Vec<serde_json::Value> = sessions
         .into_iter()
@@ -1710,13 +1413,10 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                 s.status = "idle".to_string();
             }
             let running = s.status == "running";
-            s.came_back =
-                crate::session::compute_came_back(&s.id, &s.status, s.finished_at, s.user_seen_at)
-                    && !alive;
             crate::session_stats::attach_running_since(&mut s);
             let profile = live_s
                 .and_then(|l| l.profile.clone())
-                .or_else(|| state_path_for_id(&s.id).and_then(|p| d.resume_profile(&s.id, &p)));
+                .or_else(|| state_path_for_id(&s.id).and_then(|p| read_session_profile(&p)));
             let mut v = serde_json::to_value(&s).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("running".into(), serde_json::json!(running));
@@ -1832,6 +1532,21 @@ async fn usage_summary(State(d): State<Shared>, Query(q): Query<UsageQuery>) -> 
     Json(serde_json::json!({ "providers": list, "since": q.since })).into_response()
 }
 
+// GET /sessions/counts — {folder: count} across all sessions (cheap, from
+// sidecars), for the app's per-folder session badges without downloading the list.
+async fn session_counts() -> Response {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in list_device_sessions() {
+        if s.parent_session_id.is_some() {
+            continue;
+        }
+        if !s.folder.is_empty() {
+            *counts.entry(s.folder).or_insert(0) += 1;
+        }
+    }
+    Json(counts).into_response()
+}
+
 #[derive(Deserialize)]
 struct OpenReq {
     folder: String,
@@ -1885,19 +1600,8 @@ async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Resp
     // reopening the chat), and honoring it silently reverted the model the user
     // set for this chat via /session/model. An explicit profile only seeds a
     // conversation that has no override yet (e.g. new_conversation).
-    let pin_or_task = d
-        .active_task_profile(&id)
-        .or_else(|| d.pinned_session_profile(&id, &sp));
-    let explicit = req
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string);
-    let profile = pin_or_task
-        .clone()
-        .or_else(|| explicit.clone())
-        .or_else(|| d.resume_profile(&id, &sp));
+    let persisted = d.resume_profile(&id, &sp);
+    let profile = persisted.clone().or_else(|| req.profile.clone());
     let cfg = {
         let c = d.config.lock().unwrap();
         let mut w = c.for_workspace(folder.clone());
@@ -1907,21 +1611,17 @@ async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Resp
 
     let mut sessions = d.sessions.lock().await;
     if !sessions.contains_key(&id) {
-        let handle = if resume {
-            d.start_role_aware(&cfg, sp.clone(), None).await
-        } else {
-            start_session(
-                &cfg,
-                sp.clone(),
-                None,
-                false,
-                Some(std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::llm::StreamBuffer::default(),
-                ))),
-            )
-        };
-        if pin_or_task.is_none()
-            && let Some(name) = explicit
+        let handle = start_session(
+            &cfg,
+            sp.clone(),
+            None,
+            resume,
+            Some(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::llm::StreamBuffer::default(),
+            ))),
+        );
+        if persisted.is_none()
+            && let Some(name) = req.profile.clone()
         {
             let sp = sp.clone();
             tokio::spawn(async move {
@@ -1966,7 +1666,6 @@ struct ConfigView {
     theme: Option<String>,
     manual_approval: bool,
     keep_task_profile: bool,
-    tool_mode: Option<&'static str>,
     routing: std::collections::BTreeMap<&'static str, Vec<String>>,
     limited: std::collections::HashMap<String, i64>,
     hostname: String,
@@ -2004,7 +1703,6 @@ async fn get_config(State(d): State<Shared>) -> Response {
         theme: c.theme.clone(),
         manual_approval: c.manual_approval,
         keep_task_profile: c.keep_task_profile,
-        tool_mode: crate::code_mode::mode::universal(),
         routing: crate::routing::Route::ALL
             .into_iter()
             .map(|r| (r.key(), crate::routing::configured(&c, r)))
@@ -2049,9 +1747,11 @@ mod wake_tests {
     use super::*;
 
     #[test]
-    fn user_messages_wake_a_settled_session() {
+    fn goals_wake_a_settled_session() {
+        assert!(wakes_settled(&LoopInput::SetGoal("run".into())));
         assert!(wakes_settled(&LoopInput::UserMessage("hi".into())));
         assert!(!wakes_settled(&LoopInput::Compact));
+        assert!(!wakes_settled(&LoopInput::CancelGoal));
     }
 
     #[test]

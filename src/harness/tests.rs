@@ -76,6 +76,7 @@ async fn turn_end_persists_the_cleared_human_wait() {
         thread_id: "direct:agent:a|human:local".into(),
         since: "s".into(),
         steered: true,
+        event_index: 0,
     });
     state.events.push(HarnessEvent::AssistantText {
         text: "Done.".into(),
@@ -106,6 +107,7 @@ mod assistant_dedup_tests {
             updated_at: "t".into(),
             workspace: "/tmp".into(),
             title: None,
+            goal: None,
             compacting: false,
             turn_started_at: None,
             compacting_started_at: None,
@@ -117,7 +119,6 @@ mod assistant_dedup_tests {
             lanes: Vec::new(),
             pending_question: None,
             approval_mode: ApprovalMode::Auto,
-            allow_rules: Vec::new(),
             total_tokens: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -147,6 +148,7 @@ mod assistant_dedup_tests {
             thread_id: "t".into(),
             since: "s".into(),
             steered: true,
+            event_index: 0,
         });
         let back: HarnessState =
             serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
@@ -329,11 +331,7 @@ mod notice_tests {
         assert_eq!(state.messages.len(), 1);
         match &state.messages[0] {
             HarnessMessage::User { content } => {
-                assert_eq!(
-                    crate::envelope::attr(content, "by").as_deref(),
-                    Some("You"),
-                    "got {content:?}"
-                );
+                assert!(content.contains("dispatched by You"), "got {content:?}");
                 assert!(content.contains("do the thing"), "got {content:?}");
                 assert!(
                     content.contains("Do not dispatch it again"),
@@ -484,17 +482,17 @@ mod empty_reply_tests {
     }
 
     #[test]
-    fn silent_lead_ambient_turn_is_not_reprompted() {
+    fn silent_mission_control_ambient_turn_is_not_reprompted() {
         let events = [input(
             "<ambient_turn mode=\"active\" ids=\"x\" parts=\"1\">Okay.</ambient_turn>",
         )];
         assert!(!empty_turn_needs_reply(&events, true));
         let board = [input(
-            "<coordination_board_message thread_id=\"task:1\">\n<body>claimed</body>\n</coordination_board_message>",
+            "[coordination_board_message]\nthread_id: task:1\nbody: claimed",
         )];
         assert!(!empty_turn_needs_reply(&board, true));
         let steered = [HarnessEvent::Steer {
-            text: steer_message("<mission_task_report task_id=\"1\"/>"),
+            text: steer_message("[mission_task_report]\ntask_id: 1"),
         }];
         assert!(!empty_turn_needs_reply(&steered, true));
     }
@@ -527,6 +525,111 @@ mod empty_reply_tests {
             },
         ];
         assert!(!empty_turn_needs_reply(&replied, false));
+    }
+}
+
+#[cfg(test)]
+mod desk_budget_tests {
+    use super::*;
+
+    fn harness(session: &str) -> CodingHarness {
+        CodingHarness::new(
+            HarnessConfig::default(),
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir())
+                .expect("ctx")
+                .with_durable_session_id(session),
+        )
+    }
+
+    fn waiting_state(wait: bool) -> HarnessState {
+        let mut state = HarnessState::blank("/tmp", None);
+        if wait {
+            state.human_waiting.push(HumanWait {
+                thread_id: "t".into(),
+                since: "s".into(),
+                steered: true,
+                event_index: 0,
+            });
+        }
+        state
+    }
+
+    fn calls(n: usize) -> Vec<GeneratedToolCall> {
+        (0..n)
+            .map(|i| GeneratedToolCall {
+                tool_name: "nope".into(),
+                arguments: serde_json::json!({}),
+                id: Some(format!("c{i}")),
+                signature: None,
+                origin_model: None,
+            })
+            .collect()
+    }
+
+    async fn run(session: &str, wait: bool, n: usize) -> HarnessState {
+        let harness = harness(session);
+        let mut state = waiting_state(wait);
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let mut lanes = LaneManager::new(
+            None,
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+            result_tx,
+            progress_tx,
+            None,
+        );
+        let (watch_tx, _watch_rx) = mpsc::unbounded_channel();
+        let mut watches = WatchManager::new(std::env::temp_dir(), watch_tx);
+        let mut vars = LoopVars::default();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let _ = harness
+            .run_tool_calls(
+                &mut state,
+                &mut lanes,
+                &mut watches,
+                &mut vars,
+                true,
+                None,
+                &mut rx,
+                calls(n),
+                &[],
+            )
+            .await;
+        state
+    }
+
+    fn results(state: &HarnessState) -> Vec<String> {
+        state
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                HarnessMessage::ToolResult { content, .. } => Some(content.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn seventh_desk_call_is_refused_then_short_refusal() {
+        let state = run("inbox-scout", true, 8).await;
+        let r = results(&state);
+        assert_eq!(r.len(), 8, "{r:?}");
+        assert!(r[..6].iter().all(|t| !t.contains("Desk budget")));
+        assert!(r[6].contains("Desk budget: 6 tool calls while the user waits."));
+        assert!(r[7].contains("Desk budget exhausted; reply now."));
+    }
+
+    #[tokio::test]
+    async fn non_inbox_and_not_waiting_are_untouched() {
+        for (session, wait) in [("snippet-service-1", true), ("inbox-scout", false)] {
+            let state = run(session, wait, 8).await;
+            assert!(
+                results(&state).iter().all(|t| !t.contains("Desk budget")),
+                "{session} {wait}"
+            );
+        }
     }
 }
 
@@ -726,7 +829,7 @@ mod steer_and_interrupt_tests {
         let release = Arc::new(Notify::new());
         let mut tools = ToolRegistry::new();
         tools.insert(GateTool {
-            name: "bash",
+            name: "work",
             started: started.clone(),
             release: Some(release.clone()),
         });
@@ -747,7 +850,7 @@ mod steer_and_interrupt_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut model = ScriptedModel {
             outputs: Mutex::new(VecDeque::from([
-                tool_call_output("bash", "c1"),
+                tool_call_output("work", "c1"),
                 text_output("Switched to sqlite."),
             ])),
             seen_messages: seen.clone(),
@@ -796,83 +899,12 @@ mod steer_and_interrupt_tests {
     }
 
     #[tokio::test]
-    async fn colleague_envelope_mid_tool_steers_without_user_framing_and_leaves_no_queue() {
-        let dir = tempfile::tempdir().unwrap();
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let mut tools = ToolRegistry::new();
-        tools.insert(GateTool {
-            name: "bash",
-            started: started.clone(),
-            release: Some(release.clone()),
-        });
-        let harness = Arc::new(CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                ..HarnessConfig::default()
-            },
-            tools,
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        ));
-        let session_id = harness.session_id().unwrap();
-        let store = harness.store().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut model = ScriptedModel {
-            outputs: Mutex::new(VecDeque::from([
-                tool_call_output("bash", "c1"),
-                text_output("Noted."),
-            ])),
-            seen_messages: seen.clone(),
-        };
-        let (tx, rx) = mpsc::unbounded_channel();
-        let run_harness = harness.clone();
-        let join = tokio::spawn(async move {
-            run_harness
-                .run_interactive(&mut model, Some("start migration".into()), rx, None, None)
-                .await
-                .unwrap()
-        });
-
-        let envelope = "<direct_message from=\"agent:peer\">\n<note>steer: a colleague wrote while you were working; weigh it at your very next step and reply only if it needs one.</note>\n<body>status update</body>\n</direct_message>";
-        started.notified().await;
-        tx.send(LoopInput::UserMessage(envelope.into())).unwrap();
-        tokio::task::yield_now().await;
-        release.notify_one();
-
-        wait_for_idle_final(&store, &session_id).await;
-        drop(tx);
-        let state = join.await.unwrap();
-
-        assert!(state.queued_inputs.is_empty());
-        assert!(
-            state
-                .events
-                .iter()
-                .any(|e| matches!(e, HarnessEvent::Steer { text } if text == envelope))
-        );
-        let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 2, "the envelope landed within one step");
-        assert!(
-            calls[1].iter().any(|m| matches!(
-                m,
-                HarnessMessage::User { content }
-                    if content == envelope && !content.contains("The user sent this")
-            )),
-            "{:?}",
-            calls[1]
-        );
-    }
-
-    #[tokio::test]
     async fn interrupt_then_user_message_ends_step_and_runs_message_next() {
         let dir = tempfile::tempdir().unwrap();
         let started = Arc::new(Notify::new());
         let mut tools = ToolRegistry::new();
         tools.insert(GateTool {
-            name: "bash",
+            name: "hang",
             started: started.clone(),
             release: None,
         });
@@ -893,7 +925,7 @@ mod steer_and_interrupt_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut model = ScriptedModel {
             outputs: Mutex::new(VecDeque::from([
-                tool_call_output("bash", "c1"),
+                tool_call_output("hang", "c1"),
                 text_output("Stopped at hang; deploy not started."),
             ])),
             seen_messages: seen.clone(),
@@ -942,594 +974,6 @@ mod steer_and_interrupt_tests {
             )),
             "second model call received stop message as next input: {:?}",
             calls[1]
-        );
-    }
-}
-
-#[cfg(test)]
-mod allow_rule_flow_tests {
-    use super::*;
-    use crate::llm::ModelOutput;
-    use crate::tools::{Tool, ToolResult};
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-
-    struct Scripted(VecDeque<ModelOutput>);
-
-    #[async_trait::async_trait]
-    impl AgentModel for Scripted {
-        async fn generate(
-            &mut self,
-            _messages: &[HarnessMessage],
-            _tools: &[NativeToolDefinition],
-            _force_tool: bool,
-            _sink: Option<StreamHandle>,
-        ) -> Result<ModelOutput, ToolError> {
-            Ok(self.0.pop_front().unwrap_or_else(|| ModelOutput {
-                content_text: Some("done".into()),
-                ..ModelOutput::default()
-            }))
-        }
-    }
-
-    /// Stands in for bash: records each command instead of running it.
-    struct FakeBash(Arc<Mutex<Vec<String>>>);
-
-    #[async_trait::async_trait]
-    impl Tool for FakeBash {
-        fn definition(&self) -> NativeToolDefinition {
-            NativeToolDefinition {
-                name: "bash".into(),
-                description: "fake bash".into(),
-                input_schema: json!({"type": "object", "properties": {}}),
-            }
-        }
-
-        async fn execute(
-            &self,
-            _ctx: &ToolContext,
-            arguments: Value,
-        ) -> Result<ToolResult, ToolError> {
-            let command = arguments["command"].as_str().unwrap_or("").to_string();
-            self.0.lock().unwrap().push(command);
-            Ok(ToolResult::success(json!({"ok": true})))
-        }
-    }
-
-    fn bash_turn(command: &str, id: &str) -> [ModelOutput; 2] {
-        [
-            ModelOutput {
-                calls: vec![GeneratedToolCall {
-                    tool_name: "bash".into(),
-                    arguments: json!({"command": command, "label": "Push the branch", "reason": "So CI runs on it."}),
-                    id: Some(id.into()),
-                    origin_model: None,
-                    signature: None,
-                }],
-                ..ModelOutput::default()
-            },
-            ModelOutput {
-                content_text: Some(format!("{id} done")),
-                ..ModelOutput::default()
-            },
-        ]
-    }
-
-    async fn wait_status(store: &crate::store::Store, id: &str, status: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if store
-                    .get_session_row(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.status == status)
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("session reached {status}"));
-    }
-
-    async fn wait_ran(ran: &Arc<Mutex<Vec<String>>>, n: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while ran.lock().unwrap().len() < n {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("tool ran");
-    }
-
-    #[tokio::test]
-    async fn approve_rule_grants_and_later_calls_skip_the_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let ran = Arc::new(Mutex::new(Vec::new()));
-        let mut tools = ToolRegistry::new();
-        tools.insert(FakeBash(ran.clone()));
-        let harness = Arc::new(CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                manual_approval: true,
-                ..HarnessConfig::default()
-            },
-            tools,
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        ));
-        let id = harness.session_id().unwrap();
-        let store = harness.store().unwrap();
-        let mut script = VecDeque::new();
-        script.extend(bash_turn("git push", "c1"));
-        script.extend(bash_turn("git push origin main", "c2"));
-        script.extend(bash_turn("git push && rm -rf x", "c3"));
-        let mut model = Scripted(script);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let run_harness = harness.clone();
-        let join = tokio::spawn(async move {
-            run_harness
-                .run_interactive(&mut model, Some("push it".into()), rx, None, None)
-                .await
-                .unwrap()
-        });
-
-        wait_status(&store, &id, "waiting_for_input").await;
-        tx.send(LoopInput::ApproveRule).unwrap();
-        wait_ran(&ran, 1).await;
-        wait_status(&store, &id, "idle").await;
-
-        tx.send(LoopInput::UserMessage("push again".into()))
-            .unwrap();
-        wait_ran(&ran, 2).await;
-        wait_status(&store, &id, "idle").await;
-
-        tx.send(LoopInput::UserMessage("push and clean".into()))
-            .unwrap();
-        wait_status(&store, &id, "waiting_for_input").await;
-        tx.send(LoopInput::Deny).unwrap();
-        wait_status(&store, &id, "idle").await;
-        drop(tx);
-        let state = join.await.unwrap();
-
-        assert_eq!(*ran.lock().unwrap(), ["git push", "git push origin main"]);
-        assert_eq!(
-            state.allow_rules,
-            [allow_rules::AllowRule {
-                id: "bash:git push".into(),
-                label: "pushes".into()
-            }]
-        );
-        let requests: Vec<_> = state
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                HarnessEvent::ApprovalRequest {
-                    summary,
-                    title,
-                    reason,
-                    rule,
-                    ..
-                } => Some((summary.clone(), title.clone(), reason.clone(), rule.clone())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            requests.len(),
-            2,
-            "the second push did not ask: {requests:?}"
-        );
-        assert_eq!(requests[0].1.as_deref(), Some("Push the branch"));
-        assert_eq!(requests[0].2.as_deref(), Some("So CI runs on it."));
-        assert_eq!(
-            requests[0].3.as_ref().map(|r| r.id.as_str()),
-            Some("bash:git push")
-        );
-        assert_eq!(
-            requests[1].3.as_ref().map(|r| r.id.as_str()),
-            Some("bash:git push,rm")
-        );
-        let decisions: Vec<_> = state
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                HarnessEvent::Decision {
-                    outcome,
-                    by,
-                    via,
-                    rule,
-                    summary,
-                    request_id,
-                    ..
-                } => Some((
-                    outcome.as_str(),
-                    by.as_str(),
-                    via.as_str(),
-                    rule.as_deref(),
-                    summary.as_deref(),
-                    request_id.as_str(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(decisions.len(), 3, "{decisions:?}");
-        assert_eq!(decisions[0].0, "approved");
-        assert_eq!(decisions[0].1, "human");
-        assert_eq!(decisions[0].3, Some("pushes"));
-        assert_eq!(
-            decisions[1],
-            (
-                "approved",
-                "rule",
-                "rule",
-                Some("pushes"),
-                Some("git push origin main"),
-                ""
-            )
-        );
-        assert_eq!(decisions[2].0, "denied");
-        assert_eq!(decisions[2].3, None);
-        // The rule-approved call left no attention behind.
-        let rule_pos = state
-            .events
-            .iter()
-            .position(|e| matches!(e, HarnessEvent::Decision { by, .. } if by == "rule"))
-            .unwrap();
-        let prev_request = state.events[..rule_pos]
-            .iter()
-            .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))
-            .unwrap();
-        assert!(
-            state.events[prev_request + 1..rule_pos]
-                .iter()
-                .any(|e| matches!(e, HarnessEvent::Decision { by, .. } if by == "human")),
-            "the only request before the rule decision was answered by the user"
-        );
-    }
-
-    #[tokio::test]
-    async fn surface_dispatch_lowers_rejects_hidden_aliases_and_appends_internal_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.insert(crate::builtins::ManageProcessTool);
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                ..HarnessConfig::default()
-            },
-            tools,
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        );
-        let defs = harness.definitions_for(true, false);
-        assert!(defs.iter().any(|d| d.name == "process"));
-        assert!(!defs.iter().any(|d| d.name == "manage_process"));
-
-        let mut state = HarnessState::blank(&dir.path().display().to_string(), None);
-        let (lane_tx, _) = mpsc::unbounded_channel();
-        let (progress_tx, _) = mpsc::unbounded_channel();
-        let mut lanes = LaneManager::new(
-            None,
-            dir.path().to_path_buf(),
-            dir.path().join("lanes"),
-            lane_tx,
-            progress_tx,
-            None,
-        );
-        let (watch_tx, _) = mpsc::unbounded_channel();
-        let mut watches = WatchManager::new(dir.path().to_path_buf(), watch_tx);
-        let mut vars = LoopVars::default();
-        let (_tx, mut approval_rx) = mpsc::unbounded_channel();
-
-        let calls = vec![
-            GeneratedToolCall {
-                tool_name: "process".into(),
-                arguments: json!({"action": "list"}),
-                id: Some("c1".into()),
-                signature: None,
-                origin_model: None,
-            },
-            GeneratedToolCall {
-                tool_name: "manage_process".into(),
-                arguments: json!({"action": "list"}),
-                id: Some("c2".into()),
-                signature: None,
-                origin_model: None,
-            },
-            GeneratedToolCall {
-                tool_name: "process".into(),
-                arguments: json!({"action": "kill"}),
-                id: Some("c3".into()),
-                signature: None,
-                origin_model: None,
-            },
-        ];
-
-        let _ = harness
-            .run_tool_calls(
-                &mut state,
-                &mut lanes,
-                &mut watches,
-                &mut vars,
-                true,
-                None,
-                &mut approval_rx,
-                calls,
-                &defs,
-            )
-            .await
-            .ok()
-            .expect("tool calls completed");
-
-        let results: Vec<(&str, &Value)> = state
-            .messages
-            .iter()
-            .filter_map(|m| match m {
-                HarnessMessage::ToolResult {
-                    tool_name, content, ..
-                } => Some((tool_name.as_str(), content)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].0, "process");
-        assert_eq!(results[0].1["status"], "success");
-        assert_eq!(results[1].0, "manage_process");
-        assert_eq!(results[1].1["error"]["code"], "unknown_tool");
-        assert_eq!(results[2].0, "process");
-        assert_eq!(results[2].1["status"], "error");
-        let err_msg = results[2].1["error"]["message"].as_str().unwrap();
-        assert!(
-            err_msg.contains("Call `process` again") && !err_msg.contains("manage_process"),
-            "expected surface terms in argument error, got: {err_msg}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod code_mode_tests {
-    use super::*;
-    use crate::llm::ModelOutput;
-
-    struct Scripted(
-        std::collections::VecDeque<ModelOutput>,
-        Vec<Vec<HarnessMessage>>,
-    );
-
-    #[async_trait::async_trait]
-    impl AgentModel for Scripted {
-        async fn generate(
-            &mut self,
-            messages: &[HarnessMessage],
-            _tools: &[NativeToolDefinition],
-            _force_tool: bool,
-            _sink: Option<StreamHandle>,
-        ) -> Result<ModelOutput, ToolError> {
-            self.1.push(messages.to_vec());
-            Ok(self.0.pop_front().expect("scripted model ran out"))
-        }
-
-        fn supports_images(&self) -> bool {
-            true
-        }
-    }
-
-    #[tokio::test]
-    async fn a_script_runs_tools_through_dispatch_and_returns_only_its_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                tool_mode: Some(crate::config::ToolMode::Code),
-                ..HarnessConfig::default()
-            },
-            crate::session::work_tool_registry(None, None),
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        );
-        let code = "const a = await bash({command: 'echo one'}); const b = await bash({command: 'echo two'}); return [a.data.stdout.trim(), b.data.stdout.trim()];";
-        let mut model = Scripted(
-            [
-                ModelOutput {
-                    calls: vec![GeneratedToolCall {
-                        tool_name: "code".into(),
-                        arguments: json!({"action": "run", "code": code}),
-                        id: Some("c1".into()),
-                        origin_model: None,
-                        signature: None,
-                    }],
-                    ..Default::default()
-                },
-                ModelOutput {
-                    content_text: Some("done".into()),
-                    ..Default::default()
-                },
-            ]
-            .into(),
-            Vec::new(),
-        );
-        let id = harness.session_id().unwrap();
-        let mut presence = crate::session::subscribe_device_events();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let watch = async {
-            while let Ok(event) = presence.recv().await {
-                if event["session"] == id
-                    && event["kind"] == "agent_presence"
-                    && event["state"] == "idle"
-                {
-                    break;
-                }
-            }
-            drop(tx);
-        };
-        let run = harness.run_interactive(&mut model, Some("run it".into()), rx, None, None);
-        let (ran, _) =
-            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(run, watch) })
-                .await
-                .expect("run finished");
-        ran.unwrap();
-        let seen = model.1.last().unwrap();
-        let results: Vec<&Value> = seen
-            .iter()
-            .filter_map(|m| match m {
-                HarnessMessage::ToolResult { content, .. } => Some(content),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(results.len(), 1, "{results:?}");
-        assert_eq!(results[0]["data"]["status"], "completed", "{}", results[0]);
-        assert_eq!(results[0]["data"]["result"], json!(["one", "two"]));
-        let events = harness
-            .store()
-            .unwrap()
-            .load_conversation_events(&id)
-            .unwrap();
-        let calls: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match e {
-                HarnessEvent::ToolCall { tool_name, .. } => Some(tool_name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(calls, ["code", "bash", "bash"]);
-    }
-
-    #[tokio::test]
-    async fn a_script_can_pause_on_an_image_the_model_then_sees() {
-        let dir = tempfile::tempdir().unwrap();
-        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
-            .save(dir.path().join("shot.png"))
-            .unwrap();
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                tool_mode: Some(crate::config::ToolMode::Code),
-                ..HarnessConfig::default()
-            },
-            crate::session::work_tool_registry(None, None),
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        );
-        let mut model = Scripted(
-            [
-                ModelOutput {
-                    calls: vec![GeneratedToolCall {
-                        tool_name: "code".into(),
-                        arguments: json!({"action": "run", "code": "const v = await view_image({path: 'shot.png'}); return v.data.path;"}),
-                        id: Some("c1".into()),
-                        origin_model: None,
-                        signature: None,
-                    }],
-                    ..Default::default()
-                },
-                ModelOutput {
-                    content_text: Some("red".into()),
-                    ..Default::default()
-                },
-            ]
-            .into(),
-            Vec::new(),
-        );
-        let id = harness.session_id().unwrap();
-        let mut presence = crate::session::subscribe_device_events();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let watch = async {
-            while let Ok(event) = presence.recv().await {
-                if event["session"] == id
-                    && event["kind"] == "agent_presence"
-                    && event["state"] == "idle"
-                {
-                    break;
-                }
-            }
-            drop(tx);
-        };
-        let run = harness.run_interactive(&mut model, Some("look".into()), rx, None, None);
-        let (ran, _) =
-            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(run, watch) })
-                .await
-                .expect("run finished");
-        ran.unwrap();
-        let seen = model.1.last().unwrap();
-        let shown = seen.iter().any(|m| matches!(m, HarnessMessage::ToolResult { tool_name, content, .. }
-            if tool_name == "code" && content["data"]["status"] == "paused" && content.pointer("/data/image_base64").is_some()));
-        assert!(shown, "{seen:?}");
-    }
-
-    #[tokio::test]
-    async fn code_mode_exposes_direct_bash_and_change_files_and_runs_fs_helpers_in_workspace() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("widget.dart"), "final s = '${count}';\n").unwrap();
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                state_path: Some(dir.path().join("state.json")),
-                memory_enabled: false,
-                tool_mode: Some(crate::config::ToolMode::Code),
-                ..HarnessConfig::default()
-            },
-            crate::session::work_tool_registry(None, None),
-            ToolContext::new(dir.path())
-                .unwrap()
-                .with_store_path(dir.path().join("store.db")),
-        );
-        let defs = harness.definitions_for(true, false);
-        assert!(defs.iter().any(|d| d.name == "code"));
-        assert!(defs.iter().any(|d| d.name == "bash"));
-        assert!(defs.iter().any(|d| d.name == "change_files"));
-
-        let code = "await fs.replace('widget.dart', \"${count}\", \"${count + 1}\"); return await fs.read('widget.dart');";
-        let mut model = Scripted(
-            [
-                ModelOutput {
-                    calls: vec![GeneratedToolCall {
-                        tool_name: "code".into(),
-                        arguments: json!({"action": "run", "code": code}),
-                        id: Some("c1".into()),
-                        origin_model: None,
-                        signature: None,
-                    }],
-                    ..Default::default()
-                },
-                ModelOutput {
-                    content_text: Some("done".into()),
-                    ..Default::default()
-                },
-            ]
-            .into(),
-            Vec::new(),
-        );
-        let id = harness.session_id().unwrap();
-        let mut presence = crate::session::subscribe_device_events();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let watch = async {
-            while let Ok(event) = presence.recv().await {
-                if event["session"] == id
-                    && event["kind"] == "agent_presence"
-                    && event["state"] == "idle"
-                {
-                    break;
-                }
-            }
-            drop(tx);
-        };
-        let run = harness.run_interactive(&mut model, Some("edit".into()), rx, None, None);
-        let (ran, _) =
-            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(run, watch) })
-                .await
-                .expect("run finished");
-        ran.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("widget.dart")).unwrap(),
-            "final s = '${count + 1}';\n"
         );
     }
 }

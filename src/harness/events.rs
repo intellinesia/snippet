@@ -7,6 +7,7 @@ impl CodingHarness {
                 thread_id,
                 since: Utc::now().to_rfc3339(),
                 steered,
+                event_index: state.events.len(),
             });
         }
     }
@@ -17,27 +18,11 @@ impl CodingHarness {
         vars: &mut LoopVars,
         text: String,
     ) {
-        self.accept_user_message_with_source(state, vars, text, None)
-            .await;
-    }
-
-    pub(super) async fn accept_user_message_with_source(
-        &self,
-        state: &mut HarnessState,
-        vars: &mut LoopVars,
-        text: String,
-        source: Option<DecisionSource>,
-    ) {
         if text.contains("<ambient_turn") {
             crate::ambient::mark_last("loop_accept");
         }
         let answering =
             state.status == HarnessStatus::WaitingForInput && state.pending_question.is_some();
-        if answering {
-            let (outcome, answer) = parse_question_answer(&text);
-            let (by, via) = decision_origin(source.as_ref(), &text);
-            self.record_decision(state, "question", &outcome, answer, &by, &via);
-        }
         // Snapshot the workspace before acting on a NEW request, so the whole turn
         // (direct edits + any lane changes + bash) can be rewound. An answer
         // continues a turn already checkpointed.
@@ -50,11 +35,7 @@ impl CodingHarness {
                 .map(str::trim)
                 .is_none_or(str::is_empty)
             {
-                let label: String = crate::session::request_label(&text)
-                    .chars()
-                    .take(120)
-                    .collect();
-                state.title = Some(label).filter(|t| !t.trim().is_empty());
+                state.title = Some(text.clone());
             }
             self.finish_checkpoint(state, vars).await;
             self.begin_checkpoint(state, vars, &text);
@@ -75,193 +56,16 @@ impl CodingHarness {
         state.pending_question = None;
         state.messages.push(HarnessMessage::User {
             content: if answering {
-                crate::envelope::Envelope::new("answer")
-                    .child("body", &text)
-                    .render()
+                format!("[answer]\n{text}")
             } else {
                 text.clone()
             },
         });
         Self::note_human_wait(state, &text, false);
-        // Shutdown already logged a visible `daemon_restart` decision; keep
-        // the resume envelope in model messages without duplicating it in UI.
-        if !crate::envelope::is(&text, "daemon_restart") {
-            state.events.push(HarnessEvent::UserInput { text });
-        }
+        state.events.push(HarnessEvent::UserInput { text });
         state.status = HarnessStatus::Running;
         vars.empty_reply_reprompts = 0;
         self.bump_activity();
-    }
-
-    pub(super) fn record_decision(
-        &self,
-        state: &mut HarnessState,
-        request: &str,
-        outcome: &str,
-        answer: Option<String>,
-        by: &str,
-        via: &str,
-    ) {
-        self.record_decision_with_rule(state, request, outcome, answer, by, via, None);
-    }
-
-    /// [`Self::record_decision`], naming the allow-rule granted with it.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_decision_with_rule(
-        &self,
-        state: &mut HarnessState,
-        request: &str,
-        outcome: &str,
-        answer: Option<String>,
-        by: &str,
-        via: &str,
-        rule: Option<String>,
-    ) {
-        let event_kind = if request == "question" {
-            "user_question"
-        } else {
-            "approval_request"
-        };
-        let request_pos = state.events.iter().rposition(|event| match event {
-            HarnessEvent::UserQuestion { .. } => request == "question",
-            HarnessEvent::ApprovalRequest { .. } => request == "approval",
-            _ => false,
-        });
-        if let Some(pos) = request_pos
-            && state.events[pos + 1..].iter().any(
-                |event| matches!(event, HarnessEvent::Decision { request: r, .. } if r == request),
-            )
-        {
-            return;
-        }
-        let db_meta = self.store().zip(self.session_id()).and_then(|(store, id)| {
-            store
-                .latest_attention_request_meta(&id, event_kind)
-                .ok()
-                .flatten()
-        });
-        let request_id = db_meta
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_default();
-        if !request_id.is_empty()
-            && state.events.iter().any(|event| {
-                matches!(
-                    event,
-                    HarnessEvent::Decision {
-                        request: r,
-                        request_id: rid,
-                        ..
-                    } if r == request && rid == &request_id
-                )
-            })
-        {
-            return;
-        }
-        let (tool_name, summary) = if request == "approval" {
-            let from_state = state.events.iter().rev().find_map(|event| match event {
-                HarnessEvent::ApprovalRequest {
-                    tool_name, summary, ..
-                } => Some((Some(tool_name.clone()), Some(summary.clone()))),
-                _ => None,
-            });
-            from_state.unwrap_or_else(|| {
-                let payload = db_meta.as_ref().map(|(_, p)| p);
-                (
-                    payload
-                        .and_then(|p| p.get("tool_name"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    payload
-                        .and_then(|p| p.get("summary"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                )
-            })
-        } else {
-            (None, None)
-        };
-        state.events.push(HarnessEvent::Decision {
-            request: request.to_string(),
-            request_id,
-            outcome: outcome.to_string(),
-            answer,
-            tool_name,
-            summary,
-            by: by.to_string(),
-            via: via.to_string(),
-            at: Utc::now().timestamp(),
-            rule,
-        });
-    }
-
-    /// A call that an allow-rule approved without asking: a Decision with no
-    /// request before it, so no card, attention row or notification.
-    pub(super) fn record_rule_decision(
-        state: &mut HarnessState,
-        tool_name: &str,
-        summary: String,
-        rule: String,
-    ) {
-        state.events.push(HarnessEvent::Decision {
-            request: "approval".into(),
-            request_id: String::new(),
-            outcome: "approved".into(),
-            answer: None,
-            tool_name: Some(tool_name.to_string()),
-            summary: Some(summary),
-            by: "rule".into(),
-            via: "rule".into(),
-            at: Utc::now().timestamp(),
-            rule: Some(rule),
-        });
-    }
-
-    /// The allow-rule offered by the pending approval request, if any.
-    pub(super) fn pending_request_rule(
-        state: &HarnessState,
-    ) -> Option<super::allow_rules::AllowRule> {
-        if !Self::has_pending_approval_event(state) {
-            return None;
-        }
-        state.events.iter().rev().find_map(|e| match e {
-            HarnessEvent::ApprovalRequest { rule, .. } => Some(rule.clone()),
-            _ => None,
-        })?
-    }
-
-    /// Grant the pending request's rule (approve_rule) and return its label
-    /// for the Decision; None when the request offered no rule.
-    pub(super) fn grant_pending_rule(state: &mut HarnessState) -> Option<String> {
-        let rule = Self::pending_request_rule(state)?;
-        let label = rule.label.clone();
-        super::allow_rules::grant(&mut state.allow_rules, rule);
-        Some(label)
-    }
-
-    pub(super) fn has_pending_approval_event(state: &HarnessState) -> bool {
-        let Some(pos) = state
-            .events
-            .iter()
-            .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))
-        else {
-            return false;
-        };
-        !state.events[pos + 1..]
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::Decision { request, .. } if request == "approval"))
-    }
-
-    pub(super) fn record_outdated_approval(&self, state: &mut HarnessState, by: &str, via: &str) {
-        if Self::has_pending_approval_event(state) {
-            self.record_decision(state, "approval", "outdated", None, by, via);
-        }
-    }
-
-    pub(super) fn record_outdated_question(&self, state: &mut HarnessState, by: &str, via: &str) {
-        if state.pending_question.is_some() {
-            self.record_decision(state, "question", "outdated", None, by, via);
-        }
     }
 
     /// Run a user-requested compaction pass now, surfacing the compaction UI
@@ -378,8 +182,7 @@ impl CodingHarness {
         // Safety cap across the inlined set so one batch can't balloon a request.
         const MAX_TOTAL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
-        let is_vision_result =
-            |tool_name: &str| matches!(tool_name, "view_image" | "canvas_thumbnail" | "code");
+        let is_vision_result = |tool_name: &str| tool_name == "view_image";
 
         let mut assistant_turns = 0usize;
         let mut cutoff = 0usize;
@@ -445,7 +248,7 @@ impl CodingHarness {
                     data.insert(
                         "image_note".to_string(),
                         Value::String(format!(
-                            "[image at {path} not shown: the current model is text-only]"
+                            "[image at {path} not shown — the current model is text-only]"
                         )),
                     );
                 }
@@ -458,7 +261,7 @@ impl CodingHarness {
                     data.insert(
                         "image_note".to_string(),
                         Value::String(format!(
-                            "[image at {path} was shown in an earlier turn; call view_image again if you need to see it now]"
+                            "[image at {path} was shown in an earlier turn — call view_image again if you need to see it now]"
                         )),
                     );
                 }
@@ -659,18 +462,11 @@ impl CodingHarness {
             .map(|r| r.title.clone())
             .unwrap_or_else(|| progress.id.clone());
         state.messages.push(HarnessMessage::User {
-            content: crate::envelope::Envelope::new("lane_message")
-                .attr("lane", &progress.id)
-                .attr("subject", &title)
-                .child(
-                    "note",
-                    format!(
-                        "a lane sent a status delta or question while working. Reply with delegate.run lane_id={id} only if it asked a question or needs steering; otherwise note it and carry on.",
-                        id = progress.id
-                    ),
-                )
-                .child("body", progress.text.trim())
-                .render(),
+            content: format!(
+                "[lane_message]\nlane: \"{title}\" ({id})\nnote: one of your lanes wrote to you while working. If it asks something, answer with delegate_task, lane_id {id}, and your answer as the description; it may be waiting on you. If it's an update, use it; no reply is needed.\nbody: {body}\n[/lane_message]",
+                id = progress.id,
+                body = progress.text.trim(),
+            ),
         });
         state.events.push(HarnessEvent::AgentMessage {
             agent_id: format!("lane «{title}»"),
@@ -697,34 +493,17 @@ impl CodingHarness {
         let mut wants_compact = false;
         while let Ok(input) = input_rx.try_recv() {
             if interrupted {
-                if !matches!(input.inner(), LoopInput::Interrupt) {
+                if !matches!(input, LoopInput::Interrupt) {
                     after_interrupt.push(input);
                 }
                 continue;
             }
-            if matches!(input.inner(), LoopInput::Compact) {
+            if matches!(input, LoopInput::Compact) {
                 wants_compact = true;
                 continue;
             }
-            if let LoopInput::SpawnLane(spec) = input.inner() {
-                self.spawn_requested_lane(state, lanes, spec.clone());
-                continue;
-            }
-            if let LoopInput::CancelLane {
-                request_id,
-                lane_id,
-                reason,
-            } = input
-            {
-                self.cancel_requested_lane(state, lanes, &request_id, &lane_id, &reason);
-                continue;
-            }
-            if let LoopInput::RetryLane {
-                request_id,
-                lane_id,
-            } = input
-            {
-                self.retry_requested_lane(state, lanes, &request_id, &lane_id);
+            if let LoopInput::SpawnLane(spec) = input {
+                self.spawn_requested_lane(state, lanes, spec);
                 continue;
             }
             interrupted |= self.apply_input(state, input);
@@ -752,64 +531,22 @@ impl CodingHarness {
         lanes: &mut LaneManager,
         spec: super::LaneSpawn,
     ) {
-        match lanes.spawn_scoped(
+        match lanes.spawn(
             &spec.title,
             &spec.brief,
             spec.read_only,
-            spec.agent.clone(),
-            spec.profile.clone(),
-            spec.paths.clone(),
+            spec.agent,
+            spec.profile,
         ) {
             Ok(id) => state.events.push(HarnessEvent::LaneSpawned {
                 id,
                 title: spec.title,
-                retry_of: None,
             }),
-            Err(error) => {
-                lanes.reject_spawn(spec, &error);
-            }
+            Err(error) => eprintln!(
+                "[lanes] requested lane `{}` not started: {error}",
+                spec.title
+            ),
         }
-    }
-
-    pub(super) fn cancel_requested_lane(
-        &self,
-        state: &mut HarnessState,
-        lanes: &mut LaneManager,
-        request_id: &str,
-        lane_id: &str,
-        reason: &str,
-    ) -> bool {
-        let res = lanes.cancel(lane_id, reason).map(|title| {
-            state.events.push(HarnessEvent::LaneCancelled {
-                id: lane_id.to_string(),
-                title: title.clone(),
-                reason: reason.to_string(),
-            });
-            title
-        });
-        let ok = res.is_ok();
-        crate::lanes::complete_control(request_id, res);
-        ok
-    }
-
-    pub(super) fn retry_requested_lane(
-        &self,
-        state: &mut HarnessState,
-        lanes: &mut LaneManager,
-        request_id: &str,
-        lane_id: &str,
-    ) -> bool {
-        let res = lanes.retry(lane_id).map(|(new_id, title)| {
-            state.events.push(HarnessEvent::LaneSpawned {
-                id: new_id.clone(),
-                title,
-                retry_of: Some(lane_id.to_string()),
-            });
-            new_id
-        });
-        let ok = res.is_ok();
-        crate::lanes::complete_control(request_id, res);
-        ok
     }
 
     /// Record an event addressed to this session WITHOUT starting a turn.
@@ -828,7 +565,6 @@ impl CodingHarness {
     /// a mid-run user message, an interrupt returns `true`. Shared by the between-iteration
     /// drain and the buffered-input drain.
     pub(super) fn apply_input(&self, state: &mut HarnessState, input: LoopInput) -> bool {
-        let (input, source) = input.unwrap_source();
         match input {
             LoopInput::Notice(event) => {
                 self.record_notice(state, event);
@@ -837,13 +573,7 @@ impl CodingHarness {
             LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                 let text = text.trim().to_string();
                 if !text.is_empty() {
-                    if state.pending_question.is_some() {
-                        let (outcome, answer) = parse_question_answer(&text);
-                        let (by, via) = decision_origin(source.as_ref(), &text);
-                        self.record_decision(state, "question", &outcome, answer, &by, &via);
-                        state.pending_question = None;
-                    }
-                    crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
+                    crate::coordination::direct_consumed(&text);
                     state.messages.push(HarnessMessage::User {
                         content: steer_message(&text),
                     });
@@ -898,33 +628,168 @@ impl CodingHarness {
             }
             // Approve/Deny are only meaningful while a tool call is awaiting approval
             // inside a step; arriving here (between turns) they're stray no-ops.
-            LoopInput::Approve
-            | LoopInput::ApproveAll
-            | LoopInput::ApproveRule
-            | LoopInput::Deny => false,
+            LoopInput::Approve | LoopInput::ApproveAll | LoopInput::Deny => false,
+            LoopInput::SetGoal(text) => {
+                self.begin_goal(state, text);
+                false
+            }
+            LoopInput::ResumeGoal => {
+                self.resume_goal(state);
+                false
+            }
+            LoopInput::CancelGoal => {
+                self.end_goal(state);
+                false
+            }
             LoopInput::Rewind { checkpoint } => {
-                let (by, via) = decision_origin(source.as_ref(), "");
-                self.record_outdated_question(state, &by, &via);
                 let _ = state.apply_checkpoint_rewind(&checkpoint);
                 false
             }
-            // Spawned by `drain_pending`, which holds the lane manager.
-            LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => false,
-            LoopInput::CancelLane { request_id, .. } | LoopInput::RetryLane { request_id, .. } => {
-                crate::lanes::complete_control(
-                    &request_id,
-                    Err("lane control unavailable in this context".to_string()),
+            LoopInput::KeepWarm(id) => {
+                crate::keep_warm::complete(
+                    &id,
+                    crate::keep_warm::Outcome::Skipped(keep_warm_skip_reason(state.status).into()),
                 );
                 false
             }
+            // Spawned by `drain_pending`, which holds the lane manager.
+            LoopInput::SpawnLane(_) => false,
             LoopInput::Interrupt => true,
         }
     }
 
     /// Start (or replace) an autonomous goal and prompt the agent toward it now.
+    /// Called from `/goal` (idle or mid-run). The loop then re-drives the agent
+    /// each idle turn until the goal completes, the user cancels, or it's paused.
+    pub(super) fn begin_goal(&self, state: &mut HarnessState, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if text.starts_with("**Scheduled run") {
+            self.start_fresh_context(state);
+        }
+        state.goal = Some(Goal {
+            text: text.clone(),
+            dir: String::new(),
+            status: GoalStatus::Active,
+            autonomous_turns: 0,
+            resume_at: 0,
+        });
+        state.messages.push(HarnessMessage::User {
+            content: goal_start_directive(&text),
+        });
+        state.events.push(HarnessEvent::SystemDecision {
+            step: "goal_set".to_string(),
+            reasoning: text,
+        });
+        state.status = HarnessStatus::Running;
+    }
+
+    fn start_fresh_context(&self, state: &mut HarnessState) {
+        let keep = state
+            .messages
+            .iter()
+            .take_while(|m| matches!(m, HarnessMessage::System { .. }))
+            .count();
+        if state.messages.len() <= keep {
+            return;
+        }
+        let older: Vec<HarnessMessage> = state.messages.drain(keep..).collect();
+        if let (Ok(store), Some(session_id)) =
+            (self.context.store(), self.context.durable_session_id())
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = crate::history_archive::archive_messages(&store, session_id, &older, &now);
+        }
+    }
+
+    /// Resume a paused rate-limited goal without replacing its text.
+    pub(super) fn resume_goal(&self, state: &mut HarnessState) {
+        let Some(goal) = state.goal.as_mut() else {
+            return;
+        };
+        if goal.status != GoalStatus::Paused {
+            return;
+        }
+        goal.status = GoalStatus::Active;
+        goal.resume_at = 0;
+        let text = goal.text.clone();
+        let dir = goal.dir.clone();
+        let reference = goal_reference(&state.messages, &text);
+        state.messages.push(HarnessMessage::User {
+            content: goal_continue_directive(&reference, &dir),
+        });
+        state.events.push(HarnessEvent::SystemDecision {
+            step: "goal_resumed".to_string(),
+            reasoning: text,
+        });
+        state.status = HarnessStatus::Running;
+    }
+
+    /// Cancel the active goal (user-initiated) — tell the agent to stop and wind down.
+    pub(super) fn end_goal(&self, state: &mut HarnessState) {
+        let Some(goal) = state.goal.as_mut() else {
+            return;
+        };
+        goal.status = GoalStatus::Cancelled;
+        let (text, dir) = (goal.text.clone(), goal.dir.clone());
+        state.messages.push(HarnessMessage::User {
+            content: goal_cancel_directive(&text, &dir),
+        });
+        state.events.push(HarnessEvent::SystemDecision {
+            step: "goal_cancelled".to_string(),
+            reasoning: text,
+        });
+        state.status = HarnessStatus::Running;
+    }
+
+    /// Take one autonomous turn toward the active goal: bump the counter and push
+    /// the continue/self-check directive as a fresh user turn. Called from the idle
+    /// point when a goal is Active and nothing else is pending.
+    pub(super) fn drive_goal_turn(&self, state: &mut HarnessState, vars: &mut LoopVars) {
+        if idle_goal_turns(&state.messages) >= GOAL_IDLE_TURNS_LIMIT {
+            if let Some(goal) = state.goal.as_mut() {
+                goal.status = GoalStatus::Paused;
+                goal.resume_at = 0;
+                let text = goal.text.clone();
+                state.events.push(HarnessEvent::SystemDecision {
+                    step: "goal_paused".to_string(),
+                    reasoning: format!(
+                        "stopped: {GOAL_IDLE_TURNS_LIMIT} goal turns in a row without doing anything and without complete_goal — {text}"
+                    ),
+                });
+            }
+            state.status = HarnessStatus::Idle;
+            return;
+        }
+        let (text, dir, n) = match state.goal.as_mut() {
+            Some(g) => {
+                g.autonomous_turns += 1;
+                (g.text.clone(), g.dir.clone(), g.autonomous_turns)
+            }
+            None => return,
+        };
+        let reference = goal_reference(&state.messages, &text);
+        let directive = if idle_goal_turns(&state.messages) > 0 {
+            goal_stalled_directive(&reference)
+        } else if n % GOAL_SELF_CHECK_EVERY == 0 {
+            goal_selfcheck_directive(&reference, &dir, n)
+        } else {
+            goal_continue_directive(&reference, &dir)
+        };
+        state
+            .messages
+            .push(HarnessMessage::User { content: directive });
+        // A goal turn is a fresh turn: reset per-turn loop bookkeeping so discovery
+        // and progress tracking start clean (no checkpoint — the goal start already
+        // seeded one, and per-turn snapshots would flood the shadow git).
+        *vars = LoopVars::default();
+        state.status = HarnessStatus::Running;
+    }
 
     /// Fold a file-watch wake into history: advance the persisted tail offset and
-    /// inject a `<file_watch>` envelope carrying the appended text, mirroring how
+    /// inject a `[file_watch]` envelope carrying the appended text, mirroring how
     /// lane reports arrive. The follow-up id is demoted to an internal handle so
     /// the agent speaks of the watch by subject, never "watch-1".
     pub(super) fn inject_watch_event(
@@ -937,7 +802,7 @@ impl CodingHarness {
         state.watches = watches.records().to_vec();
         let skipped_note = if event.skipped > 0 {
             format!(
-                "\n(…{} earlier bytes of this burst omitted; read the file for the full text)",
+                "\n(…{} earlier bytes of this burst omitted — read the file for the full text)",
                 event.skipped
             )
         } else {
@@ -947,25 +812,15 @@ impl CodingHarness {
         // scrub the appended text like any tool result.
         let appended = crate::vault::Vault::load().scrub_str(event.appended.trim_end());
         state.messages.push(HarnessMessage::User {
-            content: crate::envelope::Envelope::new("file_watch")
-                .attr("subject", &event.label)
-                .attr("path", &event.path)
-                .attr("follow_up_id", &event.id)
-                .child("appended", format!("{skipped_note}\n{appended}"))
-                .child(
-                    "orchestration",
-                    "This watch stays until removed.",
-                )
-                .child(
-                    "note",
-                    "follow_up_id is an internal handle for process.unwatch; to the user, call this work by its subject",
-                )
-                .render(),
+            content: format!(
+                "[file_watch]\nsubject = \"{}\"\npath = \"{}\"\nappended:{skipped_note}\n{}\n[orchestration] Act if needed; otherwise end quietly. Remove this watch when done.\n[follow_up_id = \"{}\"]  # internal handle for monitor remove; to the user, call this work by its subject\n[/file_watch]",
+                event.label, event.path, appended, event.id
+            ),
         });
         let preview: String = appended.trim().chars().take(120).collect();
         state.events.push(HarnessEvent::SystemDecision {
             step: "file_watch".to_string(),
-            reasoning: format!("\"{}\": {} grew: {preview}", event.label, event.path),
+            reasoning: format!("\"{}\" — {} grew: {preview}", event.label, event.path),
         });
     }
 
@@ -991,6 +846,30 @@ impl CodingHarness {
     }
 }
 
+const GOAL_IDLE_TURNS_LIMIT: usize = 2;
+
+/// Goal turns at the end of the history in which the agent made no tool call.
+fn idle_goal_turns(messages: &[HarnessMessage]) -> usize {
+    let mut idle = 0;
+    let mut acted = false;
+    for message in messages.iter().rev() {
+        match message {
+            HarnessMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => acted = true,
+            HarnessMessage::User { content } if content.starts_with("[goal]") => {
+                if acted {
+                    break;
+                }
+                idle += 1;
+                if content.starts_with("[goal] The user has given you a goal") {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    idle
+}
+
 pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> String {
     let status = match result.status {
         LaneStatus::Completed => "completed",
@@ -999,32 +878,48 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
         LaneStatus::Cancelled => "cancelled",
         LaneStatus::Running => "running",
     };
-    let mut envelope = crate::envelope::Envelope::new("lane_report")
-        .attr("lane", &result.id)
-        .attr("subject", &result.title)
-        .attr("status", status);
+    let mut lines = vec![
+        "[lane_report]".to_string(),
+        format!(
+            "lane: {}  subject: {}  status: {status}",
+            result.id, result.title
+        ),
+    ];
 
     match result.status {
         LaneStatus::Completed => {
             if let Some(s) = &result.structured {
-                envelope = envelope.child("summary", s.summary.trim());
-                if !s.findings.is_empty() {
-                    let findings = s
-                        .findings
-                        .iter()
-                        .map(|f| format!("- {} ({})", f.claim, f.location))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    envelope = envelope.child("findings", findings);
+                if !s.summary.trim().is_empty() {
+                    lines.push(format!("summary: {}", s.summary.trim()));
                 }
-                envelope = envelope
-                    .child_opt("changed", s.changed.as_deref().map(str::trim))
-                    .child_opt("tests", s.tests.as_deref().map(str::trim))
-                    .child_opt("open", s.open.as_deref().map(str::trim))
-                    .child_opt(
-                        "unverified_citations",
-                        s.unverified_citations.as_deref().map(str::trim),
-                    );
+                if !s.findings.is_empty() {
+                    lines.push("findings:".to_string());
+                    for f in &s.findings {
+                        lines.push(format!("- {} ({})", f.claim, f.location));
+                    }
+                }
+                if let Some(changed) = s
+                    .changed
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    lines.push(format!("changed: {changed}"));
+                }
+                if let Some(tests) = s.tests.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    lines.push(format!("tests: {tests}"));
+                }
+                if let Some(open) = s.open.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    lines.push(format!("open: {open}"));
+                }
+                if let Some(unverified) = s
+                    .unverified_citations
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    lines.push(format!("unverified citations: {unverified}"));
+                }
             } else {
                 let raw = result
                     .report
@@ -1042,28 +937,22 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
                 } else {
                     raw.to_string()
                 };
-                envelope = envelope.child("summary", summary);
+                lines.push(format!("summary: {summary}"));
             }
         }
         LaneStatus::Failed => {
             let err = result.error.as_deref().unwrap_or("unknown error");
-            envelope = envelope.child(
-                "failed",
-                format!(
-                    "{err}. Follow up this lane (`delegate.run` with `lane_id=\"{}\"`) with a narrower or corrected brief, or handle the slice yourself; do not drop it.",
-                    result.id
-                ),
-            );
+            lines.push(format!(
+                "FAILED: {err}. Follow up this lane (`delegate_task` with `lane_id=\"{}\"`) with a narrower or corrected brief, or handle the slice yourself; do not drop it.",
+                result.id
+            ));
         }
         LaneStatus::Paused => {
             let err = result.error.as_deref().unwrap_or("hit the lane time limit");
-            envelope = envelope.child(
-                "paused",
-                format!(
-                    "{err}. Context and partial work are saved; continue it (`delegate.run` with `lane_id=\"{}\"`), take the slice over, or `delegate.cancel` it.",
-                    result.id
-                ),
-            );
+            lines.push(format!(
+                "PAUSED: {err}. Context and partial work are saved; continue it (`delegate_task` with `lane_id=\"{}\"`), take the slice over, or call `cancel_delegated_task`.",
+                result.id
+            ));
         }
         LaneStatus::Cancelled | LaneStatus::Running => {}
     }
@@ -1074,11 +963,14 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
         result.status,
         LaneStatus::Failed | LaneStatus::Paused | LaneStatus::Cancelled
     ) {
-        "No lane still out.".to_string()
+        "No lane still out. Follow this one up with its lane_id, or do the part yourself."
+            .to_string()
     } else {
-        "All lanes reported.".to_string()
+        "All lanes reported; integrate and check the findings you rely on.".to_string()
     };
-    envelope.child("note", cue).render()
+    lines.push(cue);
+    lines.push("[/lane_report]".to_string());
+    lines.join("\n")
 }
 
 /// The `turn_changes` event for a turn's per-file numstat, or `None` when nothing changed.
@@ -1094,89 +986,6 @@ pub(super) fn turn_changes_event(entries: Vec<(String, u64, u64)>) -> Option<Har
         add,
         del,
     })
-}
-
-pub(super) fn decision_origin(source: Option<&DecisionSource>, text: &str) -> (String, String) {
-    if let Some(src) = source {
-        return (src.by.clone(), src.via.clone());
-    }
-    if text.contains("<ambient_turn") {
-        return ("human".to_string(), "voice".to_string());
-    }
-    ("human".to_string(), "app".to_string())
-}
-
-fn extract_ambient_text(raw: &str) -> Option<String> {
-    let start = raw.find("<ambient_turn")?;
-    let open_end = raw[start..].find('>')? + start + 1;
-    let close = raw[open_end..].find("</ambient_turn>")? + open_end;
-    let mut inner = raw[open_end..close].to_string();
-    for tag in ["context", "recent_speech"] {
-        let open_tag = format!("<{tag}>");
-        let close_tag = format!("</{tag}>");
-        while let Some(a) = inner.find(&open_tag) {
-            if let Some(b) = inner[a..].find(&close_tag) {
-                inner.replace_range(a..a + b + close_tag.len(), "");
-            } else {
-                break;
-            }
-        }
-    }
-    let decoded = inner
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
-    Some(decoded.trim().to_string())
-}
-
-fn extract_direct_body(raw: &str) -> Option<String> {
-    if !crate::envelope::is(raw, "direct_message") {
-        return None;
-    }
-    crate::envelope::child(raw, "body").map(|b| b.trim().to_string())
-}
-
-pub(super) fn parse_question_answer(raw: &str) -> (String, Option<String>) {
-    let text = extract_ambient_text(raw)
-        .or_else(|| extract_direct_body(raw))
-        .unwrap_or_else(|| raw.trim().to_string());
-    if text.is_empty() {
-        return ("answered".to_string(), None);
-    }
-    let mut parts = Vec::new();
-    let mut all_skipped = true;
-    for block in text.split("\n\n") {
-        let block = block.trim();
-        if block.is_empty() {
-            continue;
-        }
-        let chosen = if let Some(idx) = block.find("\n→ ") {
-            block[idx + "\n→ ".len()..].trim()
-        } else if let Some(rest) = block.strip_prefix("→ ") {
-            rest.trim()
-        } else {
-            block
-        };
-        if chosen.is_empty() {
-            continue;
-        }
-        if chosen == "user skipped the question" {
-            parts.push("Skipped".to_string());
-        } else {
-            all_skipped = false;
-            parts.push(chosen.to_string());
-        }
-    }
-    if parts.is_empty() {
-        return ("answered".to_string(), None);
-    }
-    if all_skipped {
-        ("skipped".to_string(), None)
-    } else {
-        ("answered".to_string(), Some(parts.join(", ")))
-    }
 }
 
 #[cfg(test)]
@@ -1263,6 +1072,31 @@ mod turn_changes_tests {
         assert_eq!(
             v,
             serde_json::json!({"kind":"turn_changes","files":[{"path":"a.rs","add":1,"del":2}],"total_files":1,"add":1,"del":2})
+        );
+    }
+}
+
+fn keep_warm_skip_reason(status: HarnessStatus) -> &'static str {
+    if status == HarnessStatus::Running {
+        "session was mid-turn"
+    } else {
+        "cli harness keeps no provider cache"
+    }
+}
+
+#[cfg(test)]
+mod keep_warm_tests {
+    use super::*;
+
+    #[test]
+    fn idle_cli_loop_reports_no_provider_cache() {
+        assert_eq!(
+            keep_warm_skip_reason(HarnessStatus::Idle),
+            "cli harness keeps no provider cache"
+        );
+        assert_eq!(
+            keep_warm_skip_reason(HarnessStatus::Running),
+            "session was mid-turn"
         );
     }
 }
@@ -1387,33 +1221,19 @@ mod lane_report_tests {
             }),
         };
         let rendered = render_lane_report(&completed, 0);
-        use crate::envelope::{attr, child, is};
-        assert!(is(&rendered, "lane_report"));
-        assert_eq!(attr(&rendered, "lane").as_deref(), Some("lane-3"));
-        assert_eq!(attr(&rendered, "subject").as_deref(), Some("lane report"));
-        assert_eq!(attr(&rendered, "status").as_deref(), Some("completed"));
-        assert_eq!(
-            child(&rendered, "summary").as_deref(),
-            Some("Implemented compact lane reports.")
-        );
-        assert_eq!(
-            child(&rendered, "findings").as_deref(),
-            Some(
-                "- Added findings schema (src/meta.rs:163)\n- Updated envelope format (src/harness/events.rs:999)"
-            )
-        );
-        assert_eq!(
-            child(&rendered, "tests").as_deref(),
-            Some("3 targeted suites passed")
-        );
-        assert_eq!(
-            child(&rendered, "unverified_citations").as_deref(),
-            Some("src/harness/events.rs:999 (file has 950 lines)")
-        );
-        assert_eq!(
-            child(&rendered, "note").as_deref(),
-            Some("All lanes reported.")
-        );
+        let expected = "\
+[lane_report]
+lane: lane-3  subject: lane report  status: completed
+summary: Implemented compact lane reports.
+findings:
+- Added findings schema (src/meta.rs:163)
+- Updated envelope format (src/harness/events.rs:999)
+changed: 3 files (+45/-12): src/lanes.rs (+30/-8), src/harness/events.rs (+10/-4), src/meta.rs (+5/-0)
+tests: 3 targeted suites passed
+unverified citations: src/harness/events.rs:999 (file has 950 lines)
+All lanes reported; integrate and check the findings you rely on.
+[/lane_report]";
+        assert_eq!(rendered, expected);
 
         let long_prose = "x".repeat(1800);
         let prose_outcome = crate::harness::HarnessOutcome {
@@ -1436,21 +1256,12 @@ mod lane_report_tests {
             structured: Some(prose_structured),
         };
         let rendered_prose = render_lane_report(&prose_result, 2);
-        assert_eq!(
-            crate::envelope::child(&rendered_prose, "summary").unwrap(),
-            format!(
-                "{} (clipped; full text on the lane record)",
-                "x".repeat(1500)
-            )
-        );
-        assert_eq!(
-            crate::envelope::child(&rendered_prose, "changed").as_deref(),
-            Some("1 files (+2/-1): src/lib.rs (+2/-1)")
-        );
-        assert_eq!(
-            crate::envelope::child(&rendered_prose, "note").as_deref(),
-            Some("2 lane(s) still out.")
-        );
+        assert!(rendered_prose.contains(&format!(
+            "summary: {} (clipped; full text on the lane record)",
+            "x".repeat(1500)
+        )));
+        assert!(rendered_prose.contains("changed: 1 files (+2/-1): src/lib.rs (+2/-1)"));
+        assert!(rendered_prose.contains("\n2 lane(s) still out.\n[/lane_report]"));
 
         let failed = render_lane_report(
             &LaneResult {
@@ -1464,20 +1275,9 @@ mod lane_report_tests {
             },
             1,
         );
-        assert_eq!(
-            crate::envelope::attr(&failed, "lane").as_deref(),
-            Some("lane-5")
-        );
-        assert_eq!(
-            crate::envelope::attr(&failed, "status").as_deref(),
-            Some("failed")
-        );
-        assert!(
-            crate::envelope::child(&failed, "failed")
-                .unwrap()
-                .starts_with("compile error.")
-        );
-        assert!(failed.contains("delegate.run"));
+        assert!(failed.contains("lane: lane-5  subject: broken slice  status: failed"));
+        assert!(failed.contains("FAILED: compile error."));
+        assert!(failed.contains("delegate_task"));
 
         let paused = render_lane_report(
             &LaneResult {
@@ -1491,20 +1291,13 @@ mod lane_report_tests {
             },
             0,
         );
-        assert_eq!(
-            crate::envelope::attr(&paused, "status").as_deref(),
-            Some("paused")
-        );
-        assert!(
-            crate::envelope::child(&paused, "paused")
-                .unwrap()
-                .starts_with("timed out.")
-        );
-        assert!(paused.contains("delegate.cancel"));
+        assert!(paused.contains("lane: lane-6  subject: slow slice  status: paused"));
+        assert!(paused.contains("PAUSED: timed out."));
+        assert!(paused.contains("cancel_delegated_task"));
     }
 
     #[test]
-    fn typical_completed_lane_envelope_is_under_1400_bytes() {
+    fn typical_completed_lane_envelope_is_under_1200_bytes() {
         let summary = "a".repeat(400);
         let findings = vec![
             LaneFinding {
@@ -1544,7 +1337,7 @@ mod lane_report_tests {
              the deliverable now, checking the findings it rests on against their file:line first. If \
              something is missing, follow up the lane that owns it rather than redoing the work.";
         let before_envelope = format!(
-            "<lane_report subject=\"lane report\" status=\"Completed\" follow_up_id=\"lane-7\">\n<summary>\n{legacy_body}\n</summary>\n<orchestration>{legacy_cue}</orchestration>\n</lane_report>"
+            "[lane_report]\nsubject = \"lane report\"\nstatus = Completed\n{legacy_body}\n[orchestration] {legacy_cue}\n[follow_up_id = \"lane-7\"]  # internal handle for a delegate_task follow-up; to the user, call this work by its subject\n[/lane_report]"
         );
 
         let after_envelope = render_lane_report(
@@ -1574,8 +1367,8 @@ mod lane_report_tests {
             after_envelope.len()
         );
         assert!(
-            after_envelope.len() < 1400,
-            "expected under 1400 bytes, got {}",
+            after_envelope.len() < 1200,
+            "expected under 1200 bytes, got {}",
             after_envelope.len()
         );
         assert!(before_envelope.len() > after_envelope.len());
@@ -1595,7 +1388,12 @@ mod lane_report_tests {
             },
             0,
         );
-        assert!(failed_last.contains("No lane still out."), "{failed_last}");
+        assert!(
+            failed_last.contains(
+                "No lane still out. Follow this one up with its lane_id, or do the part yourself."
+            ),
+            "{failed_last}"
+        );
         assert!(!failed_last.contains("All lanes reported"), "{failed_last}");
 
         let citation = "src/a.rs:1234";
@@ -1636,195 +1434,5 @@ mod lane_report_tests {
             0,
         );
         assert!(!no_changed.contains("changed:"), "{no_changed}");
-    }
-}
-
-#[cfg(test)]
-mod d1_decision_record_harness_tests {
-    use super::*;
-
-    #[test]
-    fn parse_question_answer_extracts_labels_skips_and_ambient_turns() {
-        assert_eq!(
-            parse_question_answer("Which color?\n→ Blue"),
-            ("answered".into(), Some("Blue".into()))
-        );
-        assert_eq!(
-            parse_question_answer("Q1\n→ Blue\n\nQ2\n→ Fast"),
-            ("answered".into(), Some("Blue, Fast".into()))
-        );
-        assert_eq!(
-            parse_question_answer("Q1\n→ user skipped the question"),
-            ("skipped".into(), None)
-        );
-        assert_eq!(
-            parse_question_answer(
-                "<ambient_turn mode=\"active\"><context>earlier</context>Blue</ambient_turn>"
-            ),
-            ("answered".into(), Some("Blue".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn accept_user_message_with_source_records_question_decision_and_request_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("store.db");
-        let store = crate::store::Store::open(&db_path).unwrap();
-        let initial_state = HarnessState::blank(dir.path().to_str().unwrap(), None);
-        store
-            .import_session(
-                "s1",
-                "wk",
-                &initial_state,
-                &crate::conversations::SessionExtras::default(),
-            )
-            .unwrap();
-        let questions = json!({
-            "questions": [{"id": "q1", "text": "Which target?"}]
-        });
-        store
-            .append_conversation_events(
-                "s1",
-                &[HarnessEvent::UserQuestion {
-                    questions: questions.clone(),
-                }],
-                "2026-11-16T00:01:00Z",
-            )
-            .unwrap();
-
-        let ctx = ToolContext::new(dir.path())
-            .unwrap()
-            .with_store_path(&db_path)
-            .with_durable_session_id("s1");
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                memory_enabled: false,
-                ..HarnessConfig::default()
-            },
-            ToolRegistry::new(),
-            ctx,
-        );
-        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
-        state.status = HarnessStatus::WaitingForInput;
-        state.pending_question = Some(questions.clone());
-        state.events.push(HarnessEvent::UserQuestion { questions });
-
-        let mut vars = LoopVars::default();
-        harness
-            .accept_user_message_with_source(
-                &mut state,
-                &mut vars,
-                "Which target?\n→ Staging".to_string(),
-                Some(DecisionSource {
-                    by: "lead".into(),
-                    via: "agent".into(),
-                }),
-            )
-            .await;
-
-        let decision = state
-            .events
-            .iter()
-            .find_map(|e| match e {
-                HarnessEvent::Decision {
-                    request,
-                    request_id,
-                    outcome,
-                    answer,
-                    by,
-                    via,
-                    ..
-                } => Some((
-                    request.clone(),
-                    request_id.clone(),
-                    outcome.clone(),
-                    answer.clone(),
-                    by.clone(),
-                    via.clone(),
-                )),
-                _ => None,
-            })
-            .expect("decision event recorded");
-        assert_eq!(decision.0, "question");
-        assert_eq!(decision.1, "0:2026-11-16T00:01:00Z");
-        assert_eq!(decision.2, "answered");
-        assert_eq!(decision.3.as_deref(), Some("Staging"));
-        assert_eq!(decision.4, "lead");
-        assert_eq!(decision.5, "agent");
-    }
-
-    #[test]
-    fn record_outdated_approval_deduplicates_and_copies_request_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("store.db");
-        let store = crate::store::Store::open(&db_path).unwrap();
-        let initial_state = HarnessState::blank(dir.path().to_str().unwrap(), None);
-        store
-            .import_session(
-                "s1",
-                "wk",
-                &initial_state,
-                &crate::conversations::SessionExtras::default(),
-            )
-            .unwrap();
-        let req = HarnessEvent::ApprovalRequest {
-            tool_name: "bash".into(),
-            summary: "git push --force-with-lease".into(),
-            index: 1,
-            total: 1,
-            title: None,
-            reason: None,
-            rule: None,
-        };
-        store
-            .append_conversation_events("s1", &[req.clone()], "2026-11-16T00:02:00Z")
-            .unwrap();
-
-        let ctx = ToolContext::new(dir.path())
-            .unwrap()
-            .with_store_path(&db_path)
-            .with_durable_session_id("s1");
-        let harness = CodingHarness::new(
-            HarnessConfig {
-                memory_enabled: false,
-                ..HarnessConfig::default()
-            },
-            ToolRegistry::new(),
-            ctx,
-        );
-        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
-        state.events.push(req);
-
-        harness.record_outdated_approval(&mut state, "human", "app");
-        harness.record_outdated_approval(&mut state, "human", "app");
-        let decisions: Vec<_> = state
-            .events
-            .iter()
-            .filter(|e| matches!(e, HarnessEvent::Decision { .. }))
-            .collect();
-        assert_eq!(decisions.len(), 1);
-        match decisions[0] {
-            HarnessEvent::Decision {
-                request,
-                request_id,
-                outcome,
-                answer,
-                tool_name,
-                summary,
-                by,
-                via,
-                ..
-            } => {
-                assert_eq!(request, "approval");
-                assert_eq!(request_id, "0:2026-11-16T00:02:00Z");
-                assert_eq!(outcome, "outdated");
-                assert_eq!(answer, &None);
-                assert_eq!(tool_name.as_deref(), Some("bash"));
-                assert_eq!(summary.as_deref(), Some("git push --force-with-lease"));
-                assert_eq!(by, "human");
-                assert_eq!(via, "app");
-            }
-            _ => unreachable!(),
-        }
     }
 }

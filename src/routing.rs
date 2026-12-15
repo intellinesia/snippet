@@ -11,18 +11,18 @@ use crate::llm::RateLimitSnapshot;
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     Memory,
-    Lead,
+    Mission,
     Inbox,
     Lanes,
 }
 
 impl Route {
-    pub const ALL: [Route; 4] = [Route::Memory, Route::Lead, Route::Inbox, Route::Lanes];
+    pub const ALL: [Route; 4] = [Route::Memory, Route::Mission, Route::Inbox, Route::Lanes];
 
     pub fn key(self) -> &'static str {
         match self {
             Route::Memory => "memory",
-            Route::Lead => "lead",
+            Route::Mission => "mission",
             Route::Inbox => "inbox",
             Route::Lanes => "lanes",
         }
@@ -38,7 +38,7 @@ pub struct RoutingConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lead: Vec<String>,
+    pub mission: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,7 +53,7 @@ impl RoutingConfig {
     pub fn get(&self, route: Route) -> &[String] {
         match route {
             Route::Memory => &self.memory,
-            Route::Lead => &self.lead,
+            Route::Mission => &self.mission,
             Route::Inbox => &self.inbox,
             Route::Lanes => &self.lanes,
         }
@@ -62,7 +62,7 @@ impl RoutingConfig {
     pub fn set(&mut self, route: Route, profiles: Vec<String>) {
         let slot = match route {
             Route::Memory => &mut self.memory,
-            Route::Lead => &mut self.lead,
+            Route::Mission => &mut self.mission,
             Route::Inbox => &mut self.inbox,
             Route::Lanes => &mut self.lanes,
         };
@@ -94,20 +94,14 @@ pub fn candidates(cfg: &SnippetConfig, route: Route) -> Vec<String> {
 
 pub fn next_after(cfg: &SnippetConfig, route: Route, current: &str) -> Option<String> {
     let all = configured(cfg, route);
-    if all.is_empty() {
-        return None;
-    }
     let start = all
         .iter()
         .position(|n| n == current)
         .map(|i| i + 1)
         .unwrap_or(0);
-    all.iter()
-        .cycle()
+    all.into_iter()
         .skip(start)
-        .take(all.len())
-        .find(|n| n.as_str() != current && limited_until(n).is_none())
-        .cloned()
+        .find(|n| n != current && limited_until(n).is_none())
 }
 
 pub fn alternatives(cfg: &SnippetConfig, current: &str) -> Vec<String> {
@@ -198,8 +192,6 @@ pub fn is_limit_error(message: &str) -> bool {
         || m.starts_with("429")
 }
 
-const SHORT_WINDOW_MINUTES: i64 = 300;
-
 pub fn reset_from(snapshot: Option<&RateLimitSnapshot>) -> i64 {
     let fallback = now() + 3600;
     let Some(snap) = snapshot else {
@@ -215,13 +207,7 @@ pub fn reset_from(snapshot: Option<&RateLimitSnapshot>) -> i64 {
         .filter(|w| w.used_percent >= 95.0)
         .map(|w| w.resets_at)
         .max()
-        .or_else(|| {
-            windows
-                .iter()
-                .filter(|w| w.window_minutes <= SHORT_WINDOW_MINUTES)
-                .map(|w| w.resets_at)
-                .min()
-        })
+        .or_else(|| windows.iter().map(|w| w.resets_at).min())
         .unwrap_or(fallback)
 }
 

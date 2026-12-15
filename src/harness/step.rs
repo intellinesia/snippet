@@ -38,27 +38,20 @@ impl CodingHarness {
         vars: &mut LoopVars,
         conversation_mode: bool,
         sink: Option<&StreamHandle>,
-        approval_rx: &mut mpsc::UnboundedReceiver<(ApprovalDecision, Option<DecisionSource>)>,
+        approval_rx: &mut mpsc::UnboundedReceiver<ApprovalDecision>,
     ) -> StepResult {
-        let current_mode = self.tool_mode();
-        let definitions = self.definitions_for(conversation_mode, false);
+        let goal_active = state
+            .goal
+            .as_ref()
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        let definitions = self.definitions_for(conversation_mode, goal_active);
 
         if let Some(end) = unproductive_stop(state, vars) {
             return end;
         }
 
-        if vars.last_tool_mode.is_some_and(|prev| prev != current_mode) {
-            state.messages.push(HarnessMessage::System {
-                content: crate::code_mode::runner::switch_notice(current_mode, &definitions),
-            });
-        }
-        vars.last_tool_mode = Some(current_mode);
-
         // This turn counts against the current request's soft turn budget.
         vars.turns_this_request = vars.turns_this_request.saturating_add(1);
-        if vars.turns_this_request == 1 {
-            self.note_turn_start();
-        }
 
         // Keep the lane snapshot current so the live context shows what's still
         // running (the orchestrator must know what it's waiting on).
@@ -145,30 +138,8 @@ impl CodingHarness {
             Ok(stats) => stats,
             Err(end) => return end,
         };
-        apply_turn_guards(vars, &stats, conversation_mode, false);
-
-        if let Some(nudge) = self.note_tool_round() {
-            state.messages.push(HarnessMessage::User { content: nudge });
-        }
-        if self
-            .session_id()
-            .is_some_and(|id| crate::session::is_inbox_session_id(&id))
-        {
-            if vars.turns_this_request == 20 {
-                state.messages.push(HarnessMessage::User {
-                    content: "<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining calls together immediately and end your turn to free the desk.</system-reminder>".to_string(),
-                });
-            } else if vars.turns_this_request >= 25 {
-                return StepResult::TurnEnded {
-                    kind: TurnEndKind::Complete,
-                    final_text: Some(
-                        "Desk turn cap reached (25 rounds). Ending turn until the next event."
-                            .to_string(),
-                    ),
-                    closing: None,
-                };
-            }
-        }
+        let plan_open = state.plan.iter().any(|s| s.status != PlanStatus::Done);
+        apply_turn_guards(vars, &stats, conversation_mode, plan_open);
 
         // Every call this iteration was a successful delegation → the wait takes
         // effect NOW: end the turn so the agent goes idle and the lane reports
@@ -215,6 +186,29 @@ impl CodingHarness {
         let mut request_messages = state.messages.clone();
         self.inline_images(&mut request_messages, model.supports_images());
         request_messages
+    }
+
+    /// Re-read the cached prefix an idle conversation's next turn will send:
+    /// the same history and tools, nothing persisted.
+    pub(super) async fn keep_warm(
+        &self,
+        model: &mut dyn AgentModel,
+        state: &HarnessState,
+    ) -> crate::keep_warm::Outcome {
+        use crate::keep_warm::Outcome;
+        if let Err(reason) = model.keep_warm_support() {
+            return Outcome::Unsupported(reason);
+        }
+        if state.messages.len() < 2 {
+            return Outcome::Skipped("nothing cached yet".into());
+        }
+        let definitions = self.definitions_for(true, false);
+        let mut messages = state.messages.clone();
+        self.inline_images(&mut messages, model.supports_images());
+        match model.keep_warm(&messages, &definitions).await {
+            Ok(usage) => Outcome::Warmed(usage),
+            Err(error) => Outcome::Failed(error.to_string()),
+        }
     }
 
     /// Call the model. An unsupported reasoning tier is degraded one step and
@@ -282,7 +276,7 @@ impl CodingHarness {
                 model.swap_reasoning_effort(next.map(str::to_string));
                 state.events.push(HarnessEvent::SystemDecision {
                     step: format!(
-                        "reasoning effort `{current}` rejected by the model; retrying at `{}`",
+                        "reasoning effort `{current}` rejected by the model — retrying at `{}`",
                         next.unwrap_or("provider default")
                     ),
                     reasoning: raw
@@ -326,7 +320,7 @@ impl CodingHarness {
         let mut progress_text = None;
 
         if let Some(text) = output.content_text.as_deref() {
-            if calls.is_empty() && looks_like_inline_tool_submission(text) {
+            if looks_like_inline_tool_submission(text) {
                 let inline = extract_inline_tool_submissions(text);
                 let residual = inline.residual_text.clone().unwrap_or_default();
                 // Only adopt recovered calls when the markup dominated the message
@@ -423,7 +417,7 @@ impl CodingHarness {
         if conversation_mode
             && empty_reply
             && vars.empty_reply_reprompts < 2
-            && empty_turn_needs_reply(&state.events, self.context.is_lead())
+            && empty_turn_needs_reply(&state.events, self.context.is_mission_control())
         {
             vars.empty_reply_reprompts += 1;
             vars.pending_signals.push(RuntimeSignal::EmptyResponse);

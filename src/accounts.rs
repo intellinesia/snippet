@@ -226,19 +226,6 @@ pub fn label(provider: &str, id: &str) -> String {
     format!("Account {position}")
 }
 
-fn current_usage(mut snapshot: RateLimitSnapshot) -> RateLimitSnapshot {
-    for window in [snapshot.primary.as_mut(), snapshot.secondary.as_mut()]
-        .into_iter()
-        .flatten()
-    {
-        if window.resets_at > 0 && window.resets_at <= now() {
-            window.used_percent = 0.0;
-            window.resets_at = 0;
-        }
-    }
-    snapshot
-}
-
 pub fn list(provider: &str) -> Vec<AccountView> {
     let current = active(provider);
     let pool = load(provider);
@@ -248,7 +235,7 @@ pub fn list(provider: &str) -> Vec<AccountView> {
             label: label(provider, &id),
             active: current.as_deref() == Some(id.as_str()),
             limited_until: limited_in(&pool, &id),
-            usage: pool.usage.get(&id).cloned().map(current_usage),
+            usage: pool.usage.get(&id).cloned(),
             id,
         })
         .collect()
@@ -312,18 +299,6 @@ pub fn remove(provider: &str, id: &str) -> Result<(), String> {
 
 pub fn set_order(provider: &str, order: Vec<String>) {
     edit(provider, |pool| pool.order = order);
-}
-
-/// Puts `id` first and forgets its recorded limit, so the user can retry an
-/// account whose limit was reset early; a real limit is re-recorded on the next call.
-pub fn make_primary(provider: &str, id: &str) {
-    edit(provider, |pool| {
-        let mut order = ids_in(provider, pool);
-        order.retain(|x| x != id);
-        order.insert(0, id.to_string());
-        pool.order = order;
-        pool.limited.remove(id);
-    });
 }
 
 pub fn set_label(provider: &str, id: &str, label: &str) {

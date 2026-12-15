@@ -50,16 +50,9 @@ fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn is_valid_oid(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Files changed, lines added and removed between checkpoint `from` and `to`, or
 /// the current working tree when `to` is None.
 pub fn shortstat(workspace: &Path, from: &str, to: Option<&str>) -> Option<(u64, u64, u64)> {
-    if !is_valid_oid(from) || to.is_some_and(|t| !is_valid_oid(t)) {
-        return None;
-    }
     let mut args = vec!["diff", "--shortstat", from];
     if let Some(to) = to {
         args.push(to);
@@ -148,14 +141,11 @@ pub fn snapshot_diagnostic(workspace: &Path, label: &str) -> Result<String, Stri
 fn shadow_lock(workspace: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     type Locks = std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<Locks>> = std::sync::OnceLock::new();
-    let key = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
     LOCKS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(key)
+        .entry(workspace.to_path_buf())
         .or_default()
         .clone()
 }

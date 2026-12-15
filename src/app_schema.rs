@@ -16,7 +16,7 @@ use rusqlite::Connection;
 pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
         r#"
-         -- Managed sessions: the registry the Lead UI lists. The
+         -- Managed sessions: the registry the Mission Control UI lists. The
          -- CONVERSATION of such a session lives in `sessions`, keyed by id;
          -- this holds the label/workspace/status the UI shows.
          CREATE TABLE IF NOT EXISTS managed_sessions (
@@ -33,7 +33,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- so a read never has to decide which one wins.
          CREATE TABLE IF NOT EXISTS control_settings (
              id INTEGER PRIMARY KEY CHECK (id = 1),
-             lead_session_id TEXT,
+             mission_control_session_id TEXT,
              notification_policy TEXT NOT NULL
          );
 
@@ -213,7 +213,11 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS recurring_runs_job ON recurring_runs(job_id, fired_at);
          CREATE INDEX IF NOT EXISTS recurring_runs_owner ON recurring_runs(owner, fired_at);
-         DROP TABLE IF EXISTS keep_warm;
+         CREATE TABLE IF NOT EXISTS keep_warm (
+             owner TEXT PRIMARY KEY NOT NULL,
+             entry_json TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS ambient_room (
              device TEXT PRIMARY KEY,
              updated_at INTEGER NOT NULL,

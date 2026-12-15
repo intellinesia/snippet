@@ -13,8 +13,7 @@ const LINK_TTL_SECS: i64 = 6 * 60 * 60;
 
 pub fn router() -> Router<Shared> {
     Router::new()
-        .route("/artifacts", get(list_or_all))
-        .route("/artifacts/resolve", get(super::unified::resolve))
+        .route("/artifacts", get(list))
         .route("/artifacts/zip", post(zip_artifact))
         .route("/zip", post(zip_files))
         .route("/a/{exp}/{sig}/{*rest}", get(serve))
@@ -22,18 +21,11 @@ pub fn router() -> Router<Shared> {
 
 #[derive(Deserialize)]
 struct ListQuery {
-    session: Option<String>,
+    session: String,
 }
 
-async fn list_or_all(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Response {
-    match q.session {
-        Some(session) => list(State(d), session).await,
-        None => super::unified::list_all(State(d)).await,
-    }
-}
-
-async fn list(State(d): State<Shared>, session: String) -> Response {
-    let artifacts: Vec<_> = crate::artifacts::list(&session)
+async fn list(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Response {
+    let artifacts: Vec<_> = crate::artifacts::list(&q.session)
         .into_iter()
         .map(|a| {
             let versions: Vec<_> = a
@@ -45,7 +37,7 @@ async fn list(State(d): State<Shared>, session: String) -> Response {
                         "created_at": v.created_at,
                         "entry": v.entry,
                         "source": v.source,
-                        "url": crate::artifacts::signed_path(&d.token, &session, &a.id, v, LINK_TTL_SECS),
+                        "url": crate::artifacts::signed_path(&d.token, &q.session, &a.id, v, LINK_TTL_SECS),
                     })
                 })
                 .collect();

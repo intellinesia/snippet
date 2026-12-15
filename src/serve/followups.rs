@@ -1,4 +1,4 @@
-//! Delivers due `schedule_wake` rows as a `<wake>` envelope to the session that
+//! Delivers due `schedule_wake` rows as a `[wake]` envelope to the session that
 //! set them, opening an idle desk or work session first.
 
 use std::time::Duration;
@@ -11,15 +11,10 @@ use crate::coordination::followups::Followup;
 const TICK: Duration = Duration::from_secs(5);
 
 pub fn wake_envelope(f: &Followup) -> String {
-    crate::envelope::Envelope::new("wake")
-        .attr("set", &f.created_at)
-        .child(
-            "note",
-            format!("You asked to be woken now (set {}).", f.created_at),
-        )
-        .child("wake_note", &f.note)
-        .child("instructions", "wake.once sets another wake.")
-        .render()
+    format!(
+        "[wake]\nYou asked to be woken now (set {}).\n\n{}\n\nDo what the note says; schedule_wake again if it still needs waiting.",
+        f.created_at, f.note
+    )
 }
 
 async fn deliver(d: &Shared, f: &Followup) -> Result<(), String> {
@@ -44,21 +39,21 @@ pub async fn followup_loop(d: Shared) {
         let due = match d.store.due_followups(&now, 20) {
             Ok(due) => due,
             Err(error) => {
-                eprintln!("[followups] due query failed: {error}");
+                tracing::warn!(%error, "followups: due query failed");
                 continue;
             }
         };
         for f in due {
             let error = deliver(&d, &f).await.err();
             if let Some(error) = &error {
-                eprintln!("[followups] {} for {} dropped: {error}", f.id, f.session_id);
+                tracing::warn!(id = %f.id, session = %f.session_id, %error, "followup dropped");
             }
             let at = crate::coordination::watches::now_rfc3339();
             if let Err(e) = d
                 .store
                 .mark_followup_delivered(&f.id, &at, error.as_deref())
             {
-                eprintln!("[followups] mark {} delivered failed: {e}", f.id);
+                tracing::warn!(id = %f.id, error = %e, "followups: mark delivered failed");
             }
         }
     }
@@ -79,10 +74,7 @@ mod tests {
             created_at: "2026-11-14T10:00:00Z".into(),
         };
         let e = wake_envelope(&f);
-        assert!(crate::envelope::is(&e, "wake"));
-        assert_eq!(
-            crate::envelope::child(&e, "wake_note").as_deref(),
-            Some("check CI on #150")
-        );
+        assert!(e.starts_with("[wake]"));
+        assert!(e.contains("check CI on #150"));
     }
 }

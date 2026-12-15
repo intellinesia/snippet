@@ -183,10 +183,7 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
 
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
-        .map_err(|e| {
-            let safe_url = ws_url.split('?').next().unwrap_or(&ws_url);
-            format!("connect {safe_url}: {e}")
-        })?;
+        .map_err(|e| format!("connect {ws_url}: {e}"))?;
     let (mut sink, mut source) = ws.split();
 
     let (state_tx, state_rx) = watch::channel::<Option<HarnessState>>(None);
@@ -203,23 +200,8 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
             tokio::select! {
                 input = input_rx.recv() => {
                     let Some(input) = input else { break; };
-                    let (input, source) = input.unwrap_source();
-                    let via = source.as_ref().map(|s| s.via.as_str()).unwrap_or("tui");
-                    let Ok(mut val) = serde_json::to_value(&input) else { continue; };
-                    if matches!(
-                        input,
-                        LoopInput::Approve
-                            | LoopInput::ApproveAll
-                            | LoopInput::ApproveRule
-                            | LoopInput::Deny
-                            | LoopInput::Answer(_)
-                            | LoopInput::UserMessage(_)
-                            | LoopInput::Interrupt
-                    ) && let Some(obj) = val.as_object_mut()
-                    {
-                        obj.insert("via".to_string(), serde_json::json!(via));
-                    }
-                    if sink.send(WsMessage::Text(val.to_string().into())).await.is_err() {
+                    let Ok(json) = serde_json::to_string(&input) else { continue; };
+                    if sink.send(WsMessage::Text(json.into())).await.is_err() {
                         break;
                     }
                 }
@@ -571,7 +553,6 @@ fn apply_wire_frame(
                     acc.status = partial.status;
                     acc.final_text = partial.final_text;
                     acc.approval_mode = partial.approval_mode;
-                    acc.allow_rules = partial.allow_rules;
                     acc.pending_question = partial.pending_question;
                     acc.total_tokens = partial.total_tokens;
                     acc.prompt_tokens = partial.prompt_tokens;
@@ -585,6 +566,7 @@ fn apply_wire_frame(
                     if v.get("checkpoints").is_some() {
                         acc.checkpoints = partial.checkpoints;
                     }
+                    acc.goal = partial.goal;
                     if v.get("lanes").is_some() {
                         acc.lanes = partial.lanes;
                     }
@@ -748,13 +730,13 @@ pub async fn api_json(
     serde_json::from_str(&text).map_err(|e| format!("{path} body: {e}"))
 }
 
-/// POST /lead/open — the dedicated Lead session's id,
+/// POST /mission-control/open — the dedicated Mission Control session's id,
 /// created on first use.
-pub async fn open_lead(info: &DaemonInfo) -> Result<String, String> {
+pub async fn open_mission_control(info: &DaemonInfo) -> Result<String, String> {
     let v = api_json(
         info,
         reqwest::Method::POST,
-        "/lead/open",
+        "/mission-control/open",
         &[],
         Some(serde_json::json!({})),
     )
@@ -762,5 +744,5 @@ pub async fn open_lead(info: &DaemonInfo) -> Result<String, String> {
     v.get("id")
         .and_then(|id| id.as_str())
         .map(str::to_string)
-        .ok_or_else(|| "lead: no session id".to_string())
+        .ok_or_else(|| "mission control: no session id".to_string())
 }

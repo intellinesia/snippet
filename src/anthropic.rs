@@ -56,6 +56,29 @@ impl AgentModel for AnthropicModel {
         self.config.supports_images
     }
 
+    fn keep_warm_support(&self) -> Result<(), String> {
+        if !self.config.cache_prompt {
+            Err("prompt caching is off on this profile".into())
+        } else if !self.config.cache_ttl_1h {
+            Err("this Anthropic profile caches for 5 minutes; set cache_ttl = \"1h\" on it to allow keep-warm".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn keep_warm(
+        &mut self,
+        messages: &[HarnessMessage],
+        tools: &[NativeToolDefinition],
+    ) -> Result<TokenUsage, ToolError> {
+        self.keep_warm_support().map_err(ToolError::msg)?;
+        let url = anthropic_messages_url(&self.config.base_url);
+        let body = self.keep_warm_request(messages, tools);
+        let bytes = self.send_with_retries(&url, &body).await?;
+        let response: AnthropicResponse = serde_json::from_slice(&bytes)?;
+        Ok(response.usage.map(token_usage).unwrap_or_default())
+    }
+
     async fn generate(
         &mut self,
         messages: &[HarnessMessage],
@@ -131,6 +154,26 @@ impl AnthropicModel {
         } else {
             request
         }
+    }
+
+    /// The turn's own request plus a one-line ping, with the smallest reply the
+    /// API accepts. Thinking and tool_choice stay as a real turn sends them,
+    /// since changing either invalidates the cached message prefix.
+    fn keep_warm_request(
+        &self,
+        messages: &[HarnessMessage],
+        tools: &[NativeToolDefinition],
+    ) -> AnthropicRequest {
+        let mut messages = messages.to_vec();
+        messages.push(HarnessMessage::User {
+            content: crate::keep_warm::PING.into(),
+        });
+        let mut body = self.build_anthropic_request(&messages, tools, false, false);
+        body.max_tokens = match &body.thinking {
+            Some(thinking) => thinking["budget_tokens"].as_u64().unwrap_or(1024) as u32 + 1,
+            None => 1,
+        };
+        body
     }
 
     fn cache_mark(&self) -> Value {
@@ -1023,7 +1066,7 @@ fn prepare_messages(
                 );
             }
             HarnessMessage::Summary { kind, content } => {
-                let text = crate::harness::summary_envelope(kind, content);
+                let text = format!("[summary:{kind}]\n{content}\n[/summary]");
                 push_block(&mut prepared, "user", text_block(text));
             }
         }
@@ -1053,4 +1096,114 @@ fn push_block(prepared: &mut Vec<AnthropicMessage>, role: &str, block: Anthropic
         role: role.to_string(),
         content: vec![block],
     });
+}
+
+#[cfg(test)]
+mod keep_warm_tests {
+    use super::*;
+
+    fn model(ttl_1h: bool, effort: Option<&str>) -> AnthropicModel {
+        AnthropicModel::new(AnthropicConfig {
+            api_key: "test".into(),
+            model: "claude-sonnet-4-5".into(),
+            base_url: String::new(),
+            temperature: None,
+            max_retries: 0,
+            initial_retry_ms: 0,
+            max_retry_ms: 0,
+            cache_prompt: true,
+            cache_ttl_1h: ttl_1h,
+            supports_images: false,
+            reasoning_effort: effort.map(str::to_string),
+        })
+    }
+
+    fn history() -> Vec<HarnessMessage> {
+        vec![
+            HarnessMessage::System {
+                content: "You are a researcher.".into(),
+            },
+            HarnessMessage::User {
+                content: "Summarise the thread.".into(),
+            },
+            HarnessMessage::Assistant {
+                content: "Done: three points.".into(),
+                tool_calls: vec![],
+            },
+        ]
+    }
+
+    fn tools() -> Vec<NativeToolDefinition> {
+        vec![NativeToolDefinition {
+            name: "bash".into(),
+            description: "Run a command".into(),
+            input_schema: json!({"type": "object"}),
+        }]
+    }
+
+    #[test]
+    fn keep_warm_reuses_the_turn_prefix_with_the_smallest_reply() {
+        let m = model(true, None);
+        assert!(m.keep_warm_support().is_ok());
+        let turn =
+            serde_json::to_value(m.build_anthropic_request(&history(), &tools(), false, false))
+                .unwrap();
+        let warm = serde_json::to_value(m.keep_warm_request(&history(), &tools())).unwrap();
+        assert_eq!(warm["system"], turn["system"]);
+        assert_eq!(warm["tools"], turn["tools"]);
+        assert_eq!(
+            warm["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(warm["max_tokens"], 1);
+        let messages = warm["messages"].as_array().unwrap();
+        let ping = messages.last().unwrap();
+        assert!(
+            ping["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("keep-warm")
+        );
+        assert!(ping["content"][0].get("cache_control").is_none());
+        let before = &messages[messages.len() - 2];
+        assert_eq!(
+            before["content"].as_array().unwrap().last().unwrap()["cache_control"]["ttl"],
+            "1h"
+        );
+    }
+
+    #[test]
+    fn keep_warm_keeps_thinking_so_the_message_cache_survives() {
+        let m = model(true, Some("low"));
+        let turn =
+            serde_json::to_value(m.build_anthropic_request(&history(), &tools(), false, false))
+                .unwrap();
+        let warm = serde_json::to_value(m.keep_warm_request(&history(), &tools())).unwrap();
+        assert_eq!(warm["thinking"], turn["thinking"]);
+        assert_eq!(warm["max_tokens"], 2049);
+    }
+
+    #[test]
+    fn five_minute_and_uncached_profiles_are_not_warmed() {
+        assert!(
+            model(false, None)
+                .keep_warm_support()
+                .unwrap_err()
+                .contains("5 minutes")
+        );
+        let mut m = model(true, None);
+        m.config.cache_prompt = false;
+        assert!(m.keep_warm_support().is_err());
+        let plain = serde_json::to_value(model(false, None).build_anthropic_request(
+            &history(),
+            &tools(),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            plain["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
 }

@@ -44,15 +44,30 @@ pub(super) fn build_reminder(
         .iter()
         .map(RuntimeSignal::message)
         .collect();
+    let goal_active = matches!(&state.goal, Some(g) if g.status == GoalStatus::Active);
     let n = vars.turns_this_request;
-    if n + 5 == TURN_BUDGET {
+    if !goal_active {
+        if n + 5 == TURN_BUDGET {
+            signals.push(format!(
+                "This request has taken {n} steps. Start converging on the result."
+            ));
+        } else if n >= TURN_BUDGET && (n - TURN_BUDGET) % 10 == 0 {
+            signals.push(format!(
+                "This request has taken {n} steps. Wrap up: deliver your best current result and say what is left."
+            ));
+        }
+    }
+    let open_steps = state
+        .plan
+        .iter()
+        .filter(|s| s.status != PlanStatus::Done)
+        .count();
+    let lane_running = state.lanes.iter().any(|l| l.status == LaneStatus::Running);
+    if used >= 60 && open_steps >= 2 && !lane_running && !vars.capacity_nudged {
         signals.push(format!(
-            "This request is at step {n} of a {TURN_BUDGET}-step budget."
+            "Context is {used}% used with {open_steps} plan steps left and no lane running. A step you can brief in a paragraph with file references is lane work (delegate_task); keep your own context for judgement."
         ));
-    } else if n >= TURN_BUDGET && (n - TURN_BUDGET) % 10 == 0 {
-        signals.push(format!(
-            "This request is at step {n}, past the {TURN_BUDGET}-step budget."
-        ));
+        vars.capacity_nudged = true;
     }
     lines.extend(signals);
 
@@ -104,7 +119,7 @@ fn sections(
         None,
     ));
 
-    if workspace == crate::lead::workspace_path() {
+    if workspace == crate::mission_control::workspace_path() {
         out.push(("autonomy", crate::mission_autonomy::base_mode_line(), None));
         out.push((
             "ambient",
@@ -137,7 +152,7 @@ fn sections(
             String::new()
         } else {
             format!(
-                "Heuristic flags on the user's latest message: {}",
+                "Heuristic flags on the user's latest message (weigh them, don't quote them): {}",
                 safety.join("; ")
             )
         },
@@ -154,6 +169,8 @@ fn sections(
 
     out.push(("tasks", tasks, Some("You have no open task now.")));
 
+    out.push(("plan", render_plan(&state.plan), None));
+
     out.push((
         "lanes",
         render_lanes(state),
@@ -163,7 +180,9 @@ fn sections(
     let watches = if state.watches.is_empty() {
         String::new()
     } else {
-        let mut text = String::from("Active file watches (a matching line wakes you):");
+        let mut text = String::from(
+            "Active file watches (end your turn to wait; a matching line wakes you; remove each once it has served its purpose):",
+        );
         for w in &state.watches {
             text.push_str(&format!(
                 "\n- \"{}\" on {} (filter: \"{}\", id: {})",
@@ -177,6 +196,24 @@ fn sections(
     };
     out.push(("watches", watches, Some("No file watches are active now.")));
     out
+}
+
+/// The plan as the model is reminded of it (after compaction or at the start
+/// of a request); empty when there is none.
+pub(super) fn render_plan(plan: &[PlanStep]) -> String {
+    if plan.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("Your current plan (keep it current with update_plan):");
+    for step in plan {
+        let mark = match step.status {
+            PlanStatus::Done => "[x]",
+            PlanStatus::InProgress => "[>]",
+            PlanStatus::Pending => "[ ]",
+        };
+        text.push_str(&format!("\n{mark} {}", step.step));
+    }
+    text
 }
 
 fn render_lanes(state: &HarnessState) -> String {
@@ -199,7 +236,7 @@ fn render_lanes(state: &HarnessState) -> String {
         tags
     };
     let mut text = format!(
-        "Delegated work still running ({}); each report wakes you:",
+        "Delegated work still running ({}); end your turn to wait, each report wakes you:",
         running.len()
     );
     for l in &running {
@@ -226,7 +263,7 @@ fn render_lanes(state: &HarnessState) -> String {
             LaneStatus::Running => unreachable!("filtered above"),
         };
         text.push_str(&format!(
-            "\n- \"{}\"{}: {status} ({})",
+            "\n- \"{}\"{} — {status} ({})",
             clip(&l.title, 40),
             tags(l),
             l.id
@@ -431,12 +468,23 @@ mod tests {
         assert!(!r.contains("plan steps left"), "got: {r}");
         assert!(!vars.capacity_nudged);
 
-        // Plans are removed, so no plan-based capacity nudge fires.
+        // No lane running, two open steps, 65% used: nudges once across two builds.
         state.lanes.clear();
         let mut vars = LoopVars::default();
         let first = build_reminder(&state, &mut vars, cwd, cwd, String::new(), 100_000, 90)
-            .unwrap_or_default();
-        assert!(!first.contains("plan steps open"), "got: {first}");
-        assert!(!vars.capacity_nudged);
+            .expect("first build emits reminder");
+        assert!(
+            first.contains(
+                "Context is 65% used with 2 plan steps left and no lane running. A step you can brief in a paragraph with file references is lane work (delegate_task); keep your own context for judgement."
+            ),
+            "got: {first}"
+        );
+        assert!(vars.capacity_nudged);
+
+        let second = build_reminder(&state, &mut vars, cwd, cwd, String::new(), 100_000, 90);
+        assert!(
+            second.is_none(),
+            "second build at 65% must not nudge again, got: {second:?}"
+        );
     }
 }

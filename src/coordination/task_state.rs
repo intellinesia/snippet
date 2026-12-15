@@ -36,7 +36,7 @@ pub enum VerifyMode {
     #[serde(rename = "self")]
     SelfCheck,
     Reviewer,
-    Lead,
+    MissionControl,
     User,
 }
 
@@ -48,7 +48,7 @@ impl VerifyMode {
         match self {
             Self::SelfCheck => "self",
             Self::Reviewer => "reviewer",
-            Self::Lead => "lead",
+            Self::MissionControl => "mission_control",
             Self::User => "user",
         }
     }
@@ -112,11 +112,11 @@ pub struct TaskState {
     pub review_started_at: String,
     #[serde(default)]
     pub review_escalated: bool,
-    /// review_due envelopes already sent while Lead or the user
+    /// review_due envelopes already sent while Mission Control or the user
     /// held the verdict; persisted so a restart does not re-nag.
     #[serde(default)]
     pub review_nudges: u32,
-    /// Why verification was waived (set by Lead on the user's word).
+    /// Why verification was waived (set by Mission Control on the user's word).
     #[serde(default)]
     pub waiver: String,
     /// How many times finished work was reopened with feedback.
@@ -276,60 +276,60 @@ impl TaskState {
     /// The ledger as an envelope block. `full` lists everything; otherwise it is
     /// the compact form used where a worker already holds the brief.
     pub fn render(&self, full: bool) -> String {
-        use crate::envelope::Envelope;
-        let mut env = Envelope::new("task_ledger").attr("version", self.version.to_string());
-        let brief = if full {
-            self.brief.clone()
-        } else {
-            clip(&self.brief, 300)
+        let mut out = format!("[task_ledger v{}]\n", self.version);
+        let line = |label: &str, value: &str, out: &mut String| {
+            if !value.trim().is_empty() {
+                out.push_str(&format!("{label}: {}\n", value.trim()));
+            }
         };
-        env = env
-            .child("brief", brief)
-            .child("audience", &self.audience)
-            .child("definition_of_good", &self.definition_of_good);
+        if full {
+            line("brief", &self.brief, &mut out);
+        } else {
+            line("brief", &clip(&self.brief, 300), &mut out);
+        }
+        line("audience", &self.audience, &mut out);
+        line("definition of good", &self.definition_of_good, &mut out);
         if !self.deliverables.is_empty() {
-            env = env.child("deliverables", self.deliverables.join("; "));
+            line("deliverables", &self.deliverables.join("; "), &mut out);
         }
         let (keep, files) = if full { (10, 20) } else { (3, 8) };
         if !self.decisions.is_empty() {
+            out.push_str("decisions:\n");
             let skip = self.decisions.len().saturating_sub(keep);
-            let mut lines = Vec::new();
             if skip > 0 {
-                lines.push(format!("(+{skip} earlier)"));
+                out.push_str(&format!("  (+{skip} earlier)\n"));
             }
             for d in self.decisions.iter().skip(skip) {
-                lines.push(format!(
-                    "- {} ({}): {}",
+                out.push_str(&format!(
+                    "  - {} ({}): {}\n",
                     d.author,
                     d.at.get(..10).unwrap_or(&d.at),
                     clip(&d.text, 240)
                 ));
             }
-            env = env.child("decisions", lines.join("\n"));
         }
         if !self.open_questions.is_empty() {
-            env = env.child("open_questions", self.open_questions.join("; "));
+            line("open questions", &self.open_questions.join("; "), &mut out);
         }
         if self.revision > 0 {
-            env = env.attr("revision", self.revision.to_string());
+            line("revision", &self.revision.to_string(), &mut out);
         }
         if let Some(mode) = self.verify_mode {
-            env = env.attr("verification", mode.as_str());
+            line("verification", mode.as_str(), &mut out);
         }
-        env = env.child("verification_waived", &self.waiver);
+        if !self.waiver.is_empty() {
+            line("verification waived", &self.waiver, &mut out);
+        }
         if !self.review_findings.is_empty() {
-            let items: Vec<String> = self
-                .review_findings
-                .iter()
-                .map(|f| format!("- {}", clip(f, 400)))
-                .collect();
-            env = env.child_with(
-                "review_findings",
-                &[("round", &self.review_rounds.to_string())],
-                items.join("\n"),
-            );
+            out.push_str(&format!(
+                "review findings to fix (round {}):\n",
+                self.review_rounds
+            ));
+            for f in &self.review_findings {
+                out.push_str(&format!("  - {}\n", clip(f, 400)));
+            }
         }
-        env = env.child("current_step", &self.current_step);
+        line("current step", &self.current_step, &mut out);
         if !self.changed_files.is_empty() {
             let shown: Vec<&str> = self
                 .changed_files
@@ -343,13 +343,14 @@ impl TaskState {
             } else {
                 String::new()
             };
-            env = env.child_with(
-                "changed_files",
-                &[("count", &self.changed_files.len().to_string())],
-                format!("{}{tail}", shown.join(", ")),
+            line(
+                &format!("changed files ({})", self.changed_files.len()),
+                &format!("{}{tail}", shown.join(", ")),
+                &mut out,
             );
         }
-        env.render()
+        out.push_str("[/task_ledger]");
+        out
     }
 }
 
@@ -520,7 +521,7 @@ mod tests {
                     "current_step": "writing tests",
                 })),
                 Some(1),
-                "lead",
+                "mission-control",
                 "2026-01-02T00:00:00Z",
             )
             .unwrap();
@@ -529,7 +530,7 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|c| c.contains("decision by lead: use sqlite"))
+                .any(|c| c.contains("decision by mission-control: use sqlite"))
         );
         let (again, none) = db
             .patch_task_state(
@@ -591,8 +592,8 @@ mod tests {
         assert_eq!(state.changed_files, ["src/a.rs", "src/b.rs"]);
         let text = state.render(false);
         assert!(
-            crate::envelope::child(&text, "changed_files").as_deref() == Some("src/a.rs, src/b.rs")
-                && crate::envelope::attr(&text, "version").as_deref() == Some("2"),
+            text.contains("changed files (2): src/a.rs, src/b.rs")
+                && text.starts_with("[task_ledger v2]"),
             "{text}"
         );
     }
