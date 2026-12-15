@@ -88,7 +88,7 @@ impl CodingHarness {
         if !crate::envelope::is(&text, "daemon_restart") {
             state.events.push(HarnessEvent::UserInput { text });
         }
-        state.status = HarnessStatus::Running;
+        transition(state, HarnessStatus::Running, None);
         vars.empty_reply_reprompts = 0;
         self.bump_activity();
     }
@@ -274,7 +274,7 @@ impl CodingHarness {
         lanes: &LaneManager,
     ) -> Result<(), ToolError> {
         let before_len = state.messages.len();
-        state.status = HarnessStatus::Running;
+        transition(state, HarnessStatus::Running, None);
         state.compacting = true;
         self.persist(state, lanes).await?;
         let result = self.compact_history_agentic(model, state, true).await;

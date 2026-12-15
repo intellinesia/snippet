@@ -169,7 +169,7 @@ pub const STUCK_LANE_SECS: i64 = 6 * 3600;
 /// A lane younger than this is never judged by its parent's records.
 const LANE_GRACE_SECS: i64 = 600;
 
-/// Mark lane sessions that nothing will ever finish as `interrupted`: running
+/// Park lane sessions that nothing will ever finish as idle (stale): running
 /// for over `STUCK_LANE_SECS` without activity, running while the parent's own
 /// record says the lane has ended (an aborted lane never writes its row), or
 /// running while an idle or completed parent has no record of it. Nothing is
@@ -210,11 +210,16 @@ pub fn sweep_stuck_lanes(store: &Store, now: i64) -> Vec<String> {
             continue;
         }
         if store
-            .set_session_status(&row.id, "interrupted")
+            .park_session_row(
+                &row.id,
+                &crate::harness::StatusWhy::Stale,
+                Some("running"),
+                None,
+            )
             .unwrap_or(false)
         {
             eprintln!(
-                "settle: lane session {} was running with nothing behind it (idle {idle}s); marked interrupted",
+                "settle: lane session {} was running with nothing behind it (idle {idle}s); marked idle",
                 row.id
             );
             fixed.push(row.id);
@@ -384,10 +389,10 @@ mod tests {
             ]
         );
         let status = |id: &str| db.get_session_row(id).unwrap().unwrap().status;
-        assert_eq!(status("p/lanes/lane-1"), "interrupted");
+        assert_eq!(status("p/lanes/lane-1"), "idle");
         assert_eq!(
             status("q/lanes/lane-1"),
-            "interrupted",
+            "idle",
             "the parent's record says cancelled"
         );
         assert_eq!(status("q/lanes/lane-2"), "running");

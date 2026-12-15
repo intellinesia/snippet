@@ -114,7 +114,7 @@ pub fn submit_for_review(
         })
         .map_err(|e| ToolError::msg(format!("record report: {e}")))?;
     let updated = store
-        .update_task_in(&task.id, now, |t| {
+        .update_task_by(&task.id, now, "review", |t| {
             t.status = TaskStatus::InReview;
             if by_mc {
                 let ask = if mode == VerifyMode::User {
@@ -683,7 +683,7 @@ pub fn apply_verdict(
         .map_err(|e| ToolError::msg(e.to_string()))?;
     let back = crate::members::working_session(store, task);
     let reopened = store
-        .update_task_in(&task.id, &now, |t| {
+        .update_task_by(&task.id, &now, "review", |t| {
             t.status = TaskStatus::InProgress;
             t.reporting_session = Some(back);
         })

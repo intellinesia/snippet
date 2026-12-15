@@ -1064,8 +1064,12 @@ impl Tool for SendAgentMessage {
                 {
                     let now = now_rfc3339();
                     let back = crate::members::working_session(&db, &task);
-                    let _ = db.update_task_in(&task.id, &now, |t| {
-                        t.status = TaskStatus::InProgress;
+                    let mv = crate::coordination::TaskMove::new(
+                        &[TaskStatus::InReview],
+                        TaskStatus::InProgress,
+                        "lead",
+                    );
+                    let _ = db.transition_task(&task.id, &now, mv, |t| {
                         t.reporting_session = Some(back);
                     });
                     let _ = db.modify_task_state(&task.id, &now, |s| {
@@ -1163,8 +1167,12 @@ impl Tool for SendAgentMessage {
                     for t in in_review {
                         let back = crate::members::working_session(&db, &t);
                         if crate::conversations::canonical_session_id(&back) == target_canon {
-                            let _ = db.update_task_in(&t.id, &now, |task| {
-                                task.status = TaskStatus::InProgress;
+                            let mv = crate::coordination::TaskMove::new(
+                                &[TaskStatus::InReview],
+                                TaskStatus::InProgress,
+                                "lead",
+                            );
+                            let _ = db.transition_task(&t.id, &now, mv, |task| {
                                 task.reporting_session = Some(back);
                             });
                             let _ = db.modify_task_state(&t.id, &now, |s| {
@@ -1855,8 +1863,12 @@ impl Tool for PostTaskCoordination {
         let now = now_rfc3339();
         if task.status == TaskStatus::InReview && actor_id == crate::lead::SESSION_ID {
             let back = crate::members::working_session(&db, &task);
-            let _ = db.update_task_in(&task.id, &now, |t| {
-                t.status = TaskStatus::InProgress;
+            let mv = crate::coordination::TaskMove::new(
+                &[TaskStatus::InReview],
+                TaskStatus::InProgress,
+                "lead",
+            );
+            let _ = db.transition_task(&task.id, &now, mv, |t| {
                 t.reporting_session = Some(back);
             });
             let _ = db.modify_task_state(&task.id, &now, |s| {

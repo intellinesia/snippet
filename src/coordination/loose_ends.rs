@@ -38,7 +38,7 @@ pub struct OpenThreadPage {
     pub items: Vec<OpenThread>,
     pub next_cursor: Option<String>,
 }
-fn norm(ts: &str) -> Result<String, StoreError> {
+pub(crate) fn norm(ts: &str) -> Result<String, StoreError> {
     DateTime::parse_from_rfc3339(ts.trim())
         .map(|v| {
             v.to_utc()
@@ -167,7 +167,7 @@ impl Store {
                 .optional()?;
             if let Some((existing, actor, action, saved_hash)) = replay {
                 let item: OpenThread =
-                    tx.query_row(&format!("{SELECT} WHERE id=?1"), [existing], row)?;
+                    tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [existing], row)?;
                 if actor == owner
                     && item.owner == owner
                     && action == "track"
@@ -180,7 +180,7 @@ impl Store {
             }
             if let Some(origin) = origin {
                 let old: Option<OpenThread> = tx
-                    .query_row(&format!("{SELECT} WHERE origin_message=?1"), [origin], row)
+                    .query_row(&format!("{SELECT} WHERE origin_message=?1 AND kind='thread'"), [origin], row)
                     .optional()?;
                 if let Some(item) = old {
                     if item.owner == owner {
@@ -205,7 +205,7 @@ impl Store {
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
                 params![id, owner, now, key, payload_hash],
             )?;
-            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(item)
         })
@@ -224,7 +224,7 @@ impl Store {
         if let Some(s) = state.filter(|s| !STATES.contains(s)) {
             return Err(StoreError::InvalidInput(format!("invalid state {s}")));
         }
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE (?1 IS NULL OR owner=?1) AND (?2 IS NULL OR state=?2) ORDER BY next_check_at,id"))?;let rows=q.query_map(params![owner,state],row)?;rows.collect::<Result<Vec<_>,_>>()})
+        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND (?1 IS NULL OR owner=?1) AND (?2 IS NULL OR state=?2) ORDER BY next_check_at,id"))?;let rows=q.query_map(params![owner,state],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
     pub fn list_open_threads_page(
         &self,
@@ -255,7 +255,7 @@ impl Store {
         let limit = limit.clamp(1, 100);
         self.with_connection(|c| {
             let mut q = c.prepare(&format!(
-                "{SELECT} WHERE owner=?1 AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR thread_id=?3)
+                "{SELECT} WHERE kind='thread' AND owner=?1 AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR thread_id=?3)
                    AND (?4 IS NULL OR next_check_at > ?4 OR (next_check_at = ?4 AND id > ?5))
                  ORDER BY next_check_at,id LIMIT ?6"
             ))?;
@@ -324,7 +324,7 @@ impl Store {
             let tx = c.unchecked_transaction()?;
             let old: Option<OpenThread> = tx
                 .query_row(
-                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'"),
                     params![id, owner, version],
                     row,
                 )
@@ -353,7 +353,7 @@ impl Store {
                    check_inbox_id=CASE WHEN ?9 THEN NULL ELSE check_inbox_id END,
                    check_version=CASE WHEN ?9 THEN NULL ELSE check_version END,
                    updated_at=?10
-                 WHERE id=?1 AND owner=?2 AND version=?3",
+                 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
                 params![id, owner, version, state, due, task_id, phase, completion, closing, now],
             )?;
             if n != 1 {
@@ -375,7 +375,7 @@ impl Store {
                     key
                 ],
             )?;
-            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(item))
         })
@@ -404,7 +404,7 @@ impl Store {
             let tx = c.unchecked_transaction()?;
             let old: Option<OpenThread> = tx
                 .query_row(
-                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND kind='thread'"),
                     params![id, owner, version],
                     row,
                 )
@@ -414,7 +414,7 @@ impl Store {
                 return Ok(None);
             };
             let n = tx.execute(
-                "UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),version=version+1,updated_at=?6 WHERE id=?1 AND owner=?2 AND version=?3",
+                "UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),version=version+1,updated_at=?6 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
                 params![id, owner, version, title.map(str::trim), detail, now],
             )?;
             if n != 1 {
@@ -448,7 +448,7 @@ impl Store {
                     )?;
                     if updated == 1 {
                         tx.execute(
-                            "UPDATE open_threads SET check_version=?2 WHERE id=?1",
+                            "UPDATE open_threads SET check_version=?2 WHERE id=?1 AND kind='thread'",
                             params![id, version + 1],
                         )?;
                     }
@@ -458,7 +458,7 @@ impl Store {
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'edit',?5,?6)",
                 params![id, version + 1, old.cycle, owner, now, key],
             )?;
-            let out = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(out))
         })
@@ -532,7 +532,7 @@ impl Store {
                 }
             }
             if let Some(existing) = tx
-                .query_row(&format!("{SELECT} WHERE origin_message=?1"), [message_id], row)
+                .query_row(&format!("{SELECT} WHERE origin_message=?1 AND kind='thread'"), [message_id], row)
                 .optional()?
             {
                 if existing.owner == owner {
@@ -563,7 +563,7 @@ impl Store {
                 .optional()?;
             if let Some((existing, actor, action, saved_hash)) = replay {
                 let item: OpenThread =
-                    tx.query_row(&format!("{SELECT} WHERE id=?1"), [existing], row)?;
+                    tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [existing], row)?;
                 if actor == owner
                     && item.owner == owner
                     && action == "track"
@@ -589,7 +589,7 @@ impl Store {
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
                 params![id, owner, now, request_key, payload_hash],
             )?;
-            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(item)
         })
@@ -634,11 +634,11 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued' AND asked_message IS NOT NULL"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued' AND asked_message IS NOT NULL AND kind='thread'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
             let due=(DateTime::parse_from_rfc3339(&now).unwrap().to_utc()+Duration::hours(72)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true);
-            tx.execute("UPDATE open_threads SET phase='queued',chase_due_at=?2,version=version+1,updated_at=?3 WHERE id=?1 AND version=?4",params![id,due,now,version])?;
+            tx.execute("UPDATE open_threads SET phase='queued',chase_due_at=?2,version=version+1,updated_at=?3 WHERE id=?1 AND version=?4 AND kind='thread'",params![id,due,now,version])?;
             tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'chase_queued',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("queue-chase:{id}:{}",old.cycle)])?;
-            let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+            let item=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(item))})
     }
     pub fn mark_open_thread_action_requested(
         &self,
@@ -648,7 +648,7 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};tx.execute("UPDATE open_threads SET action_requested=1,phase='action_requested',chase_due_at=?2,version=version+1,updated_at=?3 WHERE id=?1 AND version=?4",params![id,now,now,version])?;tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'action_requested',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("action-request:{id}:{}",old.cycle)])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued' AND kind='thread'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};tx.execute("UPDATE open_threads SET action_requested=1,phase='action_requested',chase_due_at=?2,version=version+1,updated_at=?3 WHERE id=?1 AND version=?4 AND kind='thread'",params![id,now,now,version])?;tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'action_requested',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("action-request:{id}:{}",old.cycle)])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(item))})
     }
     pub fn issue_open_thread_check_with_event(
         &self,
@@ -663,7 +663,7 @@ impl Store {
         self.with_connection(|c| {
             let tx=c.unchecked_transaction()?;
             let id=event.payload.as_ref().and_then(|p|p.get("open_thread_id")).and_then(serde_json::Value::as_str).unwrap_or("");
-            let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled'"),params![id,version],row).optional()?;
+            let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled' AND kind='thread'"),params![id,version],row).optional()?;
             let Some(old)=old else { tx.commit()?; return Ok(false) };
             let ordinal=old.checks+1;
             let source=format!("loose:{}:{}:{}",old.id,old.cycle,ordinal);
@@ -673,7 +673,7 @@ impl Store {
             payload["version"]=serde_json::json!(old.version+1);
             payload["check"]=serde_json::json!(ordinal);
             tx.execute("INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,?7,1,?8,?8,0)",params![inbox_id,old.owner,old.thread_id,source,event.summary,payload.to_string(),event.deadline_at,now])?;
-            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase='scheduled'",params![id,ordinal,source,inbox_id,old.version+1,deadline,now,old.version])?;
+            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase='scheduled' AND kind='thread'",params![id,ordinal,source,inbox_id,old.version+1,deadline,now,old.version])?;
             if changed!=1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
             tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_issued',?4,?5)",params![id,old.version+1,old.cycle,now,format!("check:{id}:{}:{ordinal}",old.cycle)])?;
             tx.commit()?;
@@ -682,7 +682,7 @@ impl Store {
     }
     pub fn due_open_threads(&self, now: &str, limit: usize) -> Result<Vec<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE state='open' AND ((phase='scheduled' AND next_check_at<=?1) OR (phase='checking' AND check_event IS NOT NULL AND next_check_at<=?1)) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
+        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase='scheduled' AND next_check_at<=?1) OR (phase='checking' AND check_event IS NOT NULL AND next_check_at<=?1)) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
     pub fn issue_open_thread_check(
         &self,
@@ -694,7 +694,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let deadline = norm(deadline)?;
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=checks+1,check_event=?3,next_check_at=?4,version=version+1,updated_at=?5 WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled'",params![id,version,event_id,deadline,now])?;if changed==1{tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) SELECT id,version,cycle,owner,'check_issued',?2,?3 FROM open_threads WHERE id=?1",params![id,now,format!("check:{id}:{event_id}")])?;}tx.commit()?;Ok(changed==1)})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=checks+1,check_event=?3,next_check_at=?4,version=version+1,updated_at=?5 WHERE id=?1 AND version=?2 AND state='open' AND phase='scheduled' AND kind='thread'",params![id,version,event_id,deadline,now])?;if changed==1{tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) SELECT id,version,cycle,owner,'check_issued',?2,?3 FROM open_threads WHERE id=?1 AND kind='thread'",params![id,now,format!("check:{id}:{event_id}")])?;}tx.commit()?;Ok(changed==1)})
     }
     pub fn reconcile_open_thread_tasks(
         &self,
@@ -709,7 +709,7 @@ impl Store {
             let mut q = c.prepare(
                 "SELECT ot.id,ot.task_id FROM open_threads ot
                    LEFT JOIN tasks t ON t.id=ot.task_id
-                 WHERE ot.task_id IS NOT NULL
+                 WHERE ot.kind='thread' AND ot.task_id IS NOT NULL
                    AND ot.state NOT IN ('done','dropped','dormant')
                    AND (t.id IS NULL OR t.status IN ('done','failed','cancelled'))
                  ORDER BY ot.id LIMIT ?1",
@@ -725,7 +725,7 @@ impl Store {
                 let tx = c.unchecked_transaction()?;
                 let Some(item) = tx
                     .query_row(
-                        &format!("{SELECT} WHERE id=?1 AND task_id=?2 AND state NOT IN ('done','dropped','dormant')"),
+                        &format!("{SELECT} WHERE id=?1 AND task_id=?2 AND state NOT IN ('done','dropped','dormant') AND kind='thread'"),
                         params![id, task_id],
                         row,
                     )
@@ -794,7 +794,7 @@ impl Store {
                        completion_note=COALESCE(?7,completion_note),next_check_at=?8,cycle=?9,
                        checks=CASE WHEN ?6 THEN 0 ELSE checks END,snoozes=CASE WHEN ?6 THEN 0 ELSE snoozes END,
                        check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?10
-                     WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state NOT IN ('done','dropped','dormant')",
+                     WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state NOT IN ('done','dropped','dormant') AND kind='thread'",
                     params![
                         item.id,
                         item.owner,
@@ -856,7 +856,7 @@ impl Store {
             let tx = c.unchecked_transaction()?;
             let old: Option<OpenThread> = tx
                 .query_row(
-                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3"),
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'"),
                     params![id, owner, version],
                     row,
                 )
@@ -931,7 +931,7 @@ impl Store {
                 "UPDATE open_threads SET state=?4,phase=?5,task_id=?6,next_check_at=?7,cycle=?8,checks=?9,snoozes=?10,
                    completion_note=COALESCE(?11,completion_note),check_event=NULL,check_inbox_id=NULL,check_version=NULL,
                    version=version+1,updated_at=?12
-                 WHERE id=?1 AND owner=?2 AND version=?3 AND state IN ('open','asked')",
+                 WHERE id=?1 AND owner=?2 AND version=?3 AND state IN ('open','asked') AND kind='thread'",
                 params![
                     id,
                     owner,
@@ -971,7 +971,7 @@ impl Store {
                     &now,
                 )?;
             }
-            let item = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], row)?;
+            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(item))
         })
@@ -1000,7 +1000,7 @@ impl Store {
                 "check_in must be in the future".into(),
             ));
         }
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if old.snoozes>=2{return Err(rusqlite::Error::InvalidQuery)}let changed=tx.execute("UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?4,snoozes=snoozes+1,version=version+1,updated_at=?5 WHERE id=?1 AND owner=?2 AND version=?3",params![id,owner,version,due,now])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'snooze',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("snooze:{id}:{version}")])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(out))}).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("Open Thread has reached the two-snooze limit".into()),other=>other})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND kind='thread'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if old.snoozes>=2{return Err(rusqlite::Error::InvalidQuery)}let changed=tx.execute("UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?4,snoozes=snoozes+1,version=version+1,updated_at=?5 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",params![id,owner,version,due,now])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'snooze',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("snooze:{id}:{version}")])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(out))}).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("Open Thread has reached the two-snooze limit".into()),other=>other})
     }
     pub fn expire_open_thread_check(
         &self,
@@ -1009,7 +1009,7 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let phase=if old.checks>=3{"queued"}else{"scheduled"};let due=now.clone();let changed=tx.execute("UPDATE open_threads SET phase=?2,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1 AND version=?5",params![id,phase,due,now,old.version])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1"),[id],row)?;tx.commit()?;Ok(Some(item))})
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};let phase=if old.checks>=3{"queued"}else{"scheduled"};let due=now.clone();let changed=tx.execute("UPDATE open_threads SET phase=?2,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1 AND version=?5 AND kind='thread'",params![id,phase,due,now,old.version])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(row_id)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![row_id,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_expired',?4,?5)",params![id,old.version+1,old.cycle,now,format!("expire:{id}:{event_id}")])?;let item=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(item))})
     }
 }
 

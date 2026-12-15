@@ -34,7 +34,11 @@ async fn tool_persistence_updates_store_without_activity_signal() {
     assert_ne!(state.updated_at, before);
     assert_eq!(row.last_active, Some(123));
     assert_eq!(store.load_conversation_events(&id).unwrap(), state.events);
-    state.status = HarnessStatus::Completed;
+    crate::harness::state::transition(
+        &mut state,
+        HarnessStatus::Idle,
+        Some(crate::harness::state::StatusWhy::Reported),
+    );
     harness.persist_state(&mut state).await.unwrap();
     let mut kinds = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -43,10 +47,9 @@ async fn tool_persistence_updates_store_without_activity_signal() {
         }
     }
     assert_eq!(kinds, ["running", "done"]);
-    assert_eq!(
-        store.get_session_row(&id).unwrap().unwrap().status,
-        "completed"
-    );
+    assert_eq!(store.get_session_row(&id).unwrap().unwrap().status, "idle");
+    let moves = store.session_transitions(&id, 10).unwrap();
+    assert_eq!(moves.last().map(|m| m.1.as_str()), Some("idle"));
 }
 
 #[tokio::test]
@@ -93,6 +96,29 @@ async fn turn_end_persists_the_cleared_human_wait() {
     );
 }
 
+#[test]
+fn transitions_record_once_and_legacy_statuses_read_as_idle_with_why() {
+    use crate::harness::state::{StatusWhy, transition};
+    let mut state = HarnessState::default();
+    assert!(transition(&mut state, HarnessStatus::Running, None));
+    assert!(!transition(&mut state, HarnessStatus::Running, None));
+    assert!(transition(
+        &mut state,
+        HarnessStatus::Failed,
+        Some(StatusWhy::GaveUp)
+    ));
+    assert_eq!(state.transitions.len(), 2);
+    assert_eq!(state.transitions[1].from, HarnessStatus::Running);
+    let mut scalar = serde_json::to_value(&state).unwrap();
+    scalar["status"] = "completed".into();
+    scalar.as_object_mut().unwrap().remove("why");
+    let loaded =
+        crate::harness::state_from_scalar(&scalar.to_string(), Vec::new(), Vec::new()).unwrap();
+    assert_eq!(loaded.status, HarnessStatus::Idle);
+    assert_eq!(loaded.why, Some(StatusWhy::Reported));
+    assert!(loaded.transitions.is_empty());
+}
+
 #[cfg(test)]
 mod assistant_dedup_tests {
     use super::*;
@@ -102,6 +128,8 @@ mod assistant_dedup_tests {
         HarnessState {
             version: 1,
             status: HarnessStatus::Idle,
+            why: None,
+            transitions: Vec::new(),
             created_at: "t".into(),
             updated_at: "t".into(),
             workspace: "/tmp".into(),

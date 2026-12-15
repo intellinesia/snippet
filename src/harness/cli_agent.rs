@@ -2639,16 +2639,14 @@ impl CodingHarness {
     ) -> Result<HarnessState, ToolError> {
         let had_initial_request = initial_request.is_some();
         let mut state = self.load_or_initialize_state(initial_request).await?;
-        let status_reset = matches!(
-            state.status,
-            HarnessStatus::Completed | HarnessStatus::Failed | HarnessStatus::Interrupted
-        );
+        let status_reset = once
+            && (state.status == HarnessStatus::Failed
+                || matches!(
+                    state.why,
+                    Some(StatusWhy::Reported | StatusWhy::Interrupted)
+                ));
         if status_reset {
-            state.status = if once {
-                HarnessStatus::Running
-            } else {
-                HarnessStatus::Idle
-            };
+            transition(&mut state, HarnessStatus::Running, None);
         }
         let (lane_tx, mut lane_rx) = mpsc::unbounded_channel::<LaneResult>();
         let (progress_tx, mut progress_rx) =
@@ -2759,12 +2757,12 @@ impl CodingHarness {
             if state.status == HarnessStatus::Running {
                 lane_prompt_shown = false;
             }
-            if state.status == HarnessStatus::Idle {
+            if state.status.is_parked() {
                 stall_restarts = 0;
             }
             if compact_wanted
                 && compaction == CliCompaction::Idle
-                && state.status == HarnessStatus::Idle
+                && state.status.is_parked()
                 && state.pending_question.is_none()
                 && pending_approval.is_none()
                 && outbox.is_empty()
@@ -2772,7 +2770,7 @@ impl CodingHarness {
                 compact_wanted = false;
                 if session.started && session.id.is_some() {
                     state.compacting = true;
-                    state.status = HarnessStatus::Running;
+                    transition(&mut state, HarnessStatus::Running, None);
                     state.events.push(HarnessEvent::SystemDecision {
                         step: "history_compaction_pass".to_string(),
                         reasoning:
@@ -2798,7 +2796,7 @@ impl CodingHarness {
             if !lane_prompt_shown
                 && pending_approval.is_none()
                 && state.pending_question.is_none()
-                && state.status == HarnessStatus::Idle
+                && state.status.is_parked()
                 && outbox.is_empty()
                 && let Some(request) = lane_approvals.front()
             {
@@ -2811,11 +2809,15 @@ impl CodingHarness {
                     reason: None,
                     rule: None,
                 });
-                state.status = HarnessStatus::WaitingForInput;
+                transition(
+                    &mut state,
+                    HarnessStatus::WaitingForInput,
+                    Some(StatusWhy::Approval),
+                );
                 lane_prompt_shown = true;
                 self.persist(&mut state, &lanes).await?;
             }
-            if state.status == HarnessStatus::Idle
+            if state.status.is_parked()
                 && compaction == CliCompaction::Idle
                 && !compact_wanted
                 && pending_approval.is_none()
@@ -2980,7 +2982,7 @@ impl CodingHarness {
                             state
                                 .events
                                 .push(HarnessEvent::ModelError { message: error });
-                            state.status = HarnessStatus::Failed;
+                            transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::Fatal));
                             self.persist(&mut state, &lanes).await?;
                             if once {
                                 break;
@@ -3088,7 +3090,11 @@ impl CodingHarness {
                             state.events.push(HarnessEvent::ModelError {
                                 message: format!("{} stopped accepting input", kind.label()),
                             });
-                            state.status = HarnessStatus::Failed;
+                            transition(
+                                &mut state,
+                                HarnessStatus::Failed,
+                                Some(StatusWhy::ProcessExited),
+                            );
                             process = None;
                         }
                     } else {
@@ -3109,7 +3115,11 @@ impl CodingHarness {
                                 state.events.push(HarnessEvent::ModelError {
                                     message: format!("{} stopped accepting input", kind.label()),
                                 });
-                                state.status = HarnessStatus::Failed;
+                                transition(
+                                    &mut state,
+                                    HarnessStatus::Failed,
+                                    Some(StatusWhy::ProcessExited),
+                                );
                                 process = None;
                                 break;
                             }
@@ -3167,7 +3177,7 @@ impl CodingHarness {
                                 )
                             };
                             state.events.push(HarnessEvent::ModelError { message });
-                            state.status = HarnessStatus::Failed;
+                            transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::GaveUp));
                             self.persist(&mut state, &lanes).await?;
                             if once {
                                 break;
@@ -3175,7 +3185,7 @@ impl CodingHarness {
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status == HarnessStatus::Idle && outbox.is_empty() && lanes.active_count() == 0 => {
+                _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status.is_parked() && outbox.is_empty() && lanes.active_count() == 0 => {
                     save_at = None;
                     if super::memory_reflection::reflection_scope(&state).is_some()
                         && session.started
@@ -3183,7 +3193,7 @@ impl CodingHarness {
                         && let Some(prompt) = self.idle_memory_prompt()
                     {
                         memory_saving = true;
-                        state.status = HarnessStatus::Running;
+                        transition(&mut state, HarnessStatus::Running, None);
                         state.events.push(HarnessEvent::SystemDecision {
                             step: "idle_memory_save".to_string(),
                             reasoning: "Saving what this conversation learned to memory while you're away.".to_string(),
@@ -3209,7 +3219,7 @@ impl CodingHarness {
                             crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             if state.pending_question.is_some() {
                                 let mid_turn = state.status == HarnessStatus::Running && process.is_some();
-                                state.status = HarnessStatus::WaitingForInput;
+                                transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let answer = match state.messages.last() {
                                     Some(HarnessMessage::User { content }) => content.clone(),
@@ -3266,7 +3276,7 @@ impl CodingHarness {
                                 }
                                 lane_prompt_shown = false;
                                 if state.status == HarnessStatus::WaitingForInput && state.pending_question.is_none() {
-                                    state.status = HarnessStatus::Idle;
+                                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
                                 }
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
@@ -3276,7 +3286,7 @@ impl CodingHarness {
                                 .then(|| Self::grant_pending_rule(&mut state))
                                 .flatten();
                             self.record_decision_with_rule(&mut state, "approval", outcome, None, &by, &via, granted);
-                            state.status = HarnessStatus::Running;
+                            transition(&mut state, HarnessStatus::Running, None);
                             if matches!(input, LoopInput::ApproveAll) && !pending_vault {
                                 state.approval_mode = ApprovalMode::Auto;
                             }
@@ -3333,9 +3343,8 @@ impl CodingHarness {
                             if let Some(s) = sink.as_ref() {
                                 StreamBuffer::clear(s);
                             }
-                            state.status = HarnessStatus::Interrupted;
+                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
                             self.persist(&mut state, &lanes).await?;
-                            state.status = HarnessStatus::Idle;
                         }
                         LoopInput::SteerQueued(id) => {
                             let Some(text) = take_queued(&mut state, &id) else {
@@ -3358,7 +3367,7 @@ impl CodingHarness {
                                 }
                             } else {
                                 if state.pending_question.is_some() {
-                                    state.status = HarnessStatus::WaitingForInput;
+                                    transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
                                 }
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let message = match state.messages.last() {
@@ -3581,7 +3590,7 @@ impl CodingHarness {
                                         let _ = p.child.start_kill();
                                     }
                                     generation += 1;
-                                    state.status = HarnessStatus::Running;
+                                    transition(&mut state, HarnessStatus::Running, None);
                                     outbox.push("The last turn stopped at a usage limit before it finished. Pick up where it stopped and finish it.".to_string());
                                     self.persist(&mut state, &lanes).await?;
                                     continue;
@@ -3602,7 +3611,7 @@ impl CodingHarness {
                                 match compaction {
                                     CliCompaction::Saving => {
                                         state.final_text = final_before.clone();
-                                        state.status = HarnessStatus::Running;
+                                        transition(&mut state, HarnessStatus::Running, None);
                                         compaction = CliCompaction::Compacting;
                                         outbox.push(format!("{COMMAND_MARK}{}", self.compact_command()));
                                     }
@@ -3611,7 +3620,7 @@ impl CodingHarness {
                                         state.compacting = false;
                                         compaction = CliCompaction::Idle;
                                         if state.status == HarnessStatus::Running {
-                                            state.status = HarnessStatus::Idle;
+                                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
                                         }
                                     }
                                     CliCompaction::Idle => {
@@ -3649,7 +3658,7 @@ impl CodingHarness {
                                 }
                                 session.mark_synced(&state.messages, state.compactions, state.last_prompt_tokens);
                                 if state.pending_question.is_some() {
-                                    state.status = HarnessStatus::WaitingForInput;
+                                    transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
                                 }
                                 if kind == CliKind::Antigravity {
                                     crate::antigravity::refresh_quota_if_stale(300);
@@ -3657,11 +3666,11 @@ impl CodingHarness {
                                 let leftover: Vec<String> = steers.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                                 if !leftover.is_empty() {
                                     outbox.push(leftover.join("\n\n"));
-                                    state.status = HarnessStatus::Running;
+                                    transition(&mut state, HarnessStatus::Running, None);
                                 }
                                 if std::mem::take(&mut parse.retry_pending) && state.pending_question.is_none() {
                                     outbox.push("Your last turn ended with no response. Carry on from where you left off.".to_string());
-                                    state.status = HarnessStatus::Running;
+                                    transition(&mut state, HarnessStatus::Running, None);
                                 }
                             }
                             if !parse.calls.is_empty() {
@@ -3694,7 +3703,7 @@ impl CodingHarness {
                                         content: lane_report_nudge(),
                                     });
                                     outbox.push(lane_report_nudge());
-                                    state.status = HarnessStatus::Running;
+                                    transition(&mut state, HarnessStatus::Running, None);
                                     self.persist(&mut state, &lanes).await?;
                                 }
                                 // Steering that arrived during the turn still gets its turn.
@@ -3712,7 +3721,7 @@ impl CodingHarness {
                                     format!("{} exited: {stderr}", kind.label())
                                 };
                                 state.events.push(HarnessEvent::ModelError { message });
-                                state.status = HarnessStatus::Failed;
+                                transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::ProcessExited));
                                 self.persist(&mut state, &lanes).await?;
                             }
                             if once {
@@ -3894,7 +3903,8 @@ impl CodingHarness {
                                     .then(|| super::allow_rules::offer(&call.name, &call.arguments, true))
                                     .flatten(),
                             });
-                            state.status = HarnessStatus::WaitingForInput;
+                            let waiting_on = if gated { StatusWhy::Vault } else { StatusWhy::Approval };
+                            transition(&mut state, HarnessStatus::WaitingForInput, Some(waiting_on));
                             pending_vault = gated;
                             pending_custom = custom.needs_first_approval.then(|| custom.tool.clone());
                             pending_approval = Some(call);
@@ -3990,7 +4000,7 @@ impl CodingHarness {
                                 tool_name: "terminate_loop".into(),
                                 result: Value::Object(data),
                             });
-                            state.status = HarnessStatus::Completed;
+                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Reported));
                             self.persist(&mut state, &lanes).await?;
                             // The report is the end of the run: in-flight calls and the
                             // CLI's own end of turn are not waited on.
@@ -4050,7 +4060,7 @@ impl CodingHarness {
                                 reason: super::allow_rules::reason(&call.arguments),
                                 rule: None,
                             });
-                            state.status = HarnessStatus::WaitingForInput;
+                            transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Vault));
                             pending_approval = Some(call);
                             pending_vault = true;
                             self.persist(&mut state, &lanes).await?;
@@ -4081,7 +4091,7 @@ impl CodingHarness {
                                 reason: super::allow_rules::reason(&call.arguments),
                                 rule: super::allow_rules::offer(name, &call.arguments, false),
                             });
-                            state.status = HarnessStatus::WaitingForInput;
+                            transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Approval));
                             pending_approval = Some(call);
                             self.persist(&mut state, &lanes).await?;
                         }
@@ -4115,7 +4125,7 @@ impl CodingHarness {
                             reasoning: message.clone(),
                         });
                         state.events.push(HarnessEvent::ModelError { message });
-                        state.status = HarnessStatus::Failed;
+                        transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::GaveUp));
                         self.persist(&mut state, &lanes).await?;
                         if once {
                             break;
@@ -4138,8 +4148,8 @@ impl CodingHarness {
         if let Some(HarnessMessage::User { content }) = state.messages.last() {
             outbox.push(content.clone());
         }
-        if state.status == HarnessStatus::Idle {
-            state.status = HarnessStatus::Running;
+        if state.status.is_parked() {
+            transition(state, HarnessStatus::Running, None);
         }
     }
 
@@ -4333,7 +4343,10 @@ impl CodingHarness {
                     .and_then(Value::as_str)
                     .unwrap_or("Devin reported an error");
                 let cancelled = msg.to_ascii_lowercase().contains("cancel");
-                let retryable = err.pointer("/data/cognition.ai~1retryable").and_then(Value::as_bool) == Some(true);
+                let retryable = err
+                    .pointer("/data/cognition.ai~1retryable")
+                    .and_then(Value::as_bool)
+                    == Some(true);
                 if retryable && !cancelled && !parse.retried {
                     parse.retried = true;
                     parse.retry_pending = true;
@@ -4381,7 +4394,7 @@ impl CodingHarness {
                 }
             }
             if state.status == HarnessStatus::Running {
-                state.status = HarnessStatus::Idle;
+                transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
             }
             return (true, true);
         }
@@ -4395,8 +4408,8 @@ impl CodingHarness {
         let meta = update.get("_meta").unwrap_or(&Value::Null);
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("agent_thought_chunk") => {
-                if state.status == HarnessStatus::Idle {
-                    state.status = HarnessStatus::Running;
+                if state.status.is_parked() {
+                    transition(state, HarnessStatus::Running, None);
                 }
                 if let (Some(delta), Some(sink)) = (
                     update.pointer("/content/text").and_then(Value::as_str),
@@ -4408,8 +4421,8 @@ impl CodingHarness {
                 (false, false)
             }
             Some("agent_message_chunk") => {
-                if state.status == HarnessStatus::Idle {
-                    state.status = HarnessStatus::Running;
+                if state.status.is_parked() {
+                    transition(state, HarnessStatus::Running, None);
                 }
                 if let Some(delta) = update.pointer("/content/text").and_then(Value::as_str)
                     && !delta.is_empty()
@@ -4743,8 +4756,8 @@ impl CodingHarness {
                 false
             }
             Some("assistant") => {
-                if state.status == HarnessStatus::Idle {
-                    state.status = HarnessStatus::Running;
+                if state.status.is_parked() {
+                    transition(state, HarnessStatus::Running, None);
                 }
                 let blocks = event
                     .pointer("/message/content")
@@ -4908,7 +4921,7 @@ impl CodingHarness {
                     state.final_text = Some(text.to_string());
                 }
                 if state.status == HarnessStatus::Running {
-                    state.status = HarnessStatus::Idle;
+                    transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
                 }
                 true
             }
@@ -5663,22 +5676,32 @@ done
             ..Default::default()
         };
         let mut parse = CliParse::default();
-        let empty = |id: u64| json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32021,
-                "message": "The model ended its turn without a response. Send a message to continue.",
-                "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": true}
-            }
-        });
+        let empty = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32021,
+                    "message": "The model ended its turn without a response. Send a message to continue.",
+                    "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": true}
+                }
+            })
+        };
         let (_, finished) = harness.apply_devin_event(&mut state, &empty(10), None, &mut parse);
         assert!(finished && parse.retry_pending);
-        assert!(!state.events.iter().any(|e| matches!(e, HarnessEvent::ModelError { .. })));
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::ModelError { .. }))
+        );
         parse.retry_pending = false;
         harness.apply_devin_event(&mut state, &empty(11), None, &mut parse);
         assert!(!parse.retry_pending);
-        assert!(matches!(state.events.last(), Some(HarnessEvent::ModelError { .. })));
+        assert!(matches!(
+            state.events.last(),
+            Some(HarnessEvent::ModelError { .. })
+        ));
         harness.apply_devin_event(&mut state, &empty(12), None, &mut parse);
         assert!(parse.retry_pending);
     }

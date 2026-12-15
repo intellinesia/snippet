@@ -55,7 +55,7 @@ impl CodingHarness {
             .filter(|r| !r.is_empty())
         {
             self.record_outdated_question(&mut state, "human", "app");
-            state.status = HarnessStatus::Running;
+            transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
             state.messages.push(HarnessMessage::User {
@@ -99,30 +99,26 @@ impl CodingHarness {
             content: seeded_system,
         }];
         let mut events = Vec::new();
-        let (status, title) = match request.as_ref() {
+        let (running, title) = match request.as_ref() {
             Some(text) => {
                 messages.push(HarnessMessage::User {
                     content: text.clone(),
                 });
                 events.push(HarnessEvent::UserInput { text: text.clone() });
-                (HarnessStatus::Running, Some(text.clone()))
+                (true, Some(text.clone()))
             }
-            None => (HarnessStatus::Idle, None),
+            None => (false, None),
         };
         let title = self.config.session_title.clone().or(title);
         let mut state = HarnessState {
             version: 1,
-            status,
+            status: HarnessStatus::Idle,
             created_at: now.clone(),
             updated_at: now.clone(),
             workspace: self.context.workspace_root().display().to_string(),
             title,
             compacting: false,
-            turn_started_at: if matches!(status, HarnessStatus::Running) {
-                Some(now.clone())
-            } else {
-                None
-            },
+            turn_started_at: running.then(|| now.clone()),
             compacting_started_at: None,
             watches: Vec::new(),
             messages,
@@ -152,7 +148,12 @@ impl CodingHarness {
             events_rewritten: false,
             compactions: 0,
             reflected_events: Some(0),
+            why: None,
+            transitions: Vec::new(),
         };
+        if running {
+            transition(&mut state, HarnessStatus::Running, None);
+        }
         self.persist_state(&mut state).await?;
         if request.is_some() {
             self.bump_activity();
@@ -306,6 +307,9 @@ impl CodingHarness {
                 )
             })
             .await?;
+            if !state.transitions.is_empty() {
+                on_busy(|| store.append_session_transitions(&id, &state.transitions)).await?;
+            }
 
             let messages_rewritten = state.history_rewritten
                 || self
@@ -390,6 +394,7 @@ impl CodingHarness {
 
         match result {
             Ok(()) => {
+                state.transitions.clear();
                 self.written_messages
                     .store(state.messages.len(), std::sync::atomic::Ordering::Release);
                 self.written_events
@@ -431,6 +436,7 @@ impl CodingHarness {
                     &id,
                     &prev_status,
                     &status,
+                    state.why.as_ref(),
                     title.as_deref(),
                     &workspace,
                     &state

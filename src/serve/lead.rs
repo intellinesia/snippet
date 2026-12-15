@@ -367,8 +367,9 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
             };
             let blocked = d
                 .store
-                .update_task_in(task_id, &now, |task| {
+                .update_task_by(task_id, &now, "dispatch", |task| {
                     task.status = TaskStatus::Blocked;
+                    task.blocked_reason = Some(crate::coordination::BlockedReason::Dependency);
                     task.reporting_session = None;
                     task.notify_once("blocked", &reason);
                 })
@@ -600,7 +601,7 @@ fn wait_for_path_owners(
     let _ = reason;
     let task = d
         .store
-        .update_task_in(task_id, now, |task| {
+        .update_task_by(task_id, now, "dispatch", |task| {
             if claimed {
                 task.status = TaskStatus::Todo;
                 task.reporting_session = None;
@@ -901,11 +902,12 @@ fn release_failed_claim(d: &Daemon, task: &Task, error: &str) -> Result<(), Stri
     const MAX_DISPATCH_FAILURES: u32 = 5;
     let now = chrono::Utc::now().to_rfc3339();
     d.store
-        .update_task_in(&task.id, &now, |t| {
+        .update_task_by(&task.id, &now, "dispatch", |t| {
             t.dispatch_failures += 1;
             t.reporting_session = None;
             if t.dispatch_failures >= MAX_DISPATCH_FAILURES {
                 t.status = TaskStatus::Blocked;
+                t.blocked_reason = Some(crate::coordination::BlockedReason::DispatchFailed);
                 let target = t.notification_target();
                 t.notifications.push(NotificationMarker {
                     target,
@@ -1176,6 +1178,12 @@ pub async fn dispatch_loop(daemon: Shared) {
                 std::sync::atomic::Ordering::Relaxed,
             );
             super::stall::open_thread_sweep(&daemon.store, open_thread_now);
+            if let Err(error) = daemon
+                .store
+                .project_obligations(&open_thread_now.to_rfc3339())
+            {
+                eprintln!("[lead] obligation projection failed: {error}");
+            }
         }
         for (session, notice) in super::stall::owed_sweep(&daemon.store, chrono::Utc::now()) {
             daemon

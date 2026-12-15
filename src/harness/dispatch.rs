@@ -931,10 +931,14 @@ impl CodingHarness {
                 reason: super::allow_rules::reason(&args),
                 rule,
             });
-            state.status = HarnessStatus::WaitingForInput;
+            transition(
+                state,
+                HarnessStatus::WaitingForInput,
+                Some(StatusWhy::Approval),
+            );
             let _ = self.persist(state, lanes).await;
             let received = approval_rx.recv().await;
-            state.status = HarnessStatus::Running;
+            transition(state, HarnessStatus::Running, None);
             let (decision, source) = match received {
                 Some((decision, source)) => (Some(decision), source),
                 None => (None, None),

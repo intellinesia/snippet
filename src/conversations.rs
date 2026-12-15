@@ -130,6 +130,17 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
          CREATE INDEX IF NOT EXISTS session_events_kind
              ON session_events(json_extract(payload_json, '$.kind'), session_id, ordinal);
 
+         -- Every status change a session made, with why it left its old status.
+         CREATE TABLE IF NOT EXISTS session_transitions (
+             session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             from_status TEXT NOT NULL,
+             to_status TEXT NOT NULL,
+             why_json TEXT,
+             at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS session_transitions_session
+             ON session_transitions(session_id, at);
+
          -- Client request ids accepted by the daemon. Kept independently of a
          -- session row so pre-migration file sessions also get replay protection.
          CREATE TABLE IF NOT EXISTS request_nonces (
@@ -517,19 +528,105 @@ impl Store {
         })
     }
 
-    /// Mark a stale running session idle in-place without rewriting its
-    /// transcript, guarded by `status = 'running'` and `last_active <= cutoff`.
-    pub fn mark_stale_running_idle(&self, id: &str, cutoff: i64) -> Result<bool, StoreError> {
+    /// Park a session that has no loop behind it, in place, without rewriting
+    /// its transcript: the row-level twin of `harness::transition`.
+    /// `only_from` and `idle_before` guard against a loop that came back.
+    pub fn park_session_row(
+        &self,
+        id: &str,
+        why: &crate::harness::StatusWhy,
+        only_from: Option<&str>,
+        idle_before: Option<i64>,
+    ) -> Result<bool, StoreError> {
         let _signal = SessionChangeSignal;
+        let to = crate::session::status_str(why.status());
+        let why_json =
+            serde_json::to_string(why).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let at = chrono::Utc::now().to_rfc3339();
         self.with_connection(|conn| {
-            let updated = conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let from: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM sessions WHERE id = ?1
+                       AND (?2 IS NULL OR status = ?2)
+                       AND (?3 IS NULL OR COALESCE(last_active, 0) <= ?3)",
+                    params![id, only_from, idle_before],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(from) = from else {
+                return Ok(false);
+            };
+            tx.execute(
                 "UPDATE sessions
-                 SET status = 'idle',
-                     state_json = json_set(state_json, '$.status', 'idle')
-                 WHERE id = ?1 AND status = 'running' AND last_active <= ?2",
-                params![id, cutoff],
+                 SET status = ?2,
+                     state_json = CASE WHEN json_valid(state_json)
+                         THEN json_set(state_json, '$.status', ?2, '$.why', json(?3))
+                         ELSE state_json END
+                 WHERE id = ?1",
+                params![id, to, why_json],
             )?;
-            Ok(updated == 1)
+            tx.execute(
+                "INSERT INTO session_transitions (session_id, from_status, to_status, why_json, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, from, to, why_json, at],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub fn append_session_transitions(
+        &self,
+        id: &str,
+        changes: &[crate::harness::StatusChange],
+    ) -> Result<(), StoreError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO session_transitions (session_id, from_status, to_status, why_json, at)
+                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+                )?;
+                for change in changes {
+                    let why = change
+                        .why
+                        .as_ref()
+                        .and_then(|w| serde_json::to_string(w).ok());
+                    insert.execute(params![
+                        id,
+                        crate::session::status_str(change.from),
+                        crate::session::status_str(change.to),
+                        why,
+                        change.at
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// `(from, to, why_json, at)`, oldest first.
+    pub fn session_transitions(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionTransitionRow>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT from_status, to_status, why_json, at FROM session_transitions
+                 WHERE session_id = ?1 ORDER BY rowid DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![id, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            let mut out: Vec<_> = rows.collect::<Result<_, _>>()?;
+            out.reverse();
+            Ok(out)
         })
     }
 
@@ -959,18 +1056,6 @@ impl Store {
     }
 
     /// Set the row's status and the status held in its state JSON, nothing else.
-    pub fn set_session_status(&self, id: &str, status: &str) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            let n = conn.execute(
-                "UPDATE sessions SET status = ?2,
-                     state_json = CASE WHEN json_valid(state_json) THEN json_set(state_json, '$.status', ?2) ELSE state_json END
-                 WHERE id = ?1",
-                params![id, status],
-            )?;
-            Ok(n > 0)
-        })
-    }
-
     pub fn session_has_running_lanes(&self, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             conn.query_row(
@@ -2263,3 +2348,5 @@ fn desk_card_target(payload: &serde_json::Value) -> Option<(String, String)> {
     }
     None
 }
+
+pub type SessionTransitionRow = (String, String, Option<String>, String);

@@ -189,6 +189,8 @@ pub fn build_forked_state(source: &HarnessState, point: ForkPoint) -> HarnessSta
     forked.turn_started_at = None;
     forked.final_text = None;
     forked.status = HarnessStatus::Idle;
+    forked.why = None;
+    forked.transitions.clear();
     forked.approval_mode = ApprovalMode::Auto;
     // Allow-rules were granted for the source session only.
     forked.allow_rules.clear();

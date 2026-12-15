@@ -24,7 +24,7 @@ impl CodingHarness {
             .load_or_initialize_state(Some(initial_request.into()))
             .await?;
         self.compact_history_if_needed(model, &mut state).await?;
-        if state.status == HarnessStatus::Completed {
+        if state.status == HarnessStatus::Idle && state.why == Some(StatusWhy::Reported) {
             return Ok(HarnessOutcome {
                 final_text: state.final_text,
                 events: state.events,
@@ -83,7 +83,7 @@ impl CodingHarness {
                     closing,
                     ..
                 } => {
-                    state.status = HarnessStatus::Completed;
+                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Reported));
                     state.final_text = final_text.clone();
                     self.persist(&mut state, &lanes).await?;
                     return Ok(HarnessOutcome {
@@ -99,7 +99,8 @@ impl CodingHarness {
                     });
                     // Fatal errors (auth/permission/not-found/bad-request) never
                     // succeed on retry — give up at once instead of recovering.
-                    let action = if retryable && !crate::routing::is_limit_error(&message) {
+                    let recoverable = retryable && !crate::routing::is_limit_error(&message);
+                    let action = if recoverable {
                         self.recover(&mut state, &mut consecutive_errors).await
                     } else {
                         RecoveryAction::GiveUp
@@ -110,7 +111,12 @@ impl CodingHarness {
                             continue;
                         }
                         RecoveryAction::GiveUp => {
-                            state.status = HarnessStatus::Failed;
+                            let why = if recoverable {
+                                StatusWhy::GaveUp
+                            } else {
+                                StatusWhy::Fatal
+                            };
+                            transition(&mut state, HarnessStatus::Failed, Some(why));
                             self.persist(&mut state, &lanes).await?;
                             return Err(ToolError::msg(message));
                         }
@@ -119,7 +125,7 @@ impl CodingHarness {
             }
         }
 
-        state.status = HarnessStatus::Failed;
+        transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::GaveUp));
         self.persist(&mut state, &lanes).await?;
         Err(ToolError::msg(format!(
             "harness reached runtime backstop after {} iterations",
@@ -144,19 +150,6 @@ impl CodingHarness {
         let had_initial_request = initial_request.is_some();
         let mut state = self.load_or_initialize_state(initial_request).await?;
         self.compact_history_if_needed(model, &mut state).await?;
-        // A reopened terminal state (completed / failed / interrupted) starts idle
-        // so the loop blocks for the next message instead of exiting at the top.
-        // Interrupted is the important one: a session is left in that state whenever
-        // the user switches away or hits Esc, and without this reset, resuming it
-        // would break out of the loop immediately — the agent would die on load and
-        // the user's next message would start a fresh session over it.
-        let status_reset = matches!(
-            state.status,
-            HarnessStatus::Completed | HarnessStatus::Failed | HarnessStatus::Interrupted
-        );
-        if status_reset {
-            state.status = HarnessStatus::Idle;
-        }
         let had_interrupted_lanes = state
             .lanes
             .iter()
@@ -174,7 +167,7 @@ impl CodingHarness {
         // last saved boundary and wake the parent so it can track the resumed work.
         if had_interrupted_lanes {
             lanes.resume_interrupted();
-            state.status = HarnessStatus::Running;
+            transition(&mut state, HarnessStatus::Running, None);
         }
         // File watches (`monitor` meta-tool): re-arm any persisted from the state
         // so a daemon/TUI restart resumes tailing where it left off.
@@ -186,7 +179,7 @@ impl CodingHarness {
         // Inputs that arrived while a step was running (the interrupt race consumes
         // input_rx, so non-interrupt messages are parked here until the next turn).
         let mut pending_inputs: Vec<LoopInput> = Vec::new();
-        if had_initial_request || status_reset || had_interrupted_lanes || state.history_rewritten {
+        if had_initial_request || had_interrupted_lanes || state.history_rewritten {
             self.persist(&mut state, &lanes).await?;
         }
 
@@ -202,6 +195,7 @@ impl CodingHarness {
             // state.queued_inputs and auto-fire immediately when the turn ends.
             if !pending_inputs.is_empty() {
                 let prior_status = state.status;
+                let prior_why = state.why.clone();
                 let was_running = prior_status == HarnessStatus::Running;
                 let mut had_user_msg = false;
                 let mut wants_compact = false;
@@ -340,7 +334,7 @@ impl CodingHarness {
                         .await?;
                 }
                 if had_user_msg || was_running || woke {
-                    state.status = HarnessStatus::Running;
+                    transition(&mut state, HarnessStatus::Running, None);
                     // Running path persists below; still flush meta now so a
                     // mid-run /mode flip reaches clients before the next step ends.
                     if needs_persist {
@@ -349,7 +343,7 @@ impl CodingHarness {
                 } else if wants_compact || needs_persist {
                     // Compaction ran while parked — return to the parked status
                     // rather than waking the model with nothing new.
-                    state.status = prior_status;
+                    transition(&mut state, prior_status, prior_why);
                     self.persist(&mut state, &lanes).await?;
                 }
             }
@@ -357,7 +351,7 @@ impl CodingHarness {
             // Held messages (typed while a run was in flight) fire as the next
             // turn once we're idle — never into waiting_for_input, where they'd
             // answer the agent's own question.
-            if state.status == HarnessStatus::Idle && !state.queued_inputs.is_empty() {
+            if state.status.is_parked() && !state.queued_inputs.is_empty() {
                 let held: Vec<QueuedInput> = std::mem::take(&mut state.queued_inputs);
                 for (i, item) in held.into_iter().enumerate() {
                     let text = item.text;
@@ -387,7 +381,7 @@ impl CodingHarness {
                             "No API key configured for this model. Add one in the model settings (app: Models · TUI: /model) before sending."
                                 .to_string(),
                     });
-                    state.status = HarnessStatus::Idle;
+                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
                     self.persist(&mut state, &lanes).await?;
                     continue;
                 }
@@ -517,9 +511,17 @@ impl CodingHarness {
                     } => {
                         consecutive_errors = 0;
                         state.final_text = final_text;
-                        state.status = match kind {
-                            TurnEndKind::Ask => HarnessStatus::WaitingForInput,
-                            TurnEndKind::Complete => HarnessStatus::Idle,
+                        match kind {
+                            TurnEndKind::Ask => transition(
+                                &mut state,
+                                HarnessStatus::WaitingForInput,
+                                Some(StatusWhy::Question),
+                            ),
+                            TurnEndKind::Complete => transition(
+                                &mut state,
+                                HarnessStatus::Idle,
+                                Some(StatusWhy::TurnEnd),
+                            ),
                         };
                         match state.status {
                             HarnessStatus::WaitingForInput => self.presence("waiting", "user"),
@@ -579,12 +581,16 @@ impl CodingHarness {
                         });
                         // Goal mode: a rate limit PAUSES the goal rather than failing
                         if crate::routing::is_limit_error(&message) {
-                            state.status = HarnessStatus::Idle;
+                            transition(
+                                &mut state,
+                                HarnessStatus::Idle,
+                                Some(StatusWhy::Limit { resets_at: None }),
+                            );
                             self.persist(&mut state, &lanes).await?;
                             continue;
                         }
                         if !retryable {
-                            state.status = HarnessStatus::Failed;
+                            transition(&mut state, HarnessStatus::Failed, Some(StatusWhy::Fatal));
                             self.persist(&mut state, &lanes).await?;
                             break;
                         }
@@ -618,15 +624,17 @@ impl CodingHarness {
                                 self.persist(&mut state, &lanes).await?;
                             }
                             Some(RecoveryAction::GiveUp) => {
-                                state.status = HarnessStatus::Failed;
+                                transition(
+                                    &mut state,
+                                    HarnessStatus::Failed,
+                                    Some(StatusWhy::GaveUp),
+                                );
                                 self.persist(&mut state, &lanes).await?;
                                 break;
                             }
                         }
                     }
                 }
-            } else if state.status == HarnessStatus::Interrupted {
-                break;
             } else {
                 // Idle or WaitingForInput. When a goal is Active and we're Idle (not
                 // blocked on a question), DRIVE the loop forward instead of waiting —
@@ -644,7 +652,11 @@ impl CodingHarness {
                         reason: None,
                         rule: None,
                     });
-                    state.status = HarnessStatus::WaitingForInput;
+                    transition(
+                        &mut state,
+                        HarnessStatus::WaitingForInput,
+                        Some(StatusWhy::Approval),
+                    );
                     self.presence("waiting", "user");
                     lane_prompt_shown = true;
                     self.persist(&mut state, &lanes).await?;
@@ -693,9 +705,14 @@ impl CodingHarness {
                                 lane_prompt_shown = false;
                             }
                             self.record_outdated_question(&mut state, &by, &via);
+                            let (prior_status, prior_why) = (state.status, state.why.clone());
                             self.run_manual_compaction(model, &mut state, &lanes).await?;
                             state.pending_question = None;
-                            state.status = HarnessStatus::Idle;
+                            if prior_status.is_parked() {
+                                transition(&mut state, prior_status, prior_why);
+                            } else {
+                                transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
+                            }
                             self.persist(&mut state, &lanes).await?;
                         }
                         Some((LoopInput::SetMode(mode), _)) => {
@@ -736,7 +753,7 @@ impl CodingHarness {
                                 let _ = request.reply.send(!matches!(decision, LoopInput::Deny));
                                 lane_prompt_shown = false;
                                 if state.status == HarnessStatus::WaitingForInput && state.pending_question.is_none() {
-                                    state.status = HarnessStatus::Idle;
+                                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
                                 }
                                 self.persist(&mut state, &lanes).await?;
                             }
@@ -775,9 +792,8 @@ impl CodingHarness {
                             }
                             self.record_outdated_question(&mut state, &by, &via);
                             state.pending_question = None;
-                            state.status = HarnessStatus::Interrupted;
+                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
                             self.persist(&mut state, &lanes).await?;
-                            state.status = HarnessStatus::Idle;
                         }
                         Some((LoopInput::SpawnLane(spec), _)) => {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
@@ -813,7 +829,9 @@ impl CodingHarness {
                             }
                         }
                         None => {
-                            state.status = HarnessStatus::Interrupted;
+                            if !state.status.is_parked() {
+                                transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
+                            }
                             self.persist(&mut state, &lanes).await?;
                             break;
                         }
@@ -822,8 +840,8 @@ impl CodingHarness {
                     Some(result) = lane_rx.recv() => {
                         self.inject_lane_result(&mut state, &mut lanes, &result);
                         // A lane reporting in while idle is new information to act on.
-                        if state.status == HarnessStatus::Idle {
-                            state.status = HarnessStatus::Running;
+                        if state.status.is_parked() {
+                            transition(&mut state, HarnessStatus::Running, None);
                         }
                         self.persist(&mut state, &lanes).await?;
                     }
@@ -831,8 +849,8 @@ impl CodingHarness {
                         lanes.record_progress(&progress);
                         if progress.kind == "message" {
                             self.inject_lane_message(&mut state, &lanes, &progress);
-                            if state.status == HarnessStatus::Idle {
-                                state.status = HarnessStatus::Running;
+                            if state.status.is_parked() {
+                                transition(&mut state, HarnessStatus::Running, None);
                             }
                         }
                         self.persist(&mut state, &lanes).await?;
@@ -841,8 +859,8 @@ impl CodingHarness {
                         // A watched file grew (and matched its filter) while idle —
                         // wake the agent with the appended text.
                         self.inject_watch_event(&mut state, &mut watches, &event);
-                        if state.status == HarnessStatus::Idle {
-                            state.status = HarnessStatus::Running;
+                        if state.status.is_parked() {
+                            transition(&mut state, HarnessStatus::Running, None);
                         }
                         consecutive_errors = 0;
                         self.persist(&mut state, &lanes).await?;
@@ -937,13 +955,12 @@ impl CodingHarness {
         lanes: &LaneManager,
     ) -> Result<(), ToolError> {
         state.pending_question = None;
-        state.status = HarnessStatus::Interrupted;
+        transition(state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
         state.events.push(HarnessEvent::SystemDecision {
             step: "interrupted".to_string(),
             reasoning: "User interrupted the run.".to_string(),
         });
         self.persist(state, lanes).await?;
-        state.status = HarnessStatus::Idle;
         Ok(())
     }
 }

@@ -2692,6 +2692,7 @@ async fn create_task(
         ));
         if !blockers.is_empty() {
             task.status = TaskStatus::Blocked;
+            task.blocked_reason = Some(crate::coordination::BlockedReason::Dependency);
         }
         // The ROSTER is what carries the worker identity forward: it names who
         // does the work and gives that agent its seat in the task room. Written
@@ -3093,7 +3094,7 @@ fn bind_direct_delivery(
                 )));
             }
             store
-                .update_task_in(id, now, |t| {
+                .update_task_by(id, now, "claim", |t| {
                     t.session_id = session_id.to_string();
                     t.reporting_session = Some(session_id.to_string());
                     t.status = TaskStatus::InProgress;
@@ -4781,8 +4782,9 @@ impl Tool for ReportMissionTask {
                 .map_err(|e| ToolError::msg(format!("complete task: {e}")))?
         } else {
             store
-                .update_task_in(&args.task_id, &now, |task| {
+                .update_task_by(&args.task_id, &now, "report", |task| {
                     task.status = status;
+                    task.blocked_reason = Some(crate::coordination::BlockedReason::WorkerReport);
                     let target = task.notification_target();
                     task.notifications.push(NotificationMarker {
                         target,

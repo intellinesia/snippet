@@ -1661,7 +1661,12 @@ pub(crate) async fn settle_stale_running(d: &Shared) {
             {
                 continue;
             }
-            let _ = store.mark_stale_running_idle(&s.id, cutoff);
+            let _ = store.park_session_row(
+                &s.id,
+                &crate::harness::StatusWhy::Stale,
+                Some("running"),
+                Some(cutoff),
+            );
         }
     })
     .await;
@@ -1700,7 +1705,18 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            if s.status == "running" && !alive && now - s.last_active > STALE_RUNNING_SECS {
+            if s.status == "running"
+                && !alive
+                && now - s.last_active > STALE_RUNNING_SECS
+                && d.store
+                    .park_session_row(
+                        &s.id,
+                        &crate::harness::StatusWhy::Stale,
+                        Some("running"),
+                        Some(now - STALE_RUNNING_SECS),
+                    )
+                    .unwrap_or(false)
+            {
                 s.status = "idle".to_string();
             }
             let running = s.status == "running";

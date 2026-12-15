@@ -166,9 +166,9 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<
         if state.events.len() <= seen || state.status == HarnessStatus::Running {
             continue;
         }
-        let status = match state.status {
-            HarnessStatus::Failed => "failed".to_string(),
-            HarnessStatus::Interrupted => "interrupted".to_string(),
+        let status = match (state.status, &state.why) {
+            (HarnessStatus::Failed, _) => "failed".to_string(),
+            (_, Some(crate::harness::StatusWhy::Interrupted)) => "interrupted".to_string(),
             _ => "completed".to_string(),
         };
         let summary = state
