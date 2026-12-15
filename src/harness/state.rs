@@ -59,6 +59,8 @@ pub enum StatusWhy {
     Stale,
     WaitingOn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
     },
     Billing,
@@ -102,6 +104,15 @@ impl HarnessStatus {
     }
 }
 
+/// Complete a turn unless the session has already declared an intentional wait
+/// during that turn. The wait is the more specific terminal state.
+pub fn transition_turn_end(state: &mut HarnessState) -> bool {
+    if matches!(state.why, Some(StatusWhy::WaitingOn { .. })) {
+        return false;
+    }
+    transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd))
+}
+
 /// The only writer of `HarnessState::status`. `why` must belong to `to`
 /// (none for `running`); a mismatch is a bug and is dropped from the record.
 pub fn transition(state: &mut HarnessState, to: HarnessStatus, why: Option<StatusWhy>) -> bool {
@@ -124,4 +135,32 @@ pub fn transition(state: &mut HarnessState, to: HarnessStatus, why: Option<Statu
     state.status = to;
     state.why = why;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_on_transition_records_subject_and_deadline() {
+        let mut state = HarnessState::blank("/tmp", None);
+        assert!(transition(
+            &mut state,
+            HarnessStatus::Idle,
+            Some(StatusWhy::WaitingOn {
+                on: Some("review".into()),
+                until: Some("2026-01-01T01:00:00Z".into()),
+            })
+        ));
+        assert_eq!(state.status, HarnessStatus::Idle);
+        assert!(matches!(
+            state.why,
+            Some(StatusWhy::WaitingOn {
+                on: Some(ref on),
+                until: Some(ref until),
+            }) if on == "review" && until == "2026-01-01T01:00:00Z"
+        ));
+        let change = state.transitions.last().unwrap();
+        assert_eq!(change.to, HarnessStatus::Idle);
+    }
 }

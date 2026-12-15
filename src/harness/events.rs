@@ -861,6 +861,17 @@ impl CodingHarness {
                 // it should not inject a steer or schedule another model turn.
                 false
             }
+            LoopInput::Wait { on, until } => {
+                transition(
+                    state,
+                    HarnessStatus::Idle,
+                    Some(StatusWhy::WaitingOn {
+                        on: Some(on),
+                        until: Some(until),
+                    }),
+                );
+                false
+            }
             LoopInput::SetMode(mode) => {
                 state.approval_mode = mode;
                 false

@@ -570,6 +570,58 @@ pub(crate) async fn rename_session(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct CompactReq {
+    session: String,
+}
+
+// POST /session/compact {session} — queue a compaction pass on the live loop,
+// reviving a parked session first through the same delivery path as other controls.
+pub(crate) async fn compact_session(
+    State(d): State<Shared>,
+    Json(req): Json<CompactReq>,
+) -> Response {
+    if state_path_for_id(&req.session).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    }
+    d.deliver(&req.session, LoopInput::Compact).await;
+    Json(serde_json::json!({"compact": "queued"})).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WaitReq {
+    session: String,
+    on: String,
+    until: String,
+}
+
+// POST /session/wait {session,on,until} — park as idle{waiting_on}. The input is
+// applied by the loop after the current turn, so a worker can declare the wait as
+// its final act without truncating that turn.
+pub(crate) async fn wait_session(State(d): State<Shared>, Json(req): Json<WaitReq>) -> Response {
+    if state_path_for_id(&req.session).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "no such session");
+    }
+    if req.on.trim().is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "on must say what the session waits for",
+        );
+    }
+    if chrono::DateTime::parse_from_rfc3339(&req.until).is_err() {
+        return api_error(StatusCode::BAD_REQUEST, "until must be RFC3339");
+    }
+    d.deliver(
+        &req.session,
+        LoopInput::Wait {
+            on: req.on.trim().to_string(),
+            until: req.until,
+        },
+    )
+    .await;
+    Json(serde_json::json!({"waiting": true})).into_response()
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ForkReq {
     session: String,
     /// Checkpoint id (or unique prefix) — same cut as `/session/rewind`.

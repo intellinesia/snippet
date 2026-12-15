@@ -4362,14 +4362,29 @@ impl Tool for SessionState {
             }), &["session_id"]),
         }
     }
-    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let id = arguments
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let raw_id = arguments
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if id.is_empty() {
+        if raw_id.is_empty() {
             return Err(ToolError::msg("sessions.state needs session_id"));
+        }
+        let caller = ctx.durable_session_id().unwrap_or_default();
+        let mut id =
+            crate::conversations::canonical_session_id(raw_id.trim_start_matches("session:"));
+        if crate::session::is_inbox_session_id(caller) {
+            let desk = crate::session::owner_agent_id_for(caller, ctx.agent_id());
+            let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+            id = desk_work_session(&store, &desk, &id).map_err(ToolError::msg)?;
+        } else if !caller.is_empty()
+            && !crate::lead::is_session_id(caller)
+            && crate::conversations::canonical_session_id(caller) != id
+        {
+            return Err(ToolError::msg(
+                "a work session controls only its own session state",
+            ));
         }
         if id == crate::lead::SESSION_ID {
             return Err(ToolError::msg("that's your own session"));
@@ -4389,13 +4404,13 @@ impl Tool for SessionState {
             let title: String = title.chars().take(80).collect();
             out["title"] = session_post(
                 "/session/rename",
-                id,
+                &id,
                 json!({"session": id, "title": title}),
             )
             .await?;
         }
         if let Some(on) = keep {
-            out["keep_awake"] = settle_call("/session/keep_awake", id, Some(on)).await?;
+            out["keep_awake"] = settle_call("/session/keep_awake", &id, Some(on)).await?;
         }
         if let Some(on) = settled {
             out["settled"] = settle_call(
@@ -4404,11 +4419,153 @@ impl Tool for SessionState {
                 } else {
                     "/session/unsettle"
                 },
-                id,
+                &id,
                 None,
             )
             .await?;
         }
+        Ok(ToolResult::success(out))
+    }
+}
+
+fn self_session_id(ctx: &ToolContext, act: &str) -> Result<String, ToolError> {
+    let id = ctx.durable_session_id().unwrap_or_default().trim();
+    if id.is_empty() || crate::session::is_inbox_session_id(id) || crate::lead::is_session_id(id) {
+        return Err(ToolError::msg(format!(
+            "{act} is only for a work session acting on itself"
+        )));
+    }
+    Ok(id.to_string())
+}
+
+/// Desk-only continuation of a usage-limited managed session on another profile.
+pub struct SessionContinueOn;
+#[async_trait]
+impl Tool for SessionContinueOn {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "session_continue_on".into(),
+            description: "For a session your desk manages: continue a usage-limited or credit-walled session on another profile. This uses the same recovery path as the user's /session/limit switch action.".into(),
+            input_schema: schema(json!({
+                "session_id": {"type": "string"},
+                "profile": {"type": "string", "description": "profile to continue on"}
+            }), &["session_id", "profile"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let desk = desk_caller(ctx)?;
+        let id = arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let profile = arguments
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if profile.is_empty() {
+            return Err(ToolError::msg("session_continue_on needs profile"));
+        }
+        let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let session = desk_work_session(&store, &desk, id).map_err(ToolError::msg)?;
+        let out = session_post(
+            "/session/limit",
+            &session,
+            json!({"session": session, "action": "switch", "profile": profile}),
+        )
+        .await?;
+        Ok(ToolResult::success(out))
+    }
+}
+
+/// A worker declares that its finished turn is intentionally waiting on an
+/// external obligation, so stall detection does not mistake it for abandonment.
+pub struct SessionWait;
+#[async_trait]
+impl Tool for SessionWait {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "session_wait".into(),
+            description: "Declare that your session is intentionally waiting on an external event until an RFC3339 deadline. Use as the final act of a turn; the loop records idle{waiting_on} after the turn ends.".into(),
+            input_schema: schema(json!({
+                "on": {"type": "string", "description": "what you are waiting for"},
+                "until": {"type": "string", "description": "RFC3339 deadline after which this may be treated as stuck"}
+            }), &["on", "until"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let id = self_session_id(ctx, "session_wait")?;
+        let on = arguments
+            .get("on")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let until = arguments
+            .get("until")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if on.is_empty() || until.is_empty() {
+            return Err(ToolError::msg("session_wait needs on and until"));
+        }
+        let out = session_post(
+            "/session/wait",
+            &id,
+            json!({"session": id, "on": on, "until": until}),
+        )
+        .await?;
+        Ok(ToolResult::success(out))
+    }
+}
+
+/// Self-requested history compaction before the next turn.
+pub struct SessionCompact;
+#[async_trait]
+impl Tool for SessionCompact {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "session_compact".into(),
+            description: "Queue a history compaction pass for your own session before its next turn. Use when the remaining context budget threatens the next piece of work.".into(),
+            input_schema: schema(json!({}), &[]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, _arguments: Value) -> Result<ToolResult, ToolError> {
+        let id = self_session_id(ctx, "session_compact")?;
+        let out = session_post("/session/compact", &id, json!({"session": id})).await?;
+        Ok(ToolResult::success(out))
+    }
+}
+
+/// Self-requested retry of a failed or cancelled lane owned by this session.
+pub struct LaneRetry;
+#[async_trait]
+impl Tool for LaneRetry {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "lane_retry".into(),
+            description: "Retry a failed or cancelled lane owned by your session. Read the lane first; retry only when the original brief is still the right work.".into(),
+            input_schema: schema(json!({
+                "lane_id": {"type": "string"}
+            }), &["lane_id"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let id = self_session_id(ctx, "lane_retry")?;
+        let lane = arguments
+            .get("lane_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if lane.is_empty() {
+            return Err(ToolError::msg("lane_retry needs lane_id"));
+        }
+        let out = session_post(
+            "/session/lane/retry",
+            &id,
+            json!({"session": id, "lane": lane}),
+        )
+        .await?;
         Ok(ToolResult::success(out))
     }
 }
@@ -5667,6 +5824,33 @@ mod surface_tests {
             "set_recording_rule",
         ] {
             assert!(!names.iter().any(|n| n == gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn self_and_desk_control_acts_are_scoped_to_their_registries() {
+        let work = crate::session::work_tool_registry(None, None);
+        let work_names: Vec<String> = work.definitions().into_iter().map(|d| d.name).collect();
+        for name in [
+            "session_state",
+            "session_wait",
+            "session_compact",
+            "lane_retry",
+        ] {
+            assert!(work_names.iter().any(|n| n == name), "work missing {name}");
+        }
+        assert!(!work_names.iter().any(|n| n == "session_continue_on"));
+
+        let desk = crate::session::coordination_tool_registry(None);
+        let desk_names: Vec<String> = desk.definitions().into_iter().map(|d| d.name).collect();
+        for name in ["session_state", "session_continue_on"] {
+            assert!(desk_names.iter().any(|n| n == name), "desk missing {name}");
+        }
+        for name in ["session_wait", "session_compact", "lane_retry"] {
+            assert!(
+                !desk_names.iter().any(|n| n == name),
+                "desk unexpectedly has {name}"
+            );
         }
     }
 }
