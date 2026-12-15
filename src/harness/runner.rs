@@ -779,10 +779,6 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                             state.status = HarnessStatus::Idle;
                         }
-                        Some((LoopInput::KeepWarm(id), _)) => {
-                            let outcome = self.keep_warm(model, &state).await;
-                            crate::keep_warm::complete(&id, outcome);
-                        }
                         Some((LoopInput::SpawnLane(spec), _)) => {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
                             self.persist(&mut state, &lanes).await?;

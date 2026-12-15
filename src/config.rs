@@ -292,7 +292,7 @@ pub struct InferenceProfileConfig {
     #[serde(default = "default_cache_prompt")]
     pub cache_prompt: bool,
     /// Anthropic only: `"1h"` writes prompt-cache entries with the one-hour TTL
-    /// (dearer writes, and what makes keep-warm possible). Default is 5 minutes.
+    /// (dearer writes). Default is 5 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
     /// Force the streaming wire protocol (`stream: true`) even on the buffered

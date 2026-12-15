@@ -1340,7 +1340,6 @@ mod tests {
             "record_coordination_note",
             "list_coordination_agents",
             "register_agent",
-            "keep_warm",
             "context_limit",
             "reach_policy",
             "set_session_title",

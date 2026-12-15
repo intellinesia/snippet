@@ -36,7 +36,6 @@ impl Seat {
             Self::Work => &[
                 "record_coordination_note",
                 "list_coordination_agents",
-                "keep_warm",
                 "context_limit",
                 "reach_policy",
                 "schedule_wake",
@@ -47,7 +46,6 @@ impl Seat {
             Self::Desk => &[
                 "record_coordination_note",
                 "list_coordination_agents",
-                "keep_warm",
                 "context_limit",
                 "reach_policy",
                 "share_artifact",
@@ -55,7 +53,6 @@ impl Seat {
             Self::Lead => &[
                 "list_coordination_agents",
                 "list_profiles",
-                "keep_warm",
                 "context_limit",
                 "reach_policy",
                 "register_agent",
