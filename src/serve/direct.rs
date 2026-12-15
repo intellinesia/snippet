@@ -2080,6 +2080,9 @@ fn enqueue_direct_for_desk(
     if awaits_reply {
         payload["awaits_reply"] = serde_json::json!(true);
     }
+    if let Some(reply_to) = event.payload.get("reply_to").and_then(|v| v.as_str()) {
+        payload["reply_to"] = serde_json::json!(reply_to);
+    }
     payload["origin_message_id"] = serde_json::json!(event.event_id);
     payload["open_thread_eligible"] = serde_json::json!(
         event.actor_kind == "human"

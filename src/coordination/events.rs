@@ -3,84 +3,93 @@ use serde_json::Value;
 
 use super::{Store, StoreError, types::CoordinationEvent};
 
+/// Transactional event append: same idempotency and sequence rules as
+/// [`Store::append_event`], but the caller owns commit/rollback.
+pub(crate) fn append_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event: &CoordinationEvent,
+) -> Result<CoordinationEvent, rusqlite::Error> {
+    if let Some(existing) = tx
+        .query_row(
+            "SELECT event_id, thread_id, partition_key, sequence, event_type,
+                    actor_kind, actor_id, payload_version, payload_json,
+                    causation_id, correlation_id, idempotency_key, created_at
+             FROM board_events
+             WHERE thread_id = ?1 AND actor_id = ?2 AND idempotency_key = ?3",
+            params![event.thread_id, event.actor_id, event.idempotency_key],
+            event_from_row,
+        )
+        .optional()?
+    {
+        return Ok(existing);
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO board_threads
+         (id, scope, subject_id, title, created_at)
+         VALUES (?1, 'system', NULL, 'Coordination', ?2)",
+        params![event.thread_id, event.created_at],
+    )?;
+
+    let next_sequence: u64 = tx.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM board_events
+             WHERE partition_key = ?1",
+        params![event.partition_key],
+        |row| row.get(0),
+    )?;
+    let sequence = if event.sequence == 0 {
+        next_sequence
+    } else if next_sequence != event.sequence {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "event sequence must be {next_sequence}"
+        )));
+    } else {
+        event.sequence
+    };
+
+    let payload = serde_json::to_string(&event.payload)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    tx.execute(
+        "INSERT INTO board_events
+         (event_id, thread_id, partition_key, sequence, event_type, actor_kind,
+          actor_id, payload_version, payload_json, causation_id, correlation_id,
+          idempotency_key, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            event.event_id,
+            event.thread_id,
+            event.partition_key,
+            sequence,
+            event.event_type,
+            event.actor_kind,
+            event.actor_id,
+            event.payload_version,
+            payload,
+            event.causation_id,
+            event.correlation_id,
+            event.idempotency_key,
+            event.created_at,
+        ],
+    )?;
+    if event.actor_kind == "agent" {
+        tx.execute(
+            "UPDATE tasks SET last_progress_at = ?2 WHERE thread_id = ?1 AND status = 'in_progress'",
+            params![event.thread_id, event.created_at],
+        )?;
+    }
+    let mut saved = event.clone();
+    saved.sequence = sequence;
+    Ok(saved)
+}
+
 impl Store {
     /// Append an event atomically. Repeating an idempotency
     /// key returns the original event without creating a duplicate sequence.
     pub fn append_event(&self, event: &CoordinationEvent) -> Result<CoordinationEvent, StoreError> {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            if let Some(existing) = tx
-                .query_row(
-                    "SELECT event_id, thread_id, partition_key, sequence, event_type,
-                            actor_kind, actor_id, payload_version, payload_json,
-                            causation_id, correlation_id, idempotency_key, created_at
-                     FROM board_events
-                     WHERE thread_id = ?1 AND actor_id = ?2 AND idempotency_key = ?3",
-                    params![event.thread_id, event.actor_id, event.idempotency_key],
-                    event_from_row,
-                )
-                .optional()?
-            {
-                tx.commit()?;
-                return Ok(existing);
-            }
-
-            tx.execute(
-                "INSERT OR IGNORE INTO board_threads
-                 (id, scope, subject_id, title, created_at)
-                 VALUES (?1, 'system', NULL, 'Coordination', ?2)",
-                params![event.thread_id, event.created_at],
-            )?;
-
-            let next_sequence: u64 = tx.query_row(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM board_events
-                     WHERE partition_key = ?1",
-                params![event.partition_key],
-                |row| row.get(0),
-            )?;
-            let sequence = if event.sequence == 0 {
-                next_sequence
-            } else if next_sequence != event.sequence {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
-                    "event sequence must be {next_sequence}"
-                )));
-            } else {
-                event.sequence
-            };
-
-            let payload = serde_json::to_string(&event.payload)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            tx.execute(
-                "INSERT INTO board_events
-                 (event_id, thread_id, partition_key, sequence, event_type, actor_kind,
-                  actor_id, payload_version, payload_json, causation_id, correlation_id,
-                  idempotency_key, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    event.event_id,
-                    event.thread_id,
-                    event.partition_key,
-                    sequence,
-                    event.event_type,
-                    event.actor_kind,
-                    event.actor_id,
-                    event.payload_version,
-                    payload,
-                    event.causation_id,
-                    event.correlation_id,
-                    event.idempotency_key,
-                    event.created_at,
-                ],
-            )?;
-            if event.actor_kind == "agent" {
-                tx.execute(
-                    "UPDATE tasks SET last_progress_at = ?2 WHERE thread_id = ?1 AND status = 'in_progress'",
-                    params![event.thread_id, event.created_at],
-                )?;
-            }
+            let saved = append_event_tx(&tx, event)?;
             tx.commit()?;
-            let mut saved = event.clone();
-            saved.sequence = sequence;
             Ok(saved)
         })
     }

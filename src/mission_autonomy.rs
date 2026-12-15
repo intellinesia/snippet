@@ -21,6 +21,10 @@ pub struct AutonomySettings {
     pub quiet_end: Option<String>,
     #[serde(default)]
     pub utc_offset_minutes: Option<i32>,
+    #[serde(default)]
+    pub open_thread_posts: bool,
+    #[serde(default)]
+    pub open_thread_post_agents: Vec<String>,
 }
 
 fn default_round_minutes() -> u32 {
@@ -35,6 +39,8 @@ impl Default for AutonomySettings {
             quiet_start: Some("22:00".into()),
             quiet_end: Some("08:00".into()),
             utc_offset_minutes: None,
+            open_thread_posts: false,
+            open_thread_post_agents: Vec::new(),
         }
     }
 }
@@ -159,10 +165,24 @@ pub fn update_in<T>(store: &Store, f: impl FnOnce(&mut AutonomyState) -> T) -> R
 }
 
 pub fn quiet_and_call_in(store: &Store) -> (bool, bool) {
+    quiet_and_call_at_in(store, chrono::Utc::now())
+}
+
+/// Quiet/on-call state as it would be at `at`; sweep code passes its own clock
+/// so tests and recovery do not silently use a different instant.
+pub fn quiet_and_call_at_in(store: &Store, at: chrono::DateTime<chrono::Utc>) -> (bool, bool) {
     let state = load_from(store);
-    let now = chrono::Utc::now().timestamp();
+    let now = at.timestamp();
     let on_call = state.user_call.as_ref().is_some_and(|c| c.until > now);
-    (in_quiet_hours(&state.settings), on_call)
+    (
+        quiet_at(
+            state.settings.quiet_start.as_deref(),
+            state.settings.quiet_end.as_deref(),
+            offset_or_local(state.settings.utc_offset_minutes),
+            at,
+        ),
+        on_call,
+    )
 }
 
 pub fn load() -> AutonomyState {
@@ -340,6 +360,14 @@ pub fn hold_ping_in(
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
     update_in(store, |state| {
+        if source_key.is_some_and(|key| {
+            state
+                .held_pings
+                .iter()
+                .any(|ping| ping.source_key.as_deref() == Some(key))
+        }) {
+            return;
+        }
         state.held_pings.push(HeldPing {
             title: title.to_string(),
             message: message.to_string(),
@@ -579,6 +607,16 @@ mod tests {
 
     fn ist() -> chrono::FixedOffset {
         chrono::FixedOffset::east_opt(330 * 60).unwrap()
+    }
+
+    #[test]
+    fn open_thread_attention_posts_default_off_with_no_allowlist() {
+        let settings = AutonomySettings::default();
+        assert!(!settings.open_thread_posts);
+        assert!(settings.open_thread_post_agents.is_empty());
+        let decoded: AutonomySettings = serde_json::from_str("{}").unwrap();
+        assert!(!decoded.open_thread_posts);
+        assert!(decoded.open_thread_post_agents.is_empty());
     }
 
     #[test]

@@ -533,6 +533,84 @@ fn sticky_responder(
     Ok(None)
 }
 
+/// Transactional writer for a tagged attention post in a group. The human
+/// delivery/history row is written in the caller's transaction; agent fan-out,
+/// round open/answer, first-reply credit and owed-reply state are all absent
+/// by construction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_attention_group_tx(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    actor: (&str, &str),
+    body: &str,
+    event_id: &str,
+    idempotency_key: &str,
+    created_at: &str,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<CoordinationEvent, rusqlite::Error> {
+    let scope: Option<String> = tx
+        .query_row(
+            "SELECT scope FROM board_threads WHERE id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if scope.as_deref() != Some("group") {
+        return Err(invalid_input(format!(
+            "`{thread_id}` is not a group thread"
+        )));
+    }
+    refuse_if_archived(tx, thread_id)?;
+    for (kind, id) in [("agent", actor.1), ("human", "human")] {
+        let member: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM board_participants
+                 WHERE thread_id = ?1 AND actor_kind = ?2 AND actor_id = ?3",
+                params![thread_id, kind, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if member.is_none() {
+            return Err(invalid_input(format!(
+                "{kind}:{id} is not a member of this group"
+            )));
+        }
+    }
+
+    let mut payload = serde_json::json!({
+        "body": body,
+        "mentions": Vec::<String>::new(),
+        "from_kind": actor.0,
+        "from_id": actor.1,
+    });
+    if let Some(dst) = payload.as_object_mut() {
+        dst.extend(extra);
+    }
+    let event = CoordinationEvent {
+        event_id: event_id.to_string(),
+        thread_id: thread_id.to_string(),
+        partition_key: format!("thread:{thread_id}"),
+        sequence: 0,
+        event_type: "group_message".into(),
+        actor_kind: actor.0.to_string(),
+        actor_id: actor.1.to_string(),
+        payload_version: 1,
+        payload,
+        causation_id: None,
+        correlation_id: None,
+        idempotency_key: idempotency_key.to_string(),
+        created_at: created_at.to_string(),
+    };
+    let saved = super::events::append_event_tx(tx, &event)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO message_deliveries
+         (event_id, recipient_kind, recipient_id, recipient, queued_at, delivered_at)
+         VALUES (?1, 'human', 'human', ?2, ?3, ?3)",
+        params![saved.event_id, actor_ref("human", "human"), created_at],
+    )?;
+    Ok(saved)
+}
+
 impl Store {
     /// Create a group thread. The human is always a member; `members` are
     /// agent ids. Returns the new group.
@@ -1135,6 +1213,7 @@ impl Store {
                         "SELECT COUNT(*) FROM board_events
                          WHERE thread_id = ?1 AND event_type = 'group_message'
                            AND actor_kind = 'agent' AND actor_id = ?2
+                           AND json_extract(payload_json, '$.attention_post') IS NULL
                            AND sequence > COALESCE((
                                SELECT MAX(sequence) FROM board_events
                                WHERE thread_id = ?1 AND event_type = 'group_message'
@@ -1655,6 +1734,7 @@ impl Store {
                         (SELECT r.created_at FROM board_events r
                           WHERE r.thread_id = e.thread_id AND r.event_type = 'group_message'
                             AND r.actor_kind = 'agent' AND r.actor_id = d.recipient_id
+                            AND json_extract(r.payload_json, '$.attention_post') IS NULL
                             AND r.sequence > e.sequence
                           ORDER BY r.sequence LIMIT 1)
                  FROM message_deliveries d
@@ -2034,6 +2114,7 @@ impl Store {
                      WHERE r.thread_id = ?1 AND r.event_type = 'group_message'
                        AND r.actor_kind = 'agent'
                        AND json_extract(r.payload_json, '$.reaction') IS NULL
+                       AND json_extract(r.payload_json, '$.attention_post') IS NULL
                        AND r.sequence > COALESCE(
                            (SELECT sequence FROM board_events WHERE event_id = ?2), 0))",
                     params![thread_id, round.latest_event_id],
@@ -2423,7 +2504,8 @@ impl Store {
                 "SELECT EXISTS (SELECT 1 FROM board_events
                  WHERE thread_id = ?1 AND event_type = 'group_message'
                    AND actor_kind = 'agent' AND sequence > ?2
-                   AND json_extract(payload_json, '$.reaction') IS NULL)",
+                   AND json_extract(payload_json, '$.reaction') IS NULL
+                   AND json_extract(payload_json, '$.attention_post') IS NULL)",
                 params![thread_id, after_seq as i64],
                 |row| row.get(0),
             )
