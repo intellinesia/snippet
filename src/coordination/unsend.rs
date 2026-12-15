@@ -188,6 +188,8 @@ impl Store {
             )?;
             settle_round(&tx, &event)?;
             super::desk_inbox::scrub_unsent(&tx, &event.event_id, &desk_now)?;
+            tx.execute("DELETE FROM loose_origins WHERE message_id=?1",params![event.event_id])?;
+            tx.execute("UPDATE open_threads SET state='dropped',phase='off',version=version+1,updated_at=?2 WHERE origin_message=?1 AND state NOT IN ('done','dropped')",params![event.event_id,desk_now])?;
             if let Some(at_ms) = millis(&event.created_at) {
                 let peer = event.payload["recipient"]
                     .as_str()

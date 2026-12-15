@@ -426,6 +426,21 @@ const WAKE: Surface = Surface {
     ],
 };
 
+const LOOSE: Surface = Surface {
+    name: "loose",
+    intro: "Track and manage Open Threads on your desk.",
+    acts: &[
+        act("track", "loose_track", "track an Open Thread."),
+        act("list", "loose_list", "list your Open Threads."),
+        act("update", "loose_update", "update one Open Thread."),
+        act(
+            "chase",
+            "loose_chase",
+            "queue an eligible Open Thread follow-up; never posts directly.",
+        ),
+    ],
+};
+
 const EVENT: Surface = Surface {
     name: "event",
     intro: "Your desk events: what you were told and have not settled yet.",
@@ -655,7 +670,7 @@ const AMBIENT: Surface = Surface {
 
 pub const SURFACES: &[&Surface] = &[
     &WEB, &PROCESS, &PRESENT, &CANVAS, &DELEGATE, &SKILL, &MESSAGE, &READ, &TASK, &WAKE, &EVENT,
-    &GROUP, &DESK, &SLOT, &SESSION, &PROGRESS, &TASKS, &SESSIONS, &AMBIENT, &CODE, &CALLS,
+    &GROUP, &DESK, &SLOT, &SESSION, &PROGRESS, &TASKS, &SESSIONS, &AMBIENT, &CODE, &CALLS, &LOOSE,
 ];
 
 fn keep_for(role: SeatRole) -> &'static [&'static str] {
@@ -685,12 +700,13 @@ fn surfaces_for(role: SeatRole) -> &'static [&'static Surface] {
     match role {
         SeatRole::Work => &[
             &PROCESS, &WEB, &PRESENT, &CANVAS, &DELEGATE, &MESSAGE, &READ, &SKILL, &TASK, &WAKE,
-            &CODE, &CALLS,
+            &CODE, &CALLS, &LOOSE,
         ],
         SeatRole::Desk => &[],
         SeatRole::Lane => &[&PROCESS, &WEB, &CANVAS, &SKILL],
         SeatRole::Lead => &[
             &WEB, &PRESENT, &MESSAGE, &READ, &AMBIENT, &TASKS, &SESSIONS, &WAKE, &CODE, &CALLS,
+            &LOOSE,
         ],
     }
 }
@@ -870,6 +886,7 @@ pub fn lower_dotted(name: &str, args: &Value) -> Result<Option<(String, Value)>,
 pub fn desk_cli_definitions(internal: &[NativeToolDefinition]) -> Vec<NativeToolDefinition> {
     const DESK_CLI_SURFACES: &[&Surface] = &[
         &MESSAGE, &READ, &TASK, &WAKE, &EVENT, &GROUP, &DESK, &SLOT, &SESSION, &PRESENT, &WEB,
+        &LOOSE,
     ];
     let by_name: HashMap<&str, &NativeToolDefinition> =
         internal.iter().map(|d| (d.name.as_str(), d)).collect();
@@ -1332,7 +1349,7 @@ mod tests {
             (internal.as_str(), args),
             ("progress_report", json!({"summary": "s"}))
         );
-        assert_eq!(lead_names.len(), 14);
+        assert_eq!(lead_names.len(), 15);
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));
         assert!(!cli_names.iter().any(|n| n == "update_plan"));

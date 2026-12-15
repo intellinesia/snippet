@@ -54,6 +54,50 @@ fn last_assistant_text(session_id: &str) -> Option<String> {
     })
 }
 
+/// Deliver bounded owner checks for due Open Threads; no user-facing chase is sent here.
+pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
+    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = store.reconcile_open_thread_tasks(&stamp, 100);
+    for item in store.due_open_threads(&stamp, 100).unwrap_or_default() {
+        if item.phase == "checking" {
+            let _ = store.expire_open_thread_check(
+                &item.id,
+                item.check_event.as_deref().unwrap_or(""),
+                &stamp,
+            );
+            continue;
+        }
+        let event_id = format!("loose:{}:{}:check", item.id, item.cycle);
+        let summary = format!(
+            "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
+            item.id, item.title
+        );
+        let event = crate::coordination::desk_inbox::NewDeskEvent {
+            agent_id: item.owner.clone(),
+            kind: "loose_end".into(),
+            thread_id: item.thread_id.clone(),
+            reply_thread: item.thread_id.clone(),
+            source_ref: Some(event_id.clone()),
+            priority: 10,
+            summary,
+            payload: Some(
+                serde_json::json!({"open_thread_id":item.id,"version":item.version,"cycle":item.cycle,"check":item.checks+1}),
+            ),
+            wake: true,
+            ..Default::default()
+        };
+        let deadline =
+            (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let _ = store.issue_open_thread_check_with_event(
+            &item.id,
+            item.version,
+            &event,
+            &deadline,
+            &stamp,
+        );
+    }
+}
+
 /// Raise one `stalled` notice per quiet spell for every in-progress task with no
 /// progress past its threshold. Returns the ids flagged.
 pub(super) fn sweep(

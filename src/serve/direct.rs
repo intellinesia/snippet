@@ -2082,9 +2082,16 @@ fn enqueue_direct_for_desk(
         "from": format!("{}:{}", event.actor_kind, event.actor_id),
         "thread_id": event.thread_id,
     });
+    payload["open_thread_owner"] = serde_json::json!(agent_id);
     if awaits_reply {
         payload["awaits_reply"] = serde_json::json!(true);
     }
+    payload["origin_message_id"] = serde_json::json!(event.event_id);
+    payload["open_thread_eligible"] = serde_json::json!(
+        event.actor_kind == "human"
+            && event.payload.get("reaction").is_none_or(|r| r.is_null())
+            && !crate::coordination::unsend::is_unsent(&event.payload)
+    );
     let now = chrono::Utc::now().to_rfc3339();
     let desk_event = crate::coordination::desk_inbox::NewDeskEvent {
         agent_id: agent_id.to_string(),

@@ -1359,7 +1359,7 @@ pub(crate) fn lane_tool_registry(
     tools
 }
 
-pub const WORK_TOOL_BUDGET_BYTES: usize = 25_600;
+pub const WORK_TOOL_BUDGET_BYTES: usize = 26_624;
 pub const LEAD_TOOL_BUDGET_BYTES: usize = 31_900;
 pub const DESK_TOOL_BUDGET_BYTES: usize = 13_900;
 pub const LANE_TOOL_BUDGET_BYTES: usize = 10_500;

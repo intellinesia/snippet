@@ -2090,6 +2090,8 @@ async fn open_folder_session(
 struct CreateTaskArgs {
     title: String,
     description: String,
+    #[serde(default)]
+    request_key: Option<String>,
     #[serde(alias = "session")]
     session_id: String,
     /// `resume` (default): target session already has the context. `fresh`:
@@ -2162,6 +2164,8 @@ impl Tool for CreateMissionTask {
 #[derive(Deserialize)]
 struct StartTaskArgs {
     title: String,
+    #[serde(default)]
+    request_key: Option<String>,
     /// The worker's full brief: what, where, why, done criteria, what is ruled out.
     description: String,
     /// An existing session to continue in (id, title fragment or path).
@@ -2202,6 +2206,7 @@ impl Tool for StartTask {
                 json!({
                     "title": {"type": "string"},
                     "description": {"type": "string", "description": "the worker's full brief"},
+                    "request_key": {"type": "string", "description": "stable side-effect key used by desk settlement recovery"},
                     "session": {"type": "string", "description": "existing session id, title fragment or path"},
                     "folder": {"type": "string"},
                     "workspace": {"type": "string", "enum": ["worktree", "folder"]},
@@ -2211,7 +2216,8 @@ impl Tool for StartTask {
                     "expected_minutes": {"type": "integer"},
                     "verify_mode": {"type": "string", "enum": ["self", "reviewer", "lead", "user"], "description": "default self"},
                     "profile": {"type": "string", "description": "inference profile for the work: strong for hard or open work, cheap for mechanical chores"},
-                    "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"}
+                    "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"},
+                    "request_key": {"type":"string","description":"stable replay key for task.start"}
                 }),
                 &["title", "description"],
             ),
@@ -2320,6 +2326,7 @@ impl Tool for StartTask {
         let mut task_args: CreateTaskArgs = serde_json::from_value(json!({
             "title": args.title,
             "description": description,
+            "request_key": args.request_key,
             "session": session_ref,
             "handoff_mode": if fresh { "fresh" } else { "resume" },
             "agent_id": agent_id,
@@ -2618,7 +2625,15 @@ async fn create_task(
             args.audience.as_deref().unwrap_or(""),
             args.definition_of_good.as_deref().unwrap_or(""),
         );
-        let id = uuid::Uuid::new_v4().to_string();
+        let request_key = args.request_key.as_deref().filter(|k| !k.trim().is_empty());
+        let id = request_key
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(existing) = request_key.and_then(|_| store.get_task(&id).ok().flatten()) {
+            return Ok(ToolResult::success(
+                json!({"task_id":existing.id,"status":existing.status.as_str(),"session_id":existing.session_id,"link":format!("[{}](task:{})",existing.title,existing.id)}),
+            ));
+        }
         let handoff_mode = match args.handoff_mode.as_deref() {
             None | Some("resume") => HandoffMode::Resume,
             Some("fresh") => HandoffMode::Fresh,
@@ -3235,6 +3250,7 @@ impl Tool for FileFollowUpTask {
         let args = CreateTaskArgs {
             title: text("title").unwrap_or_default(),
             description: text("description").unwrap_or_default(),
+            request_key: None,
             session_id: text("session_id").unwrap_or(own),
             handoff_mode: Some("resume".into()),
             owned_paths: Vec::new(),
@@ -3355,8 +3371,9 @@ impl Tool for UpdateMissionTask {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
-                    "title": {"type": "string"},
-                    "description": {"type": "string"},
+                                    "title": {"type": "string"},
+                "description": {"type": "string"},
+                "request_key": {"type": "string"},
                     "plan": {"type": "string"},
                     "status": {"type": "string", "enum": ["todo", "blocked", "done"]},
                     "profile": {"type": "string"},

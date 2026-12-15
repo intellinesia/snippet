@@ -1163,6 +1163,7 @@ pub async fn dispatch_loop(daemon: Shared) {
             SEAT_SWEEP_AT.swap(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);
         if last_sweep == 0 || sweep_now.timestamp() - last_sweep >= 60 {
             super::stall::seat_sweep(&daemon.store, sweep_now);
+            super::stall::open_thread_sweep(&daemon.store, sweep_now);
         }
         for (session, notice) in super::stall::owed_sweep(&daemon.store, chrono::Utc::now()) {
             daemon

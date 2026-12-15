@@ -450,7 +450,11 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
     }
 
     let own_ask = u64::from(open_desk_ask(store, agent_id).is_some());
-    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask;
+    let open_threads = store
+        .list_open_threads(Some(agent_id), Some("asked"))
+        .map(|items| items.len() as u64)
+        .unwrap_or(0);
+    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask + open_threads;
     (best.map(Candidate::into_presence), needs_you)
 }
 
