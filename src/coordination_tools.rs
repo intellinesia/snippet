@@ -3515,7 +3515,7 @@ impl Tool for DeskEventDefer {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_event_defer".into(),
-            description: "Push a desk event back: it stays open and is presented again at the deadline. A second defer of the same event past the soft turn limit follows your `desk.overflow` policy instead.".into(),
+            description: "Push a desk event back: it stays open and is presented again at the deadline. An event presented 3 times cannot be deferred again, and a second defer past the soft turn limit follows your `desk.overflow` policy instead.".into(),
             input_schema: schema(deadline_props(json!({"id": {"type": "string"}})), &["id"]),
         }
     }
@@ -3539,6 +3539,7 @@ impl Tool for DeskEventDefer {
         if let Some(route) = crate::coordination::desk_inbox::overflow_route(&open) {
             return Err(ToolError::msg(overflow_refusal(route, id)));
         }
+        let budget_spent = open.attempts >= DEFER_BUDGET;
         if db.desk_cap_pressure(&agent).unwrap_or(false) {
             let count = db
                 .note_cap_defer(&agent, id, &now)
@@ -3553,6 +3554,12 @@ impl Tool for DeskEventDefer {
                 }
             }
         }
+        if budget_spent {
+            return Err(ToolError::msg(format!(
+                "Not deferred: `{id}` has been presented {} times. Settle it now: answer or delegate it with re={id}, or event.noop it.",
+                open.attempts
+            )));
+        }
         let event = db
             .defer_desk_event(&agent, id, &deadline, &now)
             .map_err(|e| ToolError::msg(format!("defer event: {e}")))?
@@ -3562,6 +3569,7 @@ impl Tool for DeskEventDefer {
 }
 
 const OVERFLOW_AFTER_DEFERS: i64 = 2;
+const DEFER_BUDGET: i64 = 3;
 const HANDOFF_SUMMARY_CHARS: usize = 600;
 
 fn overflow_refusal(route: &str, id: &str) -> String {
@@ -6792,6 +6800,18 @@ mod group_round_tool_tests {
             ),
             0,
             "defers without cap pressure are not counted"
+        );
+        let shown = open("shown");
+        for at in 0..3 {
+            db.mark_desk_events_presented(&[shown.clone()], &now)
+                .unwrap();
+            if at < 2 {
+                defer(shown.clone()).await.unwrap();
+            }
+        }
+        assert!(
+            defer(shown.clone()).await.is_err(),
+            "an event shown 3 times is settled, not deferred again"
         );
 
         db.set_desk_cap_pressure("a", true, &now).unwrap();
