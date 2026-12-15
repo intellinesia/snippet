@@ -261,6 +261,23 @@ pub(crate) async fn list_tools(
         .into_response()
 }
 
+/// Canonical `settled_via` label for desk-event provenance: the public dotted
+/// tool name, not the internal snake_case exec name.
+fn canonical_settled_via(exec_name: &str, args: &Value) -> String {
+    match exec_name {
+        "send_agent_message" => "message.send".into(),
+        "group_thread"
+            if args.get("action").and_then(Value::as_str) == Some("post") =>
+        {
+            "message.group".into()
+        }
+        "start_task" => "task.start".into(),
+        "desk_event_noop" => "event.noop".into(),
+        "desk_event_defer" => "event.defer".into(),
+        other => other.replace('_', "."),
+    }
+}
+
 pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq>) -> Response {
     let resolved = match build_session_tools(&d, &req.session_id) {
         Ok(resolved) => resolved,
@@ -331,7 +348,7 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
     }
     match resolved
         .registry
-        .execute(&resolved.context, &exec_name, exec_args)
+        .execute(&resolved.context, &exec_name, exec_args.clone())
         .await
     {
         Ok(result) => {
@@ -347,7 +364,22 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
             if let Some(agent) = resolved.context.agent_id() {
                 let now = chrono::Utc::now().to_rfc3339();
                 if !re_ids.is_empty() {
-                    match d.store.ack_desk_events(agent, &re_ids, &now) {
+                    let via = canonical_settled_via(&exec_name, &exec_args);
+                    let link = (via == "task.start")
+                        .then(|| {
+                            value
+                                .pointer("/data/task/id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .flatten();
+                    match d.store.ack_desk_events_via(
+                        agent,
+                        &re_ids,
+                        &via,
+                        link.as_deref(),
+                        &now,
+                    ) {
                         Ok(settled) => {
                             let acked: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
                             if let Some(map) = value.as_object_mut() {

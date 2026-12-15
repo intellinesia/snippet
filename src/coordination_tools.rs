@@ -152,9 +152,9 @@ impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_update".into(),
-            description: "Update an Open Thread using its current version.".into(),
+            description: "Update an Open Thread using its current version: mark done, snooze the next check, link a task, edit title/detail, or pass it to another agent desk with owner=.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
                 &["id", "version"],
             ),
         }
@@ -200,16 +200,12 @@ impl Tool for OpenThreadUpdate {
                 return Ok(ToolResult::error("task is not accessible to this owner"));
             }
         }
-        if a.owner.is_some() {
-            return Ok(ToolResult::error(
-                "passing an Open Thread to another owner is deferred to PR2",
-            ));
-        }
         let operations = [
             a.state.is_some(),
             a.check_in.is_some(),
             a.task_id.is_some(),
             a.title.is_some() || a.detail.is_some(),
+            a.owner.is_some(),
         ]
         .into_iter()
         .filter(|v| *v)
@@ -222,6 +218,18 @@ impl Tool for OpenThreadUpdate {
             ));
         }
         match ctx.store().and_then(|s| {
+            if let Some(dest) = a.owner.as_deref() {
+                return s
+                    .pass_open_thread_owner(
+                        &a.id,
+                        owner,
+                        dest,
+                        a.version,
+                        &key,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
             if a.title.is_some() || a.detail.is_some() {
                 return s.edit_open_thread(
                     &a.id,

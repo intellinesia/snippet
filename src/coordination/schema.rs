@@ -476,6 +476,11 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              asked_message TEXT,
              chase_due_at TEXT,
              action_requested INTEGER NOT NULL DEFAULT 0,
+             queued_at TEXT,
+             asked_at TEXT,
+             reply_message TEXT,
+             park_reason TEXT,
+             next_attempt_at TEXT,
              detail TEXT,
              completion_note TEXT,
              kind TEXT NOT NULL DEFAULT 'thread',
@@ -491,6 +496,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE INDEX IF NOT EXISTS open_threads_task ON open_threads(task_id);
          CREATE INDEX IF NOT EXISTS open_threads_owner_state ON open_threads(owner,state);
          CREATE INDEX IF NOT EXISTS open_threads_asked ON open_threads(asked_message);
+         CREATE INDEX IF NOT EXISTS open_threads_state_phase_next ON open_threads(state,phase,next_attempt_at,id);
+         CREATE INDEX IF NOT EXISTS open_threads_state_chase ON open_threads(state,chase_due_at,id);
          CREATE TABLE IF NOT EXISTS tool_intents (
              request_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, inbox_ids TEXT NOT NULL,
              exec_name TEXT NOT NULL, destination TEXT, status TEXT NOT NULL,
@@ -518,7 +525,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE TABLE IF NOT EXISTS attention_items (
              post_key TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
-             cycle INTEGER NOT NULL, rung TEXT NOT NULL,
+             cycle INTEGER NOT NULL, rung TEXT NOT NULL, posted_version INTEGER,
              PRIMARY KEY(post_key,kind,item_id), UNIQUE(kind,item_id,cycle,rung)
          );
          CREATE UNIQUE INDEX IF NOT EXISTS desk_inbox_open_thread_source

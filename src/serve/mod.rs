@@ -76,6 +76,7 @@ pub use lead::{mission_error, validated_owned_paths};
 mod agent_wakes;
 mod followups;
 mod groups;
+mod loose_ends;
 pub(crate) mod handoff;
 mod recurring;
 mod review;
@@ -1353,6 +1354,7 @@ pub async fn run_serve(
         .route("/agents/{agent_id}", axum::routing::delete(delete_agent))
         .merge(coordination::router())
         .merge(groups::router())
+        .merge(loose_ends::router())
         .route(
             "/coordination/direct/messages",
             get(direct::direct_list_messages).post(direct::direct_send_message),

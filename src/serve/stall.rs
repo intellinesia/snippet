@@ -59,14 +59,25 @@ fn last_assistant_text(session_id: &str) -> Option<String> {
 /// Deliver bounded owner checks for due Open Threads; no user-facing chase is sent here.
 pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let _ = store.reconcile_open_thread_tasks(&stamp, 100);
-    for item in store.due_open_threads(&stamp, 100).unwrap_or_default() {
+    if let Err(error) = store.reconcile_open_thread_tasks(&stamp, 100) {
+        eprintln!("[open_threads] reconcile failed: {error}");
+    }
+    let due = match store.due_open_threads(&stamp, 100) {
+        Ok(due) => due,
+        Err(error) => {
+            eprintln!("[open_threads] due query failed: {error}");
+            return;
+        }
+    };
+    for item in due {
         if item.phase == "checking" {
-            let _ = store.expire_open_thread_check(
+            if let Err(error) = store.expire_open_thread_check(
                 &item.id,
                 item.check_inbox_id.as_deref().unwrap_or(""),
                 &stamp,
-            );
+            ) {
+                eprintln!("[open_threads] expire {} failed: {error}", item.id);
+            }
             continue;
         }
         let event_id = format!("loose:{}:{}:{}", item.id, item.cycle, item.checks + 1);
@@ -90,13 +101,15 @@ pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
         };
         let deadline =
             (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let _ = store.issue_open_thread_check_with_event(
+        if let Err(error) = store.issue_open_thread_check_with_event(
             &item.id,
             item.version,
             &event,
             &deadline,
             &stamp,
-        );
+        ) {
+            eprintln!("[open_threads] check {} failed: {error}", item.id);
+        }
     }
 }
 

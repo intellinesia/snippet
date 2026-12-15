@@ -566,6 +566,29 @@ impl Store {
         Ok(settled)
     }
 
+    /// Ack desk events with provenance: records how each was settled
+    /// (`settled_via`/`settled_link`) and still finishes any relay fallback the
+    /// ack stands for, exactly like [`Self::ack_desk_events`].
+    pub fn ack_desk_events_via(
+        &self,
+        agent_id: &str,
+        ids: &[String],
+        via: &str,
+        link: Option<&str>,
+        now: &str,
+    ) -> Result<Vec<DeskEvent>, StoreError> {
+        let settled =
+            self.settle_desk_events_with_provenance(agent_id, ids, via, link, now)?;
+        for event in &settled {
+            if is_relay_kind(&event.kind)
+                && let Some(key) = event.source_ref.as_deref()
+            {
+                self.finish_desk_fallback(key, &normalize_ts(now)?)?;
+            }
+        }
+        Ok(settled)
+    }
+
     /// Close the relay events a finished fallback stood for.
     pub fn settle_desk_events_for_source(
         &self,
