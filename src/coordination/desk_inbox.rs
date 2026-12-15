@@ -480,6 +480,9 @@ impl Store {
             for id in ids {
                 conn.execute(
                     "UPDATE desk_inbox SET presented_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
+                         resolved_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE resolved_at END,
+                         resolution = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN 'fyi' ELSE resolution END,
+                         updated_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE updated_at END,
                          attempts = attempts + 1
                      WHERE id = ?1",
                     params![id, now],
@@ -1073,6 +1076,49 @@ mod tests {
             ids.contains(&loud.id.as_str()) && ids.contains(&quiet.id.as_str()),
             "{ids:?}"
         );
+    }
+
+    #[test]
+    fn loose_end_notes_settle_as_fyi_when_presented() {
+        let store = Store::open_in_memory().unwrap();
+        let note = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "loose_end_note".into(),
+                    summary: "linked task finished".into(),
+                    wake: false,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        let quiet_actionable = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "progress".into(),
+                    summary: "still open".into(),
+                    wake: false,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        store
+            .mark_desk_events_presented(
+                &[note.id.clone(), quiet_actionable.id.clone()],
+                "2026-11-26T10:00:30Z",
+            )
+            .unwrap();
+        let note = store.get_desk_event("a", &note.id).unwrap().unwrap();
+        assert!(note.resolved_at.is_some());
+        assert_eq!(note.resolution.as_deref(), Some("fyi"));
+        let quiet_actionable = store
+            .get_desk_event("a", &quiet_actionable.id)
+            .unwrap()
+            .unwrap();
+        assert!(quiet_actionable.resolved_at.is_none());
     }
 
     #[test]

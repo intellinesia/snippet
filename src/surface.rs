@@ -433,11 +433,6 @@ const LOOSE: Surface = Surface {
         act("track", "loose_track", "track an Open Thread."),
         act("list", "loose_list", "list your Open Threads."),
         act("update", "loose_update", "update one Open Thread."),
-        act(
-            "chase",
-            "loose_chase",
-            "queue an eligible Open Thread follow-up; never posts directly.",
-        ),
     ],
 };
 

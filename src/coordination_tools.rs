@@ -146,47 +146,6 @@ struct OpenThreadUpdateArgs {
     #[serde(default)]
     owner: Option<String>,
 }
-pub struct OpenThreadChase;
-#[derive(Deserialize)]
-struct OpenThreadChaseArgs {
-    id: String,
-    version: i64,
-    #[serde(default)]
-    action: Option<String>,
-}
-#[async_trait]
-impl Tool for OpenThreadChase {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name:"loose_chase".into(), description:"Queue a due Open Thread follow-up for the future dispatcher; this tool never sends a message. User do/later/drop decisions are deferred to PR2.".into(), input_schema:schema(json!({"id":{"type":"string"},"version":{"type":"integer"}}), &["id","version"]) }
-    }
-    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
-        let a: OpenThreadChaseArgs = serde_json::from_value(args)?;
-        let Some(owner) = ctx.agent_id() else {
-            return Ok(ToolResult::error(
-                "Open Threads require an owning agent desk",
-            ));
-        };
-        if ctx.lane_origin().is_some() {
-            return Ok(ToolResult::error("lanes cannot manage Open Threads"));
-        }
-        if a.action.is_some() {
-            return Ok(ToolResult::error(
-                "do, later and drop are user decisions; agents cannot apply them in PR1",
-            ));
-        }
-        match ctx.store().and_then(|s| {
-            s.queue_open_thread_chase(&a.id, owner, a.version, &chrono::Utc::now().to_rfc3339())
-        }) {
-            Ok(Some(item)) => Ok(ToolResult::success(
-                json!({"item":item,"queued":true,"outbound":false}),
-            )),
-            Ok(None) => Ok(ToolResult::error(
-                "Open Thread is not owned, not due, or version is stale",
-            )),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
-        }
-    }
-}
 pub struct OpenThreadUpdate;
 #[async_trait]
 impl Tool for OpenThreadUpdate {
@@ -328,7 +287,6 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
     registry.insert(OpenThreadTrack);
     registry.insert(OpenThreadList);
     registry.insert(OpenThreadUpdate);
-    registry.insert(OpenThreadChase);
     registry.insert(ListCoordinationAgents);
     registry.insert(PostCoordinationMessage);
     registry.insert(ReadCoordinationThread);

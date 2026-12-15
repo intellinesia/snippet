@@ -450,11 +450,7 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
     }
 
     let own_ask = u64::from(open_desk_ask(store, agent_id).is_some());
-    let open_threads = store
-        .list_open_threads(Some(agent_id), Some("asked"))
-        .map(|items| items.len() as u64)
-        .unwrap_or(0);
-    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask + open_threads;
+    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask;
     (best.map(Candidate::into_presence), needs_you)
 }
 
@@ -935,6 +931,34 @@ mod tests {
             .map(|a| a.session_id)
             .collect();
         assert_eq!(hidden, vec!["s-hidden".to_string()]);
+    }
+
+    #[test]
+    fn unposted_open_thread_asks_do_not_count_as_needs_you() {
+        let store = Store::open_in_memory().unwrap();
+        make_agent(&store, "w");
+        let item = store
+            .track_open_thread(
+                "w",
+                "unposted",
+                None,
+                None,
+                None,
+                "2026-12-08T09:00:00Z",
+                "unposted-key",
+            )
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET state='asked' WHERE id=?1",
+                    [item.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (_, needs_you) = agent_presence_and_needs(&store, "w");
+        assert_eq!(needs_you, 0);
     }
 
     #[tokio::test]

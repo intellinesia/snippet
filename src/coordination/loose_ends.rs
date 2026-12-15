@@ -333,6 +333,9 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             };
+            if state == Some("done") && !matches!(old.state.as_str(), "open" | "asked" | "tasked") {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             let state = state.unwrap_or(&old.state);
             let closing = matches!(state, "tasked" | "done" | "dropped" | "dormant");
             let phase = if closing {
@@ -376,6 +379,12 @@ impl Store {
             tx.commit()?;
             Ok(Some(item))
         })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
+                "only an open, asked or tasked Open Thread can be marked done".into(),
+            ),
+            other => other,
+        })
     }
     pub fn edit_open_thread(
         &self,
@@ -411,6 +420,39 @@ impl Store {
             if n != 1 {
                 tx.commit()?;
                 return Ok(None);
+            }
+            if let Some(check_id) = old.check_inbox_id.as_deref() {
+                let current: Option<String> = tx
+                    .query_row(
+                        "SELECT payload_json FROM desk_inbox WHERE id=?1 AND resolved_at IS NULL",
+                        [check_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(payload_json) = current {
+                    let mut payload = serde_json::from_str::<serde_json::Value>(&payload_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    if !payload.is_object() {
+                        payload = serde_json::json!({});
+                    }
+                    payload["open_thread_id"] = serde_json::json!(id);
+                    payload["version"] = serde_json::json!(version + 1);
+                    let title_now = title.unwrap_or(old.title.as_str());
+                    let summary = format!(
+                        "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
+                        id, title_now
+                    );
+                    let updated = tx.execute(
+                        "UPDATE desk_inbox SET summary=?2,payload_json=?3,updated_at=?4 WHERE id=?1 AND resolved_at IS NULL",
+                        params![check_id, summary, payload.to_string(), now],
+                    )?;
+                    if updated == 1 {
+                        tx.execute(
+                            "UPDATE open_threads SET check_version=?2 WHERE id=?1",
+                            params![id, version + 1],
+                        )?;
+                    }
+                }
             }
             tx.execute(
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'edit',?5,?6)",
@@ -592,7 +634,7 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND phase='queued' AND asked_message IS NOT NULL"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
             let due=(DateTime::parse_from_rfc3339(&now).unwrap().to_utc()+Duration::hours(72)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true);
             tx.execute("UPDATE open_threads SET phase='queued',chase_due_at=?2,version=version+1,updated_at=?3 WHERE id=?1 AND version=?4",params![id,due,now,version])?;
             tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'chase_queued',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("queue-chase:{id}:{}",old.cycle)])?;
@@ -665,31 +707,17 @@ impl Store {
         }
         let candidates = self.with_connection(|c| {
             let mut q = c.prepare(
-                "SELECT id,task_id FROM open_threads WHERE task_id IS NOT NULL AND state NOT IN ('done','dropped','dormant') ORDER BY id",
+                "SELECT ot.id,ot.task_id FROM open_threads ot
+                   LEFT JOIN tasks t ON t.id=ot.task_id
+                 WHERE ot.task_id IS NOT NULL
+                   AND ot.state NOT IN ('done','dropped','dormant')
+                   AND (t.id IS NULL OR t.status IN ('done','failed','cancelled'))
+                 ORDER BY ot.id LIMIT ?1",
             )?;
-            let linked = q
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut actionable = Vec::new();
-            for (id, task_id) in linked {
-                let status: Option<String> = c
-                    .query_row(
-                        "SELECT status FROM tasks WHERE id=?1",
-                        [task_id.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let terminal_or_missing = status.as_deref().is_none_or(|status| {
-                    matches!(status, "done" | "failed" | "cancelled")
-                });
-                if terminal_or_missing {
-                    actionable.push((id, task_id));
-                    if actionable.len() >= limit.min(100) {
-                        break;
-                    }
-                }
-            }
-            Ok(actionable)
+            let rows = q.query_map([limit.min(100) as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         let mut changed = 0;
         for (id, task_id) in candidates {
@@ -1451,5 +1479,181 @@ mod tests {
         let row = store.get_desk_event("a", &check_id).unwrap().unwrap();
         assert!(row.resolved_at.is_some());
         assert_eq!(row.resolution.as_deref(), Some("superseded"));
+    }
+    #[test]
+    fn done_cannot_overwrite_dropped_or_completed_terminal_state() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let dropped = store
+            .track_open_thread("a", "drop first", None, None, None, now, "drop-guard")
+            .unwrap();
+        let dropped = store
+            .update_open_thread(
+                &dropped.id,
+                "a",
+                dropped.version,
+                Some("dropped"),
+                None,
+                None,
+                Some("not needed"),
+                "a",
+                "drop-change",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .update_open_thread(
+                    &dropped.id,
+                    "a",
+                    dropped.version,
+                    Some("done"),
+                    None,
+                    None,
+                    Some("late done"),
+                    "a",
+                    "late-done",
+                    now,
+                )
+                .is_err()
+        );
+        let still = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == dropped.id)
+            .unwrap();
+        assert_eq!(still.state, "dropped");
+
+        let done = store
+            .track_open_thread("a", "done first", None, None, None, now, "done-guard")
+            .unwrap();
+        let done = store
+            .update_open_thread(
+                &done.id,
+                "a",
+                done.version,
+                Some("done"),
+                None,
+                None,
+                Some("first outcome"),
+                "a",
+                "first-done",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .update_open_thread(
+                    &done.id,
+                    "a",
+                    done.version,
+                    Some("done"),
+                    None,
+                    None,
+                    Some("second outcome"),
+                    "a",
+                    "second-done",
+                    now,
+                )
+                .is_err()
+        );
+        let still = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == done.id)
+            .unwrap();
+        assert_eq!(still.state, "done");
+        assert_eq!(still.completion_note.as_deref(), Some("first outcome"));
+    }
+
+    #[test]
+    fn editing_a_checking_thread_refreshes_check_title_and_version() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread("a", "old title", None, None, None, now, "edit-check")
+            .unwrap();
+        let event = super::super::desk_inbox::NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "loose_end".into(),
+            summary: "old title".into(),
+            payload: Some(serde_json::json!({"open_thread_id": item.id})),
+            deadline_at: Some("2026-12-16T10:00:00Z".into()),
+            wake: true,
+            priority: 10,
+            ..Default::default()
+        };
+        assert!(
+            store
+                .issue_open_thread_check_with_event(
+                    &item.id,
+                    item.version,
+                    &event,
+                    "2026-12-16T10:00:00Z",
+                    now,
+                )
+                .unwrap()
+        );
+        let checking = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == item.id)
+            .unwrap();
+        let check_id = checking.check_inbox_id.clone().unwrap();
+        let edited = store
+            .edit_open_thread(
+                &item.id,
+                "a",
+                checking.version,
+                Some("new title"),
+                None,
+                "edit-change",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        let row = store.get_desk_event("a", &check_id).unwrap().unwrap();
+        assert!(row.resolved_at.is_none());
+        assert!(row.summary.contains("new title"));
+        assert!(!row.summary.contains("old title"));
+        assert_eq!(row.payload["version"].as_i64(), Some(edited.version));
+        assert_eq!(edited.check_version, Some(edited.version));
+    }
+
+    #[test]
+    fn unposted_chase_does_not_start_the_seventy_two_hour_clock() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let item = store
+            .track_open_thread("a", "queued", None, None, None, now, "chase-gate")
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET phase='queued' WHERE id=?1",
+                    [item.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .queue_open_thread_chase(&item.id, "a", item.version, now)
+                .unwrap()
+                .is_none()
+        );
+        let after = store
+            .list_open_threads(Some("a"), None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == item.id)
+            .unwrap();
+        assert!(after.chase_due_at.is_none());
+        assert_eq!(after.version, item.version);
     }
 }

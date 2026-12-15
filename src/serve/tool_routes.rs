@@ -45,7 +45,6 @@ impl Seat {
                 "loose_track",
                 "loose_list",
                 "loose_update",
-                "loose_chase",
             ],
             Self::Desk => &[
                 "record_coordination_note",
@@ -64,7 +63,6 @@ impl Seat {
                 "loose_track",
                 "loose_list",
                 "loose_update",
-                "loose_chase",
             ],
         }
     }
