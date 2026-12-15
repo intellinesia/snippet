@@ -823,6 +823,9 @@ async fn deliver_group(
             "is_lead": is_lead,
             "open_thread_owner": agent_id,
         });
+        if let Some(reply_to) = event.payload.get("in_reply_to").and_then(|v| v.as_str()) {
+            payload["in_reply_to"] = serde_json::json!(reply_to);
+        }
         payload["origin_message_id"] = serde_json::json!(event.event_id);
         payload["open_thread_eligible"] = serde_json::json!(
             wake == GroupWakeKind::Asked

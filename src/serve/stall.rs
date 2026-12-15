@@ -56,8 +56,21 @@ fn last_assistant_text(session_id: &str) -> Option<String> {
     })
 }
 
-/// Deliver bounded owner checks for due Open Threads; no user-facing chase is sent here.
-pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
+/// Deliver bounded owner checks for due Open Threads, then run gated attention
+/// delivery. Returned events must be broadcast by the daemon caller.
+#[cfg(test)]
+pub(super) fn open_thread_sweep(
+    store: &Store,
+    now: DateTime<Utc>,
+) -> Vec<crate::coordination::types::CoordinationEvent> {
+    open_thread_sweep_broadcast(store, now, |_| {})
+}
+
+pub(super) fn open_thread_sweep_broadcast(
+    store: &Store,
+    now: DateTime<Utc>,
+    mut broadcast: impl FnMut(crate::coordination::types::CoordinationEvent),
+) -> Vec<crate::coordination::types::CoordinationEvent> {
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     if let Err(error) = store.reconcile_open_thread_tasks(&stamp, 100) {
         eprintln!("[open_threads] reconcile failed: {error}");
@@ -66,7 +79,7 @@ pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
         Ok(due) => due,
         Err(error) => {
             eprintln!("[open_threads] due query failed: {error}");
-            return;
+            return Vec::new();
         }
     };
     for item in due {
@@ -111,6 +124,46 @@ pub(super) fn open_thread_sweep(store: &Store, now: DateTime<Utc>) {
             eprintln!("[open_threads] check {} failed: {error}", item.id);
         }
     }
+
+    let autonomy = crate::mission_autonomy::load_from(store);
+    let (_, on_call) = crate::mission_autonomy::quiet_and_call_at_in(store, now);
+    let mut recovery = store.attention_posts_pending_notify().unwrap_or_default();
+    let mut fresh = Vec::new();
+    match store.dispatch_open_thread_attention(now, &autonomy.settings, on_call) {
+        Ok(posts) => fresh = posts,
+        Err(error) => eprintln!("[open_threads] attention dispatch failed: {error}"),
+    }
+    let mut events = Vec::new();
+    recovery.append(&mut fresh);
+    for post in recovery {
+        // Broadcast before notifying: a committed row still awaiting notify may
+        // also have crashed between commit and broadcast, so recovery replays
+        // the same event id rather than posting a replacement.
+        broadcast(post.event.clone());
+        if let Some(items) = post
+            .event
+            .payload
+            .get("open_threads")
+            .and_then(|ot| ot.get("items"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in items {
+                crate::session::emit_device_event(serde_json::json!({
+                    "kind": "open_thread",
+                    "id": item.get("id"),
+                    "version": item.get("version"),
+                    "cycle": item.get("cycle"),
+                }));
+            }
+        }
+        events.push(post.event.clone());
+        if let Err(error) =
+            crate::coordination::attention::notify_attention_post_at(store, &post, now)
+        {
+            eprintln!("[open_threads] notify {} failed: {error}", post.post_key);
+        }
+    }
+    events
 }
 
 /// Raise one `stalled` notice per quiet spell for every in-progress task with no
@@ -475,6 +528,73 @@ mod tests {
         store
             .with_connection(|c| c.query_row("SELECT awaiting_reply FROM message_deliveries WHERE event_id = ?1 AND recipient_kind = 'agent' AND read_at IS NULL", [event], |r| r.get(0)))
             .unwrap()
+    }
+
+    #[test]
+    fn open_thread_sweep_broadcasts_and_notifies_a_gated_attention_post() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_agent(&crate::coordination::types::Agent {
+                id: "snippet".into(),
+                display_name: "snippet".into(),
+                handle: "snippet".into(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: crate::coordination::types::AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        let created = "2026-12-15T10:00:00Z";
+        let origin = store
+            .send_direct_message_typed(
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                ("agent", "snippet"),
+                "please follow up",
+                "attention-origin",
+                created,
+                None,
+                None,
+                None,
+                serde_json::Map::new(),
+            )
+            .unwrap();
+        let item = store
+            .track_open_thread(
+                "snippet",
+                "follow up",
+                None,
+                Some(&origin.event_id),
+                Some(&origin.thread_id),
+                created,
+                "attention-item",
+            )
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET state='open',phase='queued',queued_at=?2 WHERE id=?1",
+                    rusqlite::params![item.id, created],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut autonomy = crate::mission_autonomy::AutonomyState::default();
+        autonomy.settings.open_thread_posts = true;
+        autonomy.settings.open_thread_post_agents = vec!["snippet".into()];
+        autonomy.settings.quiet_start = None;
+        autonomy.settings.quiet_end = None;
+        crate::mission_autonomy::save_to(&store, &autonomy).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut broadcasted = Vec::new();
+        let returned = open_thread_sweep_broadcast(&store, now, |event| {
+            broadcasted.push(event.event_id.clone())
+        });
+        assert_eq!(returned.len(), 1);
+        assert_eq!(broadcasted, vec![returned[0].event_id.clone()]);
+        assert!(returned[0].payload.get("attention_post").is_some());
+        assert!(store.attention_posts_pending_notify().unwrap().is_empty());
     }
 
     #[test]

@@ -1184,7 +1184,14 @@ pub async fn dispatch_loop(daemon: Shared) {
                 open_thread_now.timestamp(),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            super::stall::open_thread_sweep(&daemon.store, open_thread_now);
+            let sender = daemon.coordination_events.clone();
+            super::stall::open_thread_sweep_broadcast(
+                &daemon.store,
+                open_thread_now,
+                move |event| {
+                    let _ = sender.send(event);
+                },
+            );
             if let Err(error) = daemon
                 .store
                 .project_obligations(&open_thread_now.to_rfc3339())
@@ -1503,6 +1510,8 @@ fn autonomy_view() -> serde_json::Value {
         "quiet_start": state.settings.quiet_start,
         "quiet_end": state.settings.quiet_end,
         "utc_offset_minutes": state.settings.utc_offset_minutes,
+        "open_thread_posts": state.settings.open_thread_posts,
+        "open_thread_post_agents": state.settings.open_thread_post_agents,
         "in_quiet_hours": crate::mission_autonomy::in_quiet_hours(&state.settings),
         "last_round_at": (state.last_round_at > 0).then_some(state.last_round_at),
         "last_round_summary": state.last_round_summary,
@@ -1527,6 +1536,10 @@ struct AutonomyReq {
     quiet_end: Option<String>,
     #[serde(default)]
     utc_offset_minutes: Option<i32>,
+    #[serde(default)]
+    open_thread_posts: Option<bool>,
+    #[serde(default)]
+    open_thread_post_agents: Option<Vec<String>>,
 }
 
 async fn autonomy() -> Response {
@@ -1562,6 +1575,16 @@ async fn update_autonomy(Json(req): Json<AutonomyReq>) -> Response {
         }
         if let Some(end) = req.quiet_end {
             state.settings.quiet_end = Some(end).filter(|s| !s.is_empty());
+        }
+        if let Some(enabled) = req.open_thread_posts {
+            state.settings.open_thread_posts = enabled;
+        }
+        if let Some(agents) = req.open_thread_post_agents {
+            state.settings.open_thread_post_agents = agents
+                .into_iter()
+                .map(|agent| agent.trim().to_string())
+                .filter(|agent| !agent.is_empty())
+                .collect();
         }
     });
     match result {

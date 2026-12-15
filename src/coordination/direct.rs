@@ -33,6 +33,104 @@ pub fn direct_thread_id(a: (&str, &str), b: (&str, &str)) -> String {
     format!("direct:{}", ends.join("|"))
 }
 
+/// Transactional writer for a tagged attention DM. It preserves the board
+/// event, the human delivery row and the sender copy, but deliberately does
+/// not touch `awaiting_reply` or any older owed-reply state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_attention_direct_tx(
+    tx: &rusqlite::Transaction<'_>,
+    sender: (&str, &str),
+    recipient: (&str, &str),
+    thread_id: &str,
+    body: &str,
+    event_id: &str,
+    idempotency_key: &str,
+    created_at: &str,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<CoordinationEvent, rusqlite::Error> {
+    let title = format!("{} ↔ {}", recipient.1, actor_ref(sender.0, sender.1));
+    tx.execute(
+        "INSERT OR IGNORE INTO board_threads (id, scope, subject_id, title, created_at)
+         VALUES (?1, 'direct', ?2, ?3, ?4)",
+        params![thread_id, thread_id, title, created_at],
+    )?;
+    for (kind, id) in [sender, recipient] {
+        tx.execute(
+            "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
+             VALUES (?1, ?2, ?3)",
+            params![thread_id, id, kind],
+        )?;
+    }
+
+    let recipient_ref = actor_ref(recipient.0, recipient.1);
+    let mut payload = serde_json::json!({
+        "body": body,
+        "recipient": recipient_ref,
+    });
+    if let Some(dst) = payload.as_object_mut() {
+        dst.extend(extra);
+    }
+    let event = CoordinationEvent {
+        event_id: event_id.to_string(),
+        thread_id: thread_id.to_string(),
+        partition_key: format!("thread:{thread_id}"),
+        sequence: 0,
+        event_type: "direct_message.sent".into(),
+        actor_kind: sender.0.to_string(),
+        actor_id: sender.1.to_string(),
+        payload_version: 1,
+        payload,
+        causation_id: None,
+        correlation_id: None,
+        idempotency_key: idempotency_key.to_string(),
+        created_at: created_at.to_string(),
+    };
+    let saved = super::events::append_event_tx(tx, &event)?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO message_deliveries
+         (event_id, recipient_kind, recipient_id, recipient, queued_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            saved.event_id,
+            recipient.0,
+            recipient.1,
+            recipient_ref,
+            created_at
+        ],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO message_deliveries
+         (event_id, recipient_kind, recipient_id, recipient, queued_at, delivered_at, read_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+        params![
+            saved.event_id,
+            sender.0,
+            sender.1,
+            actor_ref(sender.0, sender.1),
+            created_at
+        ],
+    )?;
+
+    if sender.0 == "agent" && recipient.0 == "human" {
+        let text = super::last_message::snippet_text(&envelope_text(body));
+        if !text.is_empty() {
+            let at_ms = chrono::DateTime::parse_from_rfc3339(created_at)
+                .map(|at| at.timestamp_millis())
+                .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis());
+            tx.execute(
+                "INSERT INTO agent_last_dm (agent_id, text, at_ms, from_side)
+                 VALUES (?1, ?2, ?3, 'agent')
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                    text = excluded.text, at_ms = excluded.at_ms, from_side = excluded.from_side
+                 WHERE excluded.at_ms >= agent_last_dm.at_ms",
+                params![sender.1, text, at_ms],
+            )?;
+        }
+    }
+    Ok(saved)
+}
+
 /// Narrows an inbox read to one kind of arrival.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxKind {

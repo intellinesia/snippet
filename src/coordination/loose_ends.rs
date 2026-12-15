@@ -51,7 +51,7 @@ pub(crate) fn norm(ts: &str) -> Result<String, StoreError> {
         })
         .map_err(|_| StoreError::InvalidInput("timestamp must be RFC3339".into()))
 }
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
+pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
     Ok(OpenThread {
         id: r.get(0)?,
         owner: r.get(1)?,
@@ -83,7 +83,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
         next_attempt_at: r.get(27)?,
     })
 }
-const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at FROM open_threads";
+pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at FROM open_threads";
 
 fn retire_open_thread_check_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -97,6 +97,118 @@ fn retire_open_thread_check_tx(
         )?;
     }
     Ok(())
+}
+
+/// The result of trying to bind one human reply to the live Open Thread ask it
+/// answered. Multi-item posts deliberately produce candidates only: free text
+/// never chooses among several asks.
+#[derive(Debug, Default)]
+pub(crate) struct OpenThreadReplyBinding {
+    pub bound: Vec<String>,
+    pub candidates: Vec<String>,
+    /// `(id, version, cycle)` for transitions committed by this binder. The
+    /// caller emits the device refresh after its enclosing transaction commits.
+    pub changed: Vec<(String, i64, i64)>,
+}
+
+/// Bind an eligible human reply to exactly one live ask, inside the caller's
+/// desk-inbox transaction. The transition is deliberately narrow: the user has
+/// replied, not chosen Do/Later/Drop, so the owner gets a fresh check in 24h
+/// and no textual decision is inferred.
+pub(crate) fn bind_open_thread_reply_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    reply_event_id: &str,
+    reply_target: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<OpenThreadReplyBinding> {
+    let Some(target) = reply_target
+        .map(str::trim)
+        .filter(|target| !target.is_empty() && *target != "human")
+    else {
+        return Ok(OpenThreadReplyBinding::default());
+    };
+    let reply_payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM board_events WHERE event_id=?1",
+            [reply_event_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let typed_decision = reply_payload
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|payload| {
+            payload
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .is_some_and(|body| {
+            matches!(
+                body.trim().to_ascii_lowercase().as_str(),
+                "do" | "later" | "drop"
+            )
+        });
+    if typed_decision {
+        return Ok(OpenThreadReplyBinding::default());
+    }
+    let mut stmt = tx.prepare(&format!(
+        "{SELECT} WHERE asked_message=?1 AND owner=?2 AND state='asked' AND kind='thread'"
+    ))?;
+    let matches = stmt
+        .query_map(params![target, agent_id], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if matches.len() != 1 {
+        return Ok(OpenThreadReplyBinding {
+            bound: Vec::new(),
+            candidates: matches.into_iter().map(|item| item.id).collect(),
+            changed: Vec::new(),
+        });
+    }
+    let item = matches.into_iter().next().expect("one match");
+    let base = DateTime::parse_from_rfc3339(now)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?
+        .to_utc();
+    let due = (base + Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let new_version = item.version + 1;
+    let changed = tx.execute(
+        "UPDATE open_threads SET state='open',phase='scheduled',next_check_at=?2,reply_message=?3,
+           asked_message=NULL,asked_at=NULL,chase_due_at=NULL,queued_at=NULL,next_attempt_at=NULL,park_reason=NULL,
+           version=?4,updated_at=?5
+         WHERE id=?1 AND version=?6 AND state='asked' AND asked_message=?7 AND kind='thread'",
+        params![
+            item.id,
+            due,
+            reply_event_id,
+            new_version,
+            now,
+            item.version,
+            target
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(OpenThreadReplyBinding {
+            bound: Vec::new(),
+            candidates: vec![item.id],
+            changed: Vec::new(),
+        });
+    }
+    tx.execute(
+        "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'human','reply_bound',?4,?5)",
+        params![
+            item.id,
+            new_version,
+            item.cycle,
+            now,
+            format!("reply:{}:{reply_event_id}", item.id)
+        ],
+    )?;
+    Ok(OpenThreadReplyBinding {
+        bound: vec![item.id.clone()],
+        candidates: Vec::new(),
+        changed: vec![(item.id, new_version, item.cycle)],
+    })
 }
 
 fn insert_open_thread_note_tx(
@@ -1117,7 +1229,9 @@ fn parse_until(until: Option<&str>, now: &str) -> Result<String, DecideError> {
         None | Some("1d") => base + Duration::hours(24),
         Some("1w") => base + Duration::days(7),
         Some(raw) => DateTime::parse_from_rfc3339(raw)
-            .map_err(|_| DecideError::Invalid("until must be 1d, 1w or an RFC3339 timestamp".into()))?
+            .map_err(|_| {
+                DecideError::Invalid("until must be 1d, 1w or an RFC3339 timestamp".into())
+            })?
             .to_utc(),
     };
     if due <= base {
@@ -1558,7 +1672,10 @@ impl Store {
 
     /// Default Track title: the desk event summary that carried the origin,
     /// truncated to 80 chars.
-    pub fn open_thread_origin_summary(&self, message_id: &str) -> Result<Option<String>, StoreError> {
+    pub fn open_thread_origin_summary(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<String>, StoreError> {
         self.with_connection(|c| {
             c.query_row(
                 "SELECT summary FROM desk_inbox WHERE id=(SELECT inbox_id FROM loose_origins WHERE message_id=?1 AND eligible=1 LIMIT 1)",
@@ -2287,7 +2404,13 @@ mod tests {
         assert!(done.action_requested);
         assert_eq!(done.checks, 0);
         assert_eq!(done.next_check_at, now);
-        assert!(store.due_open_threads(now, 10).unwrap().iter().any(|i| i.id == visible.id));
+        assert!(
+            store
+                .due_open_threads(now, 10)
+                .unwrap()
+                .iter()
+                .any(|i| i.id == visible.id)
+        );
         // replay with the same key+payload returns the record, not a second change
         let replay = decide(&store, &visible, "do", "d2", now).unwrap();
         assert!(matches!(replay, DecideOutcome::Replayed(_)));
@@ -2365,7 +2488,10 @@ mod tests {
         };
         assert_eq!(dropped.state, "dropped");
         assert_eq!(dropped.phase, "off");
-        assert_eq!(dropped.completion_note.as_deref(), Some("no longer relevant"));
+        assert_eq!(
+            dropped.completion_note.as_deref(),
+            Some("no longer relevant")
+        );
         store
             .with_connection(|c| {
                 c.execute(
@@ -2542,5 +2668,4 @@ mod tests {
                 .is_err()
         );
     }
-
 }

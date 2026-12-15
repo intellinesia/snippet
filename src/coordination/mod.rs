@@ -7,6 +7,7 @@
 //! coordination concepts.
 
 mod agents;
+pub mod attention;
 pub mod board;
 mod consumed;
 pub mod direct;

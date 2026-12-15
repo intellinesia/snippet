@@ -143,6 +143,9 @@ pub fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value>
     let last = events
         .iter()
         .rev()
+        .filter(|e| {
+            e.payload.get("attention_post").is_none() && e.payload.get("open_threads").is_none()
+        })
         .find(|e| e.actor_kind == "human" || (e.actor_kind == "agent" && e.actor_id == agent_id))?;
     let asked = last.actor_kind == "agent"
         && last.payload.get("kind").and_then(|k| k.as_str()) == Some("question")
@@ -464,7 +467,9 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
     }
 
     let own_ask = u64::from(open_desk_ask(store, agent_id).is_some());
-    let needs_you = (question_sessions.len() + review_tasks.len()) as u64 + own_ask;
+    let open_thread_asks = store.open_thread_needs_you_count(agent_id).unwrap_or(0);
+    let needs_you =
+        (question_sessions.len() + review_tasks.len()) as u64 + own_ask + open_thread_asks;
     (best.map(Candidate::into_presence), needs_you)
 }
 

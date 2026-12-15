@@ -238,6 +238,53 @@ pub(super) fn scrub_unsent(
     Ok(rows.len())
 }
 
+fn bind_reply_if_eligible(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    payload: &mut serde_json::Map<String, Value>,
+    now: &str,
+) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+    let eligible = payload
+        .get("open_thread_eligible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && payload
+            .get("from")
+            .and_then(Value::as_str)
+            .is_some_and(|from| from.starts_with("human:"));
+    if !eligible {
+        return Ok(Vec::new());
+    }
+    let Some(reply_event) = payload.get("event_id").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let target = payload
+        .get("reply_to")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("in_reply_to").and_then(Value::as_str));
+    let binding =
+        super::loose_ends::bind_open_thread_reply_tx(tx, agent_id, reply_event, target, now)?;
+    if !binding.bound.is_empty() {
+        payload.insert("open_thread_ids".into(), json!(binding.bound));
+        payload.remove("open_thread_candidates");
+    } else if binding.candidates.len() > 1 {
+        payload.insert("open_thread_candidates".into(), json!(binding.candidates));
+        payload.remove("open_thread_ids");
+    }
+    Ok(binding.changed)
+}
+
+fn emit_bound_open_threads(changes: &[(String, i64, i64)]) {
+    for (id, version, cycle) in changes {
+        crate::session::emit_device_event(json!({
+            "kind": "open_thread",
+            "id": id,
+            "version": version,
+            "cycle": cycle,
+        }));
+    }
+}
+
 impl Store {
     /// Chat kinds with a thread coalesce into that thread's open row; every
     /// other kind is a new ordered row. A relay (approval or question) with a
@@ -292,6 +339,17 @@ impl Store {
                 Value::Object(map) => map,
                 _ => serde_json::Map::new(),
             };
+            // Reply metadata belongs to one message, not to the coalesced row.
+            // Drop it before merging so an untargeted follow-up cannot inherit
+            // the previous message's target and accidentally bind an Open Thread.
+            for key in [
+                "reply_to",
+                "in_reply_to",
+                "open_thread_ids",
+                "open_thread_candidates",
+            ] {
+                payload.remove(key);
+            }
             if let Some(Value::Object(extra)) = &event.payload {
                 payload.extend(extra.clone());
             }
@@ -301,8 +359,10 @@ impl Store {
             let created = open.created_at.clone();
             let reply = event.reply_thread.clone().or(open.reply_thread.clone());
             let deadline = deadline.clone().or(open.deadline_at.clone());
+            let mut bound_changes = Vec::new();
             let merged = self.with_connection(|conn| {
                 let tx = conn.unchecked_transaction()?;
+                bound_changes = bind_reply_if_eligible(&tx, agent, &mut payload, &now)?;
                 let changed = tx.execute(
                     "UPDATE desk_inbox SET summary = ?2, payload_json = ?3, is_mention = MAX(is_mention, ?4),
                          priority = MAX(priority, ?5), updated_at = ?6, created_at = ?7,
@@ -329,6 +389,7 @@ impl Store {
                 tx.commit()?;
                 Ok(changed)
             })?;
+            emit_bound_open_threads(&bound_changes);
             if merged > 0 {
                 return self
                     .get_desk_event(agent, &open.id)?
@@ -344,8 +405,10 @@ impl Store {
             payload.insert("recent".into(), json!([part.clone()]));
         }
         let id = new_id();
+        let mut bound_changes = Vec::new();
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
+            bound_changes = bind_reply_if_eligible(&tx, agent, &mut payload, &now)?;
             tx.execute(
                 &format!(
                     "INSERT INTO desk_inbox ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, NULL, NULL, NULL, 0)"
@@ -371,6 +434,7 @@ impl Store {
             }
             tx.commit()
         })?;
+        emit_bound_open_threads(&bound_changes);
         self.get_desk_event(agent, &id)?
             .ok_or_else(|| StoreError::InvalidInput("inserted event vanished".into()))
     }
@@ -577,8 +641,7 @@ impl Store {
         link: Option<&str>,
         now: &str,
     ) -> Result<Vec<DeskEvent>, StoreError> {
-        let settled =
-            self.settle_desk_events_with_provenance(agent_id, ids, via, link, now)?;
+        let settled = self.settle_desk_events_with_provenance(agent_id, ids, via, link, now)?;
         for event in &settled {
             if is_relay_kind(&event.kind)
                 && let Some(key) = event.source_ref.as_deref()
