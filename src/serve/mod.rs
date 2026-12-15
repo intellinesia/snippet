@@ -77,7 +77,6 @@ mod agent_wakes;
 mod followups;
 mod groups;
 pub(crate) mod handoff;
-mod keep_warm;
 mod recurring;
 mod review;
 mod routing_routes;
@@ -1295,10 +1294,6 @@ pub async fn run_serve(
     }
     {
         let d = daemon.clone();
-        tokio::spawn(async move { keep_warm::tick_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
         tokio::spawn(async move { coordination::coordination_wake_loop(d).await });
     }
     {
@@ -1376,7 +1371,6 @@ pub async fn run_serve(
         .route("/usage", get(usage_summary))
         .route("/notifications", get(notification_replay))
         .merge(agent_wakes::router())
-        .merge(keep_warm::router())
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
         .merge(canvas_routes::router())

@@ -662,9 +662,6 @@ pub enum LoopInput {
     Rewind {
         checkpoint: String,
     },
-    /// Re-read the provider's cached prefix with a minimal request, adding
-    /// nothing to the transcript; answered through `keep_warm::complete(id)`.
-    KeepWarm(String),
     /// Start a lane on the session's behalf (the daemon starting a task review).
     SpawnLane(LaneSpawn),
     /// Stop a running or paused lane on the user's behalf; answered via `lanes::complete_control`.

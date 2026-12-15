@@ -36,7 +36,6 @@ pub mod gemini;
 pub mod harness;
 pub mod history_archive;
 pub mod inline;
-pub mod keep_warm;
 mod lane_log;
 pub mod lane_offers;
 pub mod lanes;

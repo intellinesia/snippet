@@ -619,22 +619,6 @@ pub trait AgentModel: Send + Sync {
     fn context_settings(&self) -> Option<(u64, u8)> {
         None
     }
-
-    /// Whether a keep-warm request can hold this model's prompt cache for an
-    /// hour; the error says why not.
-    fn keep_warm_support(&self) -> Result<(), String> {
-        Err(crate::keep_warm::NO_HOUR_CACHE.into())
-    }
-
-    /// Re-read the cached prefix of `messages` with the smallest reply, adding
-    /// nothing to the conversation. Returns the call's usage.
-    async fn keep_warm(
-        &mut self,
-        _messages: &[HarnessMessage],
-        _tools: &[NativeToolDefinition],
-    ) -> Result<TokenUsage, ToolError> {
-        Err(ToolError::msg(crate::keep_warm::NO_HOUR_CACHE))
-    }
 }
 
 #[async_trait]
@@ -667,18 +651,6 @@ impl<T: ?Sized + AgentModel + Send> AgentModel for Box<T> {
 
     fn context_settings(&self) -> Option<(u64, u8)> {
         (**self).context_settings()
-    }
-
-    fn keep_warm_support(&self) -> Result<(), String> {
-        (**self).keep_warm_support()
-    }
-
-    async fn keep_warm(
-        &mut self,
-        messages: &[HarnessMessage],
-        tools: &[NativeToolDefinition],
-    ) -> Result<TokenUsage, ToolError> {
-        (**self).keep_warm(messages, tools).await
     }
 }
 
