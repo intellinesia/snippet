@@ -424,16 +424,30 @@ mod tests {
         use crate::llm::RateLimitWindow;
         let t = now();
         let snap = |five: f64, week: f64| RateLimitSnapshot {
-            primary: Some(RateLimitWindow { used_percent: five, window_minutes: 300, resets_at: t + 3_600 }),
-            secondary: Some(RateLimitWindow { used_percent: week, window_minutes: 10_080, resets_at: t + 86_400 }),
+            primary: Some(RateLimitWindow {
+                used_percent: five,
+                window_minutes: 300,
+                resets_at: t + 3_600,
+            }),
+            secondary: Some(RateLimitWindow {
+                used_percent: week,
+                window_minutes: 10_080,
+                resets_at: t + 86_400,
+            }),
             label: None,
         };
         let billing = t + 30 * 86_400;
         assert_eq!(settle_mark(Some(billing), &snap(1.0, 26.0)), None);
-        assert_eq!(settle_mark(Some(billing), &snap(100.0, 26.0)), Some(t + 3_600));
+        assert_eq!(
+            settle_mark(Some(billing), &snap(100.0, 26.0)),
+            Some(t + 3_600)
+        );
         assert_eq!(settle_mark(Some(t + 600), &snap(1.0, 26.0)), Some(t + 600));
         assert_eq!(settle_mark(None, &snap(100.0, 100.0)), Some(t + 86_400));
-        assert_eq!(settle_mark(Some(billing), &RateLimitSnapshot::default()), Some(billing));
+        assert_eq!(
+            settle_mark(Some(billing), &RateLimitSnapshot::default()),
+            Some(billing)
+        );
     }
 
     #[test]
