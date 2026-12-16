@@ -696,8 +696,8 @@ impl Store {
                 params![agent_id, session_id, now, pattern],
             )?;
             conn.execute(
-                "UPDATE desk_fallbacks SET done_at = ?3
-                 WHERE desk = ?1 AND session_id = ?2 AND done_at IS NULL",
+                "UPDATE due_rows SET done_at = ?3
+                 WHERE kind = 'desk_fallback' AND owner = ?1 AND subject = ?2 AND done_at IS NULL",
                 params![agent_id, session_id, now],
             )?;
             Ok(count)

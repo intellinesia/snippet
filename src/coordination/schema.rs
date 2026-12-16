@@ -321,20 +321,19 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              PRIMARY KEY (post_event_id, agent_id)
          );
 
-         CREATE TABLE IF NOT EXISTS desk_fallbacks (
+         -- One row per timed follow-up the daemon owes (`kind` picks the handler).
+         CREATE TABLE IF NOT EXISTS due_rows (
              key TEXT PRIMARY KEY,
-             desk TEXT NOT NULL,
-             session_id TEXT NOT NULL,
-             what TEXT NOT NULL,
-             event_index INTEGER NOT NULL,
-             body TEXT NOT NULL,
-             extra_json TEXT NOT NULL,
-             created_at TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             owner TEXT NOT NULL,
+             subject TEXT NOT NULL,
              due_at TEXT NOT NULL,
-             done_at TEXT
+             done_at TEXT,
+             claimed_until INTEGER,
+             payload_json TEXT NOT NULL DEFAULT '{}',
+             created_at TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS desk_fallbacks_due
-             ON desk_fallbacks(done_at, due_at);
+         CREATE INDEX IF NOT EXISTS due_rows_due ON due_rows(kind, done_at, due_at);
          CREATE TABLE IF NOT EXISTS desk_inbox (
              id TEXT PRIMARY KEY,
              agent_id TEXT NOT NULL,

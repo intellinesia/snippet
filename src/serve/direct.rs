@@ -717,7 +717,7 @@ fn tell_desk_of_question(
     );
 }
 
-fn fallback_still_pending(f: &crate::coordination::desk_fallbacks::DeskFallback) -> bool {
+pub(super) fn fallback_still_pending(f: &crate::coordination::desk_fallbacks::DeskFallback) -> bool {
     let Some(state) = crate::session::state_path_for_id(&f.session_id)
         .and_then(|path| crate::session::read_session_meta(&path))
     else {
@@ -738,15 +738,16 @@ fn fallback_still_pending(f: &crate::coordination::desk_fallbacks::DeskFallback)
     }
 }
 
-fn run_desk_fallbacks(
+pub(super) fn run_desk_fallbacks(
     store: &crate::store::Store,
     now: &str,
     pending: impl Fn(&crate::coordination::desk_fallbacks::DeskFallback) -> bool,
 ) {
-    let Ok(due) = store.due_desk_fallbacks(now, 20) else {
+    let Ok(due) = store.claim_due(crate::coordination::desk_fallbacks::KIND, now, 20) else {
         return;
     };
-    for f in due {
+    for row in due {
+        let f = crate::coordination::desk_fallbacks::from_due(row);
         let posted = pending(&f);
         if posted {
             let mut extra = f.extra.clone();
@@ -770,8 +771,6 @@ fn run_desk_fallbacks(
 }
 
 const DESK_HOLD_MAX_SECS: i64 = 60;
-const DESK_SWEEP_SECS: u64 = 1;
-const DESK_FALLBACK_EVERY_SWEEPS: u64 = 15;
 
 const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that exchange, reading the last few messages first only if it needs earlier context: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
 
@@ -955,7 +954,7 @@ fn hold_for_turn_end(
         .all(|due| (now - due).num_seconds() < DESK_HOLD_MAX_SECS)
 }
 
-async fn present_desk_batches(d: &Shared, now: &str) {
+pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
     let due = match d.store.due_desk_batches(now) {
         Ok(due) => due,
         Err(error) => {
@@ -1082,20 +1081,6 @@ pub(crate) async fn restart_continuation(d: Shared) {
                 );
             }
         }
-    }
-}
-
-pub(crate) async fn desk_fallback_loop(d: Shared) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(DESK_SWEEP_SECS));
-    let mut sweeps = 0u64;
-    loop {
-        tick.tick().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        present_desk_batches(&d, &now).await;
-        if sweeps % DESK_FALLBACK_EVERY_SWEEPS == 0 {
-            run_desk_fallbacks(&d.store, &now, fallback_still_pending);
-        }
-        sweeps += 1;
     }
 }
 
