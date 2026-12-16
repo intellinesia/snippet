@@ -178,7 +178,14 @@ pub(crate) fn build_session_tools(
             .with_durable_session_id(canonical_id.clone())
             .with_store_path(store_path)
             .with_agent_id(agent_id);
-        let registry = crate::session::coordination_tool_registry(exa_api_key);
+        let mut registry = crate::session::coordination_tool_registry(exa_api_key);
+        if crate::review_limits::active(&context)
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .is_some()
+        {
+            registry.insert(crate::coordination_tools::ProgressReportTool);
+            registry.insert(crate::mission_tools::FileFollowUpTask);
+        }
         return Ok(ResolvedSessionTools {
             seat: Seat::Desk,
             session_id: canonical_id,

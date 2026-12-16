@@ -10,8 +10,8 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 
 use super::{Daemon, LoopInput, Shared, apply_profile, live_from_handle, record_dispatch_notice};
-use crate::coordination::{HandoffMode, NotificationMarker, Task, TaskStatus};
 use crate::conversations::SessionRow;
+use crate::coordination::{HandoffMode, NotificationMarker, Task, TaskStatus};
 use crate::lead;
 use crate::serve::task_summary;
 use crate::session::{
@@ -1143,6 +1143,9 @@ async fn drive_reflection(daemon: &Shared) {
                     last_board_id: latest,
                     last_at: now,
                     identity_commit: identity.map(|(hash, _)| hash),
+                    reviews_today: 0,
+                    day: crate::reflection::day_key(now),
+                    last_plan_board_id: None,
                 },
             );
             continue;
@@ -1170,11 +1173,22 @@ async fn drive_reflection(daemon: &Shared) {
             mark.identity_commit = Some(hash.clone());
             let _ = daemon.store.set_reflection_mark(&agent.id, &mark);
         }
-        let fresh = daemon
+        if inbox_busy(&agent.id) {
+            continue;
+        }
+        let Ok(input) = daemon.store.review_input(&agent.id, &mark, now) else {
+            continue;
+        };
+        let last_resolved = daemon
             .store
-            .board_since(&agent.id, mark.last_board_id)
-            .unwrap_or_default();
-        if !crate::reflection::due(&fresh, mark.last_at, now) || inbox_busy(&agent.id) {
+            .last_resolved_inbox_at(&agent.id)
+            .ok()
+            .flatten();
+        let warm = crate::reflection::warm_cache(last_resolved, now);
+        let reviews_today = crate::reflection::reviews_today_for(&mark, now);
+        if crate::reflection::review_decision(input.score(), mark.last_at, now, reviews_today, warm)
+            == crate::reflection::ReviewDecision::Defer
+        {
             continue;
         }
         if super::direct::ensure_agent_inbox(daemon, &agent.id)
@@ -1183,16 +1197,32 @@ async fn drive_reflection(daemon: &Shared) {
         {
             continue;
         }
-        let envelope = crate::reflection::reflect_envelope(home.root(), &fresh);
-        mark.last_board_id = fresh.last().map(|l| l.id).unwrap_or(mark.last_board_id);
-        mark.last_at = now;
-        let _ = daemon.store.set_reflection_mark(&agent.id, &mark);
-        daemon
-            .deliver(
-                &crate::session::inbox_session_id(&agent.id),
-                crate::harness::LoopInput::UserMessage(envelope),
+        let inbox = crate::session::inbox_session_id(&agent.id);
+        let Some((tx, _, _)) = daemon.ensure_live(&inbox).await else {
+            continue;
+        };
+        if inbox_busy(&agent.id) {
+            continue;
+        }
+        let envelope = crate::reflection::review_envelope(home.root(), &input, mark.last_at, now);
+        let previous = mark.clone();
+        let next = crate::reflection::next_review_mark(&mark, &input.board_lines, now);
+        if daemon.store.set_reflection_mark(&agent.id, &next).is_err() {
+            continue;
+        }
+        if tx
+            .send(
+                crate::harness::LoopInput::UserMessage(envelope)
+                    .with_source("daemon", "self_review"),
             )
-            .await;
+            .is_err()
+            && daemon
+                .store
+                .set_reflection_mark(&agent.id, &previous)
+                .is_err()
+        {
+            eprintln!("[lead] self-review mark rollback failed for {}", agent.id);
+        }
     }
 }
 

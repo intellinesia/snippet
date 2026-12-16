@@ -325,8 +325,8 @@ fn track_open_thread_origin_tx(
     let due = check_in.unwrap_or(&default_due);
     let initial_snoozes = i64::from(check_in.is_some());
     tx.execute(
-        "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
-        params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now],
+        "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10)",
+        params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now, crate::review_limits::source()],
     )?;
     tx.execute(
         "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
@@ -507,8 +507,8 @@ impl Store {
             let due = check_in.clone().unwrap_or(default_due);
             let initial_snoozes = i64::from(check_in.is_some());
             tx.execute(
-                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
-                params![id, owner, title.trim(), detail, origin, thread, due, initial_snoozes, now],
+                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10)",
+                params![id, owner, title.trim(), detail, origin, thread, due, initial_snoozes, now, crate::review_limits::source()],
             )?;
             tx.execute(
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",

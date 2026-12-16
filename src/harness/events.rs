@@ -28,6 +28,9 @@ impl CodingHarness {
         text: String,
         source: Option<DecisionSource>,
     ) {
+        if !crate::envelope::is(&text, "daemon_restart") && state.pending_question.is_none() {
+            crate::review_limits::accept(&self.context, &text, source.as_ref());
+        }
         if text.contains("<ambient_turn") {
             crate::ambient::mark_last("loop_accept");
         }

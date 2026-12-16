@@ -33,6 +33,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- `once` wakes are spent when last_run_at is set; `every` wakes recur by schedule_json.
          CREATE TABLE IF NOT EXISTS wakes (
              id TEXT PRIMARY KEY NOT NULL,
+             source TEXT,
              kind TEXT NOT NULL,
              session_id TEXT NOT NULL,
              owner TEXT,

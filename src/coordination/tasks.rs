@@ -782,8 +782,8 @@ impl Store {
                     completed_at, thread_id, session_id, handoff_json, handoff_mode,
                     reporting_session, dispatch_failures, result_json,
                     notifications_json, owned_paths_json, profile, plan, superseded_by,
-                    last_progress_at, expected_minutes, blocked_reason, stalled_spell)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+                    last_progress_at, expected_minutes, blocked_reason, stalled_spell, source)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
                 params![
                     task.id,
                     task.title,
@@ -811,6 +811,7 @@ impl Store {
                     task.expected_minutes,
                     blocked_reason_text(task),
                     task.stalled_spell,
+                    crate::review_limits::source(),
                 ],
             )?;
             tx.execute(

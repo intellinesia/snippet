@@ -499,7 +499,19 @@ impl ToolRegistry {
             None => return self.execute_custom(ctx, name, arguments).await,
         };
         let label = crate::progress::call_label(&arguments);
-        let mut result = tool.execute(ctx, arguments).await?;
+        let mut result = if let Some((store, agent, id)) = crate::review_limits::active(ctx)? {
+            crate::review_limits::reserve(&store, agent, id, name, &arguments)
+                .map_err(ToolError::msg)?;
+            let mut out = crate::review_limits::REVIEW
+                .scope(id, tool.execute(ctx, arguments))
+                .await?;
+            if let Some(map) = out.value.as_object_mut() {
+                map.insert("source".into(), Value::from("self_review"));
+            }
+            out
+        } else {
+            tool.execute(ctx, arguments).await?
+        };
         if let (crate::ownership::Gate::Warn(note), Some(map)) =
             (&gate, result.value.as_object_mut())
         {
