@@ -733,6 +733,11 @@ async fn handle_ws(
                         let prev_desk =
                             crate::coordination::origin::managing_desk(&daemon.store, &session);
                         let _ = daemon.store.set_session_managed_by(&session, "human");
+                        crate::members::park_seats_in(
+                            &daemon.store,
+                            &session,
+                            &chrono::Utc::now().to_rfc3339(),
+                        );
                         if let Some(desk) = prev_desk {
                             let label =
                                 crate::coordination::origin::session_label(&daemon.store, &session);

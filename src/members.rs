@@ -394,6 +394,52 @@ pub fn release_seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Re
     Ok(true)
 }
 
+/// The user took `session` back: every seat holding the turn from it is parked,
+/// its open turn closes and the lease follows the roster. Returns the parked tasks.
+pub fn park_seats_in(store: &Store, session: &str, now: &str) -> Vec<String> {
+    let mut parked = Vec::new();
+    for seat in store.live_task_seats().unwrap_or_default() {
+        if seat.status != "active" {
+            continue;
+        }
+        let Ok(Some(task)) = store.get_task(&seat.task_id) else {
+            continue;
+        };
+        let seat_session = seat
+            .work_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&task.session_id);
+        if task.status.is_terminal() || seat_session != session {
+            continue;
+        }
+        if !store
+            .park_task_agent_seat(&task.id, &seat.agent_id)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        close_open_turn_for(store, &task, Some(&seat.agent_id), now);
+        let _ = store.sync_task_lease(&task.id, now);
+        crate::review_tools::room_event(
+            store,
+            &task,
+            "task.seat_parked",
+            "user",
+            "user",
+            serde_json::json!({
+                "body": format!("{}'s seat is parked: the user took over the session.", seat.agent_id),
+                "task_id": task.id,
+                "agent_id": seat.agent_id,
+                "session": session,
+            }),
+            now,
+        );
+        parked.push(task.id.clone());
+    }
+    parked
+}
+
 /// Release every live seat on a task — for terminal work, where nothing should
 /// still hold a turn, a lease or a seat. Returns how many seats moved.
 pub fn release_all_seats(store: &Store, task: &Task, now: &str) -> usize {
