@@ -1,6 +1,7 @@
-//! Session leases with fencing tokens. The roster says who is `active` on a
-//! task; each change of holder is recorded here with a token that only grows,
-//! so a write made under an older lease can be told from the current one.
+//! Session leases with fencing tokens. The active roster seat is the lease;
+//! a seat mints its token in the same write that makes it active, and tokens
+//! only grow per session, so a write made under an older lease can be told
+//! from the current one.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -15,89 +16,47 @@ pub struct Lease {
     pub acquired_at: String,
 }
 
-impl Store {
-    /// Make the lease record agree with the roster's active member, minting a new
-    /// token when the holder changed. Idempotent. `None` when nobody is active.
-    pub fn sync_task_lease(&self, task_id: &str, now: &str) -> Result<Option<Lease>, StoreError> {
-        self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let task: Option<String> = tx
-                .query_row("SELECT session_id FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
-                .optional()?;
-            let Some(session_id) = task else { return Ok(None) };
-            let holder: Option<String> = tx
-                .query_row(
-                    "SELECT agent_id FROM task_agents
-                     WHERE task_id = ?1 AND status = 'active' AND removed_at IS NULL
-                     ORDER BY added_at LIMIT 1",
-                    params![task_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let current = open_lease(&tx, task_id)?;
-            let lease = match (holder, current) {
-                (Some(h), Some(c)) if c.agent_id == h => Some(c),
-                (Some(h), current) => {
-                    if current.is_some() {
-                        tx.execute(
-                            "UPDATE session_leases SET released_at = ?2, release_reason = 'transferred'
-                             WHERE task_id = ?1 AND released_at IS NULL",
-                            params![task_id, now],
-                        )?;
-                    }
-                    let token: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(fencing_token), 0) + 1 FROM session_leases WHERE session_id = ?1",
-                        params![session_id],
-                        |r| r.get(0),
-                    )?;
-                    tx.execute(
-                        "INSERT INTO session_leases (task_id, session_id, agent_id, fencing_token, acquired_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![task_id, session_id, h, token, now],
-                    )?;
-                    Some(Lease { task_id: task_id.into(), session_id, agent_id: h, fencing_token: token as u64, acquired_at: now.into() })
-                }
-                (None, Some(_)) => {
-                    tx.execute(
-                        "UPDATE session_leases SET released_at = ?2, release_reason = 'vacated'
-                         WHERE task_id = ?1 AND released_at IS NULL",
-                        params![task_id, now],
-                    )?;
-                    None
-                }
-                (None, None) => None,
-            };
-            tx.commit()?;
-            Ok(lease)
-        })
-    }
+/// The next token for task `?1`'s session.
+pub(crate) const MINT_LEASE_TOKEN: &str = "(SELECT COALESCE(MAX(m.lease_token), 0) + 1
+     FROM task_agents m JOIN tasks mt ON mt.id = m.task_id
+     WHERE mt.session_id = (SELECT session_id FROM tasks WHERE id = ?1))";
 
-    /// Every lease still open, oldest first.
+const LEASE_SELECT: &str =
+    "SELECT ta.task_id, t.session_id, ta.agent_id, ta.lease_token, ta.lease_at
+     FROM task_agents ta JOIN tasks t ON t.id = ta.task_id
+     WHERE ta.status = 'active' AND ta.removed_at IS NULL AND ta.lease_token IS NOT NULL";
+
+impl Store {
+    /// Every lease still held, oldest first.
     pub fn open_leases(&self) -> Result<Vec<Lease>, StoreError> {
         self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT task_id, session_id, agent_id, fencing_token, acquired_at FROM session_leases
-                 WHERE released_at IS NULL ORDER BY acquired_at, lease_id",
-            )?;
+            let mut stmt =
+                conn.prepare(&format!("{LEASE_SELECT} ORDER BY ta.lease_at, ta.task_id"))?;
             let rows = stmt.query_map([], lease_from_row)?;
             rows.collect()
         })
     }
 
-    /// The recorded lease, without syncing it; for read-only views.
+    /// The task's current lease: its active seat, if any.
     pub fn lease_of(&self, task_id: &str) -> Result<Option<Lease>, StoreError> {
-        self.with_connection(|conn| open_lease(conn, task_id))
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!("{LEASE_SELECT} AND ta.task_id = ?1 ORDER BY ta.added_at LIMIT 1"),
+                params![task_id],
+                lease_from_row,
+            )
+            .optional()
+        })
     }
 
-    /// The task's current lease, after syncing it with the roster.
     pub fn current_lease(&self, task_id: &str) -> Result<Option<Lease>, StoreError> {
-        self.sync_task_lease(task_id, &chrono::Utc::now().to_rfc3339())
+        self.lease_of(task_id)
     }
 
     /// Whether `token` is still the task's current fencing token.
     pub fn lease_token_is_current(&self, task_id: &str, token: u64) -> Result<bool, StoreError> {
         Ok(self
-            .current_lease(task_id)?
+            .lease_of(task_id)?
             .is_none_or(|l| l.fencing_token == token))
     }
 }
@@ -108,21 +67,8 @@ fn lease_from_row(row: &rusqlite::Row<'_>) -> Result<Lease, rusqlite::Error> {
         session_id: row.get(1)?,
         agent_id: row.get(2)?,
         fencing_token: row.get::<_, i64>(3)? as u64,
-        acquired_at: row.get(4)?,
+        acquired_at: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
     })
-}
-
-fn open_lease(
-    conn: &rusqlite::Connection,
-    task_id: &str,
-) -> Result<Option<Lease>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT task_id, session_id, agent_id, fencing_token, acquired_at FROM session_leases
-         WHERE task_id = ?1 AND released_at IS NULL",
-        params![task_id],
-        lease_from_row,
-    )
-    .optional()
 }
 
 #[cfg(test)]

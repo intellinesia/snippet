@@ -1280,7 +1280,6 @@ async fn release_route_ends_the_turn_lease_and_seat() {
         )
         .unwrap();
     d.store.open_turn("rt1", "w", "sess-w", "{}", &now).unwrap();
-    d.store.sync_task_lease("rt1", &now).unwrap();
     assert!(d.store.lease_of("rt1").unwrap().is_some());
 
     let missing = agent_routes::release_agent_session(
