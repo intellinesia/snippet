@@ -25,6 +25,7 @@ pub async fn tick_loop(daemon: Shared) {
         let _ = store.interrupt_running_recurring_runs(chrono::Utc::now().timestamp());
     }
     loop {
+        super::followups::deliver_due(&daemon).await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -83,7 +84,7 @@ pub async fn tick_loop(daemon: Shared) {
         let wait = if recurring::has_queued(&daemon.recurring_root) {
             Duration::from_millis(250)
         } else {
-            Duration::from_secs(15)
+            Duration::from_secs(5)
         };
         tokio::time::sleep(wait).await;
     }

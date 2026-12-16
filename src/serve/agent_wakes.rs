@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use super::{Shared, mission_error};
 use crate::agent_wakes::{self, OwnerKind, Setter, WakeSpec};
 use crate::coordination::followups::Followup;
-use crate::coordination::watches as cw;
 use crate::recurring::{self, RecurringJob, Schedule};
 
 pub fn router() -> Router<Shared> {
@@ -22,7 +21,6 @@ pub fn router() -> Router<Shared> {
             get(get_wake).patch(patch_wake).delete(delete_wake),
         )
         .route("/wakes/{id}/runs", get(wake_runs))
-        .route("/wakes/{id}/script", get(wake_script))
 }
 
 fn now() -> u64 {
@@ -87,43 +85,15 @@ fn once_view(f: &Followup) -> Value {
     })
 }
 
-fn watch_view(d: &Shared, w: &cw::Watch) -> Result<Value, Response> {
-    let mut view = d
-        .store
-        .watch_view(w)
-        .map_err(|e| mission_error(e.to_string()))?;
-    let last_run = w.last_run_at.as_deref().and_then(unix);
-    let next = (w.enabled && w.mode == "poll")
-        .then(|| last_run.map(|t| t + w.interval_secs))
-        .flatten();
-    view["kind"] = json!("watch");
-    view["owner_kind"] = json!(OwnerKind::Agent);
-    view["title"] = json!(w.name);
-    view["next_run_at"] = json!(next);
-    view["last_run_at"] = json!(last_run);
-    view["last_fired_at"] = json!(w.last_fired_at.as_deref().and_then(unix));
-    view["created_at"] = json!(unix(&w.created_at));
-    view["updated_at"] = json!(unix(&w.updated_at));
-    Ok(view)
-}
-
 enum Found {
     Every(RecurringJob),
     Once(Followup),
-    Watch(cw::Watch),
 }
 
 fn find(d: &Shared, id: &str) -> Result<Option<Found>, Response> {
     let jobs = recurring::list_jobs(&d.recurring_root).map_err(mission_error)?;
     if let Some(job) = jobs.into_iter().find(|j| j.id == id) {
         return Ok(Some(Found::Every(job)));
-    }
-    if let Some(w) = d
-        .store
-        .watch_by_id(id)
-        .map_err(|e| mission_error(e.to_string()))?
-    {
-        return Ok(Some(Found::Watch(w)));
     }
     let pending = d
         .store
@@ -138,11 +108,10 @@ fn find(d: &Shared, id: &str) -> Result<Option<Found>, Response> {
         .map(Found::Once))
 }
 
-fn view(d: &Shared, found: &Found) -> Result<Value, Response> {
+fn view(d: &Shared, found: &Found) -> Value {
     match found {
-        Found::Every(job) => Ok(every_view(d, job)),
-        Found::Once(f) => Ok(once_view(f)),
-        Found::Watch(w) => watch_view(d, w),
+        Found::Every(job) => every_view(d, job),
+        Found::Once(f) => once_view(f),
     }
 }
 
@@ -177,18 +146,6 @@ async fn list_wakes(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Resp
             Err(error) => return mission_error(error.to_string()),
         }
     }
-    if wants("watch") {
-        let watches = match d.store.list_watches(None) {
-            Ok(w) => w,
-            Err(error) => return mission_error(error.to_string()),
-        };
-        for w in &watches {
-            match watch_view(&d, w) {
-                Ok(v) => wakes.push(v),
-                Err(response) => return response,
-            }
-        }
-    }
     if let Some(owner) = owner {
         wakes.retain(|w| w["owner"].as_str() == Some(owner));
     }
@@ -197,10 +154,7 @@ async fn list_wakes(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Resp
 
 async fn get_wake(State(d): State<Shared>, AxumPath(id): AxumPath<String>) -> Response {
     match find(&d, &id) {
-        Ok(Some(found)) => match view(&d, &found) {
-            Ok(v) => Json(v).into_response(),
-            Err(response) => response,
-        },
+        Ok(Some(found)) => Json(view(&d, &found)).into_response(),
         Ok(None) => not_found(&id),
         Err(response) => response,
     }
@@ -302,23 +256,6 @@ async fn patch_wake(
     };
     match found {
         Found::Once(_) => bad_request("a one-off wake cannot be edited; delete it instead"),
-        Found::Watch(w) => {
-            let Some(enabled) = req.spec.enabled else {
-                return bad_request("a watch only takes `enabled`");
-            };
-            let patch = cw::WatchPatch {
-                enabled: Some(enabled),
-                ..cw::WatchPatch::default()
-            };
-            match d.store.update_watch(&w.id, &patch) {
-                Ok(Some(updated)) => match watch_view(&d, &updated) {
-                    Ok(v) => Json(v).into_response(),
-                    Err(response) => response,
-                },
-                Ok(None) => not_found(&id),
-                Err(error) => mission_error(error.to_string()),
-            }
-        }
         Found::Every(job) => {
             let mut spec = req.spec;
             let updated = match &job.wake {
@@ -356,13 +293,6 @@ async fn delete_wake(State(d): State<Shared>, AxumPath(id): AxumPath<String>) ->
             .store
             .cancel_followup(&f.session_id, &f.id)
             .map_err(|e| e.to_string()),
-        Found::Watch(w) => {
-            let removed = d.store.delete_watch(&w.id).map_err(|e| e.to_string());
-            if matches!(removed, Ok(true)) {
-                cw::remove_watch_files(&d.lead_root, &w.owner, &w.name);
-            }
-            removed
-        }
     };
     match deleted {
         Ok(true) => Json(json!({"id": id, "deleted": true})).into_response(),
@@ -408,29 +338,7 @@ async fn wake_runs(
                 Err(error) => mission_error(error.to_string()),
             }
         }
-        Ok(Some(Found::Watch(w))) => match d.store.list_watch_events(&w.id, limit) {
-            Ok(events) => {
-                let events: Vec<Value> = events
-                    .into_iter()
-                    .map(|e| json!({"kind": e.kind, "at": e.at, "excerpt": e.excerpt}))
-                    .collect();
-                Json(json!({"events": events})).into_response()
-            }
-            Err(error) => mission_error(error.to_string()),
-        },
         Ok(Some(Found::Once(_))) => Json(json!({"runs": []})).into_response(),
-        Ok(None) => not_found(&id),
-        Err(response) => response,
-    }
-}
-
-async fn wake_script(State(d): State<Shared>, AxumPath(id): AxumPath<String>) -> Response {
-    match find(&d, &id) {
-        Ok(Some(Found::Watch(w))) => match std::fs::read_to_string(&w.script_path) {
-            Ok(script) => Json(json!({"script": script})).into_response(),
-            Err(_) => api_error(StatusCode::NOT_FOUND, "script file is gone"),
-        },
-        Ok(Some(_)) => bad_request("only a watch has a script"),
         Ok(None) => not_found(&id),
         Err(response) => response,
     }

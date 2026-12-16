@@ -1,5 +1,5 @@
 //! One-shot self wakes for desks and work sessions: `schedule_wake` stores a
-//! row, `serve::followups` delivers it when due.
+//! `once` row in `wakes`, the recurring tick loop delivers it when due.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -18,18 +18,35 @@ pub struct Followup {
     pub created_at: String,
 }
 
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn epoch(stamp: &str) -> Result<i64, StoreError> {
+    chrono::DateTime::parse_from_rfc3339(stamp.trim())
+        .map(|t| t.timestamp())
+        .map_err(|_| StoreError::InvalidInput(format!("not an RFC 3339 time: {stamp}")))
+}
+
+fn stamp(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Followup> {
     Ok(Followup {
         id: row.get(0)?,
         session_id: row.get(1)?,
         owner: row.get(2)?,
-        due_at: row.get(3)?,
+        due_at: stamp(row.get(3)?),
         note: row.get(4)?,
-        created_at: row.get(5)?,
+        created_at: stamp(row.get(5)?),
     })
 }
 
-const COLUMNS: &str = "id, session_id, owner, due_at, note, created_at";
+const COLUMNS: &str = "id, session_id, owner, next_run_at, prompt, created_at";
+const PENDING: &str = "kind = 'once' AND last_run_at IS NULL";
 
 impl Store {
     pub fn schedule_followup(
@@ -46,10 +63,10 @@ impl Store {
                 "note must say what to do when the wake is due".into(),
             ));
         }
+        let (due, created) = (epoch(due_at)?, epoch(now)?);
         let pending: i64 = self.with_connection(|conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM session_followups
-                 WHERE session_id = ?1 AND delivered_at IS NULL",
+                &format!("SELECT COUNT(*) FROM wakes WHERE session_id = ?1 AND {PENDING}"),
                 params![session_id],
                 |r| r.get(0),
             )
@@ -63,21 +80,22 @@ impl Store {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             owner: owner.map(str::to_string),
-            due_at: due_at.to_string(),
+            due_at: stamp(due),
             note,
-            created_at: now.to_string(),
+            created_at: stamp(created),
         };
         self.with_connection(|conn| {
             conn.execute(
-                "INSERT INTO session_followups (id, session_id, owner, due_at, note, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO wakes
+                   (id, kind, session_id, owner, prompt, next_run_at, created_at, updated_at)
+                 VALUES (?1, 'once', ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
                     followup.id,
                     followup.session_id,
                     followup.owner,
-                    followup.due_at,
                     followup.note,
-                    followup.created_at
+                    due,
+                    created
                 ],
             )?;
             Ok(())
@@ -88,8 +106,8 @@ impl Store {
     pub fn pending_followups(&self, session_id: &str) -> Result<Vec<Followup>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM session_followups
-                 WHERE session_id = ?1 AND delivered_at IS NULL ORDER BY due_at"
+                "SELECT {COLUMNS} FROM wakes
+                 WHERE session_id = ?1 AND {PENDING} ORDER BY next_run_at"
             ))?;
             let rows = stmt
                 .query_map(params![session_id], row)?
@@ -101,8 +119,7 @@ impl Store {
     pub fn all_pending_followups(&self) -> Result<Vec<Followup>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM session_followups
-                 WHERE delivered_at IS NULL ORDER BY due_at"
+                "SELECT {COLUMNS} FROM wakes WHERE {PENDING} ORDER BY next_run_at"
             ))?;
             let rows = stmt.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
@@ -113,18 +130,18 @@ impl Store {
     pub fn cancel_followup(&self, session_id: &str, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             Ok(conn.execute(
-                "DELETE FROM session_followups
-                 WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NULL",
+                &format!("DELETE FROM wakes WHERE id = ?1 AND session_id = ?2 AND {PENDING}"),
                 params![id, session_id],
             )? > 0)
         })
     }
 
     pub fn due_followups(&self, now: &str, limit: u32) -> Result<Vec<Followup>, StoreError> {
+        let now = epoch(now)?;
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM session_followups
-                 WHERE delivered_at IS NULL AND due_at <= ?1 ORDER BY due_at LIMIT ?2"
+                "SELECT {COLUMNS} FROM wakes
+                 WHERE {PENDING} AND next_run_at <= ?1 ORDER BY next_run_at LIMIT ?2"
             ))?;
             let rows = stmt
                 .query_map(params![now, limit], row)?
@@ -139,9 +156,11 @@ impl Store {
         at: &str,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
+        let at = epoch(at)?;
         self.with_connection(|conn| {
             conn.execute(
-                "UPDATE session_followups SET delivered_at = ?2, error = ?3 WHERE id = ?1",
+                "UPDATE wakes SET last_run_at = ?2, updated_at = ?2, last_error = ?3
+                 WHERE id = ?1 AND kind = 'once'",
                 params![id, at, error],
             )?;
             Ok(())
@@ -151,7 +170,7 @@ impl Store {
     pub fn get_followup(&self, id: &str) -> Result<Option<Followup>, StoreError> {
         self.with_connection(|conn| {
             conn.query_row(
-                &format!("SELECT {COLUMNS} FROM session_followups WHERE id = ?1"),
+                &format!("SELECT {COLUMNS} FROM wakes WHERE id = ?1 AND kind = 'once'"),
                 params![id],
                 row,
             )

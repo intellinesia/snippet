@@ -185,7 +185,43 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     retire_dead_schema(connection)?;
     add_missing_columns(connection)?;
-    create_schema(connection)
+    create_schema(connection)?;
+    fold_wakes(connection)
+}
+
+/// Moves pending rows from the pre-fold one-shot and recurring wake tables into `wakes`.
+fn fold_wakes(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let exists = |table: &str| table_columns(connection, table).map(|c| !c.is_empty());
+    if exists("recurring_jobs")? {
+        connection.execute_batch(
+            "BEGIN;
+             INSERT OR IGNORE INTO wakes
+               (id, kind, session_id, owner, title, prompt, plan_path, schedule_json, delivery,
+                enabled, next_run_at, last_run_at, last_error, queued, created_at, updated_at,
+                wake_json, last_result, report_group)
+             SELECT id, 'every', session_id, json_extract(wake_json, '$.owner'), title, prompt,
+                    plan_path, schedule_json, delivery, enabled, next_run_at, last_run_at,
+                    last_error, queued, created_at, updated_at, wake_json, last_result, report_group
+             FROM recurring_jobs;
+             DROP TABLE recurring_jobs;
+             COMMIT;",
+        )?;
+    }
+    if exists("session_followups")? {
+        connection.execute_batch(
+            "BEGIN;
+             INSERT OR IGNORE INTO wakes
+               (id, kind, session_id, owner, prompt, next_run_at, created_at, updated_at)
+             SELECT id, 'once', session_id, owner, note,
+                    CAST(strftime('%s', due_at) AS INTEGER),
+                    CAST(strftime('%s', created_at) AS INTEGER),
+                    CAST(strftime('%s', created_at) AS INTEGER)
+             FROM session_followups WHERE delivered_at IS NULL;
+             DROP TABLE session_followups;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 fn retire_dead_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
@@ -198,6 +234,8 @@ fn retire_dead_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
          DROP TABLE IF EXISTS agent_shapes;
          DROP TABLE IF EXISTS group_snoozes;
          DROP TABLE IF EXISTS tool_intents;
+         DROP TABLE IF EXISTS agent_watch_events;
+         DROP TABLE IF EXISTS agent_watches;
          DROP INDEX IF EXISTS tasks_goal;",
     )?;
     let tasks = table_columns(connection, "tasks")?;
@@ -348,6 +386,68 @@ mod tests {
             row.finished_at,
             row.user_seen_at
         ));
+    }
+
+    #[test]
+    fn pending_wakes_survive_the_fold_into_one_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                r#"CREATE TABLE recurring_jobs (
+                    id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, session_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL, plan_path TEXT, schedule_json TEXT NOT NULL,
+                    delivery TEXT NOT NULL, enabled INTEGER NOT NULL, next_run_at INTEGER NOT NULL,
+                    last_run_at INTEGER, last_error TEXT, queued INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, wake_json TEXT,
+                    last_result TEXT, report_group TEXT);
+                INSERT INTO recurring_jobs VALUES ('job', 'Daily', 'inbox-hunter', 'post', '/p.md',
+                    '{"kind":"daily","hour":21,"minute":0}', 'goal', 1, 1766005200, 1765918800,
+                    NULL, 0, 1764000000, 1765918800, NULL, 'ok', NULL);
+                INSERT INTO recurring_jobs VALUES ('owned', 'Owned', 'inbox-a', 'x', NULL,
+                    '{"kind":"daily","hour":9,"minute":0}', 'goal', 1, 1766005200, NULL,
+                    NULL, 0, 1764000000, 1764000000, '{"owner":"a"}', NULL, NULL);
+                CREATE TABLE session_followups (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, owner TEXT,
+                    due_at TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL,
+                    delivered_at TEXT, error TEXT);
+                INSERT INTO session_followups VALUES ('due', 'inbox-acra', 'acra',
+                    '2026-12-17T18:54:23Z', 'check CI', '2026-12-16T10:00:00Z', NULL, NULL);
+                INSERT INTO session_followups VALUES ('done', 'inbox-acra', 'acra',
+                    '2026-12-01T00:00:00Z', 'old', '2026-11-30T00:00:00Z',
+                    '2026-12-01T00:00:05Z', NULL);"#,
+            )
+            .unwrap();
+        }
+        let db = Store::open(&path).unwrap();
+        let pending = db.pending_followups("inbox-acra").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "due");
+        assert_eq!(pending[0].owner.as_deref(), Some("acra"));
+        assert_eq!(pending[0].due_at, "2026-12-17T18:54:23Z");
+        assert_eq!(pending[0].created_at, "2026-12-16T10:00:00Z");
+        assert_eq!(pending[0].note, "check CI");
+        assert!(db.get_followup("done").unwrap().is_none());
+        let job = db.get_recurring_job("job").unwrap().unwrap();
+        assert_eq!(job.next_run_at, 1766005200);
+        assert_eq!(job.last_run_at, Some(1765918800));
+        assert_eq!(job.plan_path.as_deref(), Some("/p.md"));
+        assert_eq!(db.list_recurring_jobs().unwrap().len(), 2);
+        db.with_connection(|c| {
+            assert!(table_columns(c, "recurring_jobs")?.is_empty());
+            assert!(table_columns(c, "session_followups")?.is_empty());
+            let owner: Option<String> =
+                c.query_row("SELECT owner FROM wakes WHERE id = 'owned'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(owner.as_deref(), Some("a"));
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.pending_followups("inbox-acra").unwrap().len(), 1);
     }
 
     #[test]

@@ -40,7 +40,6 @@ impl Seat {
                 "reach_policy",
                 "schedule_wake",
                 "wake_schedule",
-                "watch",
                 "progress_report",
                 "loose_track",
                 "loose_list",

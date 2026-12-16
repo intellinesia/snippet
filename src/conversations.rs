@@ -1723,18 +1723,12 @@ impl Store {
         let mut out: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let _ = self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT session_id, due_at FROM session_followups WHERE delivered_at IS NULL",
+                "SELECT session_id, MIN(next_run_at) FROM wakes
+                 WHERE kind = 'once' AND last_run_at IS NULL GROUP BY session_id",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let sid: String = row.get(0)?;
-                let due_at: String = row.get(1)?;
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&due_at) {
-                    let ts = dt.timestamp();
-                    out.entry(sid)
-                        .and_modify(|cur| *cur = (*cur).min(ts))
-                        .or_insert(ts);
-                }
+                out.insert(row.get(0)?, row.get(1)?);
             }
             Ok(())
         });

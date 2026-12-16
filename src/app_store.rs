@@ -111,12 +111,13 @@ impl Store {
             .transpose()?;
         self.with_connection(|conn| {
             conn.execute(
-                "INSERT INTO recurring_jobs
+                "INSERT INTO wakes
                    (id, title, session_id, prompt, plan_path, schedule_json, delivery,
                     enabled, next_run_at, last_run_at, last_error, queued,
-                    created_at, updated_at, wake_json, last_result, report_group)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                    created_at, updated_at, wake_json, last_result, report_group, kind, owner)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'every',?18)
                  ON CONFLICT(id) DO UPDATE SET
+                   owner = excluded.owner,
                    title = excluded.title,
                    session_id = excluded.session_id,
                    prompt = excluded.prompt,
@@ -150,6 +151,7 @@ impl Store {
                     wake,
                     job.last_result,
                     job.report_group,
+                    job.wake.as_ref().map(|w| w.owner.as_str()),
                 ],
             )?;
             Ok(())
@@ -159,7 +161,7 @@ impl Store {
     pub fn get_recurring_job(&self, id: &str) -> Result<Option<RecurringJob>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {JOB_COLUMNS} FROM recurring_jobs WHERE id = ?1"
+                "SELECT {JOB_COLUMNS} FROM wakes WHERE id = ?1 AND kind = 'every'"
             ))?;
             let mut rows = stmt.query_map(params![id], recurring_job_from_row)?;
             match rows.next() {
@@ -172,7 +174,7 @@ impl Store {
     pub fn list_recurring_jobs(&self) -> Result<Vec<RecurringJob>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {JOB_COLUMNS} FROM recurring_jobs ORDER BY created_at, id"
+                "SELECT {JOB_COLUMNS} FROM wakes WHERE kind = 'every' ORDER BY created_at, id"
             ))?;
             let rows = stmt.query_map([], recurring_job_from_row)?;
             rows.collect()
@@ -181,7 +183,10 @@ impl Store {
 
     pub fn delete_recurring_job(&self, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
-            Ok(conn.execute("DELETE FROM recurring_jobs WHERE id = ?1", params![id])? == 1)
+            Ok(conn.execute(
+                "DELETE FROM wakes WHERE id = ?1 AND kind = 'every'",
+                params![id],
+            )? == 1)
         })
     }
 

@@ -87,7 +87,7 @@ impl Tool for SessionWakeTool {
             return Ok(ToolResult::success(json!({ "pending": rows })));
         };
         let note = args.note.unwrap_or_default();
-        let now = crate::coordination::watches::now_rfc3339();
+        let now = crate::coordination::followups::now_rfc3339();
         let owner = ctx
             .agent_id()
             .filter(|_| crate::session::is_inbox_session_id(&session));
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn due_at_is_in_the_future_and_sortable() {
-        let now = crate::coordination::watches::now_rfc3339();
+        let now = crate::coordination::followups::now_rfc3339();
         let later = due_at(300);
         assert!(later > now);
         assert!(later.ends_with('Z'));

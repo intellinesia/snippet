@@ -600,7 +600,6 @@ mod seat_layer_tests {
             "task.invite",
             "wake.once",
             "wake.every",
-            "wake.watch",
         ];
         let exemptions_for = |role: &str| -> BTreeSet<&'static str> {
             let extra: &[&'static str] = match role {
