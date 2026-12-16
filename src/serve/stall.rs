@@ -265,9 +265,6 @@ fn why_label(why: &crate::harness::StatusWhy) -> String {
 const NOT_STARTED_FIRST_SECS: i64 = 120;
 const NOT_STARTED_AGAIN_SECS: i64 = 600;
 
-static SEEN_STARTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// Accepted tasks whose brief never reached their session: tell the owner why at 2 and 10 min, re-deliver once to an idle session, never re-file.
 pub(super) fn not_started_sweep(
     store: &Store,
@@ -275,14 +272,17 @@ pub(super) fn not_started_sweep(
     probe: impl Fn(&str) -> Option<SessionProbe>,
 ) -> Vec<String> {
     let mut flagged = Vec::new();
-    for task in store.list_tasks(None, None).unwrap_or_default() {
+    for due in store
+        .due_rows("not_started", &now.to_rfc3339(), u32::MAX)
+        .unwrap_or_default()
+    {
+        let Ok(Some(task)) = store.get_task(&due.subject) else {
+            continue;
+        };
         if !matches!(
             task.status,
             TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Blocked
         ) || task.notifications.iter().any(|n| n.kind == "blocked")
-            || SEEN_STARTED
-                .lock()
-                .is_ok_and(|seen| seen.contains(&task.id))
         {
             continue;
         }
@@ -316,9 +316,7 @@ pub(super) fn not_started_sweep(
             .session_mentions(&task.session_id, &task.created_at, &task.id, false)
             .unwrap_or(false)
         {
-            if let Ok(mut seen) = SEEN_STARTED.lock() {
-                seen.insert(task.id.clone());
-            }
+            let _ = store.finish_due(&due.key, &now.to_rfc3339());
             continue;
         }
         let state = probe(&task.session_id)
@@ -397,7 +395,7 @@ const INVISIBLE_ASK_GRACE_SECS: i64 = 60;
 pub(super) fn invisible_ask_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
     let stamp = now.to_rfc3339();
     let mut flagged = Vec::new();
-    for ask in super::agent_now::invisible_asks(store) {
+    for ask in super::agent_now::due_invisible_asks(store, &stamp) {
         let waited = DateTime::parse_from_rfc3339(&ask.updated_at)
             .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
             .unwrap_or(i64::MAX);
@@ -447,7 +445,7 @@ const OWED_AFTER_MINUTES: i64 = 20;
 pub(super) fn owed_sweep(store: &Store, now: DateTime<Utc>) -> Vec<(String, String)> {
     let window = chrono::Duration::minutes(OWED_AFTER_MINUTES);
     let owed = store
-        .owed_replies(&(now - window).to_rfc3339(), &(now - window).to_rfc3339())
+        .due_replies(&(now - window).to_rfc3339(), &now.to_rfc3339())
         .unwrap_or_default();
     let mut notices = Vec::new();
     for row in owed {
@@ -972,6 +970,74 @@ mod tests {
             invisible_ask_sweep(&store, now),
             vec!["s-hidden".to_string()]
         );
+    }
+
+    #[test]
+    fn seen_brief_survives_restart_and_history_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Store::open(&path).unwrap();
+        agent(&db, "w");
+        accepted(&db, "started", 15, TaskStatus::InProgress, "active");
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.events.push(crate::harness::HarnessEvent::Steer {
+            text: "started".into(),
+        });
+        db.import_session("s-started", "wk", &state, &Default::default())
+            .unwrap();
+        assert!(not_started_sweep(&db, Utc::now(), running).is_empty());
+        db.with_connection(|c| c.execute_batch("DELETE FROM session_events"))
+            .unwrap();
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert!(db.due_rows("not_started", "9999", 1).unwrap().is_empty());
+        assert!(not_started_sweep(&db, Utc::now(), running).is_empty());
+    }
+
+    #[test]
+    fn pending_ask_is_backfilled_and_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Store::open(&path).unwrap();
+        agent(&db, "w");
+        wait_in(&db, "hidden", "w", 3, false);
+        db.with_connection(|c| {
+            c.execute_batch(
+                "DROP TRIGGER due_invisible_ask;
+            DROP TRIGGER due_invisible_ask_update; DROP TRIGGER due_invisible_ask_delete;
+            DELETE FROM due_rows",
+            )
+        })
+        .unwrap();
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert_eq!(invisible_ask_sweep(&db, Utc::now()), vec!["hidden"]);
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert!(invisible_ask_sweep(&db, Utc::now()).is_empty());
+    }
+
+    #[test]
+    fn restart_keeps_the_second_nag_deadline_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Store::open(&path).unwrap();
+        let now = Utc::now();
+        let minutes = chrono::Duration::minutes;
+        ask(
+            &db,
+            "w",
+            "mc",
+            "question",
+            "q",
+            &(now - minutes(30)).to_rfc3339(),
+        );
+        assert_eq!(owed_sweep(&db, now).len(), 1);
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert!(owed_sweep(&db, now + minutes(20)).is_empty());
+        assert_eq!(owed_sweep(&db, now + minutes(21)).len(), 1);
+        assert!(owed_sweep(&db, now + minutes(60)).is_empty());
     }
 
     fn not_started_notes(store: &Store, id: &str) -> Vec<String> {
