@@ -49,7 +49,42 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         "SELECT 'unanswered:'||json_array(event_id,recipient), 'group_unanswered',recipient_id,event_id,
              coalesce(retry_at,''),queued_at FROM message_deliveries WHERE @filter
              AND recipient_kind='group_unanswered' AND delivered_at IS NULL")?;
+    blocked_idle(&tx)?;
     tx.commit()
+}
+
+// Due from entering blocked, not from later writes; a status change restarts the clock.
+fn blocked_idle(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='due_blocked_idle')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let after = super::tasks::BLOCKED_SURFACE_HOURS;
+    let row = |id: &str, since: &str| {
+        format!(
+            "'blocked:'||{id}, 'blocked_idle', '', {id},
+            coalesce(strftime('%Y-%m-%dT%H:%M:%S', {since}, '+{after} hours'), ''), {since}"
+        )
+    };
+    let insert = "INSERT INTO due_rows(key,kind,owner,subject,due_at,created_at)";
+    let since = "coalesce((SELECT max(at) FROM task_transitions WHERE task_id=t.id AND to_status='blocked'), t.updated_at)";
+    conn.execute_batch(&format!(
+        "
+        CREATE TRIGGER due_blocked_idle AFTER INSERT ON tasks WHEN NEW.status='blocked' BEGIN
+            {insert} VALUES({new}) ON CONFLICT(key) DO NOTHING; END;
+        CREATE TRIGGER due_blocked_idle_update AFTER UPDATE OF status ON tasks
+        WHEN OLD.status IS NOT NEW.status BEGIN
+            DELETE FROM due_rows WHERE key='blocked:'||OLD.id;
+            {insert} SELECT {new} WHERE NEW.status='blocked'; END;
+        CREATE TRIGGER due_blocked_idle_delete AFTER DELETE ON tasks BEGIN
+            DELETE FROM due_rows WHERE key='blocked:'||OLD.id; END;
+        {insert} SELECT {seed} FROM tasks t WHERE t.status='blocked' ON CONFLICT(key) DO NOTHING;",
+        new = row("NEW.id", "NEW.updated_at"),
+        seed = row("t.id", since)
+    ))
 }
 
 // Only the first installation scans old rows. A completed key survives source rewrites.
