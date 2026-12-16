@@ -578,7 +578,7 @@ fn note_session_activity(ctx: &ToolContext) {
 
 /// Inline ceiling before a tool result is spilled to a scratch file the agent
 /// reads with the shell. Ported from wacht's `apply_output_postprocess`.
-const MAX_INLINE_OUTPUT_CHARS: usize = 60_000;
+const MAX_INLINE_OUTPUT_CHARS: usize = 96_000;
 
 /// Keep tool output bounded: when a result renders larger than the inline
 /// ceiling, write the full payload to `<workspace>/.snippet/scratch/` and return
@@ -634,5 +634,53 @@ fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
             "original_stats": stats,
             "hint": "Output exceeded the inline limit; rerun with a narrower command or read a smaller slice.",
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value_with_rendered_chars(target: usize) -> (Value, String) {
+        let unicode = "é🙂";
+        let empty = json!({ "payload": "" });
+        let overhead = serde_json::to_string_pretty(&empty)
+            .expect("render empty payload")
+            .chars()
+            .count();
+        let filler_len = target - overhead - unicode.chars().count();
+        let payload = format!("{}{}", unicode, "x".repeat(filler_len));
+        let value = json!({ "payload": payload });
+        let rendered = serde_json::to_string_pretty(&value).expect("render payload");
+        assert_eq!(rendered.chars().count(), target);
+        (value, rendered)
+    }
+
+    #[test]
+    fn inline_boundary_stays_inline_and_over_spills_to_scratch() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        let ctx = ToolContext::new(dir.path()).expect("tool context");
+
+        let (inline_value, inline_rendered) = value_with_rendered_chars(MAX_INLINE_OUTPUT_CHARS);
+        assert_eq!(inline_rendered.chars().count(), 96_000);
+        assert!(inline_rendered.contains("é🙂"));
+        let inline_output = bound_tool_output(&ctx, "read.sessions", inline_value.clone());
+        assert_eq!(inline_output, inline_value);
+
+        let (spilled_value, spilled_rendered) =
+            value_with_rendered_chars(MAX_INLINE_OUTPUT_CHARS + 1);
+        let spilled_output = bound_tool_output(&ctx, "read.sessions", spilled_value.clone());
+        assert_eq!(spilled_output["truncated"], Value::Bool(true));
+        assert_eq!(
+            spilled_output["original_stats"]["char_count"],
+            Value::from(MAX_INLINE_OUTPUT_CHARS + 1)
+        );
+        let saved_rel = spilled_output["saved_output_path"]
+            .as_str()
+            .expect("spilled output path");
+        let saved = std::fs::read_to_string(dir.path().join(saved_rel)).expect("scratch output");
+        assert_eq!(saved, spilled_rendered);
+        let recovered: Value = serde_json::from_str(&saved).expect("recover scratch output");
+        assert_eq!(recovered, spilled_value);
     }
 }

@@ -281,7 +281,7 @@ const READ: Surface = Surface {
             "inspect_session",
             "inspect one session's state and recent activity.",
         ),
-        act("sessions", "list_sessions", "list sessions."),
+        act("sessions", "list_sessions", "recent sessions (50); pass next_offset as offset for more, full for metadata."),
     ],
 };
 

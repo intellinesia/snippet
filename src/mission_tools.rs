@@ -1586,22 +1586,71 @@ pub fn add_coordination_session_tools(registry: &mut ToolRegistry) {
     registry.insert(ViewTaskBoard);
 }
 
+#[derive(Deserialize)]
+struct ListSessionsArgs {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<std::num::NonZeroUsize>,
+    #[serde(default)]
+    full: bool,
+}
+
+fn session_page(rows: &[impl serde::Serialize], args: ListSessionsArgs) -> Value {
+    let total = rows.len();
+    let start = args.offset.min(total);
+    let limit = args.limit.map_or(50, |n| n.get());
+    let end = start.saturating_add(limit).min(total);
+    let mut sessions: Vec<_> = rows[start..end].iter().map(|row| json!(row)).collect();
+    if !args.full {
+        // Keep routing fields only, even as the device UI grows new session metadata.
+        for row in sessions.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, value| {
+                !value.is_null()
+                    && matches!(
+                        key.as_str(),
+                        "id" | "title"
+                            | "folder"
+                            | "origin_folder"
+                            | "status"
+                            | "last_active"
+                            | "agent_id"
+                            | "worker_agent_id"
+                            | "owner_agent_id"
+                            | "task_id"
+                            | "profile"
+                            | "cache"
+                            | "idle_secs"
+                            | "settled"
+                            | "settled_at"
+                            | "keep_awake"
+                            | "managed_by"
+                    )
+            });
+        }
+    }
+    json!({"sessions": sessions, "total": total, "next_offset": (end < total).then_some(end)})
+}
+
 pub struct ListSessions;
 #[async_trait]
 impl Tool for ListSessions {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "list_sessions".into(),
-            description: "Catalog of durable project sessions on this device: id, title, workspace, status, last activity and the profile a session is pinned to (none means the active default). Also idle_secs, cache (warm: idle under an hour; cold: prompt cache purged), settled (with settled_at) and keep_awake.".into(),
-            input_schema: schema(json!({}), &[]),        }
+            description: "Recent project sessions: id, title, folder, status, last activity, pinned profile (absent means default), idle_secs, cache, settled and keep_awake. Pass next_offset as offset for more.".into(),
+            input_schema: schema(json!({
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "default": 50},
+                "full": {"type": "boolean", "description": "Include all metadata for this page."}
+            }), &[]),
+        }
     }
-    async fn execute(
-        &self,
-        _ctx: &ToolContext,
-        _arguments: Value,
-    ) -> Result<ToolResult, ToolError> {
-        let sessions = list_routable_sessions();
-        Ok(ToolResult::success(json!({"sessions": sessions})))
+    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args = serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        Ok(ToolResult::success(session_page(
+            &list_routable_sessions(),
+            args,
+        )))
     }
 }
 
@@ -4937,6 +4986,27 @@ impl Tool for ReportMissionTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_catalogue_pages_routing_fields_before_the_spill_limit() {
+        let rows: Vec<_> = (0..51)
+            .map(|id| json!({"id": id, "profile": "work", "cache": "warm", "plan": "x".repeat(5100)}))
+            .collect();
+        let page = |args| session_page(&rows, serde_json::from_value(args).unwrap());
+        let first = page(json!({}));
+        assert_eq!(first["total"], 51);
+        assert_eq!(first["next_offset"], 50);
+        assert_eq!(first["sessions"].as_array().unwrap().len(), 50);
+        assert_eq!(
+            first["sessions"][49],
+            json!({"id":49,"profile":"work","cache":"warm"})
+        );
+        let last = page(json!({"offset": 50, "limit": 1, "full": true}));
+        assert_eq!(last["sessions"], json!([rows[50]]));
+        assert!(last["next_offset"].is_null());
+        assert_eq!(page(json!({"offset": 99}))["sessions"], json!([]));
+        assert!(serde_json::from_value::<ListSessionsArgs>(json!({"limit": 0})).is_err());
+    }
 
     #[test]
     fn turn_changes_is_not_shown_to_lead() {
