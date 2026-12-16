@@ -1238,6 +1238,10 @@ impl Tool for SendAgentMessage {
         };
         let mut extra =
             crate::coordination::typed::payload_fields(kind, urgency, about_task.as_deref());
+        if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
+            extra.insert("source".into(), json!("self_review"));
+            extra.insert("review_id".into(), json!(id));
+        }
         let desk_to_user = to_kind == "human"
             && ctx
                 .durable_session_id()
@@ -4758,6 +4762,9 @@ impl Tool for ProgressReportTool {
             .or_else(|| ctx.durable_session_id().map(str::to_string))
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::msg("progress.report needs a work session"))?;
+        if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
+            return crate::review_limits::plan(ctx, id, &args.summary);
+        }
         if crate::session::is_inbox_session_id(&session) || crate::lead::is_session_id(&session) {
             return Err(ToolError::msg(
                 "progress.report is for work sessions and lanes",

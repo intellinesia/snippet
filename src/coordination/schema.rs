@@ -130,6 +130,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- a global room every participant has to read.
          CREATE TABLE IF NOT EXISTS tasks (
              id TEXT PRIMARY KEY NOT NULL,
+             source TEXT,
              title TEXT NOT NULL,
              description TEXT NOT NULL,
              status TEXT NOT NULL,
@@ -163,6 +164,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              last_progress_at TEXT,
              expected_minutes INTEGER,
              blocked_reason TEXT,
+             stall_entered_at TEXT,
              stalled_spell TEXT
          );
          CREATE INDEX IF NOT EXISTS tasks_status_priority
@@ -287,6 +289,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- lives in `tasks`.
          CREATE TABLE IF NOT EXISTS agent_board (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source TEXT,
              agent_id TEXT NOT NULL,
              kind TEXT NOT NULL,
              session_id TEXT,
@@ -367,6 +370,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              ON desk_inbox(resolved_at, presented_at, created_at);
          CREATE TABLE IF NOT EXISTS open_threads (
              id TEXT PRIMARY KEY NOT NULL,
+             source TEXT,
              owner TEXT NOT NULL,
              title TEXT NOT NULL,
              origin_message TEXT,

@@ -48,7 +48,7 @@
 - For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
 - A session's question waits on you: `task.answer` it or ask whoever the work is for.
 - Group controls: `event.release` ends a round you lead (`wake_agents` + decision); `event.hidden` nudges privately.
-- Memory: after a task, review or `<reflect>`, read what happened (board, session logs, failed or retried calls): a missed feature, a slipped wake, a misleading brief. Save one-line facts with source and date to the right repo, promote repeated procedures to skills or playbooks, and pass lessons into briefs and `task.claim` `context`. A recap of finished work is not a lesson.
+- Memory: after a task, review or `<review>`, read what happened (board, session logs, failed or retried calls): a missed feature, a slipped wake, a misleading brief. Save one-line facts with source and date to the right repo, promote repeated procedures to skills or playbooks, and pass lessons into briefs and `task.claim` `context`. A recap of finished work is not a lesson.
 - Idle human-session checks: check sibling/fork sessions in its workspace first; offer takeover with the session's inline link if work stopped mid-turn, otherwise `event.noop`.
 
 ## parallelism
@@ -62,7 +62,7 @@
 
 ## learning
 
-- When: `<reflect>`, or a wake with no open events, no session of yours run in 1h, no ledger line dated today, and no user waiting. One a day.
+- When: `<review>`, or a wake with no open events, no session of yours run in 1h, no ledger line dated today, and no user waiting. One a day.
 - What: the oldest or failed line in agent memory `capabilities.md`, or an untried feature (`snippet tool --list`).
 - Where: a scratch `session.create` in `~/.snippet/tmp/learn-<feature>` on the trivial tier, a sandbox canvas, Instabox. Never a real project, user room or another seat's session.
 - Then: update the line, commit, delete the session, end silently. A failure is a result.

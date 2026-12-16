@@ -87,15 +87,16 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO wakes
-                   (id, kind, session_id, owner, prompt, next_run_at, created_at, updated_at)
-                 VALUES (?1, 'once', ?2, ?3, ?4, ?5, ?6, ?6)",
+                   (id, kind, session_id, owner, prompt, next_run_at, created_at, updated_at, source)
+                 VALUES (?1, 'once', ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
                 params![
                     followup.id,
                     followup.session_id,
                     followup.owner,
                     followup.note,
                     due,
-                    created
+                    created,
+                    crate::review_limits::source()
                 ],
             )?;
             Ok(())

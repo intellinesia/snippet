@@ -173,8 +173,8 @@ impl Store {
         let id = self.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO agent_board
-                 (agent_id, kind, session_id, workspace, summary, correlation_id, created_at, folder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (agent_id, kind, session_id, workspace, summary, correlation_id, created_at, folder, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     agent_id,
                     kind.as_str(),
@@ -184,6 +184,7 @@ impl Store {
                     entry.correlation_id,
                     entry.created_at,
                     folder,
+                    crate::review_limits::source(),
                 ],
             )?;
             Ok(conn.last_insert_rowid())
