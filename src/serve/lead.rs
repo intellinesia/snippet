@@ -1272,6 +1272,16 @@ fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) ->
         .render()
 }
 
+// Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
+fn desk_report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+    crate::envelope::Envelope::new("task_report")
+        .attr("task_id", &task.id)
+        .attr("title", &task.title)
+        .attr("status", &marker.kind)
+        .text(&marker.message)
+        .render()
+}
+
 /// Outcomes that must not wait behind a question to the user.
 fn is_outcome_report(kind: &str) -> bool {
     matches!(
@@ -1313,7 +1323,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
                 }
                 delivered_any = true;
             } else {
-                let text = report_text(&task, marker);
+                let text = desk_report_text(&task, marker);
                 let now = chrono::Utc::now().to_rfc3339();
                 let reply_thread = daemon
                     .store
@@ -1330,10 +1340,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
                     source_ref: Some(format!("task-report:{}:{}", task.id, marker.kind)),
                     priority: 30,
                     is_mention: false,
-                    summary: format!(
-                        "Task {} ({}) {}: {}",
-                        task.id, task.title, marker.kind, text
-                    ),
+                    summary: text,
                     payload: Some(serde_json::json!({
                         "task_id": task.id,
                         "kind": marker.kind,

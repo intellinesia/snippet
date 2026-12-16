@@ -281,6 +281,9 @@ struct SteerSessionArgs {
     #[serde(default)]
     allow_next_shell: bool,
     #[serde(default)]
+    resume: bool,
+    recovery_event: Option<String>,
+    #[serde(default)]
     note: String,
 }
 
@@ -527,12 +530,13 @@ impl Tool for SteerSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "steer_session".into(),
-            description: "A session your desk manages: profile sets its model; tool_mode (code|direct|inherit) applies next turn; allow_next_shell grants one shell command; to_agent hands it on.".into(),
+            description: "A session your desk manages: profile sets its model; resume=true with profile and re=<event> restarts idle task work once and confirms start; tool_mode (code|direct|inherit) applies next turn; allow_next_shell grants one shell command; to_agent hands it on.".into(),
             input_schema: schema(json!({
                 "session_id": {"type": "string"},
                 "profile": {"type": "string"},
                 "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"]},
                 "allow_next_shell": {"type": "boolean"},
+                "resume": {"type": "boolean"},
                 "to_agent": {"type": "string"},
                 "note": {"type": "string"}
             }), &["session_id"]),
@@ -560,6 +564,29 @@ impl Tool for SteerSession {
             .map(str::trim)
             .filter(|a| !a.is_empty());
         let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
+        if args.resume {
+            let (Some(profile), Some(event), None, None, false) = (
+                profile,
+                args.recovery_event.as_deref(),
+                to_agent,
+                tool_mode.as_ref(),
+                args.allow_next_shell,
+            ) else {
+                return Err(ToolError::msg(
+                    "resume requires only session_id, profile and re=<event>",
+                ));
+            };
+            let daemon =
+                crate::serve::live_daemon().ok_or_else(|| ToolError::msg("daemon unavailable"))?;
+            let result = daemon
+                .recover_work(&desk, &session, profile, event)
+                .await
+                .map_err(ToolError::msg)?;
+            crate::serve::config_routes::notify_models(Some(&session));
+            return Ok(ToolResult::success(
+                json!({"session":session,"profile":profile,"recovery":result}),
+            ));
+        }
         if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && !args.allow_next_shell
         {
             return Err(ToolError::msg(

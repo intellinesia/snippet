@@ -234,6 +234,7 @@ const ACP_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90)
 
 #[derive(Debug)]
 enum AcpOpenError {
+    Transport(String),
     Unloadable(String),
     Fatal(String),
 }
@@ -242,6 +243,17 @@ impl From<String> for AcpOpenError {
     fn from(e: String) -> Self {
         Self::Fatal(e)
     }
+}
+
+// Only pre-prompt transport failures are safe to replay on a fresh process.
+fn startup_retry(error: &AcpOpenError, retries: usize) -> Option<std::time::Duration> {
+    if !matches!(error, AcpOpenError::Transport(_)) {
+        return None;
+    }
+    [300, 1200]
+        .get(retries)
+        .copied()
+        .map(std::time::Duration::from_millis)
 }
 
 fn recover_unloadable(
@@ -255,7 +267,7 @@ fn recover_unloadable(
             session.restart();
             Ok(reason)
         }
-        AcpOpenError::Unloadable(e) | AcpOpenError::Fatal(e) => Err(e),
+        AcpOpenError::Transport(e) | AcpOpenError::Unloadable(e) | AcpOpenError::Fatal(e) => Err(e),
     }
 }
 
@@ -2305,7 +2317,7 @@ impl CodingHarness {
                 "clientInfo": {"name": "snippet", "title": "Snippet", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
-        .await?;
+        .await.map_err(AcpOpenError::Transport)?;
         if let Some(err) = init.get("error") {
             let msg = err
                 .get("message")
@@ -2355,7 +2367,8 @@ impl CodingHarness {
                 "session/new",
                 json!({"cwd": cwd, "mcpServers": mcp_servers}),
             )
-            .await?;
+            .await
+            .map_err(AcpOpenError::Transport)?;
             next_id += 1;
             created
         };
@@ -2474,6 +2487,7 @@ impl CodingHarness {
         let label = kind.label();
         let mut reopened: Option<String> = None;
         let mut recovered = false;
+        let mut transport_retries = 0;
         let (child, stdin, stderr, mut reader, account, acp_next_id, acp_supports_images) = loop {
             let prompt = self.cli_system_prompt(state, session);
             let account = kind.pooled_provider().and_then(crate::accounts::active);
@@ -2524,6 +2538,11 @@ impl CodingHarness {
                 Err(e) => {
                     let _ = child.start_kill();
                     drop(child);
+                    if let Some(delay) = startup_retry(&e, transport_retries) {
+                        transport_retries += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                     reopened = Some(recover_unloadable(session, &mut recovered, e)?);
                 }
             }
@@ -5171,14 +5190,20 @@ done
     }
 
     #[tokio::test]
-    async fn acp_other_handshake_failures_stay_fatal() {
+    async fn acp_transport_handshake_failures_are_retryable_not_unloadable() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut session = acp_session("acp-dead", Some("factual-answer"));
         let (result, _) = fake_handshake(dir.path(), "dead", &mut session).await;
-        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(AcpOpenError::Transport(_))),
+            "{result:?}"
+        );
         let mut session = acp_session("acp-newexit", None);
         let (result, methods) = fake_handshake(dir.path(), "newexit", &mut session).await;
-        assert!(matches!(result, Err(AcpOpenError::Fatal(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(AcpOpenError::Transport(_))),
+            "{result:?}"
+        );
         assert_eq!(methods, ["initialize", "session/new"]);
     }
 
@@ -5218,6 +5243,18 @@ done
             recover_unloadable(&mut session, &mut fresh, AcpOpenError::Fatal("boom".into()));
         assert_eq!(fatal, Err("boom".to_string()));
         assert!(!fresh && session.id.as_deref() == Some("fresh-1"));
+    }
+
+    #[test]
+    fn acp_startup_retries_only_before_prompt_and_stops() {
+        let e = AcpOpenError::Transport("Devin timed out during session/new".into());
+        assert!(startup_retry(&e, 0).unwrap() < startup_retry(&e, 1).unwrap());
+        assert_eq!(startup_retry(&e, 2), None);
+        assert_eq!(startup_retry(&AcpOpenError::Fatal("quota".into()), 0), None);
+        assert_eq!(
+            startup_retry(&AcpOpenError::Unloadable("load".into()), 0),
+            None
+        );
     }
 
     #[test]

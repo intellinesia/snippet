@@ -91,6 +91,7 @@ pub mod sidecar;
 mod tool_routes;
 mod transcribe;
 mod tunnel;
+mod work_recovery;
 pub(crate) use tunnel::find_cloudflared;
 pub mod ws;
 pub(crate) use ws::*;
