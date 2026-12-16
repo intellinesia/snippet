@@ -22,7 +22,6 @@ pub mod desk_inbox;
 pub mod followups;
 pub mod loose_ends;
 pub mod turns;
-pub mod watches;
 pub use turns::SessionMember;
 mod identity;
 pub mod leases;

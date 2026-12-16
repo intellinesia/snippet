@@ -1,14 +1,10 @@
-//! Delivers due `schedule_wake` rows as a `<wake>` envelope to the session that
+//! Delivers due `wake.once` rows as a `<wake>` envelope to the session that
 //! set them, opening an idle desk or work session first.
-
-use std::time::Duration;
 
 use serde_json::json;
 
 use super::Shared;
 use crate::coordination::followups::Followup;
-
-const TICK: Duration = Duration::from_secs(5);
 
 pub fn wake_envelope(f: &Followup) -> String {
     crate::envelope::Envelope::new("wake")
@@ -36,30 +32,27 @@ async fn deliver(d: &Shared, f: &Followup) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn followup_loop(d: Shared) {
-    let mut tick = tokio::time::interval(TICK);
-    loop {
-        tick.tick().await;
-        let now = crate::coordination::watches::now_rfc3339();
-        let due = match d.store.due_followups(&now, 20) {
-            Ok(due) => due,
-            Err(error) => {
-                eprintln!("[followups] due query failed: {error}");
-                continue;
-            }
-        };
-        for f in due {
-            let error = deliver(&d, &f).await.err();
-            if let Some(error) = &error {
-                eprintln!("[followups] {} for {} dropped: {error}", f.id, f.session_id);
-            }
-            let at = crate::coordination::watches::now_rfc3339();
-            if let Err(e) = d
-                .store
-                .mark_followup_delivered(&f.id, &at, error.as_deref())
-            {
-                eprintln!("[followups] mark {} delivered failed: {e}", f.id);
-            }
+/// Delivers every `once` wake that is due; called from the recurring tick loop.
+pub(super) async fn deliver_due(d: &Shared) {
+    let now = crate::coordination::followups::now_rfc3339();
+    let due = match d.store.due_followups(&now, 20) {
+        Ok(due) => due,
+        Err(error) => {
+            eprintln!("[followups] due query failed: {error}");
+            return;
+        }
+    };
+    for f in due {
+        let error = deliver(d, &f).await.err();
+        if let Some(error) = &error {
+            eprintln!("[followups] {} for {} dropped: {error}", f.id, f.session_id);
+        }
+        let at = crate::coordination::followups::now_rfc3339();
+        if let Err(e) = d
+            .store
+            .mark_followup_delivered(&f.id, &at, error.as_deref())
+        {
+            eprintln!("[followups] mark {} delivered failed: {e}", f.id);
         }
     }
 }

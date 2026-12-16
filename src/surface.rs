@@ -401,7 +401,7 @@ const CALLS: Surface = Surface {
 
 const WAKE: Surface = Surface {
     name: "wake",
-    intro: "Wakes: once, on a schedule, or from a watched script.",
+    intro: "Wakes: once or on a schedule.",
     acts: &[
         act(
             "once",
@@ -412,11 +412,6 @@ const WAKE: Surface = Surface {
             "every",
             "wake_schedule",
             "recurring wake with a brief (show, set, clear).",
-        ),
-        op(
-            "watch",
-            "watch",
-            "background script that wakes you on new output (poll or stream).",
         ),
         op(
             "automation",

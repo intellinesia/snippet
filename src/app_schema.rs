@@ -30,25 +30,29 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              state_json TEXT NOT NULL
          );
 
-         CREATE TABLE IF NOT EXISTS recurring_jobs (
+         -- `once` wakes are spent when last_run_at is set; `every` wakes recur by schedule_json.
+         CREATE TABLE IF NOT EXISTS wakes (
              id TEXT PRIMARY KEY NOT NULL,
-             title TEXT NOT NULL,
+             kind TEXT NOT NULL,
              session_id TEXT NOT NULL,
+             owner TEXT,
+             title TEXT NOT NULL DEFAULT '',
              prompt TEXT NOT NULL,
              plan_path TEXT,
-             schedule_json TEXT NOT NULL,
-             delivery TEXT NOT NULL,
-             enabled INTEGER NOT NULL,
+             schedule_json TEXT,
+             delivery TEXT NOT NULL DEFAULT '',
+             enabled INTEGER NOT NULL DEFAULT 1,
              next_run_at INTEGER NOT NULL,
              last_run_at INTEGER,
              last_error TEXT,
-             queued INTEGER NOT NULL,
+             queued INTEGER NOT NULL DEFAULT 0,
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              wake_json TEXT,
              last_result TEXT,
              report_group TEXT
          );
+         CREATE INDEX IF NOT EXISTS wakes_due ON wakes(kind, next_run_at);
 
          -- Durable notification feed, shared by `/notifications` and its replay alias.
          CREATE TABLE IF NOT EXISTS notification_sources (
