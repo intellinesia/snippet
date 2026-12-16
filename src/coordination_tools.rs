@@ -4368,12 +4368,10 @@ impl Tool for DeskEventRelease {
                 }
                 enqueue(
                     id,
-                    format!(
-                        "{caller} released the round in \"{title}\"{said}. Engage only if you add something, else event.noop."
-                    ),
+                    format!("{caller} released the round in \"{title}\"{said}."),
                     0,
                     false,
-                    wake.is_empty(),
+                    false,
                 )?;
                 told.push(id.to_string());
             }
@@ -4738,8 +4736,6 @@ impl Tool for DeskGuideTool {
 #[derive(Deserialize)]
 struct ProgressReportArgs {
     summary: String,
-    #[serde(default)]
-    wake: bool,
 }
 
 pub struct ProgressReportTool;
@@ -4748,14 +4744,8 @@ impl Tool for ProgressReportTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "progress_report".into(),
-            description: "Tell your desk what changed since your last update: a short delta (done, found, next, blockers), never a recap. wake: true only when the desk must act now.".into(),
-            input_schema: schema(
-                json!({
-                    "summary": {"type": "string"},
-                    "wake": {"type": "boolean", "description": "default false"}
-                }),
-                &["summary"],
-            ),
+            description: "Note on your board what changed since your last update: a short delta (done, found, next), never a recap. It never wakes your desk; when the desk must act, message.send it a question or blocker.".into(),
+            input_schema: schema(json!({"summary": {"type": "string"}}), &["summary"]),
         }
     }
 
@@ -4782,13 +4772,27 @@ impl Tool for ProgressReportTool {
             None => args.summary.trim().to_string(),
         };
         let key = progress_key(ctx).unwrap_or_else(|| session.clone());
-        let event = db
-            .record_session_progress_report(&key, &desk, &summary, args.wake, &now_rfc3339())
+        let now = now_rfc3339();
+        let (_, task) = crate::progress::working_as(ctx, &session);
+        let workspace = ctx.workspace_root().display().to_string();
+        let entry = db
+            .record_board_entry(
+                &desk,
+                crate::coordination::BoardEntryKind::Progress,
+                &crate::coordination::NewBoardEntry {
+                    session_id: Some(&session),
+                    workspace: Some(&workspace),
+                    summary: &summary,
+                    correlation_id: task.as_deref(),
+                    created_at: &now,
+                },
+            )
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        db.mark_session_progress_reported(&key, &now)
             .map_err(|e| ToolError::msg(e.to_string()))?;
         Ok(ToolResult::success(json!({
-            "event_id": event.id,
-            "to": desk,
-            "wake": event.wake,
+            "board_entry": entry,
+            "agent": desk,
         })))
     }
 }
@@ -7194,7 +7198,7 @@ mod group_round_tool_tests {
     }
 
     #[tokio::test]
-    async fn progress_report_reaches_the_managing_desk_in_order() {
+    async fn progress_report_lands_on_the_board_and_never_wakes_the_desk() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = setup(dir.path());
         db.import_session(
@@ -7209,41 +7213,34 @@ mod group_round_tool_tests {
             .unwrap()
             .with_durable_session_id("work-1")
             .with_store_path(dir.path().join("snippet.db"));
-        for round in 0..3 {
+        for _ in 0..3 {
             db.record_session_tool_round("work-1", None, &chrono::Utc::now().to_rfc3339())
                 .unwrap();
-            let _ = round;
         }
-        let first = ProgressReportTool
-            .execute(&ctx, json!({"summary": "parser done"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            first.value["data"]["to"],
-            crate::coordination::SNIPPET_AGENT_ID
-        );
-        assert_eq!(first.value["data"]["wake"], false);
-        let second = ProgressReportTool
-            .execute(&ctx, json!({"summary": "tests pass", "wake": true}))
-            .await
-            .unwrap();
-        let open = db
-            .list_open_desk_events(crate::coordination::SNIPPET_AGENT_ID, 10)
-            .unwrap();
-        let ids: Vec<&str> = open.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                first.value["data"]["event_id"].as_str().unwrap(),
-                second.value["data"]["event_id"].as_str().unwrap()
-            ]
-        );
+        let desk_id = crate::coordination::SNIPPET_AGENT_ID;
+        for summary in ["parser done", "tests pass"] {
+            let out = ProgressReportTool
+                .execute(&ctx, json!({"summary": summary, "wake": true}))
+                .await
+                .unwrap();
+            assert_eq!(out.value["data"]["agent"], desk_id);
+        }
         assert!(
-            open[0].summary.contains("r3: parser done"),
-            "{}",
-            open[0].summary
+            db.list_open_desk_events(desk_id, 10).unwrap().is_empty(),
+            "a progress report is not a desk event"
         );
-        assert!(open[1].wake);
+        let board: Vec<String> = db
+            .read_board(desk_id, &Default::default(), 10)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == "progress")
+            .map(|row| row.summary)
+            .collect();
+        assert_eq!(board, vec!["tests pass", "parser done"]);
+        let (_, since) = db
+            .record_session_tool_round("work-1", None, &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        assert_eq!(since, 1, "the report restarts the nudge count");
         assert!(
             ProgressReportTool
                 .execute(&desk(dir.path(), "a"), json!({"summary": "x"}))

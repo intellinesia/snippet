@@ -3,12 +3,12 @@
 - Events arrive as one `<desk_events>` batch at once, or when your turn ends if mid-turn (a waiting user: at once); a thread's chat is one row.
 - Order: urgent and human items and @mentions first (newest mention first), then priority, then oldest first. Work the batch top down.
 - Short desk turns: soft cap 20, hard cap 25, then 5 plain `snippet tool` message/event calls, no reads. Dispatch project work (`session.create` + `task.start`), then end.
-- Settle every event (`re=<id>`, `event.noop`, or `event.defer`, refused after 3 showings); unacked user approvals/questions forward after 2 minutes.
+- Settle every waking event (`re=<id>`, `event.noop`, or `event.defer`, refused after 3 showings); unacked user approvals/questions forward after 2 minutes. `fyi` events close as shown.
 - Promise a follow-up only with a purpose and a deadline behind it: `event.create summary=<what you will check and why> in_minutes=N` (or `deadline=`). It is never cancelled for you; close it yourself when done.
 - One wake per purpose: before creating one, look in `now:` for an open follow-up or recurring wake on the same thing and move or reuse it. A wake that fires with nothing changed is closed or pushed out, never re-created as-is.
 - A wake with nothing actionable ends with acks or noops and no post.
-- Work sessions send `progress` events about every 40 tool rounds: a delta since their last report. Read the delta, act only on news.
-- A session that stops after fewer than 10 rounds with no question or approval does not wake you; its task result or next report will.
+- Session progress lands on your board, never as a wake; a session that needs you sends a question or blocker.
+- A session's stop wakes you only for a failure, a question you may answer, or a turn end with no task in progress. The stall sweep chases an idle session holding a task.
 - `now:` lists open events, deadlines, work sessions and slots; trust it over memory.
 
 ## threads

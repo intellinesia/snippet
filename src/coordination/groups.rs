@@ -2210,25 +2210,6 @@ impl Store {
             },
             &now,
         )?;
-        self.enqueue_desk_event(
-            &super::desk_inbox::NewDeskEvent {
-                agent_id: by_agent.to_string(),
-                kind: "round".into(),
-                thread_id: Some(thread_id.to_string()),
-                reply_thread: Some(thread_id.to_string()),
-                priority: 0,
-                summary: format!(
-                    "You assigned the round in \"{title}\" to {to_agent}; it owes the first post. Stay silent unless it escalates or stalls back to you."
-                ),
-                payload: Some(serde_json::json!({
-                    "round_id": round.round_id,
-                    "assigned_to": to_agent,
-                })),
-                wake: false,
-                ..Default::default()
-            },
-            &now,
-        )?;
         Ok(Some(round))
     }
 
@@ -3358,13 +3339,7 @@ mod round_tests {
         );
 
         let a = open_events(&db, "a");
-        assert_eq!(a.len(), 1, "{a:?}");
-        assert_eq!(a[0].kind, "round");
-        assert!(!a[0].wake, "the assigner keeps only a quiet note");
-        assert!(
-            a.iter().all(|e| e.payload.get("awaits_reply").is_none()),
-            "the assigner owes nothing"
-        );
+        assert!(a.is_empty(), "the assigner is not told of its own act: {a:?}");
 
         let b = open_events(&db, "b");
         assert_eq!(b.len(), 1);

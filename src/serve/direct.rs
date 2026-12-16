@@ -871,6 +871,9 @@ pub(crate) fn desk_events_envelope(
         if e.is_mention {
             attrs.push(("mention", "yes"));
         }
+        if crate::coordination::desk_inbox::is_fyi(e) {
+            attrs.push(("fyi", "yes"));
+        }
         if awaits_user_reply(e) {
             attrs.push(("user_waiting", "yes"));
         }
@@ -915,7 +918,7 @@ pub(crate) fn desk_events_envelope(
     envelope
         .child(
             "note",
-            "Handle these in order via bash (`snippet tool <name> key=value`, `--list`). Pass re=<id> (comma-separated for several) on the call that handles an event and it is acked when the call succeeds; event.noop closes ones that need nothing, event.defer brings one back later. An approval or question you do not ack reaches the user as an automatic notice.",
+            "Handle these in order via bash (`snippet tool <name> key=value`, `--list`). Pass re=<id> (comma-separated for several) on the call that handles an event and it is acked when the call succeeds; event.noop closes ones that need nothing, event.defer brings one back later; fyi events are already closed. An approval or question you do not ack reaches the user as an automatic notice.",
         )
         .render()
 }
@@ -1139,6 +1142,29 @@ pub(crate) fn stop_notifies(status: &str, why: Option<&crate::harness::StatusWhy
     }
 }
 
+/// Held asks reach the user by fallback and idle task holders by the stall sweep, so only these wake.
+fn stop_wakes_desk(
+    store: &crate::store::Store,
+    session_id: &str,
+    status: &str,
+    desk_decides: bool,
+    held: bool,
+) -> bool {
+    match status {
+        "failed" => true,
+        _ if desk_decides => true,
+        "waiting_for_input" => !held,
+        "idle" => store
+            .tasks_worked_in(
+                session_id,
+                Some(&crate::coordination::TaskStatus::InProgress),
+            )
+            .map(|tasks| tasks.is_empty())
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
 pub(crate) fn relay_stop(
     store: &crate::store::Store,
     session_id: &str,
@@ -1177,6 +1203,7 @@ pub(crate) fn relay_stop(
         .map(super::autonomy::question_text)
         .filter(|q| !q.trim().is_empty());
     let approval = pending_approval(state);
+    let approval_pending = approval.is_some();
     if question.is_none() && approval.is_none() && !stop_notifies(status, state.why.as_ref()) {
         return;
     }
@@ -1200,6 +1227,7 @@ pub(crate) fn relay_stop(
     if let Some(text) = last_said {
         envelope = envelope.child("last_said", text);
     }
+    let mut desk_decides = false;
     let mut note =
         format!("a session you manage stopped. message.send to session:{session_id} reaches it.");
     if let Some((index, summary)) = approval {
@@ -1243,6 +1271,7 @@ pub(crate) fn relay_stop(
             .and_then(desk_answer_refusal)
         {
             None => {
+                desk_decides = true;
                 envelope = envelope.attr("desk_may_answer", "yes");
                 note.push_str(" task.answer answers its question for the user.");
             }
@@ -1258,6 +1287,16 @@ pub(crate) fn relay_stop(
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), json!("status"));
     extra.insert("auto".into(), json!("session_stopped"));
+    extra.insert(
+        "wake".into(),
+        json!(stop_wakes_desk(
+            store,
+            session_id,
+            status,
+            desk_decides,
+            question.is_some() || approval_pending
+        )),
+    );
     if let Err(error) = store.send_direct_message_typed(
         ("session", session_id),
         ("agent", &desk),
@@ -2114,7 +2153,14 @@ fn enqueue_direct_for_desk(
         summary,
         payload: Some(payload),
         deadline_at: None,
-        wake: !(auto == Some("session_stopped") && body.contains("<held_for_user>")),
+        wake: match auto {
+            Some("session_stopped") => event
+                .payload
+                .get("wake")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(!body.contains("<held_for_user>")),
+            _ => true,
+        },
     };
     store
         .enqueue_desk_event(&desk_event, &now)
@@ -4268,6 +4314,71 @@ mod tests {
             2,
             "a turn that ends without a report reaches the desk"
         );
+    }
+
+    #[test]
+    fn a_stop_wakes_the_desk_only_when_the_desk_must_act() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let wakes = |status: &str, decides: bool, held: bool| {
+            super::stop_wakes_desk(&store, "s1", status, decides, held)
+        };
+        assert!(wakes("failed", false, false), "a failure wakes");
+        assert!(
+            wakes("waiting_for_input", true, true),
+            "a question the desk may answer wakes"
+        );
+        assert!(
+            !wakes("waiting_for_input", false, true),
+            "a held approval or question waits for its fallback"
+        );
+        assert!(!wakes("interrupted", false, false));
+        assert!(
+            wakes("idle", false, false),
+            "a turn end with no task is the reply"
+        );
+
+        let mut task = crate::coordination::Task::filed_by_human(
+            "t1".into(),
+            "T".into(),
+            "d".into(),
+            "s1".into(),
+            0,
+            "2026-01-01T00:00:00Z".into(),
+        );
+        task.status = crate::coordination::TaskStatus::InProgress;
+        task.reporting_session = Some("s1".into());
+        store.create_task(&task).unwrap();
+        assert!(
+            !wakes("idle", false, false),
+            "an idle session holding a task is the stall sweep's"
+        );
+
+        for (sequence, wake) in [(1, true), (2, false)] {
+            let relay = crate::coordination::types::CoordinationEvent {
+                event_id: format!("e{sequence}"),
+                thread_id: "direct:agent:a|session:s1".into(),
+                partition_key: "thread:direct:agent:a|session:s1".into(),
+                sequence,
+                event_type: "direct_message.sent".into(),
+                actor_kind: "session".into(),
+                actor_id: "s1".into(),
+                payload_version: 1,
+                payload: json!({"body": "<session_stopped/>", "auto": "session_stopped", "wake": wake}),
+                causation_id: None,
+                correlation_id: None,
+                idempotency_key: format!("k{sequence}"),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            };
+            super::enqueue_direct_for_desk(&store, "a", &relay).unwrap();
+            let open = store.list_open_desk_events("a", 10).unwrap();
+            assert_eq!(
+                (open.len(), open[0].kind.as_str(), open[0].wake),
+                (1, "session", wake)
+            );
+            store
+                .resolve_desk_events("a", &[open[0].id.clone()], "noop", "2026-01-01T00:00:00Z")
+                .unwrap();
+        }
     }
 
     #[test]

@@ -710,7 +710,7 @@ fn progress_nudge(rounds: u64, since: u64) -> String {
         .child(
             "note",
             format!(
-                "{since} tool rounds since your last update to your desk. Send it a concise delta now (done, found, next, blockers; no recap): `snippet tool progress.report summary=\"...\"`, with wake=true if the desk needs feedback or must act now. Then carry on."
+                "{since} tool rounds since your last update to your desk. Send it a concise delta now (done, found, next, blockers; no recap): `snippet tool progress.report summary=\"...\"`. It lands on the desk's board without waking it; if the desk must act, message.send it a question or blocker. Then carry on."
             ),
         )
         .render()
