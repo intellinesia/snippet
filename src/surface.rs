@@ -842,9 +842,9 @@ pub fn lower_dotted(name: &str, args: &Value) -> Result<Option<(String, Value)>,
     let Some((surface, action)) = name.split_once('.') else {
         return Ok(None);
     };
-    if !is_surface(surface) {
+    let Some(surface_def) = find_surface(surface) else {
         return Ok(None);
-    }
+    };
     let mut map = match args {
         Value::Object(m) => m.clone(),
         Value::Null => serde_json::Map::new(),
@@ -858,8 +858,21 @@ pub fn lower_dotted(name: &str, args: &Value) -> Result<Option<(String, Value)>,
     {
         map.insert("op".to_string(), caller_op);
     }
+    let caller_action = map.remove("action");
     map.insert("action".to_string(), Value::String(action.to_string()));
-    lower(surface, &Value::Object(map))
+    let lowered = lower(surface, &Value::Object(map))?;
+    let Some((internal, mut args)) = lowered else {
+        return Ok(None);
+    };
+    if let Some(value) = caller_action
+        && let Some(act) = surface_def.acts.iter().find(|a| a.action == action)
+        && act.fixed.is_none()
+        && !act.op
+        && let Some(obj) = args.as_object_mut()
+    {
+        obj.insert("action".to_string(), value);
+    }
+    Ok(Some((internal, args)))
 }
 
 /// Dotted surface.action definitions for Desk's CLI-backed tools (`snippet tool`).
@@ -1327,6 +1340,22 @@ mod tests {
         assert_eq!(
             (internal.as_str(), args),
             ("progress_report", json!({"summary": "s"}))
+        );
+        let (settle_internal, settle_args) =
+            lower_dotted("task.settle", &json!({"task_id": "t1", "action": "retry"}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(settle_internal, "settle_blocked_task");
+        assert_eq!(settle_args, json!({"task_id": "t1", "action": "retry"}));
+        let (_, settle_args) = lower_dotted(
+            "task.settle",
+            &json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            settle_args,
+            json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
         );
         assert_eq!(lead_names.len(), 15);
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
