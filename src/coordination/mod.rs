@@ -18,6 +18,7 @@ pub mod last_message;
 pub mod typed;
 pub use last_message::LastMessage;
 pub mod desk_fallbacks;
+pub mod due;
 pub mod desk_inbox;
 pub mod followups;
 pub mod loose_ends;

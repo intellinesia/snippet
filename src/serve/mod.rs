@@ -53,6 +53,7 @@ pub(crate) use config_routes::*;
 mod coordination;
 pub use coordination::{COORDINATION_THREAD, queue_coordination_wake};
 mod direct;
+mod due;
 pub(crate) use direct::{
     desk_answer, human_dm_thread, post_to_human, relay_desk_reply, relay_question, relay_restart,
     relay_stop,
@@ -1276,7 +1277,7 @@ pub async fn run_serve(
         tokio::spawn(async move { direct::direct_dispatch_loop(d).await });
         tokio::spawn(async move { groups::group_dispatch_loop(groups_d).await });
         let restart_d = fallback_d.clone();
-        tokio::spawn(async move { direct::desk_fallback_loop(fallback_d).await });
+        tokio::spawn(async move { due::due_loop(fallback_d).await });
         tokio::spawn(async move { direct::restart_continuation(restart_d).await });
         tokio::spawn(crate::bg::watch_loop());
     }

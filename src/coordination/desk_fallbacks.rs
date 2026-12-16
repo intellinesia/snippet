@@ -1,10 +1,11 @@
 //! Notices a desk was told about and is expected to pass on to the user. When
-//! the desk stays silent past `due_at`, `serve::direct::desk_fallback_loop`
+//! the desk stays silent past `due_at`, the `serve::due` engine
 //! posts the notice itself, labelled as automatic.
 
-use rusqlite::params;
-
+use super::due::DueRow;
 use super::{Store, StoreError};
+
+pub const KIND: &str = "desk_fallback";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeskFallback {
@@ -20,73 +21,54 @@ pub struct DeskFallback {
     pub due_at: String,
 }
 
-const COLUMNS: &str =
-    "key, desk, session_id, what, event_index, body, extra_json, created_at, due_at";
-
-fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeskFallback> {
-    let extra: String = row.get(6)?;
-    Ok(DeskFallback {
-        key: row.get(0)?,
-        desk: row.get(1)?,
-        session_id: row.get(2)?,
-        what: row.get(3)?,
-        event_index: row.get::<_, i64>(4)? as usize,
-        body: row.get(5)?,
-        extra: serde_json::from_str(&extra).unwrap_or_default(),
-        created_at: row.get(7)?,
-        due_at: row.get(8)?,
-    })
+pub(crate) fn from_due(due: DueRow) -> DeskFallback {
+    let field = |name: &str| due.payload.get(name).cloned().unwrap_or_default();
+    DeskFallback {
+        key: due.key,
+        desk: due.owner,
+        session_id: due.subject,
+        what: field("what").as_str().unwrap_or_default().to_string(),
+        event_index: field("event_index").as_u64().unwrap_or_default() as usize,
+        body: field("body").as_str().unwrap_or_default().to_string(),
+        extra: field("extra").as_object().cloned().unwrap_or_default(),
+        created_at: due.created_at,
+        due_at: due.due_at,
+    }
 }
 
 impl Store {
     /// Idempotent per key: a re-persist of the same stop schedules nothing new.
     pub fn schedule_desk_fallback(&self, f: &DeskFallback) -> Result<(), StoreError> {
-        let extra = serde_json::Value::Object(f.extra.clone()).to_string();
-        self.with_connection(|conn| {
-            conn.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO desk_fallbacks ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-                ),
-                params![
-                    f.key,
-                    f.desk,
-                    f.session_id,
-                    f.what,
-                    f.event_index as i64,
-                    f.body,
-                    extra,
-                    f.created_at,
-                    f.due_at
-                ],
-            )
-            .map(|_| ())
+        self.schedule_due(&DueRow {
+            key: f.key.clone(),
+            kind: KIND.into(),
+            owner: f.desk.clone(),
+            subject: f.session_id.clone(),
+            due_at: f.due_at.clone(),
+            payload: serde_json::json!({
+                "what": f.what,
+                "event_index": f.event_index,
+                "body": f.body,
+                "extra": f.extra,
+            }),
+            created_at: f.created_at.clone(),
         })
     }
 
+    #[cfg(test)]
     pub fn due_desk_fallbacks(
         &self,
         now: &str,
         limit: u32,
     ) -> Result<Vec<DeskFallback>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM desk_fallbacks
-                 WHERE done_at IS NULL AND due_at <= ?1 ORDER BY due_at LIMIT ?2"
-            ))?;
-            let rows = stmt
-                .query_map(params![now, limit], row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
+        Ok(self
+            .due_rows(KIND, now, limit)?
+            .into_iter()
+            .map(from_due)
+            .collect())
     }
 
     pub fn finish_desk_fallback(&self, key: &str, now: &str) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE desk_fallbacks SET done_at = ?2 WHERE key = ?1",
-                params![key, now],
-            )
-            .map(|_| ())
-        })
+        self.finish_due(key, now)
     }
 }

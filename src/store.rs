@@ -187,7 +187,26 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     add_missing_columns(connection)?;
     create_schema(connection)?;
     fold_wakes(connection)?;
-    fold_leases(connection)
+    fold_leases(connection)?;
+    fold_desk_fallbacks(connection)
+}
+
+/// Keep settled keys too so re-persisting a stop cannot replay it.
+fn fold_desk_fallbacks(connection: &Connection) -> Result<(), rusqlite::Error> {
+    if table_columns(connection, "desk_fallbacks")?.is_empty() {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "BEGIN;
+         INSERT INTO due_rows (key, kind, owner, subject, due_at, payload_json, created_at, done_at)
+         SELECT key, 'desk_fallback', desk, session_id, due_at,
+                json_object('what', what, 'event_index', event_index, 'body', body,
+                            'extra', json(CASE WHEN json_valid(extra_json) THEN extra_json ELSE '{}' END)),
+                created_at, done_at
+         FROM desk_fallbacks;
+         DROP TABLE desk_fallbacks;
+         COMMIT;",
+    )
 }
 
 /// Moves each seat's latest fencing token from `session_leases` onto its roster
@@ -382,6 +401,44 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn fallback_migration_preserves_due_time_claims_and_settled_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                r#"
+            CREATE TABLE desk_fallbacks(key TEXT PRIMARY KEY, desk, session_id, what, event_index,
+                body, extra_json, created_at, due_at, done_at);
+            INSERT INTO desk_fallbacks VALUES
+                ('a','desk','s','approval',7,'ask','{"flag":true}','t0','t2',NULL),
+                ('b','desk','s','question',8,'done','{}','t0','t1','t1');
+        "#,
+            )
+            .unwrap();
+        let db = Store::open(&path).unwrap();
+        let kind = crate::coordination::desk_fallbacks::KIND;
+        assert!(db.claim_due(kind, "t1", 20).unwrap().is_empty());
+        let mut due = db.due_desk_fallbacks("t2", 20).unwrap();
+        assert_eq!(due.len(), 1);
+        let mut f = due.pop().unwrap();
+        assert_eq!(f.event_index, 7);
+        assert_eq!(f.extra["flag"], true);
+        f.key = "b".into();
+        db.schedule_desk_fallback(&f).unwrap();
+        assert_eq!(db.claim_due(kind, "t2", 20).unwrap().len(), 1);
+        assert!(db.claim_due(kind, "t2", 20).unwrap().is_empty());
+        db.with_connection(|c| {
+            assert!(table_columns(c, "desk_fallbacks")?.is_empty());
+            c.execute_batch("UPDATE due_rows SET claimed_until = 0")
+        })
+        .unwrap();
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert_eq!(db.claim_due(kind, "t3", 20).unwrap()[0].key, "a");
     }
 
     #[test]
