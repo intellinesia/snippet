@@ -262,10 +262,6 @@ fn delegate_task_tool() -> NativeToolDefinition {
                     "items": {"type": "string"},
                     "description": "Full-access lanes: the files or directories the lane may change. Edits elsewhere are refused; overlapping a running lane's paths is refused."
                 },
-                "agent": {
-                    "type": "string",
-                    "description": "Optional specialized agent identity for this lane (e.g. 'rust-pr-reviewer')."
-                },
                 "profile": {
                     "type": "string",
                     "description": "A name from delegate.profiles; omitted, the lane runs on your profile."
@@ -291,8 +287,6 @@ pub struct DelegateBrief {
     pub review_of: Option<String>,
     /// Strip the lane's file-mutation tools (investigation lanes).
     pub read_only: bool,
-    /// Specialized agent identity.
-    pub agent: Option<String>,
     /// Optional inference profile name.
     pub profile: Option<String>,
     /// Paths a writing lane will change; edits outside them are refused.
@@ -319,12 +313,6 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
     if review_of.is_some() && lane_id.is_some() {
         return Err("review_of starts a new lane; omit lane_id".to_string());
     }
-    let agent = arguments
-        .get("agent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let profile = arguments
         .get("profile")
         .and_then(Value::as_str)
@@ -391,7 +379,6 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         lane_id,
         review_of,
         read_only,
-        agent,
         profile,
         paths: arguments
             .get("paths")
@@ -531,22 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_delegate_brief_with_agent() {
-        let payload = json!({
-            "title": "security audit",
-            "description": "Inspect all authentication endpoints and verify timing-safe token comparison is applied.",
-            "access": "read_only",
-            "agent": "security"
-        });
-        let brief = parse_delegate_brief(&payload).expect("should parse");
-        assert_eq!(brief.title, "security audit");
-        assert_eq!(brief.read_only, true);
-        assert_eq!(brief.agent.as_deref(), Some("security"));
-        assert!(brief.lane_id.is_none());
-    }
-
-    #[test]
-    fn test_parse_delegate_brief_without_agent() {
+    fn test_parse_delegate_brief_defaults() {
         let payload = json!({
             "title": "refactor handlers",
             "description": "Refactor route handlers to use the shared error type and return structured responses."
@@ -554,7 +526,6 @@ mod tests {
         let brief = parse_delegate_brief(&payload).expect("should parse");
         assert_eq!(brief.title, "refactor handlers");
         assert_eq!(brief.read_only, false);
-        assert_eq!(brief.agent, None);
         assert_eq!(brief.profile, None);
     }
 

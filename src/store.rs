@@ -183,9 +183,35 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 /// Order matters only in that `agents` must exist before anything referencing it;
 /// the domains are otherwise independent.
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DROP TABLE IF EXISTS outbox", [])?;
+    retire_dead_schema(connection)?;
     add_missing_columns(connection)?;
     create_schema(connection)
+}
+
+fn retire_dead_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute_batch(
+        "DROP TABLE IF EXISTS outbox;
+         DROP TABLE IF EXISTS lane_offers;
+         DROP TABLE IF EXISTS managed_sessions;
+         DROP TABLE IF EXISTS slot_claims;
+         DROP TABLE IF EXISTS goals;
+         DROP TABLE IF EXISTS agent_shapes;
+         DROP TABLE IF EXISTS group_snoozes;
+         DROP TABLE IF EXISTS tool_intents;
+         DROP INDEX IF EXISTS tasks_goal;",
+    )?;
+    let tasks = table_columns(connection, "tasks")?;
+    for column in [
+        "goal_id",
+        "origin_thread",
+        "origin_attention",
+        "origin_attention_event",
+    ] {
+        if tasks.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+            connection.execute(&format!("ALTER TABLE tasks DROP COLUMN \"{column}\""), [])?;
+        }
+    }
+    Ok(())
 }
 
 fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
@@ -194,7 +220,6 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::app_schema::ensure(connection)?;
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;
-    crate::lane_offers::ensure_schema(connection)?;
     crate::reflection::ensure_schema(connection)?;
     Ok(())
 }
@@ -276,7 +301,7 @@ mod tests {
         let db = Store::open(&path).unwrap();
         db.with_connection(|c| {
             let tasks = table_columns(c, "tasks")?;
-            assert!(tasks.iter().any(|n| n == "goal_id"));
+            assert!(tasks.iter().any(|n| n == "expected_minutes"));
             assert!(tasks.iter().any(|n| n == "work_plan_json"));
             assert!(
                 table_columns(c, "agent_board")?

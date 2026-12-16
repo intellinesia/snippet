@@ -54,14 +54,13 @@ use theme::*;
 use transcript::*;
 
 /// avoid duplication.
-const HIDDEN_TOOL_ROWS: [&str; 9] = [
+const HIDDEN_TOOL_ROWS: [&str; 8] = [
     "terminate_loop",
     "update_plan",
     "notify_user",
     "ask_user",
     "delegate_task",
     "cancel_delegated_task",
-    "complete_goal",
     "monitor",
     "present_file",
 ];

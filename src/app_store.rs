@@ -1,4 +1,4 @@
-//! App-level stores: managed sessions, control settings, recurring jobs, and the
+//! App-level stores: control settings, recurring jobs, and the
 //! notification journal.
 //!
 //! These were JSON files under `~/.snippet`. They live in the same SQLite
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::lead::{ControlSettings, ManagedSession, SessionStatus};
+use crate::lead::ControlSettings;
 use crate::recurring::{Delivery, RecurringJob, RecurringRun, Schedule};
 use crate::store::{Store, StoreError};
 
@@ -36,85 +36,7 @@ fn encode<T: Serialize>(what: &str, value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|e| StoreError::AppDecode(format!("encode {what}: {e}")))
 }
 
-/// The persisted spelling of a session status.
-fn status_str(status: &SessionStatus) -> &'static str {
-    match status {
-        SessionStatus::Active => "active",
-        SessionStatus::Archived => "archived",
-    }
-}
-
-fn status_from(raw: &str) -> SessionStatus {
-    match raw {
-        "archived" => SessionStatus::Archived,
-        _ => SessionStatus::Active,
-    }
-}
-
 impl Store {
-    // ---- managed sessions -------------------------------------------------
-
-    pub fn upsert_managed_session(&self, session: &ManagedSession) -> Result<(), StoreError> {
-        let tags = encode("session tags", &session.tags)?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO managed_sessions
-                   (id, label, workspace, status, created_at, updated_at, tags_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                   label = excluded.label,
-                   workspace = excluded.workspace,
-                   status = excluded.status,
-                   updated_at = excluded.updated_at,
-                   tags_json = excluded.tags_json",
-                params![
-                    session.id,
-                    session.label,
-                    session.workspace.to_string_lossy(),
-                    status_str(&session.status),
-                    session.created_at as i64,
-                    session.updated_at as i64,
-                    tags,
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn get_managed_session(&self, id: &str) -> Result<Option<ManagedSession>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, label, workspace, status, created_at, updated_at, tags_json
-                 FROM managed_sessions WHERE id = ?1",
-            )?;
-            let mut rows = stmt.query_map(params![id], managed_session_from_row)?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
-        })
-    }
-
-    /// Every managed session, optionally only the active ones.
-    ///
-    /// Newest first: the UI lists recent work, and an unordered read would
-    /// reshuffle between refreshes.
-    pub fn list_managed_sessions(
-        &self,
-        active_only: bool,
-    ) -> Result<Vec<ManagedSession>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, label, workspace, status, created_at, updated_at, tags_json
-                 FROM managed_sessions
-                 WHERE (?1 = 0 OR status = 'active')
-                 ORDER BY created_at DESC, id",
-            )?;
-            let rows = stmt.query_map(params![active_only as i64], managed_session_from_row)?;
-            rows.collect()
-        })
-    }
-
     // ---- control settings -------------------------------------------------
 
     pub fn load_control_settings(&self) -> Result<ControlSettings, StoreError> {
@@ -514,20 +436,6 @@ fn delivery_from(raw: &str) -> Delivery {
         "message" => Delivery::Message,
         _ => Delivery::Goal,
     }
-}
-
-fn managed_session_from_row(row: &rusqlite::Row<'_>) -> Result<ManagedSession, rusqlite::Error> {
-    let raw_tags: String = row.get(6)?;
-    let tags = serde_json::from_str(&raw_tags).unwrap_or_default();
-    Ok(ManagedSession {
-        id: row.get(0)?,
-        label: row.get(1)?,
-        workspace: PathBuf::from(row.get::<_, String>(2)?),
-        status: status_from(&row.get::<_, String>(3)?),
-        created_at: row.get::<_, i64>(4)? as u64,
-        updated_at: row.get::<_, i64>(5)? as u64,
-        tags,
-    })
 }
 
 fn recurring_job_from_row(row: &rusqlite::Row<'_>) -> Result<RecurringJob, rusqlite::Error> {

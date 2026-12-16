@@ -1,5 +1,4 @@
-//! A desk's parallelism: how many work sessions it runs at once, the claims it
-//! queues for a free slot, and the per-session tool-round counters behind delta
+//! A desk's parallelism: how many work sessions it runs at once, and the per-session tool-round counters behind delta
 //! progress reports and the stop filter.
 
 use rusqlite::{OptionalExtension, params};
@@ -9,12 +8,8 @@ use super::desk_inbox::{DeskEvent, NewDeskEvent, normalize_ts};
 use super::{Store, StoreError};
 
 pub const MAX_PARALLEL: u32 = 6;
-pub const SLOT_GRANT_MINUTES: i64 = 10;
-pub const SLOT_WAIT_HOURS: i64 = 24;
 pub const PROGRESS_EVERY_ROUNDS: u64 = 40;
-const SLOT_FREE_PRIORITY: i64 = 20;
 pub const SLOTS_PAUSED_PRIORITY: i64 = 60;
-pub const PAUSE_SAFETY_NET_MINUTES: i64 = 10;
 pub const RESTART_INTERRUPTED_PRIORITY: i64 = 40;
 
 /// A live work session the desk could pause, with what protects it.
@@ -79,43 +74,6 @@ pub struct DeskParallelism {
     pub source: String,
     pub basis_profile: Option<String>,
     pub basis_window: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlotClaim {
-    pub id: String,
-    pub agent_id: String,
-    pub requested_for: Option<String>,
-    pub status: String,
-    pub granted_at: Option<String>,
-    pub expires_at: Option<String>,
-    pub consumed_at: Option<String>,
-    pub created_at: String,
-}
-
-const CLAIM_COLUMNS: &str =
-    "id, agent_id, requested_for, status, granted_at, expires_at, consumed_at, created_at";
-
-fn claim_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SlotClaim> {
-    Ok(SlotClaim {
-        id: row.get(0)?,
-        agent_id: row.get(1)?,
-        requested_for: row.get(2)?,
-        status: row.get(3)?,
-        granted_at: row.get(4)?,
-        expires_at: row.get(5)?,
-        consumed_at: row.get(6)?,
-        created_at: row.get(7)?,
-    })
-}
-
-fn shift(now: &str, delta: chrono::Duration) -> Result<String, StoreError> {
-    chrono::DateTime::parse_from_rfc3339(now)
-        .map(|t| {
-            (t.with_timezone(&chrono::Utc) + delta)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        })
-        .map_err(|e| StoreError::InvalidInput(e.to_string()))
 }
 
 impl Store {
@@ -218,186 +176,6 @@ impl Store {
             )
             .map(|n| n.max(0) as u32)
         })
-    }
-
-    /// Granted claims still inside their window: slots held for a start.
-    pub fn reserved_slots(&self, agent_id: &str, now: &str) -> Result<u32, StoreError> {
-        let now = normalize_ts(now)?;
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM slot_claims WHERE agent_id = ?1 AND status = 'granted' AND expires_at > ?2",
-                params![agent_id, now],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n.max(0) as u32)
-        })
-    }
-
-    /// One waiting claim per agent and purpose; asking again returns it.
-    pub fn request_slot_claim(
-        &self,
-        agent_id: &str,
-        requested_for: Option<&str>,
-        now: &str,
-    ) -> Result<SlotClaim, StoreError> {
-        let now = normalize_ts(now)?;
-        let requested_for = requested_for.map(str::trim).filter(|s| !s.is_empty());
-        let existing = self.with_connection(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {CLAIM_COLUMNS} FROM slot_claims WHERE agent_id = ?1 AND status IN ('waiting', 'granted')
-                     AND requested_for IS ?2 ORDER BY created_at LIMIT 1"
-                ),
-                params![agent_id, requested_for],
-                claim_row,
-            )
-            .optional()
-        })?;
-        if let Some(existing) = existing {
-            return Ok(existing);
-        }
-        let raw = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("slot-{}", &raw[..10]);
-        self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO slot_claims (id, agent_id, requested_for, status, created_at) VALUES (?1, ?2, ?3, 'waiting', ?4)",
-                params![id, agent_id, requested_for, now],
-            )
-        })?;
-        self.get_slot_claim(&id)?
-            .ok_or_else(|| StoreError::InvalidInput("inserted claim vanished".into()))
-    }
-
-    pub fn get_slot_claim(&self, id: &str) -> Result<Option<SlotClaim>, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                &format!("SELECT {CLAIM_COLUMNS} FROM slot_claims WHERE id = ?1"),
-                params![id],
-                claim_row,
-            )
-            .optional()
-        })
-    }
-
-    /// A grant not used in its window, and a wait older than a day, lapse.
-    pub fn expire_stale_slot_claims(&self, now: &str) -> Result<usize, StoreError> {
-        let now = normalize_ts(now)?;
-        let wait_cutoff = shift(&now, -chrono::Duration::hours(SLOT_WAIT_HOURS))?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE slot_claims SET status = 'expired'
-                 WHERE (status = 'granted' AND expires_at <= ?1)
-                    OR (status = 'waiting' AND created_at <= ?2)",
-                params![now, wait_cutoff],
-            )
-        })
-    }
-
-    /// Use the agent's oldest live grant for a start.
-    pub fn consume_slot_claim(
-        &self,
-        agent_id: &str,
-        now: &str,
-    ) -> Result<Option<SlotClaim>, StoreError> {
-        let now = normalize_ts(now)?;
-        let claim = self.with_connection(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {CLAIM_COLUMNS} FROM slot_claims WHERE agent_id = ?1 AND status = 'granted'
-                     AND expires_at > ?2 ORDER BY granted_at, created_at LIMIT 1"
-                ),
-                params![agent_id, now],
-                claim_row,
-            )
-            .optional()
-        })?;
-        let Some(claim) = claim else {
-            return Ok(None);
-        };
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE slot_claims SET status = 'consumed', consumed_at = ?2 WHERE id = ?1",
-                params![claim.id, now],
-            )
-        })?;
-        self.get_slot_claim(&claim.id)
-    }
-
-    pub fn agents_with_waiting_slot_claims(&self) -> Result<Vec<String>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT agent_id FROM slot_claims WHERE status = 'waiting' ORDER BY agent_id",
-            )?;
-            stmt.query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-    }
-
-    /// Grant the oldest waiting claim when a slot is free, hold it for
-    /// [`SLOT_GRANT_MINUTES`], and tell the desk with a `slot_free` event.
-    pub fn release_slot_and_grant_next(
-        &self,
-        agent_id: &str,
-        default_window: u64,
-        now: &str,
-    ) -> Result<Option<SlotClaim>, StoreError> {
-        let now = normalize_ts(now)?;
-        self.expire_stale_slot_claims(&now)?;
-        let cap = self
-            .get_desk_parallelism(agent_id, default_window)?
-            .max_parallel;
-        let used = self.count_active_slots(agent_id)? + self.reserved_slots(agent_id, &now)?;
-        if used >= cap {
-            return Ok(None);
-        }
-        let next = self.with_connection(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {CLAIM_COLUMNS} FROM slot_claims WHERE agent_id = ?1 AND status = 'waiting'
-                     ORDER BY created_at, rowid LIMIT 1"
-                ),
-                params![agent_id],
-                claim_row,
-            )
-            .optional()
-        })?;
-        let Some(next) = next else {
-            return Ok(None);
-        };
-        let expires = shift(&now, chrono::Duration::minutes(SLOT_GRANT_MINUTES))?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE slot_claims SET status = 'granted', granted_at = ?2, expires_at = ?3 WHERE id = ?1",
-                params![next.id, now, expires],
-            )
-        })?;
-        let purpose = next
-            .requested_for
-            .as_deref()
-            .map(|p| format!(" for {p}"))
-            .unwrap_or_default();
-        self.enqueue_desk_event(
-            &NewDeskEvent {
-                agent_id: agent_id.to_string(),
-                kind: "slot_free".into(),
-                source_ref: Some(next.id.clone()),
-                priority: SLOT_FREE_PRIORITY,
-                summary: format!(
-                    "slot free{purpose} ({}/{cap} used): task.start before {expires} or the hold lapses",
-                    used + 1
-                ),
-                payload: Some(json!({
-                    "claim_id": next.id,
-                    "requested_for": next.requested_for,
-                    "expires_at": expires,
-                    "cap": cap,
-                })),
-                wake: true,
-                ..Default::default()
-            },
-            &now,
-        )?;
-        self.get_slot_claim(&next.id)
     }
 
     /// Count one tool round; returns the total and the rounds since the last report.
@@ -542,18 +320,6 @@ impl Store {
     }
 }
 
-fn payload_strings(payload: &serde_json::Value, key: &str) -> Vec<String> {
-    payload
-        .get(key)
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 impl Store {
     /// The agent's live work sessions, one row each, with their tasks.
     pub fn pause_candidates(&self, agent_id: &str) -> Result<Vec<PauseCandidate>, StoreError> {
@@ -678,7 +444,7 @@ impl Store {
                 source_ref: Some(format!("provider_change:{now}")),
                 priority: SLOTS_PAUSED_PRIORITY,
                 summary: format!(
-                    "provider {from_profile} -> {to_profile}: cap now {cap} ({active} active), paused tasks {} (sessions {}). Ack and requeue each with slot.claim or event.create; unacked after {PAUSE_SAFETY_NET_MINUTES}m the daemon claims slots for them.",
+                    "provider {from_profile} -> {to_profile}: cap now {cap} ({active} active), paused tasks {} (sessions {}). Ack and requeue each with event.create once a slot frees.",
                     list(&task_ids),
                     list(&session_ids)
                 ),
@@ -703,61 +469,6 @@ impl Store {
             paused,
             event: Some(event),
         })
-    }
-
-    /// A `slots_paused` event left unacked past [`PAUSE_SAFETY_NET_MINUTES`]
-    /// gets a slot claim per paused task (or bare session), once.
-    pub fn run_slots_paused_safety_net(&self, now: &str) -> Result<Vec<SlotClaim>, StoreError> {
-        let now = normalize_ts(now)?;
-        let cutoff = shift(&now, -chrono::Duration::minutes(PAUSE_SAFETY_NET_MINUTES))?;
-        let stale: Vec<DeskEvent> = self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, agent_id FROM desk_inbox WHERE kind = 'slots_paused' AND resolved_at IS NULL
-                 AND created_at <= ?1 AND json_extract(payload_json, '$.safety_net_at') IS NULL
-                 ORDER BY created_at",
-            )?;
-            stmt.query_map(params![cutoff], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })?
-        .into_iter()
-        .filter_map(|(id, agent)| self.get_desk_event(&agent, &id).ok().flatten())
-        .collect();
-        let mut claims = Vec::new();
-        for event in stale {
-            let tasks = payload_strings(&event.payload, "task_ids");
-            let mut purposes: Vec<String> = tasks.iter().map(|t| format!("task:{t}")).collect();
-            if purposes.is_empty() {
-                purposes = payload_strings(&event.payload, "session_ids")
-                    .iter()
-                    .map(|s| format!("session:{s}"))
-                    .collect();
-            }
-            let mut ids = Vec::new();
-            for purpose in purposes {
-                let claim = self.request_slot_claim(&event.agent_id, Some(&purpose), &now)?;
-                ids.push(claim.id.clone());
-                claims.push(claim);
-            }
-            let mut payload = match event.payload.clone() {
-                serde_json::Value::Object(map) => map,
-                _ => serde_json::Map::new(),
-            };
-            payload.insert("safety_net_at".into(), json!(now));
-            payload.insert("safety_net_claims".into(), json!(ids));
-            self.with_connection(|conn| {
-                conn.execute(
-                    "UPDATE desk_inbox SET payload_json = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![
-                        event.id,
-                        serde_json::Value::Object(payload).to_string(),
-                        now
-                    ],
-                )
-            })?;
-        }
-        Ok(claims)
     }
 
     /// Non-lane sessions (desks, agent-managed, and human-managed) that were
@@ -884,30 +595,9 @@ mod tests {
     const T0: &str = "2026-11-26T10:00:00Z";
 
     fn at(minutes: i64) -> String {
-        shift(T0, chrono::Duration::minutes(minutes)).unwrap()
-    }
-
-    fn running_session(store: &Store, id: &str, agent: &str) {
-        store
-            .with_connection(|conn| {
-                conn.execute(
-                    "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by)
-                     VALUES (?1, 'wk', '/tmp/wk', 'running', ?3, ?3, ?2, 'conversation', 'agent')",
-                    params![id, agent, T0],
-                )
-            })
-            .unwrap();
-    }
-
-    fn stop_session(store: &Store, id: &str) {
-        store
-            .with_connection(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET status = 'idle' WHERE id = ?1",
-                    params![id],
-                )
-            })
-            .unwrap();
+        (chrono::DateTime::parse_from_rfc3339(T0).unwrap() + chrono::Duration::minutes(minutes))
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 
     fn session(store: &Store, id: &str, agent: &str, status: &str, managed_by: &str) {
@@ -1093,61 +783,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn unacked_pause_gets_slot_claims_once_after_ten_minutes() {
-        let store = Store::open_in_memory().unwrap();
-        crowded_desk(&store);
-        let out = store
-            .apply_desk_provider_change("a", "huge", "small", 64_000, true, T0)
-            .unwrap();
-        let event = out.event.unwrap();
-        assert!(
-            store
-                .run_slots_paused_safety_net(&at(9))
-                .unwrap()
-                .is_empty()
-        );
-        let claims = store.run_slots_paused_safety_net(&at(10)).unwrap();
-        let purposes: Vec<&str> = claims
-            .iter()
-            .filter_map(|c| c.requested_for.as_deref())
-            .collect();
-        assert_eq!(purposes, vec!["task:t3", "task:t2", "task:t4"]);
-        assert!(claims.iter().all(|c| c.status == "waiting"));
-        assert!(
-            store
-                .run_slots_paused_safety_net(&at(11))
-                .unwrap()
-                .is_empty(),
-            "fires once"
-        );
-        let settled = store.get_desk_event("a", &event.id).unwrap().unwrap();
-        assert_eq!(
-            settled.payload["safety_net_claims"]
-                .as_array()
-                .map(Vec::len),
-            Some(3)
-        );
-
-        let other = Store::open_in_memory().unwrap();
-        crowded_desk(&other);
-        let paused = other
-            .apply_desk_provider_change("a", "huge", "small", 64_000, true, T0)
-            .unwrap()
-            .event
-            .unwrap();
-        other
-            .ack_desk_events("a", std::slice::from_ref(&paused.id), &at(1))
-            .unwrap();
-        assert!(
-            other
-                .run_slots_paused_safety_net(&at(30))
-                .unwrap()
-                .is_empty(),
-            "acked pauses are left alone"
-        );
-    }
-
     fn restart_note(store: &Store, session: &str, now: &str) {
         let event = crate::harness::HarnessEvent::SystemDecision {
             step: "daemon_restart".into(),
@@ -1270,76 +905,6 @@ mod tests {
                 .set_desk_parallelism("a", 0, "manual", None, None, T0)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn slot_claims_are_granted_fifo_expire_and_enqueue_slot_free() {
-        let store = Store::open_in_memory().unwrap();
-        store
-            .set_desk_parallelism("a", 2, "manual", None, None, T0)
-            .unwrap();
-        running_session(&store, "s1", "a");
-        running_session(&store, "s2", "a");
-        running_session(&store, "inbox-a", "a");
-        assert_eq!(store.count_active_slots("a").unwrap(), 2);
-
-        let first = store
-            .request_slot_claim("a", Some("deploy"), &at(0))
-            .unwrap();
-        let again = store
-            .request_slot_claim("a", Some("deploy"), &at(0))
-            .unwrap();
-        assert_eq!(first.id, again.id);
-        let second = store.request_slot_claim("a", Some("docs"), &at(1)).unwrap();
-        assert!(
-            store
-                .release_slot_and_grant_next("a", 0, &at(2))
-                .unwrap()
-                .is_none()
-        );
-
-        stop_session(&store, "s1");
-        let granted = store
-            .release_slot_and_grant_next("a", 0, &at(3))
-            .unwrap()
-            .unwrap();
-        assert_eq!(granted.id, first.id);
-        assert_eq!(granted.status, "granted");
-        assert_eq!(granted.expires_at.as_deref(), Some(at(13).as_str()));
-        assert!(
-            store
-                .release_slot_and_grant_next("a", 0, &at(4))
-                .unwrap()
-                .is_none(),
-            "the grant holds the free slot"
-        );
-        let events = store.list_open_desk_events("a", 10).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "slot_free");
-        assert!(events[0].wake);
-        assert!(
-            events[0].summary.contains("for deploy"),
-            "{}",
-            events[0].summary
-        );
-
-        assert_eq!(store.expire_stale_slot_claims(&at(14)).unwrap(), 1);
-        assert_eq!(
-            store.get_slot_claim(&first.id).unwrap().unwrap().status,
-            "expired"
-        );
-        let next = store
-            .release_slot_and_grant_next("a", 0, &at(15))
-            .unwrap()
-            .unwrap();
-        assert_eq!(next.id, second.id);
-        let used = store.consume_slot_claim("a", &at(16)).unwrap().unwrap();
-        assert_eq!(
-            (used.id.as_str(), used.status.as_str()),
-            (second.id.as_str(), "consumed")
-        );
-        assert!(store.consume_slot_claim("a", &at(16)).unwrap().is_none());
-        assert!(store.agents_with_waiting_slot_claims().unwrap().is_empty());
     }
 
     #[test]

@@ -8,8 +8,7 @@
 //! (`group_replies` is the claim ledger, one reply per agent per post), or
 //! once any agent has posted in the thread since. Naming a member in the body
 //! (id, handle, display name or nickname) wakes it like a mention; generic
-//! words such as `snippet` count only as `@snippet`. A snoozed member gets no
-//! optional wakes unless it is explicitly mentioned. Each human post opens or
+//! words such as `snippet` count only as `@snippet`. Each human post opens or
 //! joins a `group_rounds` row whose lead can fail over for that round only. An agent's first post after the latest human post also
 //! reaches the other agents as a `group_peer` wake; later posts in that round
 //! reach only whom they name, which bounds agents waking each other.
@@ -163,42 +162,6 @@ pub(crate) fn named_by_terms(body: &str, members: &[(String, Vec<String>)]) -> V
         .collect()
 }
 
-/// Whether `agent_id` is addressed explicitly: listed in `mentions` by id or
-/// nickname, or written as `@id` / `@nickname` in the body.
-pub(crate) fn explicitly_mentions(
-    body: &str,
-    mentions: &[String],
-    agent_id: &str,
-    nickname: Option<&str>,
-) -> bool {
-    let names: Vec<String> = std::iter::once(agent_id)
-        .chain(nickname)
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    if mentions.iter().any(|m| {
-        let m = m.trim().trim_start_matches('@').to_lowercase();
-        m == "everyone" || names.contains(&m)
-    }) {
-        return true;
-    }
-    let text = body.to_lowercase();
-    let joined = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
-    names.iter().any(|name| {
-        let tag = format!("@{name}");
-        text.match_indices(&tag).any(|(at, m)| {
-            let open = text[..at].chars().next_back().is_none_or(|c| !joined(c));
-            let mut after = text[at + m.len()..].chars();
-            let close = match after.next() {
-                Some('.') => !after.next().is_some_and(|c| c.is_alphanumeric()),
-                Some(c) => !joined(c),
-                None => true,
-            };
-            open && close
-        })
-    })
-}
-
 const SCOPE_STOPWORDS: &[&str] = &[
     "a", "about", "all", "also", "an", "and", "any", "are", "as", "at", "be", "but", "by", "can",
     "do", "does", "for", "from", "get", "has", "have", "how", "i", "if", "in", "into", "is", "it",
@@ -259,26 +222,6 @@ pub(crate) fn scope_owner(body: &str, scopes: &[(String, String)]) -> Option<Str
     }
 }
 
-fn group_wake_available(
-    conn: &rusqlite::Connection,
-    thread_id: &str,
-    agents: &[String],
-    agent: &str,
-    now_ts: &str,
-) -> Result<bool, rusqlite::Error> {
-    if !agents.iter().any(|a| a == agent) {
-        return Ok(false);
-    }
-    let snoozed: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM group_snoozes
-         WHERE agent_id = ?1 AND thread_id = ?2
-           AND (until_at IS NULL OR until_at > ?3))",
-        params![agent, thread_id, now_ts],
-        |row| row.get(0),
-    )?;
-    Ok(!snoozed)
-}
-
 /// The member an unaddressed human post falls to by declared scope, if it is
 /// unambiguous and that member is awake in the group.
 fn scope_responder(
@@ -286,7 +229,6 @@ fn scope_responder(
     thread_id: &str,
     agents: &[String],
     body: &str,
-    now: &str,
 ) -> Result<Option<String>, rusqlite::Error> {
     let scopes: Vec<(String, String)> = load_roles(conn, thread_id)?
         .into_iter()
@@ -296,8 +238,7 @@ fn scope_responder(
     let Some(owner) = scope_owner(body, &scopes) else {
         return Ok(None);
     };
-    let now_ts = super::desk_inbox::normalize_ts(now).unwrap_or_else(|_| now.to_string());
-    Ok(group_wake_available(conn, thread_id, agents, &owner, &now_ts)?.then_some(owner))
+    Ok(Some(owner))
 }
 
 fn load_nicknames(
@@ -496,8 +437,7 @@ fn sticky_responder(
     in_reply_to: Option<&str>,
     now: &str,
 ) -> Result<Option<(String, Option<String>)>, rusqlite::Error> {
-    let now_ts = super::desk_inbox::normalize_ts(now).unwrap_or_else(|_| now.to_string());
-    let available = |agent: &str| group_wake_available(conn, thread_id, agents, agent, &now_ts);
+    let available = |agent: &str| agents.iter().any(|a| a == agent);
     if let Some(post_id) = in_reply_to {
         let author: Option<(String, String)> = conn
             .query_row(
@@ -509,7 +449,7 @@ fn sticky_responder(
             .optional()?;
         if let Some((kind, id)) = author
             && kind == "agent"
-            && available(&id)?
+            && available(&id)
         {
             return Ok(Some((id, None)));
         }
@@ -527,7 +467,7 @@ fn sticky_responder(
         (Ok(opened), Ok(at)) => (at - opened).num_seconds() <= GROUP_ASSIGNED_STICKY_SECONDS,
         _ => false,
     };
-    if recent && available(&round.lead_agent)? {
+    if recent && available(&round.lead_agent) {
         return Ok(Some((round.lead_agent, Some(by))));
     }
     Ok(None)
@@ -1188,22 +1128,6 @@ impl Store {
                     mentioned.push(agent);
                 }
             }
-            for agent in &agents {
-                if poster_agent != Some(agent.as_str())
-                    && explicitly_mentions(
-                        body,
-                        mentions,
-                        agent,
-                        nicknames.get(agent).map(String::as_str),
-                    )
-                {
-                    tx.execute(
-                        "DELETE FROM group_snoozes
-                         WHERE agent_id = ?1 AND thread_id = ?2 AND until_at IS NULL",
-                        params![agent, thread_id],
-                    )?;
-                }
-            }
             // An agent's first post in a round (since the latest human post)
             // reaches the other agents; later ones only whom they name, so
             // agents cannot keep waking each other.
@@ -1240,7 +1164,7 @@ impl Store {
                 None
             };
             let scoped = if actor.0 == "human" && mentioned.is_empty() && sticky.is_none() {
-                scope_responder(&tx, thread_id, &agents, body, created_at)?
+                scope_responder(&tx, thread_id, &agents, body)?
             } else {
                 None
             };
@@ -1906,14 +1830,6 @@ pub struct GroupRound {
     pub assigned_by: Option<String>,
 }
 
-/// A member's quiet period in one group; `until_at` None means until pinged.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct GroupSnooze {
-    pub thread_id: String,
-    pub until_at: Option<String>,
-    pub created_at: String,
-}
-
 const ROUND_COLUMNS: &str = "round_id, thread_id, lead_agent, opened_at, latest_event_id, lead_acked_at, lead_decision, failover_count, status, assigned_by";
 
 fn round_from_row(row: &rusqlite::Row<'_>) -> Result<GroupRound, rusqlite::Error> {
@@ -1952,130 +1868,6 @@ fn ts(at: &str) -> Result<String, StoreError> {
 }
 
 impl Store {
-    /// Snooze `agent_id` in a group until `until_at`, or until it is pinged.
-    pub fn set_group_snooze(
-        &self,
-        agent_id: &str,
-        thread_id: &str,
-        until_at: Option<&str>,
-        now: &str,
-    ) -> Result<GroupSnooze, StoreError> {
-        let now = ts(now)?;
-        let until = until_at.map(ts).transpose()?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO group_snoozes (agent_id, thread_id, until_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(agent_id, thread_id) DO UPDATE
-                 SET until_at = excluded.until_at, created_at = excluded.created_at",
-                params![agent_id, thread_id, until, now],
-            )
-        })?;
-        Ok(GroupSnooze {
-            thread_id: thread_id.to_string(),
-            until_at: until,
-            created_at: now,
-        })
-    }
-
-    pub fn clear_group_snooze(&self, agent_id: &str, thread_id: &str) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "DELETE FROM group_snoozes WHERE agent_id = ?1 AND thread_id = ?2",
-                params![agent_id, thread_id],
-            )
-            .map(|n| n > 0)
-        })
-    }
-
-    pub fn is_group_snoozed(
-        &self,
-        agent_id: &str,
-        thread_id: &str,
-        now: &str,
-    ) -> Result<bool, StoreError> {
-        let now = ts(now)?;
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM group_snoozes
-                 WHERE agent_id = ?1 AND thread_id = ?2
-                   AND (until_at IS NULL OR until_at > ?3))",
-                params![agent_id, thread_id, now],
-                |row| row.get(0),
-            )
-        })
-    }
-
-    /// The agent's snoozes still in force, soonest to lapse first.
-    pub fn list_active_group_snoozes(
-        &self,
-        agent_id: &str,
-        now: &str,
-    ) -> Result<Vec<GroupSnooze>, StoreError> {
-        let now = ts(now)?;
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT thread_id, until_at, created_at FROM group_snoozes
-                 WHERE agent_id = ?1 AND (until_at IS NULL OR until_at > ?2)
-                 ORDER BY until_at IS NULL, until_at, thread_id",
-            )?;
-            let rows = stmt.query_map(params![agent_id, now], |r| {
-                Ok(GroupSnooze {
-                    thread_id: r.get(0)?,
-                    until_at: r.get(1)?,
-                    created_at: r.get(2)?,
-                })
-            })?;
-            rows.collect()
-        })
-    }
-
-    /// Whether a snooze holds back this wake: optional wakes (`group_deferred`,
-    /// `group_peer`) unless the agent is explicitly mentioned, and the lead's
-    /// `group` wake for a post that does not name it at all.
-    pub fn group_wake_snoozed(
-        &self,
-        pending: &PendingDirectMessage,
-        now: &str,
-    ) -> Result<bool, StoreError> {
-        if !matches!(
-            pending.recipient_kind.as_str(),
-            "group" | "group_deferred" | "group_peer"
-        ) {
-            return Ok(false);
-        }
-        let agent = pending.recipient_id.as_str();
-        if !self.is_group_snoozed(agent, &pending.event.thread_id, now)? {
-            return Ok(false);
-        }
-        let payload = &pending.event.payload;
-        let body = payload
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let mentions: Vec<String> = payload
-            .get("mentions")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        let nickname = self.agent_nicknames()?.remove(agent);
-        if explicitly_mentions(body, &mentions, agent, nickname.as_deref()) {
-            return Ok(false);
-        }
-        if pending.recipient_kind == "group" {
-            let mut terms = vec![agent.to_string()];
-            if let Some(known) = self.get_agent(agent)? {
-                terms.push(known.handle);
-                terms.push(known.display_name);
-            }
-            terms.extend(nickname);
-            return Ok(named_by_terms(body, &[(agent.to_string(), terms)]).is_empty());
-        }
-        Ok(true)
-    }
-
     /// The thread's open round, if any.
     pub fn open_group_round(&self, thread_id: &str) -> Result<Option<GroupRound>, StoreError> {
         self.with_connection(|conn| open_round(conn, thread_id))
@@ -3384,69 +3176,6 @@ mod round_tests {
     }
 
     #[test]
-    fn snoozes_hold_optional_wakes_but_not_explicit_mentions() {
-        let (db, g) = group(&[("a", "a"), ("b", "b"), ("c", "c")], "a");
-        let now = "2026-01-01T00:00:05Z";
-        db.set_group_snooze("b", &g, None, T0).unwrap();
-        db.set_group_snooze("c", &g, Some("2026-01-01T01:00:00Z"), T0)
-            .unwrap();
-        assert_eq!(db.list_active_group_snoozes("b", now).unwrap().len(), 1);
-
-        let p = human(&db, &g, "status?", T1);
-        assert!(
-            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "b"), now)
-                .unwrap()
-        );
-        assert!(
-            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_deferred", "c"), now)
-                .unwrap()
-        );
-        assert!(
-            !db.group_wake_snoozed(
-                &pending_for(&db, &p.event_id, "group_deferred", "c"),
-                "2026-01-01T02:00:00Z"
-            )
-            .unwrap(),
-            "a timed snooze lapses"
-        );
-        assert!(
-            !db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group_unanswered", "a"), now)
-                .unwrap()
-        );
-
-        let mut addressed = pending_for(&db, &p.event_id, "group_deferred", "c");
-        addressed.event.payload["body"] = serde_json::json!("@c can you check?");
-        assert!(
-            !db.group_wake_snoozed(&addressed, now).unwrap(),
-            "@mention gets through"
-        );
-
-        db.set_group_snooze("a", &g, None, T0).unwrap();
-        let p = human(&db, &g, "anyone around?", T1);
-        assert!(
-            db.group_wake_snoozed(&pending_for(&db, &p.event_id, "group", "a"), now)
-                .unwrap(),
-            "a snoozed lead is not woken for a post that does not name it"
-        );
-        let named = human(&db, &g, "@a over to you", T1);
-        assert!(
-            !db.group_wake_snoozed(&pending_for(&db, &named.event_id, "group", "a"), now)
-                .unwrap()
-        );
-
-        let p = human(&db, &g, "@b and @c, please weigh in", T2);
-        assert_eq!(immediate(&db, &p.event_id), vec!["b", "c"]);
-        assert!(
-            !db.is_group_snoozed("b", &g, now).unwrap(),
-            "a ping ends an until-pinged snooze"
-        );
-        assert!(
-            db.is_group_snoozed("c", &g, now).unwrap(),
-            "a timed snooze outlasts a ping"
-        );
-    }
-
-    #[test]
     fn failover_moves_one_round_and_never_the_group_lead() {
         let (db, g) = group(&[("a", "a"), ("b", "b"), ("c", "c")], "a");
         human(&db, &g, "help", T0);
@@ -3825,7 +3554,7 @@ mod round_tests {
     }
 
     #[test]
-    fn stale_or_snoozed_assignments_fall_back_to_the_configured_lead() {
+    fn stale_assignments_fall_back_to_the_configured_lead() {
         let (db, g) = group(&[("a", "A"), ("b", "B")], "a");
         human(&db, &g, "client tab bug", T0);
         db.assign_group_round(&g, "a", "b", None, T1)
@@ -3844,19 +3573,6 @@ mod round_tests {
                 .unwrap()
                 .assigned_by
                 .is_none()
-        );
-
-        db.assign_group_round(&g, "a", "b", None, "2026-01-01T00:31:01+00:00")
-            .unwrap()
-            .unwrap();
-        agent_post(&db, &g, "b", "looking", None, "2026-01-01T00:31:02+00:00");
-        db.set_group_snooze("b", &g, None, "2026-01-01T00:31:03+00:00")
-            .unwrap();
-        let snoozed = human(&db, &g, "still broken", "2026-01-01T00:31:10+00:00");
-        assert_eq!(
-            immediate(&db, &snoozed.event_id),
-            ["a"],
-            "a snoozed assignee is passed over"
         );
     }
 
@@ -4128,14 +3844,5 @@ mod round_tests {
             ["lead"],
             "a substring is no match"
         );
-    }
-
-    #[test]
-    fn a_snoozed_scope_owner_is_passed_over_for_the_configured_lead() {
-        let (db, g) = scoped_group();
-        db.set_group_snooze("ui", &g, None, T0).unwrap();
-        let post = human(&db, &g, "the desktop app froze", T1);
-        assert_eq!(immediate(&db, &post.event_id), ["lead"]);
-        pending_for(&db, &post.event_id, "group_unanswered", "lead");
     }
 }

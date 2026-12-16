@@ -188,7 +188,7 @@ const DELEGATE: Surface = Surface {
         act(
             "cancel",
             "cancel_delegated_task",
-            "stop a running lane and take its scope back, or withdraw a lane offer by its offer id (lane_id, reason).",
+            "stop a running lane and take its scope back (lane_id, reason).",
         ),
         act(
             "profiles",
@@ -483,11 +483,6 @@ const GROUP: Surface = Surface {
     intro: "Your standing in group threads.",
     acts: &[
         act(
-            "snooze",
-            "group_snooze",
-            "hold optional wakes from a group (timed, until pinged, or off); mentions still reach you.",
-        ),
-        act(
             "role",
             "group_role",
             "set or clear your one-line scope in a group (thread_id, scope); the group lead may set agent=.",
@@ -515,16 +510,6 @@ const DESK: Surface = Surface {
             "the desk handbook by topic; no topic lists them.",
         ),
     ],
-};
-
-const SLOT: Surface = Surface {
-    name: "slot",
-    intro: "Work-session slots under your parallelism cap.",
-    acts: &[act(
-        "claim",
-        "slot_claim",
-        "queue for a slot at the cap; slot_free arrives when one frees.",
-    )],
 };
 
 const SESSION: Surface = Surface {
@@ -665,7 +650,7 @@ const AMBIENT: Surface = Surface {
 
 pub const SURFACES: &[&Surface] = &[
     &WEB, &PROCESS, &PRESENT, &CANVAS, &DELEGATE, &SKILL, &MESSAGE, &READ, &TASK, &WAKE, &EVENT,
-    &GROUP, &DESK, &SLOT, &SESSION, &PROGRESS, &TASKS, &SESSIONS, &AMBIENT, &CODE, &CALLS, &LOOSE,
+    &GROUP, &DESK, &SESSION, &PROGRESS, &TASKS, &SESSIONS, &AMBIENT, &CODE, &CALLS, &LOOSE,
 ];
 
 fn keep_for(role: SeatRole) -> &'static [&'static str] {
@@ -880,7 +865,7 @@ pub fn lower_dotted(name: &str, args: &Value) -> Result<Option<(String, Value)>,
 /// Dotted surface.action definitions for Desk's CLI-backed tools (`snippet tool`).
 pub fn desk_cli_definitions(internal: &[NativeToolDefinition]) -> Vec<NativeToolDefinition> {
     const DESK_CLI_SURFACES: &[&Surface] = &[
-        &MESSAGE, &READ, &TASK, &WAKE, &EVENT, &GROUP, &DESK, &SLOT, &SESSION, &PRESENT, &WEB,
+        &MESSAGE, &READ, &TASK, &WAKE, &EVENT, &GROUP, &DESK, &SESSION, &PRESENT, &WEB,
         &LOOSE,
     ];
     let by_name: HashMap<&str, &NativeToolDefinition> =
@@ -1325,7 +1310,6 @@ mod tests {
         for name in [
             "desk.parallelism",
             "desk.guide",
-            "slot.claim",
             "session.create",
             "session.stop",
             "session.delete",

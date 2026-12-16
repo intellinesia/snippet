@@ -634,12 +634,12 @@ async fn deliver_group(
     let event = &pending.event;
     let agent_id = pending.recipient_id.as_str();
     let now = chrono::Utc::now().to_rfc3339();
-    if d.store.group_wake_snoozed(pending, &now).unwrap_or(false)
-        || d.store
-            .get_group(&event.thread_id)
-            .ok()
-            .flatten()
-            .is_none_or(|group| group.archived_at.is_some())
+    if d
+        .store
+        .get_group(&event.thread_id)
+        .ok()
+        .flatten()
+        .is_none_or(|group| group.archived_at.is_some())
     {
         return Ok(GroupWake::Skipped);
     }
@@ -885,15 +885,11 @@ const ROUND_CHECK_EVERY_TICKS: u64 = 10;
 fn round_failover_reason(
     round: &crate::coordination::GroupRound,
     lead_limited: bool,
-    lead_snoozed: bool,
     picked_up: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<&'static str> {
     if lead_limited {
         return Some("is rate-limited");
-    }
-    if lead_snoozed {
-        return Some("has snoozed this group");
     }
     let opened = chrono::DateTime::parse_from_rfc3339(&round.opened_at).ok()?;
     let waited = (now - opened.with_timezone(&chrono::Utc)).num_seconds();
@@ -935,8 +931,8 @@ fn failover_order(
     Some(assigner.clone().into_iter().chain(rest).collect())
 }
 
-/// Per-round lead failover: a round whose lead is rate-limited, has snoozed
-/// the group, or has not engaged within
+/// Per-round lead failover: a round whose lead is rate-limited or has not
+/// engaged within
 /// [`crate::coordination::GROUP_ROUND_ACK_SECONDS`], passes to the next
 /// available member for that round only. When nobody can take it, the round
 /// stalls with one notice in the group.
@@ -960,22 +956,11 @@ async fn check_round_failovers(d: &Shared) {
         }
         let limited = super::routing_routes::is_desk_profile_limited(d, &round.lead_agent).await;
         let now = chrono::Utc::now();
-        let snoozed = d
-            .store
-            .group_wake_snoozed(
-                &crate::coordination::PendingDirectMessage {
-                    event: post.clone(),
-                    recipient_kind: "group".into(),
-                    recipient_id: round.lead_agent.clone(),
-                },
-                &now.to_rfc3339(),
-            )
-            .unwrap_or(false);
         let picked_up = d
             .store
             .desk_picked_up_group(&round.lead_agent, &round.thread_id, &round.opened_at)
             .unwrap_or(false);
-        let Some(reason) = round_failover_reason(&round, limited, snoozed, picked_up, now) else {
+        let Some(reason) = round_failover_reason(&round, limited, picked_up, now) else {
             continue;
         };
         let Some(group) = d.store.get_group(&round.thread_id).ok().flatten() else {
@@ -992,9 +977,6 @@ async fn check_round_failovers(d: &Shared) {
         if let Some(order) = failover_order(&agents, &round) {
             for candidate in order {
                 if candidate == crate::lead::SESSION_ID
-                    || d.store
-                        .is_group_snoozed(&candidate, &round.thread_id, &now_s)
-                        .unwrap_or(true)
                     || d.store
                         .get_agent(&candidate)
                         .ok()
@@ -1161,7 +1143,7 @@ pub async fn group_dispatch_loop(d: Shared) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_round_fails_over_on_limit_snooze_or_timeout_only() {
+    fn a_round_fails_over_on_limit_or_timeout_only() {
         let now = chrono::Utc::now();
         let round = |opened: chrono::DateTime<chrono::Utc>| crate::coordination::GroupRound {
             round_id: "r".into(),
@@ -1176,24 +1158,14 @@ mod tests {
             assigned_by: None,
         };
         let fresh = round(now - chrono::Duration::seconds(10));
+        assert_eq!(super::round_failover_reason(&fresh, false, false, now), None);
         assert_eq!(
-            super::round_failover_reason(&fresh, false, false, false, now),
-            None
-        );
-        assert_eq!(
-            super::round_failover_reason(&fresh, true, false, false, now),
+            super::round_failover_reason(&fresh, true, false, now),
             Some("is rate-limited")
         );
-        assert_eq!(
-            super::round_failover_reason(&fresh, false, true, false, now),
-            Some("has snoozed this group")
-        );
         let stale = round(now - chrono::Duration::seconds(91));
-        assert!(super::round_failover_reason(&stale, false, false, false, now).is_some());
-        assert_eq!(
-            super::round_failover_reason(&stale, false, false, true, now),
-            None
-        );
+        assert!(super::round_failover_reason(&stale, false, false, now).is_some());
+        assert_eq!(super::round_failover_reason(&stale, false, true, now), None);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use super::{Daemon, LoopInput, Shared, apply_profile, live_from_handle, record_dispatch_notice};
 use crate::coordination::{HandoffMode, NotificationMarker, Task, TaskStatus};
-use crate::lead::{self, ManagedSession};
+use crate::conversations::SessionRow;
+use crate::lead;
 use crate::serve::task_summary;
 use crate::session::{
     SessionRole, SessionSidecar, read_session_profile, start_lead_session, write_session_sidecar,
@@ -23,7 +24,7 @@ pub fn router() -> Router<Shared> {
         .route("/lead/overview", get(overview))
         .route("/lead/autonomy", get(autonomy).post(update_autonomy))
         .route("/lead/open", post(open))
-        .route("/lead/tasks", get(tasks).post(create_task))
+        .route("/lead/tasks", get(tasks))
 }
 
 #[derive(Deserialize)]
@@ -35,22 +36,6 @@ struct MissionListQuery {
     limit: Option<usize>,
     #[serde(default)]
     offset: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct MissionTaskReq {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    handoff_mode: Option<String>,
-    #[serde(default)]
-    owned_paths: Vec<String>,
-    #[serde(default)]
-    status: Option<String>,
 }
 
 pub fn validated_owned_paths(
@@ -137,18 +122,23 @@ fn mission_task_view(store: &crate::store::Store, task: &Task) -> serde_json::Va
     view
 }
 
-fn mission_session_view(session: &ManagedSession, task_count: usize) -> serde_json::Value {
+fn mission_session_view(session: &SessionRow, task_count: usize) -> serde_json::Value {
+    let epoch = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map(|t| t.timestamp())
+            .unwrap_or_default()
+    };
     serde_json::json!({
         "id": session.id,
         "session_id": session.id,
         "folder": session.workspace,
-        "title": session.label,
-        "status": session.status,
-        "created_at": session.created_at,
-        "last_active_at": session.updated_at,
+        "title": session.title.as_deref().unwrap_or("Managed session"),
+        "status": "active",
+        "created_at": epoch(&session.created_at),
+        "last_active_at": session.last_active.unwrap_or_else(|| epoch(&session.updated_at)),
         "task_count": task_count,
-        "archived": matches!(session.status, lead::SessionStatus::Archived),
-        "metadata": session.tags,
+        "archived": false,
+        "metadata": {},
     })
 }
 
@@ -237,13 +227,19 @@ async fn build_agent_from_prompt(
 }
 
 async fn overview(State(d): State<Shared>) -> Response {
-    let root = &d.lead_root;
     let Ok(tasks) = d.store.list_tasks(None, None) else {
         return mission_error("could not read Lead tasks".to_string());
     };
-    let Ok(sessions) = lead::list_sessions(root, false) else {
-        return mission_error("could not read Lead sessions".to_string());
-    };
+    let mut seen = std::collections::HashSet::new();
+    let sessions: Vec<SessionRow> = tasks
+        .iter()
+        .filter(|task| seen.insert(task.session_id.as_str()))
+        .filter(|task| {
+            !lead::is_session_id(&task.session_id)
+                && !crate::session::is_inbox_session_id(&task.session_id)
+        })
+        .filter_map(|task| d.store.get_session_row(&task.session_id).ok().flatten())
+        .collect();
     let active_tasks = tasks
         .iter()
         .filter(|task| !task.status.is_terminal())
@@ -252,10 +248,7 @@ async fn overview(State(d): State<Shared>) -> Response {
         .iter()
         .filter(|task| task.status == TaskStatus::Done)
         .count();
-    let active_sessions = sessions
-        .iter()
-        .filter(|session| session.status == lead::SessionStatus::Active)
-        .count();
+    let active_sessions = sessions.len();
     let recent_tasks = tasks
         .iter()
         .rev()
@@ -311,7 +304,6 @@ async fn tasks(State(d): State<Shared>, Query(q): Query<MissionListQuery>) -> Re
 }
 
 pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<Task, String> {
-    let root = &d.lead_root;
     let now = chrono::Utc::now().to_rfc3339();
     // Checked before the claim so a task waiting on someone else's paths stays
     // queued without being claimed and released every tick.
@@ -387,19 +379,12 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         }
         (lead::SESSION_ID.to_string(), lead::workspace_path())
     } else {
-        let managed = match lead::get_session(root, &task.session_id) {
-            Ok(managed) => managed,
-            Err(error) => {
-                release_failed_claim(d, &task, &error)?;
-                return Err(error);
-            }
-        };
-        if managed.status != lead::SessionStatus::Active {
-            let error = "target session is archived".to_string();
+        let Some(target) = d.store.get_session_row(&task.session_id).ok().flatten() else {
+            let error = format!("no session `{}`", task.session_id);
             release_failed_claim(d, &task, &error)?;
             return Err(error);
-        }
-        (managed.id, managed.workspace)
+        };
+        (target.id, PathBuf::from(target.workspace))
     };
     // A concurrent dispatch may have taken the paths between the check above
     // and the claim; hand the claim back rather than deliver into them.
@@ -924,62 +909,6 @@ fn release_failed_claim(d: &Daemon, task: &Task, error: &str) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-async fn create_task(State(d): State<Shared>, Json(req): Json<MissionTaskReq>) -> Response {
-    if req.title.trim().is_empty() || req.session_id.trim().is_empty() {
-        return mission_error("title and session_id are required".to_string());
-    }
-    let root = &d.lead_root;
-    let managed = match lead::get_session(root, &req.session_id) {
-        Ok(session) => session,
-        Err(error) => return mission_error(error),
-    };
-    let owned_paths = match validated_owned_paths(&req.owned_paths, &managed.workspace) {
-        Ok(paths) => paths,
-        Err(error) => return mission_error(error),
-    };
-    let handoff_mode = match req.handoff_mode.as_deref() {
-        None => HandoffMode::Resume,
-        Some(raw) => match HandoffMode::parse(raw) {
-            Some(mode) => mode,
-            None => {
-                return mission_error(format!(
-                    "handoff_mode must be 'resume' or 'fresh', got '{raw}'"
-                ));
-            }
-        },
-    };
-    let id = uuid::Uuid::new_v4().to_string();
-    let task = Task::dispatched_to(
-        id,
-        req.session_id.clone(),
-        req.title.trim().to_string(),
-        req.description.trim().to_string(),
-        owned_paths,
-        handoff_mode,
-        "lead",
-        "lead",
-        chrono::Utc::now().to_rfc3339(),
-    );
-    if let Err(error) = d.store.create_task(&task) {
-        return mission_error(error.to_string());
-    }
-    let task = if req.status.as_deref() == Some("pending") {
-        task
-    } else {
-        // A failed first attempt is already counted and re-queued; the loop
-        // retries it like any other, up to the failure ceiling.
-        if let Err(error) = dispatch_mission_task(&d, &task.id).await {
-            eprintln!("[lead] first dispatch of {} failed: {error}", task.id);
-        }
-        match d.store.get_task(&task.id) {
-            Ok(Some(task)) => task,
-            Ok(None) => return mission_error("task vanished".to_string()),
-            Err(error) => return mission_error(error.to_string()),
-        }
-    };
-    Json(mission_task_view(&d.store, &task)).into_response()
-}
-
 #[derive(Deserialize)]
 struct MissionOpenReq {
     #[serde(default)]
@@ -1130,7 +1059,6 @@ pub async fn dispatch_loop(daemon: Shared) {
             }
         }
         super::review::drive_reviews(&daemon).await;
-        drive_lane_offers(&daemon).await;
         drive_reflection(&daemon).await;
         let obligation_chase = daemon
             .store
@@ -1213,29 +1141,6 @@ pub async fn dispatch_loop(daemon: Shared) {
         }
         deliver_lead_reports(&daemon).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
-async fn drive_lane_offers(daemon: &Shared) {
-    let now = chrono::Utc::now().to_rfc3339();
-    for offer in daemon
-        .store
-        .take_resolved_lane_offers(&now)
-        .unwrap_or_default()
-    {
-        let input = if offer.status == "claimed" {
-            crate::harness::LoopInput::SpawnLane(crate::harness::LaneSpawn {
-                title: offer.title.clone(),
-                brief: crate::lane_offers::lane_brief(&offer),
-                read_only: offer.read_only,
-                agent: Some(offer.agent_id.clone()),
-                profile: offer.profile.clone(),
-                paths: offer.paths.clone(),
-            })
-        } else {
-            crate::harness::LoopInput::UserMessage(crate::lane_offers::declined_notice(&offer))
-        };
-        daemon.deliver(&offer.session_id, input).await;
     }
 }
 

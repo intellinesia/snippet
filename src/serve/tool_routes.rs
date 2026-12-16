@@ -785,11 +785,9 @@ mod tests {
             "event.create",
             "event.hidden",
             "event.release",
-            "group.snooze",
             "desk.parallelism",
             "desk.overflow",
             "desk.guide",
-            "slot.claim",
         ] {
             assert!(
                 names.iter().any(|n| n == name),

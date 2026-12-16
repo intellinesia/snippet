@@ -21,7 +21,6 @@ pub(super) const WRAPUP_TOOLS: &[&str] = &[
     "task.cancel",
     "task.update",
     "present.share",
-    "slot.claim",
 ];
 
 pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). Route every open event now: answer it (re=<id>), delegate it (`session.create` + `task.start`), `event.defer` it, or hand a group round on (`event.release assign=`). Reads and investigation are refused from here; only `snippet tool` coordination calls run. A second defer of the same event under this limit follows your `desk.overflow` policy. Batch the calls and end your turn.</system-reminder>";

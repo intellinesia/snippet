@@ -772,26 +772,6 @@ impl Store {
             Ok(Some(out))
         })
     }
-    pub fn track_open_thread_origin(
-        &self,
-        owner: &str,
-        title: &str,
-        detail: Option<&str>,
-        message_id: &str,
-        request_key: &str,
-        now: &str,
-    ) -> Result<OpenThread, StoreError> {
-        self.track_open_thread_origin_with_check(
-            owner,
-            title,
-            detail,
-            message_id,
-            request_key,
-            now,
-            None,
-        )
-    }
-
     pub fn track_open_thread_origin_with_check(
         &self,
         owner: &str,
@@ -1125,30 +1105,6 @@ impl Store {
         })
     }
 
-    pub fn begin_tool_intent(
-        &self,
-        request_key: &str,
-        agent: &str,
-        ids: &[String],
-        tool: &str,
-        destination: Option<&str>,
-        now: &str,
-    ) -> Result<(), StoreError> {
-        let now = norm(now)?;
-        let encoded =
-            serde_json::to_string(ids).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
-        self.with_connection(|c|{c.execute("INSERT INTO tool_intents(request_key,agent_id,inbox_ids,exec_name,destination,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?6) ON CONFLICT(request_key) DO NOTHING",params![request_key,agent,encoded,tool,destination,now])?;Ok(())})
-    }
-    pub fn finish_tool_intent(
-        &self,
-        key: &str,
-        status: &str,
-        result: &str,
-        now: &str,
-    ) -> Result<(), StoreError> {
-        let now = norm(now)?;
-        self.with_connection(|c|{c.execute("UPDATE tool_intents SET status=?2,result_json=?3,updated_at=?4 WHERE request_key=?1",params![key,status,result,now])?;Ok(())})
-    }
     pub fn queue_open_thread_chase(
         &self,
         id: &str,

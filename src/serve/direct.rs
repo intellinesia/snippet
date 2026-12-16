@@ -771,7 +771,6 @@ fn run_desk_fallbacks(
 
 const DESK_HOLD_MAX_SECS: i64 = 60;
 const DESK_SWEEP_SECS: u64 = 1;
-const DESK_SLOTS_EVERY_SWEEPS: u64 = 5;
 const DESK_FALLBACK_EVERY_SWEEPS: u64 = 15;
 
 const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Your first call is a short post in that thread: the answer if it is quick, otherwise one honest line on what you are checking and roughly how long. In a group, a post squarely in another member's scope may instead be assigned to them (event.release assign=) with no post of yours: they answer first. Then do the work and post the real answer as the next turn of that exchange, reading the last few messages first only if it needs earlier context: plain when it follows straight on, quoting the user's message (reply_to in a DM, in_reply_to in a group) only if other messages came between. No routing, queue or task mechanics, and never imply something is done before it is.";
@@ -1089,19 +1088,6 @@ pub(crate) async fn desk_fallback_loop(d: Shared) {
     loop {
         tick.tick().await;
         let now = chrono::Utc::now().to_rfc3339();
-        if sweeps % DESK_SLOTS_EVERY_SWEEPS == 0 {
-            match d.store.run_slots_paused_safety_net(&now) {
-                Ok(claims) if !claims.is_empty() => {
-                    eprintln!(
-                        "[slots] safety net queued {} claim(s) for unacked pauses",
-                        claims.len()
-                    )
-                }
-                Ok(_) => {}
-                Err(error) => eprintln!("[slots] paused safety net: {error}"),
-            }
-            crate::coordination_tools::grant_free_slots(&d.store, &now);
-        }
         present_desk_batches(&d, &now).await;
         if sweeps % DESK_FALLBACK_EVERY_SWEEPS == 0 {
             run_desk_fallbacks(&d.store, &now, fallback_still_pending);
@@ -2213,12 +2199,6 @@ fn desk_open_tasks_envelope(
             &mut running
         };
         section.push_str(&line);
-    }
-    for offer in store.pending_lane_offers_for(agent_id).unwrap_or_default() {
-        offers.push_str(&format!(
-            "  {}  lane offer  {}  session:{}\n",
-            offer.id, offer.title, offer.session_id
-        ));
     }
     let mut tasks_block = String::new();
     for (label, body) in [

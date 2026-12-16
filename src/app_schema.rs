@@ -1,4 +1,4 @@
-//! Schema for the app-level stores: managed sessions, control settings,
+//! Schema for the app-level stores: control settings,
 //! recurring jobs, and the notification journal.
 //!
 //! These used to be JSON files under `~/.snippet`. They live in the same SQLite
@@ -16,19 +16,6 @@ use rusqlite::Connection;
 pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
         r#"
-         -- Managed sessions: the registry the Lead UI lists. The
-         -- CONVERSATION of such a session lives in `sessions`, keyed by id;
-         -- this holds the label/workspace/status the UI shows.
-         CREATE TABLE IF NOT EXISTS managed_sessions (
-             id TEXT PRIMARY KEY NOT NULL,
-             label TEXT NOT NULL,
-             workspace TEXT NOT NULL,
-             status TEXT NOT NULL,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL,
-             tags_json TEXT NOT NULL DEFAULT '{}'
-         );
-
          -- Single-row control settings. The CHECK makes a second row impossible,
          -- so a read never has to decide which one wins.
          CREATE TABLE IF NOT EXISTS control_settings (

@@ -53,11 +53,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              color TEXT NOT NULL
          );
 
-         CREATE TABLE IF NOT EXISTS agent_shapes (
-             agent_id TEXT PRIMARY KEY NOT NULL,
-             shape TEXT NOT NULL
-         );
-
          CREATE TABLE IF NOT EXISTS agent_characters (
              agent_id TEXT PRIMARY KEY NOT NULL,
              character TEXT NOT NULL
@@ -165,19 +160,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              plan TEXT NOT NULL DEFAULT '',
              work_plan_json TEXT NOT NULL DEFAULT '[]',
              superseded_by TEXT,
-             goal_id TEXT,
              last_progress_at TEXT,
              expected_minutes INTEGER,
-             -- The chat the task reports back to (`group:<id>` or a
-             -- `direct:<thread>` id), captured at claim time. NULL keeps the
-             -- old behaviour: nothing mirrors into a chat.
-             origin_thread TEXT,
-             -- The last approval/question attention id already mirrored to
-             -- origin_thread, so each request posts once.
-             origin_attention TEXT,
-             -- The board event carrying that mirrored card, so its outcome can
-             -- be stamped without a payload scan.
-             origin_attention_event TEXT,
              blocked_reason TEXT,
              stalled_spell TEXT
          );
@@ -196,19 +180,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS task_transitions_task
              ON task_transitions(task_id, at);
-
-         -- A goal is the user's whole outcome; tasks link to it by goal_id.
-         CREATE TABLE IF NOT EXISTS goals (
-             id TEXT PRIMARY KEY NOT NULL,
-             title TEXT NOT NULL,
-             outcome TEXT NOT NULL,
-             acceptance_json TEXT NOT NULL DEFAULT '[]',
-             status TEXT NOT NULL DEFAULT 'open',
-             requester TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL,
-             closed_at TEXT,
-             plan_json TEXT NOT NULL DEFAULT '{}'
-         );
 
          -- The task ledger: one versioned record per task. The body is JSON so a
          -- new ledger field is additive; `version` is the optimistic-lock token.
@@ -341,7 +312,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              ON agent_board(agent_id, created_at DESC);
          CREATE INDEX IF NOT EXISTS agent_board_agent_workspace
              ON agent_board(agent_id, workspace);
-         CREATE INDEX IF NOT EXISTS tasks_goal ON tasks(goal_id);
          CREATE INDEX IF NOT EXISTS task_agents_session ON task_agents(work_session_id);
 
          -- Group threads: board threads with scope 'group'. The meta row holds
@@ -498,11 +468,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE INDEX IF NOT EXISTS open_threads_asked ON open_threads(asked_message);
          CREATE INDEX IF NOT EXISTS open_threads_state_phase_next ON open_threads(state,phase,next_attempt_at,id);
          CREATE INDEX IF NOT EXISTS open_threads_state_chase ON open_threads(state,chase_due_at,id);
-         CREATE TABLE IF NOT EXISTS tool_intents (
-             request_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, inbox_ids TEXT NOT NULL,
-             exec_name TEXT NOT NULL, destination TEXT, status TEXT NOT NULL,
-             result_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-         );
          CREATE TABLE IF NOT EXISTS loose_changes (
              item_id TEXT NOT NULL, version INTEGER NOT NULL, cycle INTEGER NOT NULL,
              actor TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL,
@@ -556,13 +521,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS group_rounds_thread_status
              ON group_rounds(thread_id, status);
-         CREATE TABLE IF NOT EXISTS group_snoozes (
-             agent_id TEXT NOT NULL,
-             thread_id TEXT NOT NULL,
-             until_at TEXT,
-             created_at TEXT NOT NULL,
-             PRIMARY KEY (agent_id, thread_id)
-         );
          CREATE TABLE IF NOT EXISTS agent_desk_settings (
              agent_id TEXT PRIMARY KEY,
              max_parallel INTEGER NOT NULL,
@@ -577,18 +535,6 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              cap_pressure_at TEXT,
              updated_at TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS slot_claims (
-             id TEXT PRIMARY KEY,
-             agent_id TEXT NOT NULL,
-             requested_for TEXT,
-             status TEXT NOT NULL DEFAULT 'waiting',
-             granted_at TEXT,
-             expires_at TEXT,
-             consumed_at TEXT,
-             created_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS slot_claims_agent_status
-             ON slot_claims(agent_id, status, created_at);
          CREATE TABLE IF NOT EXISTS session_progress (
              session_id TEXT PRIMARY KEY,
              agent_id TEXT,

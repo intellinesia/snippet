@@ -2387,14 +2387,13 @@ impl Tool for StartTask {
 }
 
 /// Refuse a start at the cap, unless the work joins a session already holding a
-/// slot or a granted slot claim is waiting to be used.
+/// slot.
 fn check_slot_cap(
     ctx: &ToolContext,
     agent_id: &str,
     session_query: Option<&str>,
 ) -> Result<(), ToolError> {
     let store = db(ctx)?;
-    let now = chrono::Utc::now().to_rfc3339();
     if let Some(query) = session_query
         && let Ok(id) = resolve_target_session(query)
         && store
@@ -2416,23 +2415,11 @@ fn check_slot_cap(
     let active = store
         .count_active_slots(agent_id)
         .map_err(|e| ToolError::msg(format!("count slots: {e}")))?;
-    if active < cap
-        && store
-            .consume_slot_claim(agent_id, &now)
-            .map_err(|e| ToolError::msg(format!("use slot claim: {e}")))?
-            .is_some()
-    {
-        return Ok(());
-    }
-    let reserved = store
-        .reserved_slots(agent_id, &now)
-        .map_err(|e| ToolError::msg(format!("count held slots: {e}")))?;
-    if active + reserved < cap {
+    if active < cap {
         return Ok(());
     }
     Err(ToolError::msg(format!(
-        "all your work slots are in use ({}/{cap}). Call `slot.claim for=<what>` and start this when the slot_free event arrives, or finish running work first; desk.parallelism shows or tunes the cap.",
-        active + reserved
+        "all your work slots are in use ({active}/{cap}). Finish or pause running work first, or defer this start; desk.parallelism shows or tunes the cap."
     )))
 }
 
@@ -2500,7 +2487,6 @@ async fn create_task(
             return Err(ToolError::msg("title and description must be non-empty"));
         }
         let store = db(ctx)?;
-        let root = ctx.lead_root().unwrap_or_else(lead::workspace_path);
         // An agent's INBOX is a mailbox, not a workspace. It runs the
         // coordination runtime — no file or shell tools, and no
         // `report_mission_task` — so work routed there cannot be done and cannot
@@ -2549,15 +2535,6 @@ async fn create_task(
             .map(str::to_string);
         if let Some(name) = profile.as_deref() {
             check_profile(name).await?;
-        }
-        if lead::get_session(&root, &session_id).is_err() {
-            lead::create_session(
-                &root,
-                &session_id,
-                state.title.as_deref().unwrap_or("Managed session"),
-                std::path::Path::new(&state.workspace),
-            )
-            .map_err(ToolError::msg)?;
         }
         let recent_cutoff = chrono::Utc::now() - chrono::Duration::minutes(5);
         if let Some(existing) = store
@@ -2972,15 +2949,6 @@ impl Tool for DeliverToSession {
         let store = db(ctx)?;
         if let Some(id) = reviewer.as_deref() {
             require_working_agent(&store, id)?;
-        }
-        let lead_root = ctx.lead_root().unwrap_or_else(lead::workspace_path);
-        if lead::get_session(&lead_root, &session_id).is_err() {
-            let _ = lead::create_session(
-                &lead_root,
-                &session_id,
-                state.title.as_deref().unwrap_or("Managed session"),
-                std::path::Path::new(&state.workspace),
-            );
         }
         let now = now_rfc3339();
         let task = bind_direct_delivery(
@@ -5065,7 +5033,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_task_refuses_at_the_slot_cap_until_a_grant_is_held() {
+    async fn start_task_refuses_at_the_slot_cap_until_a_slot_frees() {
         let dir = tempfile::tempdir().unwrap();
         let db = Store::open(dir.path().join("snippet.db")).unwrap();
         db.create_agent(&worker("desk-agent")).unwrap();
@@ -5095,7 +5063,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("(1/1)") && err.contains("slot.claim"), "{err}");
+        assert!(err.contains("(1/1)"), "{err}");
 
         let queued = StartTask
             .execute(
@@ -5115,16 +5083,7 @@ mod tests {
             conn.execute("UPDATE sessions SET status = 'idle' WHERE id = 'busy'", [])
         })
         .unwrap();
-        db.request_slot_claim("desk-agent", Some("second"), &now)
-            .unwrap();
-        db.release_slot_and_grant_next("desk-agent", 0, &now)
-            .unwrap()
-            .unwrap();
         StartTask.execute(&ctx, args).await.unwrap();
-        assert!(
-            db.consume_slot_claim("desk-agent", &now).unwrap().is_none(),
-            "the grant was used"
-        );
     }
 
     /// With no `session`, `start_task` opens a fresh session in `folder`.

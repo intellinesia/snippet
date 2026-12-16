@@ -372,7 +372,7 @@ mod seat_layer_tests {
         assert!(
             desk_guide_section("parallelism")
                 .unwrap()
-                .contains("slot.claim")
+                .contains("desk.parallelism")
         );
         assert!(desk_guide_section("nope").is_none());
     }

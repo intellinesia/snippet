@@ -1,67 +1,10 @@
-//! Durable Lead domain models and persistence store.
-//!
-//! Manages *managed-session* metadata (active / archived) and *task* records
-//! with structured handoff/result/dependencies/notification markers.
-//! Persistence is JSON files atomically written beneath `~/.snippet/lead`.
-//!
-//! This module is self-contained — no daemon or API integration; designed for
-//! later wiring into the serve/TUI layers.
+//! Lead's home, its one session id, and the control settings.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::store::Store;
-
-// ---------------------------------------------------------------------------
-// Time helpers
-// ---------------------------------------------------------------------------
-
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-// ---------------------------------------------------------------------------
-// Domain models
-// ---------------------------------------------------------------------------
-
-/// Lifecycle status for a managed session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionStatus {
-    Active,
-    Archived,
-}
-
-impl Default for SessionStatus {
-    fn default() -> Self {
-        Self::Active
-    }
-}
-
-/// Metadata for a managed conversation session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ManagedSession {
-    /// Unique session identifier (maps to a file under `sessions/`).
-    pub id: String,
-    /// Human-readable label.
-    pub label: String,
-    /// Workspace root this session owns.
-    pub workspace: PathBuf,
-    /// Current lifecycle status.
-    pub status: SessionStatus,
-    /// Epoch seconds when the session was created.
-    pub created_at: u64,
-    /// Epoch seconds of last mutation.
-    pub updated_at: u64,
-    /// Freeform key-value annotations.
-    pub tags: BTreeMap<String, String>,
-}
 
 // ---------------------------------------------------------------------------
 // Store configuration
@@ -105,89 +48,6 @@ pub fn is_session_id(id: &str) -> bool {
     id == SESSION_ID || id == "lead/session.json"
 }
 
-// ManagedSession CRUD
-// ---------------------------------------------------------------------------
-
-/// The store these rows live in. One device database for the real root; a
-/// test root gets its own file so tests stay isolated.
-fn app_store(root: &Path) -> Result<Store, String> {
-    Store::open_cached(crate::app_store::app_db_path(root)).map_err(|e| e.to_string())
-}
-
-/// Create a new managed session and persist it.
-pub fn create_session(
-    root: &Path,
-    id: &str,
-    label: &str,
-    workspace: &Path,
-) -> Result<ManagedSession, String> {
-    let now = epoch_secs();
-    let session = ManagedSession {
-        id: id.to_string(),
-        label: label.to_string(),
-        workspace: workspace.to_path_buf(),
-        status: SessionStatus::Active,
-        created_at: now,
-        updated_at: now,
-        tags: BTreeMap::new(),
-    };
-    app_store(root)?
-        .upsert_managed_session(&session)
-        .map_err(|e| e.to_string())?;
-    Ok(session)
-}
-
-/// Load a managed session by id.
-pub fn get_session(root: &Path, id: &str) -> Result<ManagedSession, String> {
-    app_store(root)?
-        .get_managed_session(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no managed session `{id}`"))
-}
-
-/// Update a managed session in-place.  The caller provides a closure that
-/// mutates the session; the updated version is persisted. The update is a
-/// single transaction, so concurrent callers cannot lose each other's writes —
-/// the file version needed a process-wide lock to approximate that, and could
-/// not survive a second process at all.
-pub fn update_session(
-    root: &Path,
-    id: &str,
-    f: impl FnOnce(&mut ManagedSession),
-) -> Result<ManagedSession, String> {
-    let store = app_store(root)?;
-    let mut session = store
-        .get_managed_session(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no managed session `{id}`"))?;
-    f(&mut session);
-    session.updated_at = epoch_secs();
-    store
-        .upsert_managed_session(&session)
-        .map_err(|e| e.to_string())?;
-    Ok(session)
-}
-
-/// List all managed sessions.  If `active_only` is true, only active ones
-/// are returned.
-///
-/// Agent inboxes are filtered out here, not at the store: a stale row can name
-/// one (an older build registered handoff targets before the routability guard
-/// existed). An inbox is private mail, not a session a person manages, so it
-/// must never reach a list rendered to the human.
-pub fn list_sessions(root: &Path, active_only: bool) -> Result<Vec<ManagedSession>, String> {
-    let mut sessions = app_store(root)?
-        .list_managed_sessions(active_only)
-        .map_err(|e| e.to_string())?;
-    sessions.retain(|s| !crate::session::is_inbox_session_id(&s.id));
-    Ok(sessions)
-}
-
-/// Archive a session (set status to `Archived`).
-pub fn archive_session(root: &Path, id: &str) -> Result<ManagedSession, String> {
-    update_session(root, id, |s| s.status = SessionStatus::Archived)
-}
-
 // ---------------------------------------------------------------------------
 // Store handle (thin; mutations serialise on the process-wide lock)
 // ---------------------------------------------------------------------------
@@ -229,95 +89,6 @@ pub fn ensure_home() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    /// Helper: create a temp directory and return it (cleaned up on drop).
-    fn tmp() -> tempfile::TempDir {
-        tempfile::TempDir::new().unwrap()
-    }
-
-    // -- Session tests ----------------------------------------------------
-
-    #[test]
-    fn create_and_get_session() {
-        let root = tmp();
-        let s = create_session(root.path(), "s1", "Test Session", Path::new("/workspace")).unwrap();
-        assert_eq!(s.id, "s1");
-        assert_eq!(s.status, SessionStatus::Active);
-
-        let loaded = get_session(root.path(), "s1").unwrap();
-        assert_eq!(loaded.label, "Test Session");
-        assert_eq!(loaded.workspace, PathBuf::from("/workspace"));
-    }
-
-    #[test]
-    fn update_session_modifies_label_and_timestamp() {
-        let root = tmp();
-        create_session(root.path(), "s1", "Old", Path::new("/w")).unwrap();
-
-        let updated = update_session(root.path(), "s1", |s| {
-            s.label = "New".into();
-        })
-        .unwrap();
-        assert_eq!(updated.label, "New");
-        assert!(updated.updated_at >= updated.created_at);
-    }
-
-    #[test]
-    fn list_sessions_filters_active() {
-        let root = tmp();
-        create_session(root.path(), "s1", "Active", Path::new("/")).unwrap();
-        create_session(root.path(), "s2", "Archived", Path::new("/")).unwrap();
-        archive_session(root.path(), "s2").unwrap();
-
-        let all = list_sessions(root.path(), false).unwrap();
-        assert_eq!(all.len(), 2);
-
-        let active = list_sessions(root.path(), true).unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, "s1");
-    }
-
-    #[test]
-    fn list_sessions_hides_agent_inboxes() {
-        let root = tmp();
-        create_session(root.path(), "s1", "Real work", Path::new("/w")).unwrap();
-        create_session(
-            root.path(),
-            "inbox-snippet",
-            "Snippet inbox",
-            Path::new("/a"),
-        )
-        .unwrap();
-
-        let listed = list_sessions(root.path(), false).unwrap();
-        assert_eq!(
-            listed.len(),
-            1,
-            "an inbox is private mail, not a managed session"
-        );
-        assert_eq!(listed[0].id, "s1");
-
-        // Still addressable by id — filtering the list must not orphan it.
-        assert!(get_session(root.path(), "inbox-snippet").is_ok());
-    }
-
-    #[test]
-    fn archive_session_transitions_status() {
-        let root = tmp();
-        create_session(root.path(), "s1", "X", Path::new("/")).unwrap();
-        let s = archive_session(root.path(), "s1").unwrap();
-        assert_eq!(s.status, SessionStatus::Archived);
-    }
-
-    #[test]
-    fn session_ids_with_slashes_roundtrip() {
-        let root = tmp();
-        let id = "workspace-a/conversations/example.json";
-        create_session(root.path(), id, "Nested", Path::new("/workspace")).unwrap();
-        let loaded = get_session(root.path(), id).unwrap();
-        assert_eq!(loaded.id, id);
-        assert_eq!(list_sessions(root.path(), false).unwrap()[0].id, id);
-    }
-
     // -- LeadStore ----------------------------------------------
 
     #[test]
@@ -338,33 +109,6 @@ mod tests {
         let home = workspace_path();
         assert_eq!(session_state_path(), home.join("session.json"));
         assert!(home.ends_with("lead"));
-    }
-
-    #[test]
-    fn store_creates_and_reads_via_lock() {
-        let root = tmp();
-        let store = LeadStore::new(root.path().to_path_buf());
-
-        create_session(store.root(), "s1", "Locked", Path::new("/")).unwrap();
-
-        let s = get_session(store.root(), "s1").unwrap();
-        assert_eq!(s.label, "Locked");
-    }
-
-    // -- Persistence survives "restart" (read back from the store) --------
-
-    #[test]
-    fn session_persists_across_separate_reads() {
-        let root = tmp();
-        create_session(root.path(), "s1", "Persistent", Path::new("/w")).unwrap();
-        update_session(root.path(), "s1", |s| {
-            s.tags.insert("key".into(), "value".into());
-        })
-        .unwrap();
-
-        // Simulate a "restart" by re-reading through a fresh handle.
-        let s = get_session(root.path(), "s1").unwrap();
-        assert_eq!(s.tags["key"], "value");
     }
 }
 
