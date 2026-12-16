@@ -228,6 +228,193 @@ fn insert_open_thread_note_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn track_open_thread_origin_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    title: &str,
+    detail: Option<&str>,
+    message_id: &str,
+    request_key: &str,
+    now: &str,
+    check_in: Option<&str>,
+) -> rusqlite::Result<OpenThread> {
+    let id = format!("le-{}", Uuid::new_v4());
+    let default_due = (DateTime::parse_from_rfc3339(now)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?
+        .to_utc()
+        + Duration::hours(24))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let origin: Option<(Option<String>, i64)> = tx
+        .query_row(
+            "SELECT thread_id,eligible FROM loose_origins WHERE message_id=?1 AND owner=?2",
+            params![message_id, owner],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((thread, eligible)) = origin else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    if eligible == 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let thread = thread.filter(|thread| !thread.is_empty());
+    if let Some(thread) = thread.as_deref() {
+        let visible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",
+            params![thread, owner],
+            |r| r.get(0),
+        )?;
+        if !visible {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    if let Some(existing) = tx
+        .query_row(
+            &format!("{SELECT} WHERE origin_message=?1 AND kind='thread'"),
+            [message_id],
+            row,
+        )
+        .optional()?
+    {
+        if existing.owner == owner {
+            return Ok(existing);
+        }
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let payload_hash = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            format!(
+                "{}\0{}\0{}\0{}",
+                title.trim(),
+                detail.unwrap_or(""),
+                message_id,
+                check_in.unwrap_or("")
+            )
+            .as_bytes(),
+        )
+    );
+    let replay: Option<(String, String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",
+            [request_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((existing, actor, action, saved_hash)) = replay {
+        let item: OpenThread = tx.query_row(
+            &format!("{SELECT} WHERE id=?1 AND kind='thread'"),
+            [existing],
+            row,
+        )?;
+        if actor == owner
+            && item.owner == owner
+            && action == "track"
+            && saved_hash.as_deref() == Some(payload_hash.as_str())
+        {
+            return Ok(item);
+        }
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(due) = check_in
+        && due <= now
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let due = check_in.unwrap_or(&default_due);
+    let initial_snoozes = i64::from(check_in.is_some());
+    tx.execute(
+        "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
+        params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now],
+    )?;
+    tx.execute(
+        "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
+        params![id, owner, now, request_key, payload_hash],
+    )?;
+    tx.query_row(
+        &format!("{SELECT} WHERE id=?1 AND kind='thread'"),
+        [id],
+        row,
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LooseReviewOutcome {
+    pub id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+const REVIEW_MAX_CANDIDATES: usize = 20;
+const REVIEW_EXCERPT_CHARS: usize = 80;
+const REVIEW_CURSOR_HIGH: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+fn encode_review_cutoff(resolved_at: &str, id: &str) -> String {
+    serde_json::json!({"resolved_at": resolved_at, "id": id}).to_string()
+}
+
+fn decode_review_cutoff(raw: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    Some((
+        value.get("resolved_at")?.as_str()?.to_string(),
+        value.get("id")?.as_str()?.to_string(),
+    ))
+}
+
+fn review_excerpt(payload: &serde_json::Value) -> String {
+    let body = payload
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let clean = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match clean.char_indices().nth(REVIEW_EXCERPT_CHARS) {
+        Some((cut, _)) => format!("{}…", &clean[..cut]),
+        None => clean,
+    }
+}
+
+fn review_candidate_filter_sql() -> &'static str {
+    "lo.owner = ?1 AND lo.eligible = 1
+     AND be.actor_kind = 'human'
+     AND di.resolved_at IS NOT NULL
+     AND di.settled_via IN ('message.send','message.group')
+     AND di.settled_link IS NULL
+     AND NOT EXISTS(SELECT 1 FROM open_threads ot WHERE ot.origin_message = lo.message_id)
+     AND json_extract(be.payload_json, '$.unsent') IS NULL
+     AND json_extract(be.payload_json, '$.answers') IS NULL
+     AND json_extract(be.payload_json, '$.choice') IS NULL
+     AND COALESCE(json_extract(be.payload_json, '$.auto'), '') <> 'answer'
+     AND NOT EXISTS(
+       SELECT 1 FROM open_threads chase
+       WHERE chase.asked_message = json_extract(be.payload_json, '$.reply_to')
+          OR chase.asked_message = json_extract(be.payload_json, '$.in_reply_to')
+     )"
+}
+
+fn review_candidate_eligible_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    message_id: &str,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+               SELECT 1 FROM loose_origins lo
+               JOIN desk_inbox di ON di.id = lo.inbox_id AND di.agent_id = lo.owner
+               JOIN board_events be ON be.event_id = lo.message_id
+               WHERE {} AND lo.message_id = ?2
+             )",
+            review_candidate_filter_sql()
+        ),
+        params![owner, message_id],
+        |r| r.get(0),
+    )
+}
+
 impl Store {
     pub fn track_open_thread(
         &self,
@@ -622,96 +809,18 @@ impl Store {
                 "owner, title and request_key are required".into(),
             ));
         }
-        let id = format!("le-{}", Uuid::new_v4());
-        let default_due = norm(
-            &(DateTime::parse_from_rfc3339(&now).unwrap().to_utc() + Duration::hours(24))
-                .to_rfc3339(),
-        )?;
         self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
-            let origin: Option<(Option<String>, i64)> = tx
-                .query_row(
-                    "SELECT thread_id,eligible FROM loose_origins WHERE message_id=?1 AND owner=?2",
-                    params![message_id, owner],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((thread, eligible)) = origin else {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            };
-            if eligible == 0 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let thread = thread.filter(|thread| !thread.is_empty());
-            if let Some(thread) = thread.as_deref() {
-                let visible: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_id=?2 AND actor_kind='agent')",
-                    params![thread, owner],
-                    |r| r.get(0),
-                )?;
-                if !visible {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-            }
-            if let Some(existing) = tx
-                .query_row(&format!("{SELECT} WHERE origin_message=?1 AND kind='thread'"), [message_id], row)
-                .optional()?
-            {
-                if existing.owner == owner {
-                    tx.commit()?;
-                    return Ok(existing);
-                }
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let payload_hash = format!(
-                "{:x}",
-                sha2::Sha256::digest(
-                    format!(
-                        "{}\0{}\0{}\0{}",
-                        title.trim(),
-                        detail.unwrap_or(""),
-                        message_id,
-                        check_in.as_deref().unwrap_or("")
-                    )
-                    .as_bytes(),
-                )
-            );
-            let replay: Option<(String, String, String, Option<String>)> = tx
-                .query_row(
-                    "SELECT item_id,actor,action,payload_hash FROM loose_changes WHERE request_key=?1",
-                    [request_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            if let Some((existing, actor, action, saved_hash)) = replay {
-                let item: OpenThread =
-                    tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [existing], row)?;
-                if actor == owner
-                    && item.owner == owner
-                    && action == "track"
-                    && saved_hash.as_deref() == Some(payload_hash.as_str())
-                {
-                    tx.commit()?;
-                    return Ok(item);
-                }
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            if let Some(due) = check_in.as_deref() {
-                if due <= now.as_str() {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-            }
-            let due = check_in.clone().unwrap_or(default_due);
-            let initial_snoozes = i64::from(check_in.is_some());
-            tx.execute(
-                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9)",
-                params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now],
+            let item = track_open_thread_origin_tx(
+                &tx,
+                owner,
+                title,
+                detail,
+                message_id,
+                request_key,
+                &now,
+                check_in.as_deref(),
             )?;
-            tx.execute(
-                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
-                params![id, owner, now, request_key, payload_hash],
-            )?;
-            let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(item)
         })
@@ -724,6 +833,298 @@ impl Store {
             other => other,
         })
     }
+
+    pub fn sweep_loose_end_reviews(
+        &self,
+        now: &str,
+        local_day: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let now = norm(now)?;
+        if local_day.trim().is_empty() {
+            return Err(StoreError::InvalidInput("local_day is required".into()));
+        }
+        let now_dt = DateTime::parse_from_rfc3339(&now)
+            .map_err(|_| StoreError::InvalidInput("timestamp must be RFC3339".into()))?
+            .to_utc();
+        let owners = self.with_connection(|c| {
+            let mut stmt = c.prepare("SELECT id FROM agents WHERE status = 'active' UNION SELECT owner FROM loose_origins ORDER BY 1")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let mut enqueued = Vec::new();
+        for owner in owners {
+            let created = self.with_connection(|c| {
+                let tx = c.unchecked_transaction()?;
+                let latest: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT local_day,cutoff,event_id FROM loose_reviews WHERE owner=?1 ORDER BY local_day DESC LIMIT 1",
+                        [owner.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((latest_day, cutoff, _latest_event)) = latest else {
+                    tx.execute(
+                        "INSERT INTO loose_reviews(owner,local_day,cutoff,event_id,candidates_json) VALUES(?1,?2,?3,'','[]')",
+                        params![owner, local_day, encode_review_cutoff(&now, REVIEW_CURSOR_HIGH)],
+                    )?;
+                    tx.commit()?;
+                    return Ok(None);
+                };
+                if latest_day == local_day {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+                let Some((start_ts, start_id)) = decode_review_cutoff(&cutoff) else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                };
+                let start_dt = DateTime::parse_from_rfc3339(&start_ts)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?
+                    .to_utc();
+                let end_dt = (start_dt + Duration::hours(24)).min(now_dt);
+                let end_ts = end_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+                tx.execute(
+                    "UPDATE desk_inbox SET resolved_at=?2,resolution='expired',updated_at=?2
+                     WHERE agent_id=?1 AND kind='loose_end_review' AND resolved_at IS NULL",
+                    params![owner, now],
+                )?;
+
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT lo.message_id,di.resolved_at,be.payload_json
+                     FROM loose_origins lo
+                     JOIN desk_inbox di ON di.id = lo.inbox_id AND di.agent_id = lo.owner
+                     JOIN board_events be ON be.event_id = lo.message_id
+                     WHERE {}
+                       AND (di.resolved_at > ?2 OR (di.resolved_at = ?2 AND lo.message_id > ?3))
+                       AND di.resolved_at <= ?4
+                     ORDER BY di.resolved_at,lo.message_id",
+                    review_candidate_filter_sql()
+                ))?;
+                let rows = stmt
+                    .query_map(params![owner, start_ts, start_id, end_ts], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+                let mut candidates = Vec::new();
+                let mut twentieth_position: Option<(String, String)> = None;
+                for (message_id, resolved_at, payload_raw) in rows {
+                    if candidates.len() >= REVIEW_MAX_CANDIDATES {
+                        break;
+                    }
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&payload_raw).unwrap_or_default();
+                    candidates.push(serde_json::json!({
+                        "id": message_id,
+                        "excerpt": review_excerpt(&payload),
+                    }));
+                    if candidates.len() == REVIEW_MAX_CANDIDATES {
+                        twentieth_position = Some((resolved_at, message_id.clone()));
+                    }
+                }
+                let new_cutoff = if let Some((resolved_at, inbox_id)) = twentieth_position {
+                    encode_review_cutoff(&resolved_at, &inbox_id)
+                } else {
+                    encode_review_cutoff(&end_ts, REVIEW_CURSOR_HIGH)
+                };
+                let candidates_json = serde_json::to_string(&candidates)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let mut event_id = String::new();
+                if !candidates.is_empty() {
+                    let raw = Uuid::new_v4().simple().to_string();
+                    event_id = format!("ev-{}", &raw[..10]);
+                    let count = candidates.len();
+                    let summary = format!(
+                        "Daily Open Thread review: {count} settled human message{} may still be loose ends.",
+                        if count == 1 { "" } else { "s" }
+                    );
+                    let payload = serde_json::json!({
+                        "review_id": event_id,
+                        "local_day": local_day,
+                        "candidates": candidates,
+                    });
+                    tx.execute(
+                        "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts)
+                         VALUES(?1,?2,'loose_end_review',NULL,NULL,?3,5,0,?4,?5,NULL,1,?6,?6,0)",
+                        params![
+                            event_id,
+                            owner,
+                            format!("loose-review:{owner}:{local_day}"),
+                            summary,
+                            payload.to_string(),
+                            now
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO loose_reviews(owner,local_day,cutoff,event_id,candidates_json) VALUES(?1,?2,?3,?4,?5)",
+                    params![owner, local_day, new_cutoff, event_id, candidates_json],
+                )?;
+                tx.commit()?;
+                Ok((!event_id.is_empty()).then_some(event_id))
+            })?;
+            if let Some(event_id) = created {
+                enqueued.push(event_id);
+            }
+        }
+        Ok(enqueued)
+    }
+
+    pub fn accept_loose_end_review(
+        &self,
+        owner: &str,
+        review_id: &str,
+        ids: &[String],
+        now: &str,
+    ) -> Result<Vec<LooseReviewOutcome>, StoreError> {
+        let now = norm(now)?;
+        if owner.trim().is_empty() || review_id.trim().is_empty() || ids.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "owner, review_id and at least one id are required".into(),
+            ));
+        }
+        let outcomes: Result<Vec<LooseReviewOutcome>, StoreError> = self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let review: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT lr.owner,lr.candidates_json,di.resolved_at
+                     FROM loose_reviews lr
+                     JOIN desk_inbox di ON di.id = lr.event_id AND di.agent_id = lr.owner
+                     WHERE lr.event_id=?1",
+                    [review_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((review_owner, candidates_raw, resolved_at)) = review else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
+            if review_owner != owner {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if resolved_at.is_some() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let offered_values: Vec<serde_json::Value> =
+                serde_json::from_str(&candidates_raw).unwrap_or_default();
+            let mut offered: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for candidate in offered_values {
+                if let Some(id) = candidate.get("id").and_then(serde_json::Value::as_str) {
+                    offered.insert(
+                        id.to_string(),
+                        candidate
+                            .get("excerpt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                }
+            }
+            let mut unique = Vec::new();
+            for id in ids {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if !unique.iter().any(|seen| seen == id) {
+                    unique.push(id.to_string());
+                }
+            }
+            if unique.is_empty()
+                || unique.iter().any(|id| !offered.contains_key(id.as_str()))
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+
+            let mut outcomes = Vec::new();
+            for message_id in unique {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id,owner FROM open_threads WHERE origin_message=?1 AND kind='thread'",
+                        [message_id.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((item_id, item_owner)) = existing {
+                    let (status, reason) = if item_owner == owner {
+                        ("already_tracked", None)
+                    } else {
+                        ("unavailable", Some("already tracked by another desk".to_string()))
+                    };
+                    outcomes.push(LooseReviewOutcome {
+                        id: message_id,
+                        status: status.into(),
+                        open_thread_id: Some(item_id),
+                        reason,
+                    });
+                    continue;
+                }
+                if !review_candidate_eligible_tx(&tx, owner, &message_id)? {
+                    outcomes.push(LooseReviewOutcome {
+                        id: message_id,
+                        status: "ineligible".into(),
+                        open_thread_id: None,
+                        reason: Some("origin no longer passes the review filters".into()),
+                    });
+                    continue;
+                }
+                let excerpt = offered.get(&message_id).cloned().unwrap_or_default();
+                let title = if excerpt.trim().is_empty() {
+                    format!("Review loose end {message_id}")
+                } else {
+                    excerpt
+                };
+                let request_key = format!("review:{review_id}:{message_id}");
+                match track_open_thread_origin_tx(
+                    &tx,
+                    owner,
+                    &title,
+                    None,
+                    &message_id,
+                    &request_key,
+                    &now,
+                    None,
+                ) {
+                    Ok(item) => outcomes.push(LooseReviewOutcome {
+                        id: message_id,
+                        status: "tracked".into(),
+                        open_thread_id: Some(item.id),
+                        reason: None,
+                    }),
+                    Err(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
+                        outcomes.push(LooseReviewOutcome {
+                            id: message_id,
+                            status: "unavailable".into(),
+                            open_thread_id: None,
+                            reason: Some("origin is unavailable or no longer eligible".into()),
+                        })
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE desk_inbox SET resolved_at=?3,resolution='ack',settled_via='loose.track',settled_link=?4,updated_at=?3
+                 WHERE agent_id=?1 AND id=?2 AND resolved_at IS NULL",
+                params![owner, review_id, now, review_id],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.commit()?;
+            Ok(outcomes)
+        });
+        outcomes.map_err(|error| match error {
+            StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
+                "review is unknown, belongs to another desk, is already settled, or ids were not offered".into(),
+            ),
+            other => other,
+        })
+    }
+
     pub fn begin_tool_intent(
         &self,
         request_key: &str,
@@ -2667,5 +3068,353 @@ mod tests {
                 .pass_open_thread_owner(&desk_only.id, "a", "b", desk_only.version, "p4", now)
                 .is_err()
         );
+    }
+
+    fn seed_review_candidate(
+        store: &Store,
+        owner: &str,
+        message_id: &str,
+        inbox_id: &str,
+        resolved_at: &str,
+        body: &str,
+    ) {
+        seed_review_candidate_with(
+            store,
+            owner,
+            message_id,
+            inbox_id,
+            resolved_at,
+            serde_json::json!({"body": body}),
+            None,
+        );
+    }
+
+    fn seed_review_candidate_with(
+        store: &Store,
+        owner: &str,
+        message_id: &str,
+        inbox_id: &str,
+        resolved_at: &str,
+        payload: serde_json::Value,
+        settled_link: Option<&str>,
+    ) {
+        let thread = format!("dm:{owner}");
+        store
+            .append_event(&crate::coordination::types::CoordinationEvent {
+                event_id: message_id.into(),
+                thread_id: thread.clone(),
+                partition_key: thread.clone(),
+                sequence: 0,
+                event_type: "message.posted".into(),
+                actor_kind: "human".into(),
+                actor_id: crate::coordination::LOCAL_HUMAN_ID.into(),
+                payload_version: 1,
+                payload,
+                causation_id: None,
+                correlation_id: None,
+                idempotency_key: format!("idem-{message_id}"),
+                created_at: resolved_at.into(),
+            })
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT OR IGNORE INTO board_participants(thread_id,actor_id,actor_kind) VALUES(?1,?2,'agent')",
+                    params![thread, owner],
+                )?;
+                c.execute(
+                    "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,delivered_at,presented_at,resolved_at,resolution,attempts,settled_via,settled_link)
+                     VALUES(?1,?2,'dm',?3,?3,?4,30,0,'summary','{}',NULL,1,?5,?5,NULL,NULL,?5,'ack',0,'message.send',?6)",
+                    params![inbox_id, owner, thread, message_id, resolved_at, settled_link],
+                )?;
+                c.execute(
+                    "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible) VALUES(?1,?2,?3,?4,1)",
+                    params![inbox_id, message_id, owner, thread],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn initialize_review_cursor(store: &Store, owner: &str) {
+        store.upsert_agent(&agent(owner)).unwrap();
+        let created = store
+            .sweep_loose_end_reviews("2026-12-15T12:00:00Z", "2026-12-15")
+            .unwrap();
+        assert!(created.is_empty());
+    }
+
+    fn review_candidates(store: &Store, owner: &str, day: &str) -> Vec<serde_json::Value> {
+        store
+            .with_connection(|c| {
+                let raw: String = c.query_row(
+                    "SELECT candidates_json FROM loose_reviews WHERE owner=?1 AND local_day=?2",
+                    params![owner, day],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw).unwrap_or_default())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn daily_review_initializes_without_seeding_then_offers_one_row_per_day() {
+        let store = Store::open_in_memory().unwrap();
+        initialize_review_cursor(&store, "a");
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-pre",
+            "in-pre",
+            "2026-12-15T09:00:00Z",
+            "historical miss",
+        );
+        assert!(
+            store
+                .sweep_loose_end_reviews("2026-12-15T13:00:00Z", "2026-12-15")
+                .unwrap()
+                .is_empty(),
+            "the cursor initialization row already owns this local day"
+        );
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-new",
+            "in-new",
+            "2026-12-15T12:00:01Z",
+            "please remember to renew the passport",
+        );
+        let created = store
+            .sweep_loose_end_reviews("2026-12-16T13:00:00Z", "2026-12-16")
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        let event = store.get_desk_event("a", &created[0]).unwrap().unwrap();
+        assert_eq!(event.kind, "loose_end_review");
+        assert!(event.wake);
+        let candidates = review_candidates(&store, "a", "2026-12-16");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["id"], "msg-new");
+        assert_eq!(
+            candidates[0]["excerpt"],
+            "please remember to renew the passport"
+        );
+        assert!(
+            store
+                .sweep_loose_end_reviews("2026-12-16T14:00:00Z", "2026-12-16")
+                .unwrap()
+                .is_empty(),
+            "a second sweep in the same local day must not duplicate the row"
+        );
+    }
+
+    #[test]
+    fn daily_review_filters_settled_origins_at_commit() {
+        let store = Store::open_in_memory().unwrap();
+        initialize_review_cursor(&store, "a");
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-valid",
+            "in-01",
+            "2026-12-15T12:00:01Z",
+            "valid candidate",
+        );
+        seed_review_candidate_with(
+            &store,
+            "a",
+            "msg-link",
+            "in-02",
+            "2026-12-15T12:00:02Z",
+            serde_json::json!({"body":"already linked"}),
+            Some("task-1"),
+        );
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-owned",
+            "in-03",
+            "2026-12-15T12:00:03Z",
+            "manually tracked",
+        );
+        store
+            .track_open_thread_origin_with_check(
+                "a",
+                "manual",
+                None,
+                "msg-owned",
+                "manual-key",
+                "2026-12-15T13:00:00Z",
+                None,
+            )
+            .unwrap();
+        seed_review_candidate_with(
+            &store,
+            "a",
+            "msg-choice",
+            "in-04",
+            "2026-12-15T12:00:04Z",
+            serde_json::json!({"body":"yes","answers":{"q0":"yes"}}),
+            None,
+        );
+        seed_review_candidate_with(
+            &store,
+            "a",
+            "msg-redacted",
+            "in-05",
+            "2026-12-15T12:00:05Z",
+            serde_json::json!({"body":"","unsent":{"at":"2026-12-15T12:00:05Z"}}),
+            None,
+        );
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT INTO open_threads(id,owner,title,state,next_check_at,version,cycle,phase,asked_message,created_at,updated_at)
+                     VALUES('le-chase','a','chase','asked','2026-12-16T12:00:00Z',1,1,'waiting','ask-1','2026-12-15T12:00:00Z','2026-12-15T12:00:00Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        seed_review_candidate_with(
+            &store,
+            "a",
+            "msg-chase-reply",
+            "in-06",
+            "2026-12-15T12:00:06Z",
+            serde_json::json!({"body":"reply to the chase","reply_to":"ask-1"}),
+            None,
+        );
+        let created = store
+            .sweep_loose_end_reviews("2026-12-16T13:00:00Z", "2026-12-16")
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        let candidates = review_candidates(&store, "a", "2026-12-16");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["id"], "msg-valid");
+    }
+
+    #[test]
+    fn daily_review_carries_unoffered_remainder_and_expires_prior_event() {
+        let store = Store::open_in_memory().unwrap();
+        initialize_review_cursor(&store, "a");
+        for index in 0..21 {
+            seed_review_candidate(
+                &store,
+                "a",
+                &format!("msg-{index:02}"),
+                &format!("in-{index:02}"),
+                "2026-12-15T12:00:01Z",
+                &format!("candidate {index}"),
+            );
+        }
+        let first = store
+            .sweep_loose_end_reviews("2026-12-16T13:00:00Z", "2026-12-16")
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(review_candidates(&store, "a", "2026-12-16").len(), 20);
+        let second = store
+            .sweep_loose_end_reviews("2026-12-17T13:00:00Z", "2026-12-17")
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        let remainder = review_candidates(&store, "a", "2026-12-17");
+        assert_eq!(remainder.len(), 1);
+        assert_eq!(remainder[0]["id"], "msg-20");
+        let expired = store.get_desk_event("a", &first[0]).unwrap().unwrap();
+        assert_eq!(expired.resolution.as_deref(), Some("expired"));
+        assert!(expired.resolved_at.is_some());
+    }
+
+    #[test]
+    fn review_acceptance_is_strict_atomic_per_id_and_settles_once() {
+        let store = Store::open_in_memory().unwrap();
+        initialize_review_cursor(&store, "a");
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-accept",
+            "in-accept",
+            "2026-12-15T12:00:01Z",
+            "renew the passport",
+        );
+        seed_review_candidate(
+            &store,
+            "a",
+            "msg-gone",
+            "in-gone",
+            "2026-12-15T12:00:02Z",
+            "redact me later",
+        );
+        let review_id = store
+            .sweep_loose_end_reviews("2026-12-16T13:00:00Z", "2026-12-16")
+            .unwrap()[0]
+            .clone();
+        assert!(
+            store
+                .accept_loose_end_review(
+                    "a",
+                    &review_id,
+                    &["not-offered".into()],
+                    "2026-12-16T14:00:00Z",
+                )
+                .is_err(),
+            "unoffered ids reject the whole acceptance"
+        );
+        assert!(
+            store
+                .get_desk_event("a", &review_id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert!(store.list_open_threads(Some("a"), None).unwrap().is_empty());
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE board_events SET payload_json=json_set(payload_json,'$.unsent',json_object('at','2026-12-16T13:30:00Z')) WHERE event_id='msg-gone'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let outcomes = store
+            .accept_loose_end_review(
+                "a",
+                &review_id,
+                &["msg-accept".into(), "msg-gone".into()],
+                "2026-12-16T14:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].status, "tracked");
+        assert_eq!(outcomes[1].status, "ineligible");
+        let items = store.list_open_threads(Some("a"), None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].origin_message.as_deref(), Some("msg-accept"));
+        assert_eq!(items[0].title, "renew the passport");
+        let settled = store.get_desk_event("a", &review_id).unwrap().unwrap();
+        assert!(settled.resolved_at.is_some());
+        let settled_via: String = store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT settled_via FROM desk_inbox WHERE id=?1",
+                    [review_id.as_str()],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(settled_via, "loose.track");
+        assert!(
+            store
+                .accept_loose_end_review(
+                    "a",
+                    &review_id,
+                    &["msg-accept".into()],
+                    "2026-12-16T15:00:00Z",
+                )
+                .is_err(),
+            "a settled review cannot be accepted twice"
+        );
+        assert_eq!(store.list_open_threads(Some("a"), None).unwrap().len(), 1);
     }
 }

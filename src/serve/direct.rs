@@ -884,7 +884,34 @@ pub(crate) fn desk_events_envelope(
         if let Some(route) = crate::coordination::desk_inbox::overflow_route(e) {
             attrs.push(("overflow", route));
         }
-        envelope = envelope.child_with("event", &attrs, &e.summary);
+        let mut body = e.summary.clone();
+        if e.kind == "loose_end_review" {
+            let candidates = e
+                .payload
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !candidates.is_empty() {
+                body.push_str("\nCandidates:");
+                for candidate in candidates {
+                    let id = candidate
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let excerpt = candidate
+                        .get("excerpt")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    body.push_str(&format!("\n- {id}: {excerpt}"));
+                }
+                body.push_str(&format!(
+                    "\nAccept the ones worth keeping with loose.track {{\"review_id\":\"{}\",\"ids\":[...]}}. If none need tracking, use event.noop {{\"ids\":[\"{}\"]}}.",
+                    e.id, e.id
+                ));
+            }
+        }
+        envelope = envelope.child_with("event", &attrs, &body);
     }
     envelope
         .child(
@@ -4684,6 +4711,36 @@ mod tests {
         let attrs =
             crate::envelope::child_attrs(&super::desk_events_envelope(&[routed], &[]), "event");
         assert!(attrs.contains(&("overflow".to_string(), "answer".to_string())));
+    }
+
+    #[test]
+    fn desk_events_envelope_renders_review_candidates_and_acceptance_instructions() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let event = store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "loose_end_review".into(),
+                    summary:
+                        "Daily Open Thread review: 1 settled human message may still be loose ends."
+                            .into(),
+                    payload: Some(serde_json::json!({
+                        "candidates": [{"id":"msg-1","excerpt":"renew the passport"}]
+                    })),
+                    wake: true,
+                    ..Default::default()
+                },
+                "2026-11-26T10:00:00Z",
+            )
+            .unwrap();
+        let text = super::desk_events_envelope(&[event.clone()], &[]);
+        let body = crate::envelope::child(&text, "event").unwrap_or_default();
+        assert!(body.contains("msg-1: renew the passport"), "{body}");
+        assert!(
+            body.contains(&format!("\"review_id\":\"{}\"", event.id)),
+            "{body}"
+        );
+        assert!(body.contains("event.noop"), "{body}");
     }
 
     #[test]

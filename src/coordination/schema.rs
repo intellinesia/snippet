@@ -517,6 +517,9 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              event_id TEXT NOT NULL, candidates_json TEXT NOT NULL,
              PRIMARY KEY(owner,local_day)
          );
+         CREATE INDEX IF NOT EXISTS loose_origins_owner
+             ON loose_origins(owner,inbox_id,message_id);
+         CREATE INDEX IF NOT EXISTS loose_reviews_event ON loose_reviews(event_id);
          CREATE TABLE IF NOT EXISTS attention_posts (
              post_key TEXT PRIMARY KEY, local_day TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
              owner TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL,

@@ -11,7 +11,8 @@ use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
 
 #[derive(Deserialize)]
 struct OpenThreadTrackArgs {
-    title: String,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     check_in: Option<String>,
     #[serde(default)]
@@ -20,6 +21,10 @@ struct OpenThreadTrackArgs {
     detail: Option<String>,
     #[serde(default)]
     request_key: Option<String>,
+    #[serde(default)]
+    review_id: Option<String>,
+    #[serde(default)]
+    ids: Vec<String>,
 }
 pub struct OpenThreadTrack;
 #[async_trait]
@@ -27,10 +32,10 @@ impl Tool for OpenThreadTrack {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_track".into(),
-            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding; re= coupling is deferred to PR2.".into(),
+            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"}}),
-                &["title"],
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                &[],
             ),
         }
     }
@@ -44,6 +49,36 @@ impl Tool for OpenThreadTrack {
         if ctx.lane_origin().is_some() {
             return Ok(ToolResult::error("lanes cannot manage Open Threads"));
         }
+        if let Some(review_id) = a.review_id.as_deref() {
+            if a.title.is_some()
+                || a.detail.is_some()
+                || a.check_in.is_some()
+                || a.message_id.is_some()
+                || a.request_key.is_some()
+            {
+                return Ok(ToolResult::error(
+                    "review acceptance is exclusive: pass only review_id and ids",
+                ));
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            return match ctx
+                .store()
+                .and_then(|s| s.accept_loose_end_review(owner, review_id, &a.ids, &now))
+            {
+                Ok(outcomes) => Ok(ToolResult::success(json!({
+                    "review_id": review_id,
+                    "settled": true,
+                    "outcomes": outcomes,
+                }))),
+                Err(e) => Ok(ToolResult::error(e.to_string())),
+            };
+        }
+        if !a.ids.is_empty() {
+            return Ok(ToolResult::error("ids require review_id"));
+        }
+        let Some(title) = a.title.as_deref().filter(|title| !title.trim().is_empty()) else {
+            return Ok(ToolResult::error("title is required"));
+        };
         if a.message_id.is_none() && a.request_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
             return Ok(ToolResult::error(
                 "originless Open Threads require a stable request_key",
@@ -55,7 +90,7 @@ impl Tool for OpenThreadTrack {
             if let Some(message_id) = a.message_id.as_deref() {
                 s.track_open_thread_origin_with_check(
                     owner,
-                    &a.title,
+                    title,
                     a.detail.as_deref(),
                     message_id,
                     &key,
@@ -65,7 +100,7 @@ impl Tool for OpenThreadTrack {
             } else {
                 s.track_open_thread_with_check(
                     owner,
-                    &a.title,
+                    title,
                     a.detail.as_deref(),
                     None,
                     None,

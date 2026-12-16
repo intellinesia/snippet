@@ -138,6 +138,15 @@ pub(super) fn open_thread_sweep_broadcast(
         Ok(posts) => fresh = posts,
         Err(error) => eprintln!("[open_threads] attention dispatch failed: {error}"),
     }
+    let review_day = now
+        .with_timezone(&crate::mission_autonomy::offset_or_local(
+            autonomy.settings.utc_offset_minutes,
+        ))
+        .date_naive()
+        .to_string();
+    if let Err(error) = store.sweep_loose_end_reviews(&stamp, &review_day) {
+        eprintln!("[open_threads] daily review sweep failed: {error}");
+    }
     let mut events = Vec::new();
     recovery.append(&mut fresh);
     for post in recovery {
