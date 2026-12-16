@@ -536,11 +536,11 @@ const SESSION: Surface = Surface {
 
 const PROGRESS: Surface = Surface {
     name: "progress",
-    intro: "Delta updates to the desk that manages this session.",
+    intro: "Delta updates on the board of the desk that manages this session.",
     acts: &[act(
         "report",
         "progress_report",
-        "what changed since your last update (summary, wake).",
+        "what changed since your last update (summary); never wakes the desk.",
     )],
 };
 

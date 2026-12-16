@@ -268,56 +268,6 @@ impl Store {
             .map(|_| ())
         })
     }
-
-    /// A session's delta update: a `progress` event for `desk_agent`, ordered
-    /// after the earlier ones, and the report mark moved to the current round.
-    pub fn record_session_progress_report(
-        &self,
-        session_id: &str,
-        desk_agent: &str,
-        delta_summary: &str,
-        wake: bool,
-        now: &str,
-    ) -> Result<DeskEvent, StoreError> {
-        let now = normalize_ts(now)?;
-        let summary = delta_summary.trim();
-        if summary.is_empty() {
-            return Err(StoreError::InvalidInput("summary must not be empty".into()));
-        }
-        let (rounds, since) = self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO session_progress (session_id, updated_at) VALUES (?1, ?2)
-                 ON CONFLICT(session_id) DO NOTHING",
-                params![session_id, now],
-            )?;
-            let pair = conn.query_row(
-                "SELECT tool_rounds, last_reported_round FROM session_progress WHERE session_id = ?1",
-                params![session_id],
-                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
-            )?;
-            conn.execute(
-                "UPDATE session_progress SET last_reported_round = tool_rounds, updated_at = ?2 WHERE session_id = ?1",
-                params![session_id, now],
-            )?;
-            Ok(pair)
-        })?;
-        self.enqueue_desk_event(
-            &NewDeskEvent {
-                agent_id: desk_agent.to_string(),
-                kind: "progress".into(),
-                source_ref: Some(format!("session:{session_id}")),
-                summary: format!("session:{session_id} r{rounds}: {summary}"),
-                payload: Some(json!({
-                    "session": session_id,
-                    "round": rounds,
-                    "since_round": since,
-                })),
-                wake,
-                ..Default::default()
-            },
-            &now,
-        )
-    }
 }
 
 impl Store {
@@ -922,26 +872,9 @@ mod tests {
         assert_eq!(nudges, vec![40, 80]);
         assert_eq!(store.rounds_since_turn_start("s").unwrap(), Some(85));
 
-        let first = store
-            .record_session_progress_report("s", "desk", "built the parser", false, &at(1))
-            .unwrap();
-        assert_eq!(first.kind, "progress");
-        assert!(!first.wake);
-        assert_eq!(first.payload["round"], json!(85));
+        store.mark_session_progress_reported("s", &at(1)).unwrap();
         let (_, since) = store.record_session_tool_round("s", None, &at(2)).unwrap();
-        assert_eq!(since, 1);
-        let second = store
-            .record_session_progress_report("s", "desk", "tests pass", true, &at(3))
-            .unwrap();
-        assert_eq!(second.payload["since_round"], json!(85));
-        assert!(second.wake);
-        let open = store.list_open_desk_events("desk", 10).unwrap();
-        let ids: Vec<&str> = open.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![first.id.as_str(), second.id.as_str()],
-            "delta reports stay ordered"
-        );
+        assert_eq!(since, 1, "a report restarts the count");
 
         store.mark_session_turn_start("s", None, &at(4)).unwrap();
         assert_eq!(store.rounds_since_turn_start("s").unwrap(), Some(0));

@@ -117,11 +117,16 @@ pub fn is_chat_kind(kind: &str) -> bool {
     matches!(kind, "dm" | "group")
 }
 
+/// Relay rows stay open even when quiet: their ack is what stops the fallback.
+pub fn is_fyi(event: &DeskEvent) -> bool {
+    !event.wake && !is_relay_kind(&event.kind)
+}
+
+const FYI: &str =
+    "wake = 0 AND kind NOT IN ('approval', 'question', 'invisible_ask') AND resolved_at IS NULL";
+
 pub fn is_relay_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "approval" | "question" | "idle_check" | "invisible_ask"
-    )
+    matches!(kind, "approval" | "question" | "invisible_ask")
 }
 
 /// One UTC second-precision form, so stored timestamps compare as text.
@@ -543,12 +548,12 @@ impl Store {
         self.with_connection(|conn| {
             for id in ids {
                 conn.execute(
-                    "UPDATE desk_inbox SET presented_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
-                         resolved_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE resolved_at END,
-                         resolution = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN 'fyi' ELSE resolution END,
-                         updated_at = CASE WHEN wake = 0 AND kind = 'loose_end_note' AND resolved_at IS NULL THEN ?2 ELSE updated_at END,
+                    &format!("UPDATE desk_inbox SET presented_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
+                         resolved_at = CASE WHEN {FYI} THEN ?2 ELSE resolved_at END,
+                         resolution = CASE WHEN {FYI} THEN 'fyi' ELSE resolution END,
+                         updated_at = CASE WHEN {FYI} THEN ?2 ELSE updated_at END,
                          attempts = attempts + 1
-                     WHERE id = ?1",
+                     WHERE id = ?1"),
                     params![id, now],
                 )?;
             }
@@ -1165,46 +1170,37 @@ mod tests {
     }
 
     #[test]
-    fn loose_end_notes_settle_as_fyi_when_presented() {
+    fn quiet_rows_settle_as_fyi_when_presented_but_relays_and_waking_rows_stay_open() {
         let store = Store::open_in_memory().unwrap();
-        let note = store
-            .enqueue_desk_event(
-                &NewDeskEvent {
-                    agent_id: "a".into(),
-                    kind: "loose_end_note".into(),
-                    summary: "linked task finished".into(),
-                    wake: false,
-                    ..Default::default()
-                },
-                T0,
-            )
+        let quiet = |kind: &str| NewDeskEvent {
+            agent_id: "a".into(),
+            kind: kind.into(),
+            source_ref: Some(format!("ref:{kind}")),
+            summary: format!("{kind} note"),
+            wake: false,
+            ..Default::default()
+        };
+        let mut fyi = Vec::new();
+        for kind in ["loose_end_note", "group", "round", "session", "progress"] {
+            fyi.push(store.enqueue_desk_event(&quiet(kind), T0).unwrap());
+        }
+        let relay = store.enqueue_desk_event(&quiet("approval"), T0).unwrap();
+        let loud = store
+            .enqueue_desk_event(&chat("a", "dm", "t1", "ping", false), T0)
             .unwrap();
-        let quiet_actionable = store
-            .enqueue_desk_event(
-                &NewDeskEvent {
-                    agent_id: "a".into(),
-                    kind: "progress".into(),
-                    summary: "still open".into(),
-                    wake: false,
-                    ..Default::default()
-                },
-                T0,
-            )
-            .unwrap();
+        let mut ids: Vec<String> = fyi.iter().map(|e| e.id.clone()).collect();
+        ids.extend([relay.id.clone(), loud.id.clone()]);
         store
-            .mark_desk_events_presented(
-                &[note.id.clone(), quiet_actionable.id.clone()],
-                "2026-11-26T10:00:30Z",
-            )
+            .mark_desk_events_presented(&ids, "2026-11-26T10:00:30Z")
             .unwrap();
-        let note = store.get_desk_event("a", &note.id).unwrap().unwrap();
-        assert!(note.resolved_at.is_some());
-        assert_eq!(note.resolution.as_deref(), Some("fyi"));
-        let quiet_actionable = store
-            .get_desk_event("a", &quiet_actionable.id)
-            .unwrap()
-            .unwrap();
-        assert!(quiet_actionable.resolved_at.is_none());
+        for event in &fyi {
+            let event = store.get_desk_event("a", &event.id).unwrap().unwrap();
+            assert_eq!(event.resolution.as_deref(), Some("fyi"), "{}", event.kind);
+        }
+        for id in [&relay.id, &loud.id] {
+            let event = store.get_desk_event("a", id).unwrap().unwrap();
+            assert!(event.resolved_at.is_none(), "{} stays open", event.kind);
+        }
     }
 
     #[test]
