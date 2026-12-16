@@ -188,10 +188,16 @@ pub(super) fn sweep(
     probe: impl Fn(&str) -> Option<SessionProbe>,
 ) -> Vec<String> {
     let mut flagged = Vec::new();
-    for task in store
-        .list_tasks(None, Some(&TaskStatus::InProgress))
+    for due in store
+        .due_rows("heartbeat", &now.to_rfc3339(), u32::MAX)
         .unwrap_or_default()
     {
+        let Ok(Some(task)) = store.get_task(&due.subject) else {
+            continue;
+        };
+        if task.status != TaskStatus::InProgress {
+            continue;
+        }
         if task.last_progress_at.is_none() {
             let _ = store.touch_task_progress(&task.id, &task.updated_at);
             continue;
@@ -712,6 +718,28 @@ mod tests {
         store.claim_task_for_dispatch(id, &t0).unwrap();
         let at = (Utc::now() - chrono::Duration::minutes(progress_minutes_ago)).to_rfc3339();
         store.touch_task_progress(id, &at).unwrap();
+    }
+
+    #[test]
+    fn heartbeat_survives_restart_and_rearms_on_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Store::open(&path).unwrap();
+        running_task(&db, "quiet", 12, None);
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        let now = Utc::now();
+        assert!(sweep(&db, now, running).is_empty());
+        assert_eq!(sweep(&db, now, idle), vec!["quiet"]);
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert!(db.due_rows("heartbeat", "9999", 1).unwrap().is_empty());
+        db.touch_task_progress("quiet", &now.to_rfc3339()).unwrap();
+        assert!(sweep(&db, now, idle).is_empty());
+        assert_eq!(
+            sweep(&db, now + chrono::Duration::minutes(11), idle),
+            vec!["quiet"]
+        );
     }
 
     fn idle(_: &str) -> Option<SessionProbe> {

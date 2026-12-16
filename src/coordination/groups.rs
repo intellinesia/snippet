@@ -1546,7 +1546,10 @@ impl Store {
                  WHERE d.recipient_kind IN ('group', 'group_deferred', 'group_peer', 'group_unanswered')
                    AND d.delivered_at IS NULL
                    AND d.attempts < ?2
-                   AND (d.retry_at IS NULL OR d.retry_at <= ?3)
+                   AND CASE WHEN d.recipient_kind='group_unanswered' THEN EXISTS (
+                       SELECT 1 FROM due_rows r WHERE r.key='unanswered:'||json_array(d.event_id,d.recipient)
+                           AND r.done_at IS NULL AND r.due_at <= ?3)
+                       ELSE (d.retry_at IS NULL OR d.retry_at <= ?3) END
                    AND NOT EXISTS (
                         SELECT 1 FROM agents a
                         WHERE a.id = d.recipient_id
@@ -3041,6 +3044,37 @@ mod round_tests {
         assert!(named_by_terms("Snippet is slow today.", &terms).is_empty());
         assert_eq!(named_by_terms("ask @Snippet.", &terms), vec!["snippet"]);
         assert!(named_by_terms("mail me@snippet.dev", &terms).is_empty());
+    }
+
+    #[test]
+    fn unanswered_timer_survives_restart_and_clears_on_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Store::open(&path).unwrap();
+        for id in ["a", "b"] {
+            db.create_agent(&agent(id, id)).unwrap();
+        }
+        let g = db
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                Some("a"),
+                T0,
+            )
+            .unwrap();
+        let post = human(&db, &g.id, "hello", T0);
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert!(db.due_rows("group_unanswered", T0, 1).unwrap().is_empty());
+        let nudge = pending_for(&db, &post.event_id, "group_unanswered", "a");
+        db.mark_direct_delivered(&post.event_id, &nudge.recipient_kind, "a", T2)
+            .unwrap();
+        assert!(
+            db.due_rows("group_unanswered", "9999", 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
