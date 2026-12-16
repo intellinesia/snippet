@@ -103,7 +103,7 @@ fn task_gate(ctx: &ToolContext, targets: &[PathBuf]) -> Gate {
         return Gate::Allow;
     };
     if let Ok(Some(member)) = store.member_by_session(session)
-        && member.status != "active"
+        && !matches!(member.status.as_str(), "active" | "parked")
     {
         return Gate::Refuse(format!(
             "`{}` doesn't hold the turn on task `{}`; only the holder changes files. Say what you need in the room, or ask the holder to task.pass to you.",
