@@ -414,6 +414,13 @@ impl Store {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             bound_changes = bind_reply_if_eligible(&tx, agent, &mut payload, &now)?;
+            if event.kind == "task_report" && event.source_ref.as_deref().is_some_and(|s| s.ends_with(":stalled")) {
+                tx.execute(
+                    "UPDATE desk_inbox SET resolved_at = ?3, resolution = 'superseded', updated_at = ?3
+                     WHERE agent_id = ?1 AND source_ref = ?2 AND resolved_at IS NULL",
+                    params![agent, event.source_ref, now],
+                )?;
+            }
             tx.execute(
                 &format!(
                     "INSERT INTO desk_inbox ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, NULL, NULL, NULL, 0)"
@@ -931,6 +938,47 @@ mod tests {
     const T0: &str = "2026-11-26T10:00:00Z";
     const T1: &str = "2026-11-26T10:00:10Z";
     const T2: &str = "2026-11-26T10:00:20Z";
+
+    #[test]
+    fn newer_stall_supersedes_open_one_for_the_same_task() {
+        let store = Store::open_in_memory().unwrap();
+        let stall = |summary: &str, task: &str| NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "task_report".into(),
+            source_ref: Some(format!("task-report:{task}:stalled")),
+            summary: summary.into(),
+            wake: true,
+            ..Default::default()
+        };
+        let old = store
+            .enqueue_desk_event(&stall("stalled 20 min; running", "t1"), T0)
+            .unwrap();
+        let other = store
+            .enqueue_desk_event(&stall("stalled 20 min; running", "t2"), T0)
+            .unwrap();
+        let new = store
+            .enqueue_desk_event(&stall("stalled 10 min; idle", "t1"), T1)
+            .unwrap();
+        assert_ne!(old.id, new.id);
+        let old = store.get_desk_event("a", &old.id).unwrap().unwrap();
+        assert_eq!(old.resolution.as_deref(), Some("superseded"));
+        assert!(
+            store
+                .get_desk_event("a", &new.id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert!(
+            store
+                .get_desk_event("a", &other.id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+    }
 
     #[test]
     fn chat_rows_coalesce_per_thread_and_progress_rows_stay_separate() {

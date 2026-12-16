@@ -107,6 +107,20 @@ pub(crate) fn wire_events_slice(
             continue;
         }
         let mut v = serde_json::to_value(event).unwrap_or_default();
+        // Keep absolute event offsets stable across pages, deltas and rewinds.
+        if let crate::harness::HarnessEvent::UserInput { text }
+        | crate::harness::HarnessEvent::Steer { text } = event
+        {
+            let s = text.trim_start();
+            if s.starts_with("<desk_events")
+                || (s.starts_with("now:\n")
+                    && (s.contains("<desk_events") || s.starts_with("now:\n  slots:")))
+            {
+                v["text"] = serde_json::json!("[Desk update]");
+            } else if s.starts_with("<desk_recovery ") {
+                v["text"] = serde_json::json!("[Work resumed]");
+            }
+        }
         if let (Some((internal, lowered_args, surface)), Some(o)) = (rewritten, v.as_object_mut()) {
             o.insert("tool_name".into(), serde_json::Value::String(internal));
             if let Some(args) = lowered_args {
@@ -949,6 +963,28 @@ mod wire_surface_tests {
     use super::*;
     use crate::harness::HarnessEvent;
     use serde_json::json;
+
+    #[test]
+    fn wire_events_hide_desk_batches_without_changing_offsets() {
+        use crate::harness::HarnessEvent::*;
+        let events = [
+            UserInput {
+                text: "now:\n  slots: 1/6\nsecret\n<desk_events>secret</desk_events>".into(),
+            },
+            Steer {
+                text: "<desk_events>secret</desk_events>".into(),
+            },
+            UserInput {
+                text: "explain <desk_events>".into(),
+            },
+        ];
+        for start in 0..=2 {
+            let page = wire_events_slice(&events, start);
+            assert_eq!(page.as_array().unwrap().len(), 3 - start);
+            assert!(!page.to_string().contains("secret"));
+            assert_eq!(page[2 - start]["text"], "explain <desk_events>");
+        }
+    }
 
     #[test]
     fn wire_events_rewrites_surface_calls_and_results() {

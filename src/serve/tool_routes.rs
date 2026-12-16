@@ -272,9 +272,7 @@ pub(crate) async fn list_tools(
 fn canonical_settled_via(exec_name: &str, args: &Value) -> String {
     match exec_name {
         "send_agent_message" => "message.send".into(),
-        "group_thread"
-            if args.get("action").and_then(Value::as_str) == Some("post") =>
-        {
+        "group_thread" if args.get("action").and_then(Value::as_str) == Some("post") => {
             "message.group".into()
         }
         "start_task" => "task.start".into(),
@@ -322,6 +320,16 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         Ok(None) => (tool_name.to_string(), arguments),
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
+    let mut exec_args = exec_args;
+    if exec_name == "steer_session" && exec_args["resume"] == true {
+        let Some(id) = re_ids.first() else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "resume=true requires re=<desk event id>",
+            );
+        };
+        exec_args["recovery_event"] = json!(id);
+    }
     if !re_ids.is_empty() && exec_name.starts_with("loose_") {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -379,13 +387,10 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
                                 .map(str::to_string)
                         })
                         .flatten();
-                    match d.store.ack_desk_events_via(
-                        agent,
-                        &re_ids,
-                        &via,
-                        link.as_deref(),
-                        &now,
-                    ) {
+                    match d
+                        .store
+                        .ack_desk_events_via(agent, &re_ids, &via, link.as_deref(), &now)
+                    {
                         Ok(settled) => {
                             let acked: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
                             if let Some(map) = value.as_object_mut() {

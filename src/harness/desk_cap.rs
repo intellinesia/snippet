@@ -23,7 +23,7 @@ pub(super) const WRAPUP_TOOLS: &[&str] = &[
     "present.share",
 ];
 
-pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). Route every open event now: answer it (re=<id>), delegate it (`session.create` + `task.start`), `event.defer` it, or hand a group round on (`event.release assign=`). Reads and investigation are refused from here; only `snippet tool` coordination calls run. A second defer of the same event under this limit follows your `desk.overflow` policy. Batch the calls and end your turn.</system-reminder>";
+pub(super) const SOFT_WARNING: &str = "<system-reminder>Desk turn soft limit reached (20 rounds). Route every open event now: answer it (re=<id>), delegate it (`session.create` + `task.start`), `event.defer` it, or hand a group round on (`event.release assign=`). Reads and investigation are refused from here; only `snippet tool` coordination calls run. Recover idle work with `snippet tool task.session session_id=... profile=... resume=true re=...`. Each parallel call counts; chain commands in one bash. A second defer of the same event under this limit follows your `desk.overflow` policy. Batch the calls and end your turn.</system-reminder>";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CapStep {
@@ -87,7 +87,7 @@ fn blocked_message(left: u32) -> String {
         );
     }
     format!(
-        "Desk turn cap reached ({HARD_CAP} tool rounds). Investigation is blocked; end this turn now. To wrap up ({left} calls left), call `bash` with only `snippet tool <name> key=value ...` commands, chained with `&&` or `;` if needed, and nothing else: no reads, pipes, redirects, `$(...)` or other programs. <name> is one of: {}.",
+        "Desk turn cap reached ({HARD_CAP} tool rounds). Investigation is blocked; end this turn now. To wrap up ({left} calls left), call `bash` with only `snippet tool <name> key=value ...` commands, chained with `&&` or `;` if needed, and nothing else: no reads, pipes, redirects, `$(...)` or other programs. <name> is one of: {}, or task.session session_id=... profile=... [resume=true re=...].",
         WRAPUP_TOOLS.join(", ")
     )
 }
@@ -111,7 +111,30 @@ fn is_wrapup_words(words: &[String]) -> bool {
     };
     (program == "snippet" || program.ends_with("/snippet"))
         && tool == "tool"
-        && WRAPUP_TOOLS.contains(&name.as_str())
+        && (WRAPUP_TOOLS.contains(&name.as_str())
+            || (name == "task.session" && profile_only(&words[3..])))
+}
+
+fn profile_only(args: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for arg in args {
+        let Some((key, value)) = arg.split_once('=') else {
+            return false;
+        };
+        if !seen.insert(key)
+            || value.is_empty()
+            || !matches!(key, "session_id" | "profile" | "resume" | "re" | "note")
+            || (key == "resume" && value != "true")
+            || !value
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_./,:- ".contains(c))
+        {
+            return false;
+        }
+    }
+    seen.contains("session_id")
+        && seen.contains("profile")
+        && (!seen.contains("resume") || seen.contains("re"))
 }
 
 fn split_commands(cmd: &str) -> Option<Vec<Vec<String>>> {
@@ -197,6 +220,35 @@ mod tests {
 
     fn bash(cmd: &str) -> Value {
         json!({"command": cmd})
+    }
+
+    #[test]
+    fn recovery_does_not_open_other_session_controls() {
+        let base = "snippet tool task.session session_id=s/c profile=gpt-astra";
+        for suffix in [
+            "",
+            " note='Move model.' re=ev-a",
+            " resume=true re=ev-a,ev-b",
+        ] {
+            assert_eq!(
+                past_cap().on_call("bash", &bash(&format!("{base}{suffix}"))),
+                CapStep::Run
+            );
+        }
+        for suffix in [
+            "resume=true",
+            "allow_next_shell=true",
+            "to_agent=b",
+            "tool_mode=code",
+            "profile=x",
+            "note=$extra",
+            "--allow-next-shell",
+        ] {
+            assert!(!is_wrapup_command(
+                "bash",
+                &bash(&format!("{base} {suffix}"))
+            ));
+        }
     }
 
     fn past_cap() -> DeskCap {
