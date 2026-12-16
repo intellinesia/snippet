@@ -8,7 +8,6 @@ use serde::Deserialize;
 
 use crate::coordination::types::CoordinationEvent;
 use crate::coordination::{Task, TaskFilter, TaskLink, TaskLinkKind, TaskStatus};
-use crate::lead;
 use crate::serve::task_summary;
 
 use super::{LoopInput, Shared, direct};
@@ -389,26 +388,13 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
             "session_id must name a real session",
         );
     };
-    let Some(state) = crate::session::read_session_meta(&target_path) else {
+    if crate::session::read_session_meta(&target_path).is_none() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "session_id must name a real session",
         );
-    };
-    let session_id = crate::session::session_id_for_state_path(&target_path);
-    if lead::get_session(&d.lead_root, &session_id).is_err()
-        && let Err(error) = lead::create_session(
-            &d.lead_root,
-            &session_id,
-            state.title.as_deref().unwrap_or("Managed session"),
-            std::path::Path::new(&state.workspace),
-        )
-    {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("register managed session: {error}"),
-        );
     }
+    let session_id = crate::session::session_id_for_state_path(&target_path);
     let now = chrono::Utc::now().to_rfc3339();
     let id = req
         .id

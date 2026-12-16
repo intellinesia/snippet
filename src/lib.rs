@@ -37,7 +37,6 @@ pub mod harness;
 pub mod history_archive;
 pub mod inline;
 mod lane_log;
-pub mod lane_offers;
 pub mod lanes;
 pub mod lead;
 pub mod llm;

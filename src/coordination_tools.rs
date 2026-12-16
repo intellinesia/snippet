@@ -2209,21 +2209,6 @@ impl Tool for ClaimAndDispatchTask {
         if task_id.is_empty() {
             return Err(ToolError::msg("task_id must not be empty"));
         }
-        if crate::lane_offers::is_offer_id(task_id) {
-            let (_, actor_id) = actor(ctx)?;
-            let db = db(ctx)?;
-            let note = crate::lane_offers::claim_or_decline(
-                &db,
-                task_id,
-                &actor_id,
-                true,
-                args.context.as_deref(),
-            )
-            .map_err(ToolError::msg)?;
-            return Ok(ToolResult::success(
-                json!({"claimed": true, "offer_id": task_id, "note": note}),
-            ));
-        }
         let profile = args
             .profile
             .as_deref()
@@ -2367,14 +2352,6 @@ impl Tool for DeclineTask {
             ));
         }
         let db = db(ctx)?;
-        if crate::lane_offers::is_offer_id(task_id) {
-            let note =
-                crate::lane_offers::claim_or_decline(&db, task_id, &actor_id, false, Some(reason))
-                    .map_err(ToolError::msg)?;
-            return Ok(ToolResult::success(
-                json!({"declined": true, "offer_id": task_id, "note": note}),
-            ));
-        }
         let task = db
             .get_task(task_id)
             .map_err(|e| ToolError::msg(format!("lookup task: {e}")))?
@@ -3637,11 +3614,9 @@ pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventCreate);
     registry.insert(DeskEventHidden);
     registry.insert(DeskEventRelease);
-    registry.insert(GroupSnooze);
     registry.insert(GroupRoleTool);
     registry.insert(DeskParallelismTool);
     registry.insert(DeskOverflowTool);
-    registry.insert(SlotClaimTool);
     registry.insert(DeskGuideTool);
 }
 
@@ -4300,13 +4275,13 @@ impl Tool for DeskEventRelease {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "desk_event_release".into(),
-            description: "Release the group round you lead, with your decision. wake_agents are woken to engage; with a decision and nobody named, the other unsnoozed members are woken with it, else they get it as a quiet event. Stops the round's owed-reply nudge. assign=<agent> instead hands the open round to that member: it owes the first visible post and the follow-ups, your owed reply is settled, and a stall comes back to you.".into(),
+            description: "Release the group round you lead, with your decision. wake_agents are woken to engage; with a decision and nobody named, the other members are woken with it, else they get it as a quiet event. Stops the round's owed-reply nudge. assign=<agent> instead hands the open round to that member: it owes the first visible post and the follow-ups, your owed reply is settled, and a stall comes back to you.".into(),
             input_schema: schema(
                 json!({
                     "thread_id": {"type": "string"},
                     "wake_agents": {"type": "string", "description": "agent members to wake, comma-separated (an array also works)"},
                     "decision": {"type": "string", "description": "what you decided, passed to the members (with assign: a one-line note to the assignee)"},
-                    "assign": {"type": "string", "description": "agent member to hand the round to; refused if it is rate-limited, snoozed or paused"}
+                    "assign": {"type": "string", "description": "agent member to hand the round to; refused if it is rate-limited or paused"}
                 }),
                 &["thread_id"],
             ),
@@ -4388,11 +4363,7 @@ impl Tool for DeskEventRelease {
         if decision.is_some() {
             for member in group.members.iter().filter(|m| m.kind == "agent") {
                 let id = member.id.as_str();
-                if id == caller
-                    || id == crate::lead::SESSION_ID
-                    || wake.iter().any(|w| w == id)
-                    || db.is_group_snoozed(id, &group.id, &now).unwrap_or(false)
-                {
+                if id == caller || id == crate::lead::SESSION_ID || wake.iter().any(|w| w == id) {
                     continue;
                 }
                 enqueue(
@@ -4447,9 +4418,7 @@ fn assign_round(
         return Err(ToolError::msg("you already lead this round"));
     }
     let now = now_rfc3339();
-    let unavailable = if db.is_group_snoozed(&to, &group.id, &now).unwrap_or(false) {
-        Some("has snoozed this group")
-    } else if db.get_agent(&to).ok().flatten().is_none_or(|a| {
+    let unavailable = if db.get_agent(&to).ok().flatten().is_none_or(|a| {
         matches!(
             a.status,
             crate::coordination::types::AgentStatus::Paused
@@ -4544,71 +4513,6 @@ impl Tool for GroupRoleTool {
     }
 }
 
-pub struct GroupSnooze;
-#[async_trait]
-impl Tool for GroupSnooze {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "group_snooze".into(),
-            description: "Stop optional wakes from a group: in_minutes, in_seconds or until (RFC 3339) for a timed snooze, none for until someone @mentions you, off: true to end it. An explicit mention always reaches you.".into(),
-            input_schema: schema(
-                json!({
-                    "thread_id": {"type": "string"},
-                    "in_minutes": {"type": "integer", "minimum": 1},
-                    "in_seconds": {"type": "integer", "minimum": 1},
-                    "until": {"type": "string", "description": "RFC 3339 time"},
-                    "off": {"type": "boolean"}
-                }),
-                &["thread_id"],
-            ),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
-        let caller = group_agent(ctx)?;
-        let db = db(ctx)?;
-        let group = member_group(&db, &args, &caller)?;
-        if args.get("off").and_then(Value::as_bool).unwrap_or(false) {
-            let cleared = db
-                .clear_group_snooze(&caller, &group.id)
-                .map_err(|e| ToolError::msg(format!("clear snooze: {e}")))?;
-            return Ok(ToolResult::success(json!({
-                "thread_id": group.id,
-                "snoozed": false,
-                "was_snoozed": cleared,
-            })));
-        }
-        let until = match args
-            .get("until")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(at) => Some(
-                crate::coordination::desk_inbox::normalize_ts(at)
-                    .map_err(|e| ToolError::msg(e.to_string()))?,
-            ),
-            None => deadline_from(&args, false)?,
-        };
-        let now = now_rfc3339();
-        if let Some(at) = until.as_deref()
-            && at
-                <= crate::coordination::desk_inbox::normalize_ts(&now)
-                    .map_err(|e| ToolError::msg(e.to_string()))?
-                    .as_str()
-        {
-            return Err(ToolError::msg("until must be in the future"));
-        }
-        let snooze = db
-            .set_group_snooze(&caller, &group.id, until.as_deref(), &now)
-            .map_err(|e| ToolError::msg(format!("snooze: {e}")))?;
-        Ok(ToolResult::success(json!({
-            "thread_id": group.id,
-            "snoozed": true,
-            "until": snooze.until_at.as_deref().unwrap_or("pinged"),
-        })))
-    }
-}
-
 /// Fallback when no config names the work model's window: the full 6 slots.
 const SLOT_FALLBACK_WINDOW: u64 = 200_000;
 
@@ -4646,8 +4550,8 @@ pub(crate) fn profile_slot_window(
     crate::agent_context::effective_context_window(window, limit)
 }
 
-/// `used/cap` for an agent: live work sessions plus held grants, against its cap.
-pub(crate) fn slot_usage(db: &Store, agent_id: &str, now: &str) -> Result<(u32, u32), ToolError> {
+/// `used/cap` for an agent: live work sessions against its cap.
+pub(crate) fn slot_usage(db: &Store, agent_id: &str) -> Result<(u32, u32), ToolError> {
     let (_, window) = agent_slot_window(db, agent_id);
     let cap = db
         .get_desk_parallelism(agent_id, window)
@@ -4656,23 +4560,7 @@ pub(crate) fn slot_usage(db: &Store, agent_id: &str, now: &str) -> Result<(u32, 
     let active = db
         .count_active_slots(agent_id)
         .map_err(|e| ToolError::msg(format!("count slots: {e}")))?;
-    let reserved = db
-        .reserved_slots(agent_id, now)
-        .map_err(|e| ToolError::msg(format!("count held slots: {e}")))?;
-    Ok((active + reserved, cap))
-}
-
-/// Grant waiting slot claims wherever a slot has come free.
-pub(crate) fn grant_free_slots(db: &Store, now: &str) {
-    let Ok(agents) = db.agents_with_waiting_slot_claims() else {
-        return;
-    };
-    for agent in agents {
-        let (_, window) = agent_slot_window(db, &agent);
-        if let Err(error) = db.release_slot_and_grant_next(&agent, window, now) {
-            eprintln!("[slots] grant for {agent}: {error}");
-        }
-    }
+    Ok((active, cap))
 }
 
 /// The `session_progress` row a work session or lane counts its rounds in.
@@ -4732,7 +4620,7 @@ impl Tool for DeskParallelismTool {
         let p = db
             .get_desk_parallelism(&agent, window)
             .map_err(|e| ToolError::msg(e.to_string()))?;
-        let (used, cap) = slot_usage(&db, &agent, &now)?;
+        let (used, cap) = slot_usage(&db, &agent)?;
         Ok(ToolResult::success(json!({
             "max_parallel": p.max_parallel,
             "source": p.source,
@@ -4804,52 +4692,6 @@ impl Tool for DeskOverflowTool {
             "agent_id": agent,
             "policy": policy,
             "options": crate::coordination::desk_inbox::OVERFLOW_POLICIES,
-        })))
-    }
-}
-
-#[derive(Deserialize)]
-struct SlotClaimArgs {
-    #[serde(default, rename = "for")]
-    requested_for: Option<String>,
-}
-
-pub struct SlotClaimTool;
-#[async_trait]
-impl Tool for SlotClaimTool {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "slot_claim".into(),
-            description: "Queue for a work-session slot when you are at your cap. A slot_free event arrives when one frees (first come, first served) and holds it 10 minutes for task.start.".into(),
-            input_schema: schema(
-                json!({"for": {"type": "string", "description": "what the slot is for"}}),
-                &[],
-            ),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
-        let args: SlotClaimArgs =
-            serde_json::from_value(args).map_err(|e| ToolError::msg(e.to_string()))?;
-        let agent = desk_agent(ctx)?;
-        let db = db(ctx)?;
-        let now = now_rfc3339();
-        let (used, cap) = slot_usage(&db, &agent, &now)?;
-        if used < cap {
-            return Ok(ToolResult::success(json!({
-                "slots": format!("{used}/{cap}"),
-                "free": true,
-                "next": "a slot is free now: task.start",
-            })));
-        }
-        let claim = db
-            .request_slot_claim(&agent, args.requested_for.as_deref(), &now)
-            .map_err(|e| ToolError::msg(e.to_string()))?;
-        Ok(ToolResult::success(json!({
-            "claim_id": claim.id,
-            "status": claim.status,
-            "slots": format!("{used}/{cap}"),
-            "next": "wait for the slot_free event, then task.start",
         })))
     }
 }
@@ -6936,15 +6778,6 @@ mod group_round_tool_tests {
             .to_string();
         assert!(err.contains("led by a"), "{err}");
 
-        db.set_group_snooze("b", &group, None, &now_rfc3339())
-            .unwrap();
-        let err = run("a", json!({"thread_id": group, "assign": "b"}))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("snoozed"), "{err}");
-        db.clear_group_snooze("b", &group).unwrap();
-
         let profile = format!("limited-{}", uuid::Uuid::new_v4().simple());
         db.set_agent_desk_profile("c", Some(&profile)).unwrap();
         crate::routing::mark_limited(&profile, chrono::Utc::now().timestamp() + 600);
@@ -7049,43 +6882,6 @@ mod group_round_tool_tests {
         );
     }
 
-    #[tokio::test]
-    async fn snooze_is_timed_until_pinged_or_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, group) = setup(dir.path());
-        let ctx = desk(dir.path(), "b");
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let out = GroupSnooze
-            .execute(&ctx, json!({"thread_id": group, "in_minutes": 30}))
-            .await
-            .unwrap();
-        assert_ne!(out.value["data"]["until"], "pinged");
-        assert!(db.is_group_snoozed("b", &group, &now).unwrap());
-        let later = (chrono::Utc::now() + chrono::Duration::minutes(31)).to_rfc3339();
-        assert!(!db.is_group_snoozed("b", &group, &later).unwrap());
-
-        let out = GroupSnooze
-            .execute(&ctx, json!({"thread_id": group}))
-            .await
-            .unwrap();
-        assert_eq!(out.value["data"]["until"], "pinged");
-        assert!(db.is_group_snoozed("b", &group, &later).unwrap());
-        let state = crate::progress::desk_state_render(&db, "b");
-        assert!(state.contains(&format!("{group} until pinged")), "{state}");
-
-        GroupSnooze
-            .execute(&ctx, json!({"thread_id": group, "off": true}))
-            .await
-            .unwrap();
-        assert!(!db.is_group_snoozed("b", &group, &now).unwrap());
-        assert!(
-            GroupSnooze
-                .execute(&desk(dir.path(), "outsider"), json!({"thread_id": group}))
-                .await
-                .is_err()
-        );
-    }
     #[tokio::test]
     async fn repeat_defers_under_cap_pressure_follow_the_overflow_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -7356,7 +7152,7 @@ mod group_round_tool_tests {
     }
 
     #[tokio::test]
-    async fn parallelism_and_slot_claims_on_the_desk() {
+    async fn parallelism_and_slot_usage_on_the_desk() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = setup(dir.path());
         let ctx = desk(dir.path(), "a");
@@ -7374,15 +7170,6 @@ mod group_round_tool_tests {
                 .is_err()
         );
 
-        let out = SlotClaimTool
-            .execute(&ctx, json!({"for": "docs"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            out.value["data"]["free"], true,
-            "under the cap there is nothing to queue"
-        );
-
         db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by)
@@ -7391,12 +7178,8 @@ mod group_round_tool_tests {
             )
         })
         .unwrap();
-        let out = SlotClaimTool
-            .execute(&ctx, json!({"for": "docs"}))
-            .await
-            .unwrap();
+        let out = DeskParallelismTool.execute(&ctx, json!({})).await.unwrap();
         assert_eq!(out.value["data"]["slots"], "1/1");
-        assert_eq!(out.value["data"]["status"], "waiting");
         let state = crate::progress::desk_state_render(&db, "a");
         assert!(state.is_empty() || state.contains("slots: 1/1"), "{state}");
 
@@ -7406,11 +7189,8 @@ mod group_round_tool_tests {
             .unwrap();
         assert_eq!(out.value["data"]["source"], "auto");
         assert!(out.value["data"]["max_parallel"].as_u64().unwrap() >= 2);
-        grant_free_slots(&db, &chrono::Utc::now().to_rfc3339());
-        let events = db.list_open_desk_events("a", 10).unwrap();
-        assert!(events.iter().any(|e| e.kind == "slot_free"), "{events:?}");
         let state = crate::progress::desk_state_render(&db, "a");
-        assert!(state.contains("slots: 2/"), "{state}");
+        assert!(state.contains("slots: 1/"), "{state}");
     }
 
     #[tokio::test]

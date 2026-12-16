@@ -593,38 +593,6 @@ impl CanvasStore {
         Ok(self.pin(pin_id).expect("thread exists"))
     }
 
-    /// Record that a thread was handed to an agent or session as an instruction; idempotent per message.
-    pub fn record_instruction(
-        &mut self,
-        pin_id: &str,
-        to_kind: &str,
-        to_id: &str,
-        message_id: Option<String>,
-        author: Author,
-    ) -> Result<Pin, CanvasError> {
-        let Some(current) = self.pin(pin_id) else {
-            return Err(CanvasError::PinNotFound(pin_id.to_string()));
-        };
-        let duplicate = message_id.is_some()
-            && current
-                .instructions
-                .iter()
-                .any(|i| i.message_id == message_id);
-        if !duplicate {
-            self.commit_comments(
-                vec![CommentEvent::Promote {
-                    thread_id: pin_id.to_string(),
-                    to_kind: to_kind.to_string(),
-                    to_id: to_id.to_string(),
-                    message_id,
-                }],
-                &author,
-                None,
-            )?;
-        }
-        Ok(self.pin(pin_id).expect("thread exists"))
-    }
-
     fn commit_comments(
         &mut self,
         events: Vec<CommentEvent>,

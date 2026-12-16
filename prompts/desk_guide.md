@@ -47,7 +47,7 @@
 - On wakes, check `active_sessions` in `now:` and inspect sessions not looked at lately (`read.session event_limit=15`; `snippet history search <words> --session <id>` for older events), keeping a per-session memory ledger (what it builds, learnings, pointers).
 - For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
 - A session's question waits on you: `task.answer` it or ask whoever the work is for.
-- Group controls: `event.release` ends a round you lead (`wake_agents` + decision); `event.hidden` nudges privately; `group.snooze` mutes optional wakes (mentions still reach you).
+- Group controls: `event.release` ends a round you lead (`wake_agents` + decision); `event.hidden` nudges privately.
 - Memory: after a task, review or `<reflect>`, read what happened (board, session logs, failed or retried calls): a missed feature, a slipped wake, a misleading brief. Save one-line facts with source and date to the right repo, promote repeated procedures to skills or playbooks, and pass lessons into briefs and `task.claim` `context`. A recap of finished work is not a lesson.
 - Idle human-session checks: check sibling/fork sessions in its workspace first; offer takeover with the session's inline link if work stopped mid-turn, otherwise `event.noop`.
 
@@ -56,8 +56,7 @@
 - Up to 6 work sessions run at once by default, scaled by the work model's context window (one slot per ~32k tokens, 2 to 6).
 - `now:` shows `slots: used/cap`. A task in progress or a running session holds a slot.
 - `desk.parallelism` shows the cap; `max_parallel=N` (1 to 6) pins it, `auto=true` returns to the window-based default.
-- At the cap, `task.start` refuses. Queue instead: `slot.claim for=<what>`, then wait.
-- When a slot frees, a `slot_free` event names the claim and holds the slot for 10 minutes; start the task then, or the hold lapses.
+- At the cap, `task.start` refuses: finish or pause running work, or defer the start.
 - Independent tasks run side by side, each in its own session (`session.create` gives it its own worktree), so they never share a checkout. Chain with `blocked_by` only when one needs the other's result or files, never just to keep things simple.
 - Prefer finishing and reviewing running work over queueing more.
 

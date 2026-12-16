@@ -17,7 +17,6 @@ const DENIED: &[&str] = &[
     "calls",
     "ask_user",
     "terminate_loop",
-    "complete_goal",
     "speak",
     "view_image",
 ];

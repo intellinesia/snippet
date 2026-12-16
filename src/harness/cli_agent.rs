@@ -1675,8 +1675,6 @@ pub fn fork_cli_conversations(source: &str, fork: &str, source_len: usize, fork_
     }
 }
 
-// The MCP tool list is fixed when the bridge starts, so complete_goal is always served
-// (it errors without an active goal); without it a CLI goal could never finish.
 fn cli_meta_tool_definitions(
     once: bool,
     lanes: bool,
@@ -5007,18 +5005,6 @@ mod goal_tests {
             prefix_tool_names(&out, &names),
             out.replace("mcp__snippet__mcp__snippet__", "mcp__snippet__")
         );
-    }
-
-    #[test]
-    fn cli_agents_are_served_complete_goal() {
-        let names = |once| -> Vec<String> {
-            cli_meta_tool_definitions(once, false, &[])
-                .into_iter()
-                .map(|d| d.name)
-                .collect()
-        };
-        assert!(!names(false).iter().any(|n| n == "complete_goal"));
-        assert!(!names(true).iter().any(|n| n == "complete_goal"));
     }
 
     #[test]

@@ -115,9 +115,6 @@ pub struct Task {
     /// The task filed to replace this one when it was cancelled and refiled.
     #[serde(default)]
     pub superseded_by: Option<String>,
-    /// The goal this task is a step toward.
-    #[serde(default)]
-    pub goal_id: Option<String>,
     /// When the task last moved: a plan change, a room post, a ledger update or
     /// tool activity in its session. The stall check reads this, not `updated_at`.
     #[serde(default)]
@@ -125,18 +122,6 @@ pub struct Task {
     /// How long the work should take, in minutes; the stall threshold scales with it.
     #[serde(default)]
     pub expected_minutes: Option<u32>,
-    /// The chat this task reports back to (`group:<id>` or a `direct:<thread>`
-    /// id), captured when the work was claimed or filed. `None` keeps the old
-    /// behaviour: nothing mirrors into a chat.
-    #[serde(default)]
-    pub origin_thread: Option<String>,
-    /// The last approval/question attention id already mirrored to
-    /// `origin_thread`, so each request posts there once.
-    #[serde(default)]
-    pub origin_attention: Option<String>,
-    /// The board event carrying the mirrored card, when one was posted.
-    #[serde(default)]
-    pub origin_attention_event: Option<String>,
     /// Why a `Blocked` task is blocked; cleared whenever it leaves `Blocked`.
     #[serde(default)]
     pub blocked_reason: Option<BlockedReason>,
@@ -500,12 +485,8 @@ impl Task {
             owned_paths: Vec::new(),
             profile: None,
             superseded_by: None,
-            goal_id: None,
             last_progress_at: None,
             expected_minutes: None,
-            origin_thread: None,
-            origin_attention: None,
-            origin_attention_event: None,
             blocked_reason: None,
             stalled_spell: None,
         }
@@ -550,12 +531,8 @@ impl Task {
             owned_paths,
             profile: None,
             superseded_by: None,
-            goal_id: None,
             last_progress_at: None,
             expected_minutes: None,
-            origin_thread: None,
-            origin_attention: None,
-            origin_attention_event: None,
             blocked_reason: None,
             stalled_spell: None,
         }
@@ -683,16 +660,12 @@ pub(super) fn task_from_row(row: &rusqlite::Row<'_>) -> Result<Task, rusqlite::E
         plan: row.get(20)?,
         work_plan: decode_json_vec(row.get(21)?, 21)?,
         superseded_by: row.get(22)?,
-        goal_id: row.get(23)?,
-        last_progress_at: row.get(24)?,
-        expected_minutes: row.get::<_, Option<i64>>(25)?.map(|m| m.max(0) as u32),
-        origin_thread: row.get(26)?,
-        origin_attention: row.get(27)?,
-        origin_attention_event: row.get(28)?,
+        last_progress_at: row.get(23)?,
+        expected_minutes: row.get::<_, Option<i64>>(24)?.map(|m| m.max(0) as u32),
         blocked_reason: row
-            .get::<_, Option<String>>(29)?
+            .get::<_, Option<String>>(25)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
-        stalled_spell: row.get(30)?,
+        stalled_spell: row.get(26)?,
     })
 }
 
@@ -712,9 +685,8 @@ pub(super) fn task_agent_from_row(row: &rusqlite::Row<'_>) -> Result<TaskAgent, 
 pub(super) const TASK_COLUMNS: &str = "id, title, description, status, priority, created_by_kind,
      created_by_id, created_at, updated_at, completed_at, thread_id, session_id,
      handoff_json, handoff_mode, reporting_session, dispatch_failures, result_json,
-     notifications_json, owned_paths_json, profile, plan, work_plan_json, superseded_by, goal_id,
-     last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event,
-     blocked_reason, stalled_spell";
+     notifications_json, owned_paths_json, profile, plan, work_plan_json, superseded_by,
+     last_progress_at, expected_minutes, blocked_reason, stalled_spell";
 
 /// Persist every mutable column of a task. Takes the connection so it composes
 /// into the read-modify-write transaction in `update_task_in` — a separate
@@ -742,14 +714,10 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             profile = ?16,
             plan = ?17,
             superseded_by = ?18,
-            goal_id = ?19,
-            last_progress_at = ?20,
-            expected_minutes = ?21,
-            origin_thread = ?22,
-            origin_attention = ?23,
-            origin_attention_event = ?24,
-            blocked_reason = ?25,
-            stalled_spell = ?26
+            last_progress_at = ?19,
+            expected_minutes = ?20,
+            blocked_reason = ?21,
+            stalled_spell = ?22
          WHERE id = ?1",
         params![
             task.id,
@@ -770,12 +738,8 @@ fn write_task(conn: &rusqlite::Connection, task: &Task) -> Result<(), rusqlite::
             task.profile,
             task.plan,
             task.superseded_by,
-            task.goal_id,
             task.last_progress_at,
             task.expected_minutes,
-            task.origin_thread,
-            task.origin_attention,
-            task.origin_attention_event,
             blocked_reason_text(task),
             task.stalled_spell,
         ],
@@ -812,10 +776,9 @@ impl Store {
                     created_by_kind, created_by_id, created_at, updated_at,
                     completed_at, thread_id, session_id, handoff_json, handoff_mode,
                     reporting_session, dispatch_failures, result_json,
-                    notifications_json, owned_paths_json, profile, plan, superseded_by, goal_id,
-                    last_progress_at, expected_minutes, origin_thread, origin_attention, origin_attention_event,
-                    blocked_reason, stalled_spell)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
+                    notifications_json, owned_paths_json, profile, plan, superseded_by,
+                    last_progress_at, expected_minutes, blocked_reason, stalled_spell)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
                 params![
                     task.id,
                     task.title,
@@ -839,12 +802,8 @@ impl Store {
                     task.profile,
                     task.plan,
                     task.superseded_by,
-                    task.goal_id,
                     task.last_progress_at,
                     task.expected_minutes,
-                    task.origin_thread,
-                    task.origin_attention,
-                    task.origin_attention_event,
                     blocked_reason_text(task),
                     task.stalled_spell,
                 ],
@@ -933,20 +892,6 @@ impl Store {
         .ok()
         .flatten()
         .unwrap_or_else(|| task.created_at.clone())
-    }
-
-    /// Every task with an origin chat, any status — the set the origin mirror
-    /// sweep scans for approvals, questions and outcomes to post.
-    pub fn tasks_with_origin(&self) -> Result<Vec<Task>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks
-                 WHERE origin_thread IS NOT NULL AND origin_thread != ''
-                 ORDER BY created_at, id"
-            ))?;
-            let rows = stmt.query_map([], task_from_row)?;
-            rows.collect()
-        })
     }
 
     /// Read-modify-write one task in a single transaction, stamping `updated_at`.
