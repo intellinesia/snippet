@@ -1061,13 +1061,6 @@ pub async fn dispatch_loop(daemon: Shared) {
             .load_control_settings()
             .map(|s| s.obligation_chase)
             .unwrap_or(false);
-        if !obligation_chase {
-            super::stall::sweep(
-                &daemon.store,
-                chrono::Utc::now(),
-                super::stall::probe_session,
-            );
-        }
         let sweep_now = chrono::Utc::now();
         let last_sweep =
             SEAT_SWEEP_AT.swap(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);

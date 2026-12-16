@@ -16,6 +16,14 @@ pub(crate) async fn due_loop(d: Shared) {
         if sweeps % DESK_FALLBACK_TICKS == 0 {
             direct::run_desk_fallbacks(&d.store, &now, direct::fallback_still_pending);
         }
+        if sweeps % 2 == 0
+            && !d
+                .store
+                .load_control_settings()
+                .is_ok_and(|s| s.obligation_chase)
+        {
+            stall::sweep(&d.store, at, stall::probe_session);
+        }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
         }

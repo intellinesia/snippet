@@ -38,6 +38,17 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             coalesce(strftime('%Y-%m-%dT%H:%M:%S',coalesce(nagged_at,awaiting_reply),'+20 minutes'),''), queued_at
          FROM message_deliveries WHERE @filter AND recipient_kind='agent'
             AND awaiting_reply IS NOT NULL AND nag_count<2")?;
+    // Idle or waiting sessions can escalate earlier than a running worker.
+    let first = super::tasks::WAITING_ESCALATE_MINUTES.min(super::tasks::STALL_FLOOR_MINUTES);
+    project(&tx, "heartbeat", "tasks", "status, last_progress_at, stalled_spell", "id",
+        &format!("SELECT 'heartbeat:'||id, 'heartbeat', session_id, id,
+            coalesce(strftime('%Y-%m-%dT%H:%M:%S',last_progress_at,'+{first} minutes'),''), created_at
+         FROM tasks WHERE @filter AND status='in_progress'
+           AND (last_progress_at IS NULL OR stalled_spell IS NOT last_progress_at)"))?;
+    project(&tx,"group_unanswered","message_deliveries","delivered_at, retry_at, recipient, recipient_id", "event_id,recipient",
+        "SELECT 'unanswered:'||json_array(event_id,recipient), 'group_unanswered',recipient_id,event_id,
+             coalesce(retry_at,''),queued_at FROM message_deliveries WHERE @filter
+             AND recipient_kind='group_unanswered' AND delivered_at IS NULL")?;
     tx.commit()
 }
 
@@ -70,6 +81,8 @@ fn project(
         "not_started" => "'start:'||OLD.id",
         "invisible_ask" => "'ask:'||OLD.id",
         "owed_reply" => "'owed:'||json_array(OLD.event_id,OLD.recipient)",
+        "heartbeat" => "'heartbeat:'||OLD.id",
+        "group_unanswered" => "'unanswered:'||json_array(OLD.event_id,OLD.recipient)",
         _ => unreachable!(),
     };
     let remove = format!("DELETE FROM due_rows WHERE key={key} AND done_at IS NULL;");
