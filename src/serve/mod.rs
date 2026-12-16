@@ -1473,6 +1473,8 @@ pub async fn run_serve(
             post(session_routes::interrupt_session),
         )
         .route("/session/rename", post(rename_session))
+        .route("/session/compact", post(session_routes::compact_session))
+        .route("/session/wait", post(session_routes::wait_session))
         .route("/session/seen", post(session_routes::seen_session))
         .route("/session/handoff", post(handoff::handoff_route))
         .route("/git/worktrees", get(git_worktrees))

@@ -629,6 +629,11 @@ pub enum LoopInput {
     Answer(String),
     /// Request a manual history compaction pass.
     Compact,
+    /// Park this session as intentionally waiting on an external obligation.
+    Wait {
+        on: String,
+        until: String,
+    },
     /// Archive the history and continue from a handover (the cache has lapsed).
     ContinueLean,
     /// Approve / deny the currently pending mutating tool call (manual mode).

@@ -557,6 +557,10 @@ pub(crate) fn work_tool_registry(
     tools.insert(crate::profiles::ListProfiles);
     tools.insert(crate::followup_tool::SessionWakeTool);
     tools.insert(crate::session_handoff_tool::HandOffSession);
+    tools.insert(crate::mission_tools::SessionState);
+    tools.insert(crate::mission_tools::SessionWait);
+    tools.insert(crate::mission_tools::SessionCompact);
+    tools.insert(crate::mission_tools::LaneRetry);
     tools
 }
 
@@ -570,6 +574,8 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     tools.insert(crate::mission_tools::StartTask);
     tools.insert(crate::mission_tools::AnswerSession);
     tools.insert(crate::mission_tools::SteerSession);
+    tools.insert(crate::mission_tools::SessionState);
+    tools.insert(crate::mission_tools::SessionContinueOn);
     tools.insert(crate::mission_tools::DeskSessionCreate);
     tools.insert(crate::mission_tools::DeskSessionStop);
     tools.insert(crate::mission_tools::DeskSessionDelete);

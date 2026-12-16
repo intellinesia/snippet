@@ -3277,7 +3277,7 @@ impl CodingHarness {
                                 }
                                 lane_prompt_shown = false;
                                 if state.status == HarnessStatus::WaitingForInput && state.pending_question.is_none() {
-                                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                                    transition_turn_end(&mut state);
                                 }
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
@@ -3652,7 +3652,7 @@ impl CodingHarness {
                                         state.compacting = false;
                                         compaction = CliCompaction::Idle;
                                         if state.status == HarnessStatus::Running {
-                                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                                            transition_turn_end(&mut state);
                                         }
                                     }
                                     CliCompaction::Idle => {
@@ -4426,7 +4426,7 @@ impl CodingHarness {
                 }
             }
             if state.status == HarnessStatus::Running {
-                transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                transition_turn_end(state);
             }
             return (true, true);
         }
@@ -4953,7 +4953,7 @@ impl CodingHarness {
                     state.final_text = Some(text.to_string());
                 }
                 if state.status == HarnessStatus::Running {
-                    transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                    transition_turn_end(state);
                 }
                 true
             }

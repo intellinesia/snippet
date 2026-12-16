@@ -379,7 +379,7 @@ impl CodingHarness {
                             "No API key configured for this model. Add one in the model settings (app: Models · TUI: /model) before sending."
                                 .to_string(),
                     });
-                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                    transition_turn_end(&mut state);
                     self.persist(&mut state, &lanes).await?;
                     continue;
                 }
@@ -515,11 +515,7 @@ impl CodingHarness {
                                 HarnessStatus::WaitingForInput,
                                 Some(StatusWhy::Question),
                             ),
-                            TurnEndKind::Complete => transition(
-                                &mut state,
-                                HarnessStatus::Idle,
-                                Some(StatusWhy::TurnEnd),
-                            ),
+                            TurnEndKind::Complete => transition_turn_end(&mut state),
                         };
                         match state.status {
                             HarnessStatus::WaitingForInput => self.presence("waiting", "user"),
@@ -711,6 +707,17 @@ impl CodingHarness {
                             }
                             self.persist(&mut state, &lanes).await?;
                         }
+                        Some((LoopInput::Wait { on, until }, _)) => {
+                            transition(
+                                &mut state,
+                                HarnessStatus::Idle,
+                                Some(StatusWhy::WaitingOn {
+                                    on: Some(on),
+                                    until: Some(until),
+                                }),
+                            );
+                            self.persist(&mut state, &lanes).await?;
+                        }
                         Some((LoopInput::SetMode(mode), _)) => {
                             state.approval_mode = mode;
                             self.persist(&mut state, &lanes).await?;
@@ -749,7 +756,7 @@ impl CodingHarness {
                                 let _ = request.reply.send(!matches!(decision, LoopInput::Deny));
                                 lane_prompt_shown = false;
                                 if state.status == HarnessStatus::WaitingForInput && state.pending_question.is_none() {
-                                    transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+                                    transition_turn_end(&mut state);
                                 }
                                 self.persist(&mut state, &lanes).await?;
                             }

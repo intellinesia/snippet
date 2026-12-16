@@ -41,6 +41,11 @@ pub(super) fn probe_session(session_id: &str) -> Option<SessionProbe> {
     })
 }
 
+fn active_declared_wait(why: &Option<crate::harness::StatusWhy>, now: DateTime<Utc>) -> bool {
+    matches!(why, Some(crate::harness::StatusWhy::WaitingOn { until, .. }) if
+        until.as_deref().and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok()).is_none_or(|at| at.with_timezone(&Utc) > now))
+}
+
 fn last_assistant_text(session_id: &str) -> Option<String> {
     let path = crate::session::state_path_for_id(session_id)?;
     let (events, _, _) = crate::session::read_session_event_page(&path, None, 12)?;
@@ -192,6 +197,12 @@ pub(super) fn sweep(
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| task.session_id.clone());
         let session = probe(&watched);
+        if session
+            .as_ref()
+            .is_some_and(|s| active_declared_wait(&s.why, now))
+        {
+            continue;
+        }
         let question = session.as_ref().and_then(|s| s.question.clone());
         let idle = session.as_ref().is_some_and(|s| s.status == "idle");
         let Some(age) = stalled_minutes(&task, now, question.is_some() || idle) else {
@@ -1256,5 +1267,26 @@ mod tests {
             "{events:?}"
         );
         assert!(seat_sweep(&store, Utc::now()).is_empty(), "parked once");
+    }
+
+    #[test]
+    fn declared_wait_is_active_only_until_deadline() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let future = Some(crate::harness::StatusWhy::WaitingOn {
+            on: Some("review".into()),
+            until: Some("2026-01-01T01:00:00Z".into()),
+        });
+        assert!(active_declared_wait(&future, now));
+        let past = Some(crate::harness::StatusWhy::WaitingOn {
+            on: Some("review".into()),
+            until: Some("2025-12-31T23:00:00Z".into()),
+        });
+        assert!(!active_declared_wait(&past, now));
+        assert!(!active_declared_wait(
+            &Some(crate::harness::StatusWhy::TurnEnd),
+            now
+        ));
     }
 }
