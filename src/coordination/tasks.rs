@@ -1,6 +1,11 @@
 use rusqlite::{OptionalExtension, params};
 
+use super::leases::MINT_LEASE_TOKEN;
 use super::{Store, StoreError};
+
+/// An upsert that keeps an already-held lease keeps its token.
+const HELD: &str = "(task_agents.status = 'active' AND task_agents.removed_at IS NULL
+     AND task_agents.lease_token IS NOT NULL)";
 
 /// Lifecycle of a task on the board.
 ///
@@ -823,9 +828,14 @@ impl Store {
             )?;
             for agent in agents {
                 tx.execute(
-                    "INSERT INTO task_agents
-                     (task_id, agent_id, role, work_session_id, scope, status, added_at, removed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    &format!(
+                        "INSERT INTO task_agents
+                         (task_id, agent_id, role, work_session_id, scope, status, added_at, removed_at,
+                          lease_token, lease_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                          CASE WHEN ?6 = 'active' AND ?8 IS NULL THEN {MINT_LEASE_TOKEN} END,
+                          CASE WHEN ?6 = 'active' AND ?8 IS NULL THEN ?7 END)"
+                    ),
                     params![
                         task.id,
                         agent.agent_id,
@@ -1052,7 +1062,6 @@ impl Store {
             )?;
             Ok(())
         })?;
-        self.sync_task_lease(id, now)?;
         Ok(task)
     }
 
@@ -1665,14 +1674,23 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "INSERT INTO task_agents (task_id, agent_id, role, work_session_id, scope, status, added_at, removed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
-                 ON CONFLICT(task_id, agent_id) DO UPDATE SET
-                     role = excluded.role,
-                     work_session_id = COALESCE(excluded.work_session_id, task_agents.work_session_id),
-                     scope = CASE WHEN excluded.scope <> '' THEN excluded.scope ELSE task_agents.scope END,
-                     status = excluded.status,
-                     removed_at = NULL",
+                &format!(
+                    "INSERT INTO task_agents (task_id, agent_id, role, work_session_id, scope, status, added_at, removed_at,
+                                              lease_token, lease_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL,
+                             CASE WHEN ?6 = 'active' THEN {MINT_LEASE_TOKEN} END,
+                             CASE WHEN ?6 = 'active' THEN ?7 END)
+                     ON CONFLICT(task_id, agent_id) DO UPDATE SET
+                         role = excluded.role,
+                         work_session_id = COALESCE(excluded.work_session_id, task_agents.work_session_id),
+                         scope = CASE WHEN excluded.scope <> '' THEN excluded.scope ELSE task_agents.scope END,
+                         lease_token = CASE WHEN {HELD} OR excluded.status <> 'active'
+                                       THEN task_agents.lease_token ELSE excluded.lease_token END,
+                         lease_at = CASE WHEN {HELD} OR excluded.status <> 'active'
+                                    THEN task_agents.lease_at ELSE excluded.lease_at END,
+                         status = excluded.status,
+                         removed_at = NULL"
+                ),
                 params![task_id, agent_id, role, work_session_id, scope, status, now],
             )?;
             // Membership on the task IS membership in its room: an agent on the
@@ -1685,9 +1703,6 @@ impl Store {
             tx.commit()?;
             Ok(())
         })?;
-        if status == "active" {
-            self.sync_task_lease(task_id, now)?;
-        }
         Ok(())
     }
 
@@ -1712,9 +1727,16 @@ impl Store {
                 params![task_id, to_agent_id],
             )?;
             let updated = tx.execute(
-                "UPDATE task_agents SET status = 'active'
-                 WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL",
-                params![task_id, to_agent_id],
+                &format!(
+                    "UPDATE task_agents SET
+                         lease_token = CASE WHEN status = 'active' AND lease_token IS NOT NULL
+                                       THEN lease_token ELSE {MINT_LEASE_TOKEN} END,
+                         lease_at = CASE WHEN status = 'active' AND lease_token IS NOT NULL
+                                    THEN lease_at ELSE ?3 END,
+                         status = 'active'
+                     WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL"
+                ),
+                params![task_id, to_agent_id, chrono::Utc::now().to_rfc3339()],
             )?;
             if updated == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1722,7 +1744,6 @@ impl Store {
             tx.commit()?;
             Ok(())
         })?;
-        self.sync_task_lease(task_id, &chrono::Utc::now().to_rfc3339())?;
         Ok(())
     }
 
@@ -2572,11 +2593,7 @@ mod tests {
                 "2026-01-01T00:00:00Z",
             )
             .unwrap();
-            assert!(
-                db.sync_task_lease("t", "2026-01-01T00:00:01Z")
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(db.lease_of("t").unwrap().is_some());
             db.move_task("t", status, "x", "2026-01-01T00:00:02Z")
                 .unwrap();
             let roster = db.list_task_agents("t").unwrap();
@@ -2611,11 +2628,7 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .unwrap();
-        assert!(
-            db.sync_task_lease("hyg-probe-task", "2026-01-01T00:00:01Z")
-                .unwrap()
-                .is_some()
-        );
+        assert!(db.lease_of("hyg-probe-task").unwrap().is_some());
         db.move_task(
             "hyg-probe-task",
             TaskStatus::Done,

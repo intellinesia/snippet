@@ -1145,7 +1145,6 @@ mod tests {
             )
             .unwrap();
         store.open_turn("st1", "w", "sess-w", "{}", &now).unwrap();
-        store.sync_task_lease("st1", &now).unwrap();
         assert!(store.lease_of("st1").unwrap().is_some());
         assert_eq!(seat_sweep(&store, Utc::now()), vec!["st1".to_string()]);
         assert_eq!(store.list_task_agents("st1").unwrap()[0].status, "released");
@@ -1186,7 +1185,6 @@ mod tests {
                 )
                 .unwrap();
             store.open_turn(id, agent_id, session, "{}", &now).unwrap();
-            store.sync_task_lease(id, &now).unwrap();
         }
         assert_eq!(
             crate::members::park_seats_in(&store, "sess-w", &now),

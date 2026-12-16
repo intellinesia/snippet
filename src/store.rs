@@ -186,7 +186,37 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     retire_dead_schema(connection)?;
     add_missing_columns(connection)?;
     create_schema(connection)?;
-    fold_wakes(connection)
+    fold_wakes(connection)?;
+    fold_leases(connection)
+}
+
+/// Moves each seat's latest fencing token from `session_leases` onto its roster
+/// row, then mints one for any active seat the old table never caught up with.
+fn fold_leases(connection: &Connection) -> Result<(), rusqlite::Error> {
+    if table_columns(connection, "session_leases")?.is_empty() {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "BEGIN;
+         UPDATE task_agents SET
+           lease_token = (SELECT l.fencing_token FROM session_leases l
+                          WHERE l.task_id = task_agents.task_id AND l.agent_id = task_agents.agent_id
+                          ORDER BY l.fencing_token DESC LIMIT 1),
+           lease_at = (SELECT l.acquired_at FROM session_leases l
+                       WHERE l.task_id = task_agents.task_id AND l.agent_id = task_agents.agent_id
+                       ORDER BY l.fencing_token DESC LIMIT 1)
+         WHERE lease_token IS NULL;
+         UPDATE task_agents SET
+           lease_token = (SELECT COALESCE(MAX(l.fencing_token), 0) + 1 FROM session_leases l
+                          WHERE l.session_id = (SELECT session_id FROM tasks WHERE id = task_agents.task_id)),
+           lease_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE status = 'active' AND removed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM session_leases l
+                           WHERE l.task_id = task_agents.task_id AND l.agent_id = task_agents.agent_id
+                             AND l.released_at IS NULL);
+         DROP TABLE session_leases;
+         COMMIT;",
+    )
 }
 
 /// Moves pending rows from the pre-fold one-shot and recurring wake tables into `wakes`.
@@ -448,6 +478,77 @@ mod tests {
         drop(db);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(reopened.pending_followups("inbox-acra").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_leases_survive_the_fold_into_the_roster() {
+        use crate::coordination::Task;
+        use crate::coordination::types::{Agent, AgentKind, AgentStatus};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet.db");
+        let at = "2026-01-01T00:00:00Z";
+        {
+            let db = Store::open(&path).unwrap();
+            for id in ["a", "b", "c"] {
+                db.create_agent(&Agent {
+                    id: id.into(),
+                    display_name: id.into(),
+                    handle: id.into(),
+                    kind: AgentKind::Worker,
+                    status: AgentStatus::Active,
+                    capabilities: vec![],
+                })
+                .unwrap();
+            }
+            for id in ["t1", "t2"] {
+                db.create_task(&Task::filed_by_human(
+                    id.into(),
+                    id.into(),
+                    "d".into(),
+                    "s".into(),
+                    0,
+                    at.into(),
+                ))
+                .unwrap();
+            }
+            for (task, agent, status) in [
+                ("t1", "a", "active"),
+                ("t1", "b", "waiting"),
+                ("t2", "c", "active"),
+            ] {
+                db.add_task_agent_full(task, agent, "implementer", None, "", status, at)
+                    .unwrap();
+            }
+            db.with_connection(|c| {
+                c.execute_batch(
+                    "UPDATE task_agents SET lease_token = NULL, lease_at = NULL;
+                     CREATE TABLE session_leases (
+                         lease_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+                         session_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                         fencing_token INTEGER NOT NULL, acquired_at TEXT NOT NULL,
+                         released_at TEXT, release_reason TEXT);
+                     INSERT INTO session_leases (task_id, session_id, agent_id, fencing_token, acquired_at, released_at, release_reason)
+                     VALUES ('t1', 's', 'b', 3, '2025-12-01T00:00:00Z', '2025-12-02T00:00:00Z', 'transferred'),
+                            ('t1', 's', 'a', 7, '2025-12-02T00:00:00Z', NULL, NULL);",
+                )
+            })
+            .unwrap();
+        }
+        let db = Store::open(&path).unwrap();
+        let lease = db.lease_of("t1").unwrap().unwrap();
+        assert_eq!((lease.agent_id.as_str(), lease.fencing_token), ("a", 7));
+        assert_eq!(lease.acquired_at, "2025-12-02T00:00:00Z");
+        let minted = db.lease_of("t2").unwrap().unwrap();
+        assert_eq!((minted.agent_id.as_str(), minted.fencing_token), ("c", 8));
+        db.with_connection(|c| {
+            assert!(table_columns(c, "session_leases")?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        db.transfer_task_session_lease("t1", "a", "b").unwrap();
+        let moved = db.lease_of("t1").unwrap().unwrap();
+        assert_eq!((moved.agent_id.as_str(), moved.fencing_token), ("b", 9));
+        assert!(!db.lease_token_is_current("t1", 7).unwrap());
     }
 
     #[test]

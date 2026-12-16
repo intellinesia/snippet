@@ -379,7 +379,7 @@ pub fn pass_turn(
 }
 
 /// Release one agent's seat on a task: the seat goes inactive, its open turn
-/// closes and the lease follows the roster. `false` when it held no live seat.
+/// closes. `false` when it held no live seat.
 pub fn release_seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Result<bool, String> {
     if !store
         .release_task_agent_seat(&task.id, agent_id)
@@ -388,14 +388,11 @@ pub fn release_seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Re
         return Ok(false);
     }
     close_open_turn_for(store, task, Some(agent_id), now);
-    store
-        .sync_task_lease(&task.id, now)
-        .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
 /// The user took `session` back: every seat holding the turn from it is parked,
-/// its open turn closes and the lease follows the roster. Returns the parked tasks.
+/// its open turn closes. Returns the parked tasks.
 pub fn park_seats_in(store: &Store, session: &str, now: &str) -> Vec<String> {
     let mut parked = Vec::new();
     for seat in store.live_task_seats().unwrap_or_default() {
@@ -420,7 +417,6 @@ pub fn park_seats_in(store: &Store, session: &str, now: &str) -> Vec<String> {
             continue;
         }
         close_open_turn_for(store, &task, Some(&seat.agent_id), now);
-        let _ = store.sync_task_lease(&task.id, now);
         crate::review_tools::room_event(
             store,
             &task,
@@ -458,7 +454,6 @@ pub fn release_all_seats(store: &Store, task: &Task, now: &str) -> usize {
         }
     }
     close_open_turn_for(store, task, None, now);
-    let _ = store.sync_task_lease(&task.id, now);
     released
 }
 
