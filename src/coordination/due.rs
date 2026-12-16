@@ -53,7 +53,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub fn due_rows(&self, kind: &str, now: &str, limit: u32) -> Result<Vec<DueRow>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(

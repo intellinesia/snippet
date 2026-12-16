@@ -1038,10 +1038,6 @@ pub fn register_builtin_agents(d: &Shared) {
 /// Seat sweep runs on the dispatch tick but scans every task, so it is
 /// throttled to once a minute.
 static SEAT_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-static START_CHECK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-const START_CHECK_EVERY_SECS: i64 = 30;
-static INVISIBLE_ASK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-const INVISIBLE_ASK_EVERY_SECS: i64 = 60;
 static OPEN_THREAD_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 const OPEN_THREAD_SWEEP_EVERY_SECS: i64 = 60;
 
@@ -1071,31 +1067,6 @@ pub async fn dispatch_loop(daemon: Shared) {
                 chrono::Utc::now(),
                 super::stall::probe_session,
             );
-        }
-        let start_check = chrono::Utc::now();
-        if start_check.timestamp() - START_CHECK_AT.load(std::sync::atomic::Ordering::Relaxed)
-            >= START_CHECK_EVERY_SECS
-        {
-            START_CHECK_AT.store(
-                start_check.timestamp(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            super::stall::not_started_sweep(
-                &daemon.store,
-                start_check,
-                super::stall::probe_session,
-            );
-        }
-        if start_check.timestamp() - INVISIBLE_ASK_AT.load(std::sync::atomic::Ordering::Relaxed)
-            >= INVISIBLE_ASK_EVERY_SECS
-        {
-            INVISIBLE_ASK_AT.store(
-                start_check.timestamp(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if !crate::mission_autonomy::in_quiet_hours(&crate::mission_autonomy::load().settings) {
-                super::stall::invisible_ask_sweep(&daemon.store, start_check);
-            }
         }
         let sweep_now = chrono::Utc::now();
         let last_sweep =
@@ -1133,11 +1104,6 @@ pub async fn dispatch_loop(daemon: Shared) {
             {
                 eprintln!("[lead] obligation sweep failed: {error}");
             }
-        }
-        for (session, notice) in super::stall::owed_sweep(&daemon.store, chrono::Utc::now()) {
-            daemon
-                .deliver(&session, crate::harness::LoopInput::UserMessage(notice))
-                .await;
         }
         deliver_lead_reports(&daemon).await;
         tokio::time::sleep(Duration::from_secs(2)).await;

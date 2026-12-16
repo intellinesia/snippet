@@ -590,14 +590,29 @@ impl Store {
         cutoff: &str,
         renag_before: &str,
     ) -> Result<Vec<OwedReply>, StoreError> {
+        self.eligible_replies(cutoff, renag_before, "9999")
+    }
+
+    pub fn due_replies(&self, cutoff: &str, now: &str) -> Result<Vec<OwedReply>, StoreError> {
+        self.eligible_replies(cutoff, cutoff, now)
+    }
+
+    fn eligible_replies(
+        &self,
+        cutoff: &str,
+        renag_before: &str,
+        now: &str,
+    ) -> Result<Vec<OwedReply>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT d.event_id, d.recipient_id, e.actor_id, e.thread_id, d.awaiting_reply
                  FROM message_deliveries d JOIN board_events e ON e.event_id = d.event_id
-                 WHERE d.awaiting_reply IS NOT NULL AND d.awaiting_reply < ?1 AND d.recipient_kind = 'agent'
+                 JOIN due_rows r ON r.subject=d.event_id AND r.owner=d.recipient_id
+                 WHERE r.kind='owed_reply' AND r.done_at IS NULL AND r.due_at <= ?3
+                   AND d.awaiting_reply IS NOT NULL AND d.awaiting_reply < ?1 AND d.recipient_kind = 'agent'
                    AND d.nag_count < 2 AND (d.nagged_at IS NULL OR d.nagged_at < ?2)",
             )?;
-            let rows = stmt.query_map(params![cutoff, renag_before], |row| {
+            let rows = stmt.query_map(params![cutoff, renag_before, now], |row| {
                 Ok(OwedReply {
                     event_id: row.get(0)?,
                     recipient: row.get(1)?,

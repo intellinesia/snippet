@@ -178,17 +178,22 @@ pub struct InvisibleAsk {
 /// Waiting sessions with no visible ask, each with the desk that owns it and
 /// the last event ordinal, which names this waiting spell.
 pub fn invisible_asks(store: &Store) -> Vec<InvisibleAsk> {
+    due_invisible_asks(store, "9999")
+}
+
+pub(super) fn due_invisible_asks(store: &Store, now: &str) -> Vec<InvisibleAsk> {
     let rows: Vec<(String, String, String, String, i64)> = store
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT s.id, COALESCE(NULLIF(s.title, ''), s.id), COALESCE(s.agent_id, ''), s.updated_at,
                         COALESCE((SELECT MAX(ordinal) FROM session_events e WHERE e.session_id = s.id), 0)
-                 FROM sessions s
-                 WHERE s.status = 'waiting_for_input'
+                 FROM due_rows d JOIN sessions s ON s.id=d.subject
+                 WHERE d.kind='invisible_ask' AND d.done_at IS NULL AND d.due_at <= ?1
+                   AND s.status = 'waiting_for_input'
                    AND s.settled_at IS NULL
                    AND s.id NOT LIKE '%/lanes/%'",
             )?;
-            let mapped = stmt.query_map([], |r| {
+            let mapped = stmt.query_map([now], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?;
             mapped.collect()

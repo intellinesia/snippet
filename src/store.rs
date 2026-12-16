@@ -188,7 +188,8 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     create_schema(connection)?;
     fold_wakes(connection)?;
     fold_leases(connection)?;
-    fold_desk_fallbacks(connection)
+    fold_desk_fallbacks(connection)?;
+    crate::coordination::timers::install(connection)
 }
 
 /// Keep settled keys too so re-persisting a stop cannot replay it.

@@ -33,6 +33,7 @@ pub mod schema;
 pub mod slots;
 mod task_state;
 mod tasks;
+pub(crate) mod timers;
 pub mod types;
 pub mod unsend;
 
