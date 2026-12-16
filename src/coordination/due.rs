@@ -66,6 +66,22 @@ impl Store {
         })
     }
 
+    pub fn reschedule_due(
+        &self,
+        key: &str,
+        due_at: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE due_rows SET due_at = ?2, payload_json = ?3, claimed_until = NULL
+                 WHERE key = ?1 AND done_at IS NULL",
+                params![key, due_at, payload.to_string()],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn finish_due(&self, key: &str, now: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             conn.execute(

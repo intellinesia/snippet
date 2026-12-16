@@ -291,6 +291,8 @@ fn now_stamp() -> String {
 }
 
 /// The timestamp the stall clock runs from.
+pub const BLOCKED_SURFACE_HOURS: i64 = 12;
+
 pub fn progress_stamp(task: &Task) -> &str {
     task.last_progress_at.as_deref().unwrap_or(&task.updated_at)
 }
@@ -1288,6 +1290,25 @@ impl Store {
             }
         }
         Ok(unblocked)
+    }
+
+    /// The desk answerable for a blocked task: a seat still on it, else the agent that filed it.
+    pub fn blocked_task_owner(&self, task: &Task) -> Result<Option<String>, StoreError> {
+        let members = self
+            .list_task_agents(&task.id)?
+            .into_iter()
+            .filter(|m| m.removed_at.is_none())
+            .collect::<Vec<_>>();
+        let seated = members
+            .iter()
+            .find(|m| m.status == "active")
+            .or_else(|| members.iter().find(|m| m.role == "implementer"))
+            .or_else(|| members.first())
+            .map(|m| m.agent_id.clone());
+        Ok(seated.or_else(|| {
+            (task.created_by_kind == "agent" && !task.created_by_id.trim().is_empty())
+                .then(|| task.created_by_id.clone())
+        }))
     }
 
     /// Other in-progress tasks that already own any of `candidate_paths`.

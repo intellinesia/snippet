@@ -2264,6 +2264,71 @@ struct StartTaskArgs {
     tool_mode: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SettleTaskArgs {
+    task_id: String,
+    action: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// A desk settles a blocked task it owns: run it again or close it.
+pub struct SettleBlockedTask;
+#[async_trait]
+impl Tool for SettleBlockedTask {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "settle_blocked_task".into(),
+            description: "Settle a blocked task you own: action=retry re-queues it for dispatch; action=cancel closes it (reason required).".into(),
+            input_schema: schema(json!({
+                "task_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["retry", "cancel"]},
+                "reason": {"type": "string"}
+            }), &["task_id", "action"]),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args: SettleTaskArgs = serde_json::from_value(arguments.clone())?;
+        let desk = desk_caller(ctx)?;
+        let store = db(ctx)?;
+        let id = args.task_id.trim().trim_start_matches("task:");
+        let task = store
+            .get_task(id)
+            .map_err(|e| ToolError::msg(e.to_string()))?
+            .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
+        if task.status != TaskStatus::Blocked {
+            return Err(ToolError::msg(format!(
+                "task `{id}` is {:?}, not blocked",
+                task.status
+            )));
+        }
+        if store
+            .blocked_task_owner(&task)
+            .map_err(|e| ToolError::msg(e.to_string()))?
+            .as_deref()
+            != Some(desk.as_str())
+        {
+            return Err(ToolError::msg(format!(
+                "task `{id}` is not yours to settle"
+            )));
+        }
+        match args.action.as_str() {
+            "retry" => RetryMissionTask.execute(ctx, json!({"task_id": id})).await,
+            "cancel" => {
+                CancelMissionTask
+                    .execute(
+                        ctx,
+                        json!({"task_id": id, "reason": args.reason, "actor": desk}),
+                    )
+                    .await
+            }
+            other => Err(ToolError::msg(format!(
+                "action must be retry or cancel, got `{other}`"
+            ))),
+        }
+    }
+}
+
 /// A desk's one-call task start: file AND claim, so the offer loop never
 /// offers the task back to the desk that started it. Registered only in the
 /// desk (inbox) registry.
@@ -3992,6 +4057,8 @@ struct CancelTaskArgs {
     reason: String,
     #[serde(default)]
     superseded_by: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
 }
 pub struct CancelMissionTask;
 #[async_trait]
@@ -4044,25 +4111,31 @@ impl Tool for CancelMissionTask {
                 .update_task_in(task_id, &now, |t| t.superseded_by = Some(next.to_string()))
                 .map_err(|e| ToolError::msg(format!("record superseded_by: {e}")))?;
         }
+        let actor = match args
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            Some(id) => StopActor::Desk(id),
+            None => StopActor::Lead,
+        };
         let worker = cancelled_worker(&before);
         let mut stopped = Value::Null;
         if let Some(session) = worker.as_deref() {
-            let body = cancelled_envelope(&before, reason, superseded_by);
+            let (sender, actor_name) = match actor {
+                StopActor::Lead => (("agent", crate::lead::SESSION_ID), "Lead"),
+                StopActor::Desk(id) => (("agent", id), "your desk"),
+            };
+            let body = cancelled_envelope(&before, reason, superseded_by, actor_name);
             store
-                .send_task_notice(
-                    ("agent", crate::lead::SESSION_ID),
-                    session,
-                    task_id,
-                    "task_cancelled",
-                    &body,
-                    &now,
-                )
+                .send_task_notice(sender, session, task_id, "task_cancelled", &body, &now)
                 .map_err(|e| ToolError::msg(format!("notify worker: {e}")))?;
             if session_is_running(&store, session) {
                 stopped = match interrupt_session(
                     session,
                     &format!("task {task_id} cancelled: {reason}"),
-                    StopActor::Lead,
+                    actor,
                 )
                 .await
                 {
@@ -4123,7 +4196,12 @@ fn cancelled_worker(task: &Task) -> Option<String> {
     (!crate::lead::is_session_id(&session)).then_some(session)
 }
 
-fn cancelled_envelope(task: &Task, reason: &str, superseded_by: Option<&str>) -> String {
+fn cancelled_envelope(
+    task: &Task,
+    reason: &str,
+    superseded_by: Option<&str>,
+    actor: &str,
+) -> String {
     crate::envelope::Envelope::new("task_cancelled")
         .attr("task_id", &task.id)
         .attr("title", &task.title)
@@ -4131,7 +4209,7 @@ fn cancelled_envelope(task: &Task, reason: &str, superseded_by: Option<&str>) ->
         .attr_opt("superseded_by", superseded_by)
         .child(
             "note",
-            "Lead cancelled this task. Stop work on it and don't report it; keep what's done. Ask Lead if anything is unclear.",
+            format!("{actor} cancelled this task. Stop work on it and don't report it; keep what's done. Ask {actor} if anything is unclear."),
         )
         .render()
 }

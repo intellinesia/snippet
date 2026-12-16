@@ -360,6 +360,11 @@ const TASK: Surface = Surface {
             "decline an offered task with a reason.",
         ),
         act("start", "start_task", "start a task that is ready."),
+        act(
+            "settle",
+            "settle_blocked_task",
+            "retry or cancel a blocked task you own.",
+        ),
     ],
 };
 

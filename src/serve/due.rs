@@ -1,6 +1,6 @@
 //! Timed follow-ups share one clock. Present the desk batch before its fallback.
 
-use super::{Shared, direct, stall};
+use super::{Shared, blocked, direct, stall};
 use std::time::Duration;
 
 const DESK_FALLBACK_TICKS: u64 = 15;
@@ -23,6 +23,9 @@ pub(crate) async fn due_loop(d: Shared) {
                 .is_ok_and(|s| s.obligation_chase)
         {
             stall::sweep(&d.store, at, stall::probe_session);
+        }
+        if sweeps % 600 == 0 {
+            blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
