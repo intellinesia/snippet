@@ -93,6 +93,17 @@ pub mod sidecar;
 mod tool_routes;
 mod transcribe;
 mod tunnel;
+// Passive input is explicitly opt-in; group and active audio are not wired.
+mod voice_duplex_budget;
+mod voice_duplex_wire;
+#[cfg(test)]
+mod voice_floor;
+#[cfg(test)]
+mod voice_media_policy;
+mod voice_passive_input;
+#[cfg(test)]
+mod voice_record_policy;
+mod voice_rooms;
 mod work_recovery;
 pub(crate) use tunnel::find_cloudflared;
 pub mod ws;
@@ -1389,6 +1400,7 @@ pub async fn run_serve(
         .route("/agents/{agent_id}", axum::routing::delete(delete_agent))
         .merge(coordination::router())
         .merge(groups::router())
+        .merge(voice_rooms::router())
         .merge(loose_ends::router())
         .route(
             "/coordination/direct/messages",

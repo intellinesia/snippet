@@ -1,6 +1,6 @@
 use super::*;
 
-fn test_daemon() -> Daemon {
+pub(super) fn test_daemon() -> Daemon {
     Daemon {
         config: std::sync::Mutex::new(SnippetConfig::default()),
         config_path: PathBuf::new(),
