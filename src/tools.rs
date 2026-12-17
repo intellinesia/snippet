@@ -26,6 +26,12 @@ pub enum ToolError {
     InvalidArguments { tool: String },
     #[error("path `{path}` escapes workspace root `{root}`")]
     PathEscapesWorkspace { path: String, root: String },
+    /// The harness declined the call to steer the agent; `user_message` is the copy clients show.
+    #[error("{message}")]
+    PolicyRejected {
+        message: String,
+        user_message: String,
+    },
     /// A model request that failed, tagged with whether a retry could plausibly
     /// help. Fatal (`retryable: false`) covers auth/permission/not-found/bad-
     /// request — retrying those just floods the screen and never succeeds.
@@ -41,6 +47,13 @@ pub enum ToolError {
 impl ToolError {
     pub fn msg(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    pub fn policy(message: impl Into<String>, user_message: impl Into<String>) -> Self {
+        Self::PolicyRejected {
+            message: message.into(),
+            user_message: user_message.into(),
+        }
     }
 
     pub fn model_request(message: impl Into<String>, retryable: bool) -> Self {
