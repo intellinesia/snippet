@@ -120,6 +120,10 @@ pub(crate) fn wire_events_slice(
             } else if s.starts_with("<desk_recovery ") {
                 v["text"] = serde_json::json!("[Work resumed]");
             }
+            let attachments = crate::attachments::parse(text);
+            if !attachments.is_empty() && v.get("text") == Some(&serde_json::json!(text)) {
+                v["attachments"] = serde_json::json!(attachments);
+            }
         }
         if let (Some((internal, lowered_args, surface)), Some(o)) = (rewritten, v.as_object_mut()) {
             o.insert("tool_name".into(), serde_json::Value::String(internal));

@@ -47,6 +47,8 @@ pub(crate) fn append_event_tx(
         event.sequence
     };
 
+    let mut event = event.clone();
+    crate::attachments::stamp(&mut event.payload);
     let payload = serde_json::to_string(&event.payload)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.execute(
@@ -77,9 +79,8 @@ pub(crate) fn append_event_tx(
             params![event.thread_id, event.created_at],
         )?;
     }
-    let mut saved = event.clone();
-    saved.sequence = sequence;
-    Ok(saved)
+    event.sequence = sequence;
+    Ok(event)
 }
 
 impl Store {

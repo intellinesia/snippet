@@ -14,6 +14,7 @@ pub mod antigravity;
 pub mod app_schema;
 pub mod app_store;
 pub mod artifacts;
+pub mod attachments;
 pub mod bg;
 pub mod builtins;
 pub mod canvas;

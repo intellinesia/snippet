@@ -160,6 +160,7 @@ async fn message_route_requires_a_body() {
             to: Vec::new(),
             body: "   ".into(),
             idempotency_key: None,
+            attachments: Vec::new(),
         }),
     )
     .await;
@@ -409,6 +410,7 @@ async fn message_route_publishes_to_the_live_event_feed() {
             to: Vec::new(),
             body: "hello live".into(),
             idempotency_key: None,
+            attachments: Vec::new(),
         }),
     )
     .await;
@@ -422,6 +424,49 @@ async fn message_route_publishes_to_the_live_event_feed() {
 }
 
 #[tokio::test]
+async fn message_route_round_trips_an_attachment() {
+    let d = authed_daemon();
+    let file = std::env::temp_dir().join(format!(
+        "attach-route-{}.pdf",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&file, b"%PDF").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let posted = coordination::post_message(
+        State(d.clone()),
+        axum::extract::Path("attach".to_string()),
+        Json(coordination::CoordinationMessageReq {
+            to: Vec::new(),
+            body: String::new(),
+            idempotency_key: None,
+            attachments: vec![crate::attachments::AttachmentInput {
+                path: path.clone(),
+                name: Some("Q3 report.pdf".into()),
+            }],
+        }),
+    )
+    .await;
+    assert!(posted.status().is_success());
+    let events = d.store.events_for_thread("attach", 0, 10).unwrap();
+    let payload = &events[0].payload;
+    assert_eq!(
+        payload["body"],
+        format!("[attached file — Q3 report.pdf; read it at this exact path: {path}]")
+    );
+    assert_eq!(
+        payload["attachments"],
+        serde_json::json!([{
+            "path": path,
+            "name": "Q3 report.pdf",
+            "kind": "file",
+            "mime": "application/pdf",
+            "size": 4
+        }])
+    );
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
 async fn message_route_posts_and_replays_by_cursor() {
     let d = authed_daemon();
     for body in ["first", "second"] {
@@ -432,6 +477,7 @@ async fn message_route_posts_and_replays_by_cursor() {
                 to: Vec::new(),
                 body: body.into(),
                 idempotency_key: None,
+                attachments: Vec::new(),
             }),
         )
         .await;

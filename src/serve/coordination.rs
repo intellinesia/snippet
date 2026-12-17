@@ -314,6 +314,8 @@ pub struct CoordinationMessageReq {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
 async fn list_tasks(State(d): State<Shared>, Query(q): Query<CoordinationTasksQuery>) -> Response {
@@ -786,7 +788,10 @@ pub(super) async fn post_message(
     Path(thread_id): Path<String>,
     Json(req): Json<CoordinationMessageReq>,
 ) -> Response {
-    let body = req.body.trim();
+    let body = match crate::attachments::resolve(&req.attachments) {
+        Ok(found) => crate::attachments::with_markers(&req.body, &found),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
     if body.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "body is required");
     }

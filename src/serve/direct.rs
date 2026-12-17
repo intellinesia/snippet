@@ -2429,6 +2429,8 @@ pub(super) struct DirectSendReq {
     remove: bool,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
 /// POST /coordination/direct/messages — send one direct message.
@@ -2446,6 +2448,11 @@ pub(super) async fn direct_send_message(
         Ok(parsed) => parsed,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
+    let attachments = match crate::attachments::resolve(&req.attachments) {
+        Ok(found) => found,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let body = crate::attachments::with_markers(&req.body, &attachments);
     let mut extra = serde_json::Map::new();
     if let Some(reaction_name) = reaction.as_ref() {
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty())
@@ -2465,7 +2472,7 @@ pub(super) async fn direct_send_message(
         if req.remove {
             return api_error(StatusCode::BAD_REQUEST, "remove needs a reaction");
         }
-        if req.body.trim().is_empty() {
+        if body.is_empty() {
             return api_error(StatusCode::BAD_REQUEST, "body is required");
         }
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
@@ -2562,7 +2569,7 @@ pub(super) async fn direct_send_message(
     let prepared_body = if reaction.is_some() {
         String::new()
     } else {
-        match super::transcribe::prepare_message(&d, req.body.trim().to_string()).await {
+        match super::transcribe::prepare_message(&d, body).await {
             Ok(t) => t,
             Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
         }
@@ -3194,6 +3201,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 kind: None,
+                attachments: Vec::new(),
             }),
         )
         .await;
@@ -3213,6 +3221,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
+                attachments: Vec::new(),
             }),
         )
         .await;
@@ -3232,6 +3241,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
+                attachments: Vec::new(),
             }),
         )
         .await;
