@@ -48,12 +48,19 @@ fn reroute_target(
 /// Whether the profile the agent's desk runs on is in a usage-limit window, so
 /// desk batches wait instead of failing into it.
 pub(crate) async fn is_desk_profile_limited(d: &Daemon, agent_id: &str) -> bool {
+    desk_limited_until(d, agent_id).await.is_some()
+}
+
+pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64> {
     let id = crate::session::inbox_session_id(agent_id);
     let profile = match pinned_desk_profile(d, &id) {
         Some(pinned) => pinned,
         None => profile_of(d, &id).await,
     };
-    !profile.is_empty() && routing::limited_until(&profile).is_some()
+    if profile.is_empty() {
+        return None;
+    }
+    routing::limited_until(&profile)
 }
 
 async fn profile_of(d: &Daemon, id: &str) -> String {

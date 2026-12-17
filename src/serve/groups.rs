@@ -640,8 +640,7 @@ async fn deliver_group(
     let event = &pending.event;
     let agent_id = pending.recipient_id.as_str();
     let now = chrono::Utc::now().to_rfc3339();
-    if d
-        .store
+    if d.store
         .get_group(&event.thread_id)
         .ok()
         .flatten()
@@ -960,7 +959,8 @@ async fn check_round_failovers(d: &Shared) {
         {
             continue;
         }
-        let limited = super::routing_routes::is_desk_profile_limited(d, &round.lead_agent).await;
+        let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;
+        let limited = limited_until.is_some();
         let now = chrono::Utc::now();
         let picked_up = d
             .store
@@ -1045,7 +1045,7 @@ async fn check_round_failovers(d: &Shared) {
                 {
                     continue;
                 }
-                post_round_stalled_notice(d, &round, limited);
+                post_round_stalled_notice(d, &round, limited_until);
             }
         }
     }
@@ -1053,21 +1053,31 @@ async fn check_round_failovers(d: &Shared) {
 
 /// The one notice a round gets when its lead is passed over and no other
 /// member can take it.
-fn post_round_stalled_notice(d: &Shared, round: &crate::coordination::GroupRound, limited: bool) {
-    let body = if limited {
+fn post_round_stalled_notice(
+    d: &Shared,
+    round: &crate::coordination::GroupRound,
+    limited_until: Option<i64>,
+) {
+    let body = if limited_until.is_some() {
         "Every agent in this group is rate-limited or unavailable right now, so this round is on hold. Post again or @mention an agent once a limit resets."
     } else {
         "Nobody in this group has picked up this round and no other agent is available to take it. Post again or @mention an agent to retry."
     };
+    let stamp = chrono::Utc::now().to_rfc3339();
     let posted = d.store.post_group_card(
         &round.thread_id,
         ("agent", round.lead_agent.as_str()),
         body,
         Some(serde_json::json!({"notice": "round_stalled", "round_id": round.round_id})),
-        &format!("round-stalled:{}", round.round_id),
-        &chrono::Utc::now().to_rfc3339(),
+        &match limited_until {
+            // One notice per limit window, however many posts arrive during it.
+            Some(until) => format!("round-stalled:{}:{until}", round.thread_id),
+            None => format!("round-stalled:{}", round.round_id),
+        },
+        &stamp,
     );
     match posted {
+        Ok(saved) if saved.created_at != stamp => {}
         Ok(saved) => {
             let _ = d.coordination_events.send(saved.clone());
             crate::session::emit_device_event(serde_json::json!({
@@ -1164,7 +1174,10 @@ mod tests {
             assigned_by: None,
         };
         let fresh = round(now - chrono::Duration::seconds(10));
-        assert_eq!(super::round_failover_reason(&fresh, false, false, now), None);
+        assert_eq!(
+            super::round_failover_reason(&fresh, false, false, now),
+            None
+        );
         assert_eq!(
             super::round_failover_reason(&fresh, true, false, now),
             Some("is rate-limited")

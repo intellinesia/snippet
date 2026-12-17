@@ -273,9 +273,11 @@ pub fn is_limit_error(message: &str) -> bool {
 }
 
 const SHORT_WINDOW_MINUTES: i64 = 300;
+const UNKNOWN_RESET_SECS: i64 = 300;
 
 pub fn reset_from(snapshot: Option<&RateLimitSnapshot>) -> i64 {
-    let fallback = now() + 3600;
+    // No structured reset: re-probe soon rather than lock the profile for an hour on a short throttle.
+    let fallback = now() + UNKNOWN_RESET_SECS;
     let Some(snap) = snapshot else {
         return fallback;
     };
