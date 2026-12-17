@@ -137,6 +137,25 @@ fn profile_only(args: &[String]) -> bool {
         && (!seen.contains("resume") || seen.contains("re"))
 }
 
+// Check every command, not words inside a quoted task brief. This is a workflow guard, not a sandbox.
+pub(crate) fn desk_command(cmd: &str) -> bool {
+    split_commands(cmd).is_some_and(|commands| {
+        !commands.is_empty()
+            && commands.iter().all(|words| match words[0].as_str() {
+                "snippet" => words.get(1).is_some_and(|s| s == "tool"),
+                "cat" | "head" | "tail" | "ls" | "pwd" | "wc" | "date" | "stat" | "grep" | "rg" => {
+                    !words.iter().any(|s| {
+                        s.starts_with("--pre")
+                            || s.starts_with("--follow")
+                            || s == "-f"
+                            || s.starts_with("--set")
+                    })
+                }
+                _ => false,
+            })
+    })
+}
+
 fn split_commands(cmd: &str) -> Option<Vec<Vec<String>>> {
     let mut commands = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -217,6 +236,23 @@ fn split_commands(cmd: &str) -> Option<Vec<Vec<String>>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desk_routes_builds_instead_of_running_them() {
+        assert!(desk_command(
+            "snippet tool task.start description='cargo build && git push' && cat memory.md"
+        ));
+        for cmd in [
+            "cargo build",
+            "snippet tool read.board; ~/flutter/bin/flutter build apk",
+            "cat a > b",
+            "snippet tool message.send body=\"$(git push)\"",
+            "ssh mac",
+            "tail -f file",
+        ] {
+            assert!(!desk_command(cmd), "{cmd}");
+        }
+    }
 
     fn bash(cmd: &str) -> Value {
         json!({"command": cmd})

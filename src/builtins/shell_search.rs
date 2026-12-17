@@ -58,6 +58,16 @@ impl Tool for BashTool {
 
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: BashArgs = expect_object("bash", arguments)?;
+        if ctx
+            .durable_session_id()
+            .as_deref()
+            .is_some_and(crate::session::is_inbox_session_id)
+            && (args.background || !crate::harness::desk_cap::desk_command(&args.command))
+        {
+            return Err(ToolError::msg(
+                "Desk shell: use snippet tool or simple read-only lookups. Delegate project work with session.create and task.start. Use quoted key=value arguments, no pipes or redirects.",
+            ));
+        }
         // Vault secrets referenced as $NAME are injected into the CHILD env only —
         // the command string and the result never carry values (results are also
         // scrubbed at the harness choke point).

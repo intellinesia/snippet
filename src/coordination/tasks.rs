@@ -977,6 +977,13 @@ impl Store {
             task.updated_at = now.to_string();
             write_task(&tx, &task)?;
             if from != task.status {
+                // The status trigger creates a generic reminder; a known reset is a better deadline.
+                if let Some(BlockedReason::Limit { resets_at: Some(reset) }) = &task.blocked_reason {
+                    tx.execute(
+                        "UPDATE due_rows SET due_at=coalesce(strftime('%Y-%m-%dT%H:%M:%S',?1,'unixepoch'),due_at) WHERE key='blocked:'||?2",
+                        params![reset, task.id],
+                    )?;
+                }
                 tx.execute(
                     "INSERT INTO task_transitions (task_id, from_status, to_status, actor, reason_json, at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
