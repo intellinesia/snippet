@@ -634,47 +634,6 @@ pub(crate) fn check_body_newlines(body: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-const MAX_SINGLE_LINE_CHARS: usize = 600;
-const MAX_LINE_WORDS: usize = 30;
-
-fn prose_outside_code(text: &str) -> String {
-    text.split('`').step_by(2).collect::<Vec<_>>().join(" ")
-}
-
-/// Rejects single-line walls over 600 chars and prose lines over 30 words outside code spans and fenced blocks.
-pub(crate) fn check_body_line_length(body: &str) -> Result<(), ToolError> {
-    if !body.contains('\n') {
-        let prose = prose_outside_code(body);
-        if prose.chars().count() > MAX_SINGLE_LINE_CHARS {
-            return Err(ToolError::msg(format!(
-                "body is a single line over {} chars; split it into short lines for readability",
-                MAX_SINGLE_LINE_CHARS
-            )));
-        }
-    }
-    let mut in_fence = false;
-    for (index, line) in body.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let words = prose_outside_code(line).split_whitespace().count();
-        if words > MAX_LINE_WORDS {
-            return Err(ToolError::msg(format!(
-                "line {} has {} words; keep prose lines under {} words — split it into shorter lines",
-                index + 1,
-                words,
-                MAX_LINE_WORDS
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn sanitize_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -790,7 +749,6 @@ impl Tool for PostCoordinationMessage {
             return Err(ToolError::msg("body must not be empty"));
         }
         check_body_newlines(&args.body)?;
-        check_body_line_length(&args.body)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &args.thread_id)?;
@@ -1013,7 +971,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Verdict first; lists use a markdown list, one per line with blank lines around it; never inline `1) ... 2)`. Ids/commits in code spans. Progress: one or two sentences. Real newlines, not `\n` escapes. Keep lines under ~30 words, breaking at sentence or paragraph boundaries, never mid-sentence every few words.";
+pub(crate) const POST_BODY: &str = "Verdict first; lists use a markdown list, one per line with blank lines around it; never inline `1) ... 2)`. Ids/commits in code spans. Progress: one or two sentences. Real newlines, not `\n` escapes.";
 pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
 pub(crate) const DESK_QUOTE: &str =
     "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
@@ -1061,7 +1019,6 @@ impl Tool for SendAgentMessage {
             return Err(ToolError::msg("body must not be empty"));
         }
         check_body_newlines(&args.body)?;
-        check_body_line_length(&args.body)?;
         // `human` (or `local`) addresses the operator who is talking to this
         // agent. `session:<id>` answers a message in the session it was asked
         // from, which is where the asker is reading. Without these an agent could
@@ -1867,7 +1824,6 @@ impl Tool for PostTaskCoordination {
             return Err(ToolError::msg("task_id and body must not be empty"));
         }
         check_body_newlines(body)?;
-        check_body_line_length(body)?;
         let db = db(ctx)?;
         let task = db
             .get_task(task_id)
@@ -2822,7 +2778,6 @@ impl Tool for GroupThread {
                     .ok_or_else(|| ToolError::msg("`body` is required"))?;
                 check_group_post_chatter(body).map_err(ToolError::msg)?;
                 check_body_newlines(body)?;
-                check_body_line_length(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
                 let extra = choices.map(|c| json!({ "choices": c }));
@@ -6334,29 +6289,8 @@ mod tests {
         assert!(check_body_newlines("Mixed:\nreal line, plus a stray \\n escape.").is_ok());
     }
 
-    #[test]
-    fn chat_bodies_reject_single_line_walls() {
-        assert!(check_body_line_length("Done.").is_ok());
-        let long = "word ".repeat(200);
-        let err = check_body_line_length(long.as_str())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("single line") && err.contains("short lines"));
-        let multi = format!("{}\nsecond", "x".repeat(700));
-        assert!(check_body_line_length(multi.as_str()).is_ok());
-        let wordy = format!("{}\nshort", "word ".repeat(40));
-        let err = check_body_line_length(wordy.as_str())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("line 1") && err.contains("40 words") && err.contains("30 words"));
-        let coded = format!("`{}`", "word ".repeat(60));
-        assert!(check_body_line_length(coded.as_str()).is_ok());
-        let fenced = format!("intro\n```\n{}\n```\noutro", "word ".repeat(60));
-        assert!(check_body_line_length(fenced.as_str()).is_ok());
-    }
-
     #[tokio::test]
-    async fn group_thread_post_rejects_literal_newline_escapes() {
+    async fn group_thread_post_accepts_long_lines_but_rejects_literal_newline_escapes() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
         db.create_agent(&chat_agent("lead")).unwrap();
@@ -6379,6 +6313,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("real line breaks"));
+        for body in ["word ".repeat(200), format!("Intro\n{}", "word ".repeat(40))] {
+            GroupThread
+                .execute(
+                    &ctx,
+                    json!({"action": "post", "thread_id": group.id, "body": body}),
+                )
+                .await
+                .unwrap();
+        }
         GroupThread
             .execute(
                 &ctx,
