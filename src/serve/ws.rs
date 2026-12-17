@@ -678,6 +678,7 @@ async fn handle_ws(
                 }
                 let parsed_val = serde_json::from_str::<serde_json::Value>(t.as_str()).ok();
                 if let Ok(input) = serde_json::from_str::<LoopInput>(t.as_str()) {
+                    let input = with_attachments(input, parsed_val.as_ref());
                     let via = parsed_val
                         .as_ref()
                         .and_then(|v| v.get("via"))
@@ -1329,5 +1330,28 @@ mod stream_frame_tests {
         crate::bg::record(tmp.path(), "p1", "sleep 10", None, pid, None).unwrap();
         let counts = compute_session_counts(&store, "s1", tmp.path());
         assert_eq!(counts.processes, 1);
+    }
+}
+
+fn with_attachments(input: LoopInput, raw: Option<&serde_json::Value>) -> LoopInput {
+    let Some(list) = raw.and_then(|v| v.get("attachments")) else {
+        return input;
+    };
+    let attach = |text: String| -> String {
+        match serde_json::from_value::<Vec<crate::attachments::AttachmentInput>>(list.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|inputs| crate::attachments::resolve(&inputs))
+        {
+            Ok(found) => crate::attachments::with_markers(&text, &found),
+            Err(error) => format!("{}\n\n[attachment not delivered: {error}]", text.trim()),
+        }
+    };
+    match input {
+        LoopInput::UserMessage(text) => LoopInput::UserMessage(attach(text)),
+        LoopInput::Queue(mut item) => {
+            item.text = attach(item.text);
+            LoopInput::Queue(item)
+        }
+        other => other,
     }
 }

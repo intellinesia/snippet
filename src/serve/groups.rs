@@ -71,6 +71,8 @@ struct GroupPostReq {
     reaction: Option<String>,
     #[serde(default)]
     remove: bool,
+    #[serde(default)]
+    attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
 fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response {
@@ -388,7 +390,11 @@ async fn post_group(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<GroupPostReq>,
 ) -> Response {
-    let body = req.body.trim();
+    let body = match crate::attachments::resolve(&req.attachments) {
+        Ok(found) => crate::attachments::with_markers(&req.body, &found),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let body = body.as_str();
     let now = chrono::Utc::now().to_rfc3339();
     let in_reply_to = req
         .in_reply_to
