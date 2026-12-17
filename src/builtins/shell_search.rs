@@ -64,8 +64,9 @@ impl Tool for BashTool {
             .is_some_and(crate::session::is_inbox_session_id)
             && (args.background || !crate::harness::desk_cap::desk_command(&args.command))
         {
-            return Err(ToolError::msg(
+            return Err(ToolError::policy(
                 "Desk shell: use snippet tool or simple read-only lookups. Delegate project work with session.create and task.start. Use quoted key=value arguments, no pipes or redirects.",
+                "Skipped: this kind of command runs in a work session, not on the desk.",
             ));
         }
         // Vault secrets referenced as $NAME are injected into the CHILD env only —
