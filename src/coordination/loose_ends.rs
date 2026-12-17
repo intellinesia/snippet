@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use uuid::Uuid;
 
+const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
+     AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
+          OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))";
+const LATEST_TEXT_LIMIT: usize = 280;
 const STATES: &[&str] = &["open", "tasked", "asked", "done", "dropped", "dormant"];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenThread {
@@ -1922,12 +1926,89 @@ impl Store {
     /// Per-owner counts for the agent list: all `open` phases vs `asked`.
     pub fn open_thread_state_counts(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
         self.with_connection(|c| {
-            let mut q = c.prepare(
-                "SELECT owner, SUM(state='open') AS open_n, SUM(state='asked') AS asked_n FROM open_threads WHERE kind='thread' GROUP BY owner",
-            )?;
+            let mut q = c.prepare(&format!(
+                "SELECT owner, SUM(state='open') AS open_n, SUM(state='asked') AS asked_n FROM open_threads WHERE {HUMAN_VISIBLE} GROUP BY owner"
+            ))?;
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
+    }
+
+    /// `open` and `asked` totals over exactly the rows `list_open_threads_human`
+    /// can return for the same thread and owner filters.
+    pub fn open_thread_human_counts(
+        &self,
+        thread_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<(i64, i64), StoreError> {
+        self.with_connection(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(state='open'),0), COALESCE(SUM(state='asked'),0) FROM open_threads
+                     WHERE {HUMAN_VISIBLE} AND (?1 IS NULL OR thread_id=?1) AND (?2 IS NULL OR owner=?2)"
+                ),
+                params![thread_id, owner],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+    }
+
+    /// Text of the newest of each item's origin, ask and reply messages.
+    pub fn open_thread_latest_messages(
+        &self,
+        items: &[OpenThread],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StoreError> {
+        let ids: Vec<&str> = items
+            .iter()
+            .flat_map(|i| [&i.origin_message, &i.asked_message, &i.reply_message])
+            .filter_map(|m| m.as_deref())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let found = self.with_connection(|c| {
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT event_id, actor_kind, actor_id, payload_json, created_at FROM board_events WHERE event_id IN ({marks})"
+            ))?;
+            let rows = q.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        format!("{}:{}", r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for item in items {
+            let newest = [
+                &item.origin_message,
+                &item.asked_message,
+                &item.reply_message,
+            ]
+            .into_iter()
+            .filter_map(|m| m.as_deref())
+            .filter_map(|id| found.get(id).map(|e| (id, e)))
+            .max_by(|a, b| a.1.2.cmp(&b.1.2));
+            let Some((id, (from, payload, at))) = newest else {
+                continue;
+            };
+            let body = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|p| p.get("body").and_then(|b| b.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let clipped = body.chars().count() > LATEST_TEXT_LIMIT;
+            let text: String = body.chars().take(LATEST_TEXT_LIMIT).collect();
+            out.insert(
+                item.id.clone(),
+                serde_json::json!({"id": id, "from": from, "at": at, "text": text, "clipped": clipped}),
+            );
+        }
+        Ok(out)
     }
 
     /// Human-visible Open Threads for the `/loose-ends` list: items bound to a
@@ -1959,9 +2040,7 @@ impl Store {
         let limit = limit.clamp(1, 100);
         self.with_connection(|c| {
             let mut q = c.prepare(&format!(
-                "{SELECT} WHERE kind='thread' AND thread_id IS NOT NULL
-                   AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
-                        OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))
+                "{SELECT} WHERE {HUMAN_VISIBLE}
                    AND (?1 IS NULL OR state=?1) AND (?2 IS NULL OR thread_id=?2) AND (?3 IS NULL OR owner=?3)
                    AND (?4 IS NULL OR next_check_at > ?4 OR (next_check_at = ?4 AND id > ?5))
                  ORDER BY next_check_at,id LIMIT ?6"
@@ -2105,6 +2184,56 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn human_counts_match_the_list_and_carry_latest_text() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let sent = store
+            .send_direct_message_typed(
+                ("human", "local"),
+                ("agent", "acra"),
+                "please chase the deploy",
+                "k-origin",
+                now,
+                None,
+                None,
+                None,
+                serde_json::Map::new(),
+            )
+            .unwrap();
+        let visible = store
+            .track_open_thread(
+                "acra",
+                "deploy",
+                None,
+                Some(&sent.event_id),
+                Some(&sent.thread_id),
+                now,
+                "visible",
+            )
+            .unwrap();
+        store
+            .track_open_thread("acra", "desk only", None, None, None, now, "hidden")
+            .unwrap();
+        let page = store
+            .list_open_threads_human(Some("open"), None, None, None, 50)
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(store.open_thread_human_counts(None, None).unwrap(), (1, 0));
+        assert_eq!(
+            store.open_thread_state_counts().unwrap(),
+            vec![("acra".to_string(), 1, 0)]
+        );
+        assert_eq!(
+            store.open_thread_human_counts(None, Some("other")).unwrap(),
+            (0, 0)
+        );
+        let latest = store.open_thread_latest_messages(&page.items).unwrap();
+        let m = &latest[&visible.id];
+        assert_eq!(m["text"], "please chase the deploy");
+        assert_eq!(m["from"], "human:local");
+        assert_eq!(m["id"], sent.event_id.as_str());
     }
     #[test]
     fn request_key_collision_does_not_disclose_another_owner_item() {

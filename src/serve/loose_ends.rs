@@ -74,12 +74,25 @@ async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) ->
         Ok(page) => {
             let counts = d
                 .store
-                .open_thread_state_counts()
-                .unwrap_or_default()
-                .into_iter()
-                .fold((0i64, 0i64), |(o, a), (_, open, asked)| (o + open, a + asked));
+                .open_thread_human_counts(q.thread_id.as_deref(), q.owner.as_deref())
+                .unwrap_or_default();
+            let latest = d
+                .store
+                .open_thread_latest_messages(&page.items)
+                .unwrap_or_default();
+            let items: Vec<Value> = page
+                .items
+                .iter()
+                .map(|item| {
+                    let mut v = item_json(item);
+                    if let (Some(map), Some(m)) = (v.as_object_mut(), latest.get(&item.id)) {
+                        map.insert("latest_message".into(), m.clone());
+                    }
+                    v
+                })
+                .collect();
             Json(json!({
-                "items": page.items.iter().map(item_json).collect::<Vec<_>>(),
+                "items": items,
                 "next_cursor": page.next_cursor,
                 "counts": {"open": counts.0, "asked": counts.1},
             }))
