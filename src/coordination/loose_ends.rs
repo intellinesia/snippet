@@ -537,7 +537,7 @@ impl Store {
         if let Some(s) = state.filter(|s| !STATES.contains(s)) {
             return Err(StoreError::InvalidInput(format!("invalid state {s}")));
         }
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND (?1 IS NULL OR owner=?1) AND (?2 IS NULL OR state=?2) ORDER BY next_check_at,id"))?;let rows=q.query_map(params![owner,state],row)?;rows.collect::<Result<Vec<_>,_>>()})
+        self.with_read_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND (?1 IS NULL OR owner=?1) AND (?2 IS NULL OR state=?2) ORDER BY next_check_at,id"))?;let rows=q.query_map(params![owner,state],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
     pub fn list_open_threads_page(
         &self,
@@ -566,7 +566,7 @@ impl Store {
             None => (None, None),
         };
         let limit = limit.clamp(1, 100);
-        self.with_connection(|c| {
+        self.with_read_connection(|c| {
             let mut q = c.prepare(&format!(
                 "{SELECT} WHERE kind='thread' AND owner=?1 AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR thread_id=?3)
                    AND (?4 IS NULL OR next_check_at > ?4 OR (next_check_at = ?4 AND id > ?5))
@@ -1925,7 +1925,7 @@ impl Store {
 
     /// Per-owner counts for the agent list: all `open` phases vs `asked`.
     pub fn open_thread_state_counts(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
-        self.with_connection(|c| {
+        self.with_read_connection(|c| {
             let mut q = c.prepare(&format!(
                 "SELECT owner, SUM(state='open') AS open_n, SUM(state='asked') AS asked_n FROM open_threads WHERE {HUMAN_VISIBLE} GROUP BY owner"
             ))?;
@@ -1941,7 +1941,7 @@ impl Store {
         thread_id: Option<&str>,
         owner: Option<&str>,
     ) -> Result<(i64, i64), StoreError> {
-        self.with_connection(|c| {
+        self.with_read_connection(|c| {
             c.query_row(
                 &format!(
                     "SELECT COALESCE(SUM(state='open'),0), COALESCE(SUM(state='asked'),0) FROM open_threads
@@ -1966,7 +1966,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(Default::default());
         }
-        let found = self.with_connection(|c| {
+        let found = self.with_read_connection(|c| {
             let marks = vec!["?"; ids.len()].join(",");
             let mut q = c.prepare(&format!(
                 "SELECT event_id, actor_kind, actor_id, payload_json, created_at FROM board_events WHERE event_id IN ({marks})"
@@ -2038,7 +2038,7 @@ impl Store {
             None => (None, None),
         };
         let limit = limit.clamp(1, 100);
-        self.with_connection(|c| {
+        self.with_read_connection(|c| {
             let mut q = c.prepare(&format!(
                 "{SELECT} WHERE {HUMAN_VISIBLE}
                    AND (?1 IS NULL OR state=?1) AND (?2 IS NULL OR thread_id=?2) AND (?3 IS NULL OR owner=?3)
@@ -2484,6 +2484,62 @@ mod tests {
             .map(|item| item.id.clone())
             .collect();
         assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn human_list_reads_do_not_wait_for_a_store_write_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("snippet.db")).unwrap();
+        let item = store
+            .track_open_thread(
+                "a",
+                "visible",
+                None,
+                None,
+                Some("direct:agent:a|human:local"),
+                "2026-12-15T10:00:00Z",
+                "visible-key",
+            )
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_store = store.clone();
+        let item_id = item.id.clone();
+        let holder = std::thread::spawn(move || {
+            holder_store
+                .with_connection(move |c| {
+                    let tx = c.unchecked_transaction()?;
+                    tx.execute(
+                        "UPDATE open_threads SET updated_at='2026-12-15T10:00:01Z' WHERE id=?1",
+                        [item_id],
+                    )?;
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    drop(tx);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader_store = store.clone();
+        let reader = std::thread::spawn(move || {
+            let result = reader_store.list_open_threads_human(None, None, None, None, 10);
+            done_tx
+                .send(result.map(|page| page.items.len()).unwrap_or(0))
+                .unwrap();
+        });
+        let items_while_locked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .unwrap_or(0);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        reader.join().unwrap();
+
+        assert_eq!(items_while_locked, 1);
     }
 
     #[test]

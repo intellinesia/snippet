@@ -87,6 +87,7 @@ fn cached_stores() -> &'static Mutex<HashMap<PathBuf, Store>> {
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
+    read_connection: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
 }
 
@@ -125,8 +126,14 @@ impl Store {
         )?;
         configure(&connection)?;
         migrate(&connection)?;
+        let read_connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )?;
+        configure_reader(&read_connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            read_connection: Arc::new(Mutex::new(read_connection)),
             path: Some(path.to_path_buf()),
         })
     }
@@ -135,8 +142,10 @@ impl Store {
         let connection = Connection::open_in_memory()?;
         configure(&connection)?;
         migrate(&connection)?;
+        let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            read_connection: connection.clone(),
+            connection,
             path: None,
         })
     }
@@ -156,11 +165,29 @@ impl Store {
         Ok(f(&connection)?)
     }
 
+    pub fn with_read_connection<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>,
+    ) -> Result<T, StoreError> {
+        let connection = self
+            .read_connection
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        Ok(f(&connection)?)
+    }
+
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>) {
         if let Err(e) = self.with_connection(f) {
             eprintln!("[store] write failed: {e}");
         }
     }
+}
+
+fn configure_reader(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;",
+    )
 }
 
 fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
