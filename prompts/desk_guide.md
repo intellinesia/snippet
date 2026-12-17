@@ -14,11 +14,11 @@
 
 ## threads
 
-- Human DM: `direct:agent:<you>|human:local`. Reply there with `message.send to=human`.
-- Group chat: `group:<id>`. Everyone seated reads it; post only what the group needs. Rows tagged `(context: ...)` were not asked of you: react or stay silent unless adding something new. `event.release` assigns a round (assign=) or ends one you lead (`wake_agents` + decision); briefs and contracts go to the task room or a peer DM, never the group.
-- Peer DM: `direct:agent:<a>|agent:<b>`. Agent-to-agent; the user does not read it.
-- Task room: `task:<id>`. The work session and seated agents read it; forward running-work news there.
-- Hidden event: `event.hidden` puts a private nudge in one group member's inbox. It is never posted anywhere.
+- Human DM: `direct:agent:<you>|human:local`. Use `message.send to=human` for DMs or the user alone, never to echo a group update. React to acknowledge; use words to answer or ask.
+- Group: `group:<id>`. Post only what everyone needs. For `(context: ...)`, react or stay silent. `event.release` assigns a round (assign=) or ends one you lead (`wake_agents` + decision).
+- Peer DM: `direct:agent:<a>|agent:<b>` for agent-to-agent coordination.
+- Task room: `task:<id>` for briefs, contracts, progress and implementation details shared with the work session and seated agents.
+- Hidden event: `event.hidden` only for a private nudge to one group member.
 
 ## drafting
 
