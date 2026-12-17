@@ -1512,6 +1512,17 @@ fn insert_test_session(
     }
 }
 
+fn assert_listed_matches(d: &Daemon, sp: &std::path::Path) {
+    let row = crate::session::all_device_sessions_in(&d.store)
+        .into_iter()
+        .find(|s| s.id == "s-prec")
+        .unwrap();
+    assert_eq!(
+        d.listed_profile(&row, &d.in_progress_task_profiles()),
+        d.resume_profile("s-prec", sp)
+    );
+}
+
 #[test]
 fn profile_precedence_task_over_pin_over_agent_over_default() {
     let (d, ws) = handoff_test_daemon();
@@ -1528,6 +1539,7 @@ fn profile_precedence_task_over_pin_over_agent_over_default() {
 
     // 4. Default (no task, no pin, no agent profile).
     assert_eq!(d.resume_profile("s-prec", &sp), None);
+    assert_listed_matches(&d, &sp);
 
     // 3. Owner agent profile ("snippet" by default, then "rook").
     d.store
@@ -1537,17 +1549,20 @@ fn profile_precedence_task_over_pin_over_agent_over_default() {
         d.resume_profile("s-prec", &sp).as_deref(),
         Some("p_snippet")
     );
+    assert_listed_matches(&d, &sp);
     d.store
         .set_session_role("s-prec", "standard", Some("rook"))
         .unwrap();
     d.store.set_agent_profile("rook", Some("p_rook")).unwrap();
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_rook"));
+    assert_listed_matches(&d, &sp);
 
     // 2. Session pin overrides owner agent profile.
     d.store
         .set_session_profile("s-prec", Some("p_pin"))
         .unwrap();
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
+    assert_listed_matches(&d, &sp);
 
     // 1. In-progress task overrides session pin; a task without its own profile
     // keeps the pin rather than the worker agent's profile.
@@ -1577,12 +1592,14 @@ fn profile_precedence_task_over_pin_over_agent_over_default() {
         .unwrap();
     assert_eq!(d.task_profile(&unpinned).as_deref(), Some("p_pin"));
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
+    assert_listed_matches(&d, &sp);
     d.store
         .update_task_in("t-agent", "2026-01-01T00:01:00Z", |t| {
             t.profile = Some("p_task".into())
         })
         .unwrap();
     assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_task"));
+    assert_listed_matches(&d, &sp);
 }
 
 #[tokio::test]
