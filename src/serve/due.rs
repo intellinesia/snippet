@@ -1,6 +1,6 @@
 //! Timed follow-ups share one clock. Present the desk batch before its fallback.
 
-use super::{Shared, blocked, direct, stall};
+use super::{Shared, blocked, direct, disk, stall};
 use std::time::Duration;
 
 const DESK_FALLBACK_TICKS: u64 = 15;
@@ -8,6 +8,8 @@ const DESK_FALLBACK_TICKS: u64 = 15;
 pub(crate) async fn due_loop(d: Shared) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut sweeps = 0u64;
+    let mut disk_watch = disk::Watch::default();
+    let home = crate::config::snippet_home();
     loop {
         tick.tick().await;
         let at = chrono::Utc::now();
@@ -27,6 +29,12 @@ pub(crate) async fn due_loop(d: Shared) {
         if sweeps % 600 == 0 {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
+        if sweeps % 60 == 0
+            && let Some(space) = disk::statvfs(&home)
+            && let Some(body) = disk_watch.observe(&d.store, &home, space, at, disk::min_free_pct())
+        {
+            alert_lead(&d, &body).await;
+        }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
         }
@@ -42,5 +50,19 @@ pub(crate) async fn due_loop(d: Shared) {
             }
         }
         sweeps += 1;
+    }
+}
+
+async fn alert_lead(d: &Shared, body: &str) {
+    let text = crate::envelope::Envelope::new("disk_alert")
+        .child("summary", body)
+        .child("instructions", "Free space is running out. Route cleanup to a desk (stale worktrees, cargo target dirs) or tell the user.")
+        .render();
+    if super::lead::open_lead(d, None).await.is_ok() {
+        d.deliver_wake(
+            crate::lead::SESSION_ID,
+            crate::harness::LoopInput::UserMessage(text),
+        )
+        .await;
     }
 }
