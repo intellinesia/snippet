@@ -524,6 +524,47 @@ impl Daemon {
         self.agent_profile(&owner)
     }
 
+    /// One board read for a whole list instead of one per row.
+    pub(crate) fn in_progress_task_profiles(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for task in self
+            .store
+            .list_tasks(None, Some(&crate::coordination::TaskStatus::InProgress))
+            .unwrap_or_default()
+        {
+            if !out.contains_key(&task.session_id)
+                && let Some(profile) = self.task_profile(&task)
+            {
+                out.insert(task.session_id.clone(), profile);
+            }
+        }
+        out
+    }
+
+    /// `resume_profile` for a listed row, reusing the row and the task map already loaded.
+    pub(crate) fn listed_profile(
+        &self,
+        s: &crate::session::SessionInfo,
+        tasks: &HashMap<String, String>,
+    ) -> Option<String> {
+        tasks
+            .get(&s.id)
+            .cloned()
+            .or_else(|| {
+                if is_agent_desk(&s.id) {
+                    return None;
+                }
+                s.profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| state_path_for_id(&s.id).and_then(|sp| read_session_profile(&sp)))
+            })
+            .or_else(|| self.owner_agent_profile(&s.id))
+            .or_else(|| self.routed_profile(&s.id))
+    }
+
     pub(crate) fn resume_profile(&self, id: &str, sp: &std::path::Path) -> Option<String> {
         self.active_task_profile(id)
             .or_else(|| self.pinned_session_profile(id, sp))
@@ -1716,12 +1757,22 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
     }
     crate::session_stats::attach_git(&mut sessions);
     github_routes::attach_cached_prs(&mut sessions);
-    let live = d.sessions.lock().await;
+    let live: HashMap<String, (bool, Option<String>)> = {
+        let live = d.sessions.lock().await;
+        sessions
+            .iter()
+            .filter_map(|s| {
+                live.get(&s.id)
+                    .map(|l| (s.id.clone(), (!l.join.is_finished(), l.profile.clone())))
+            })
+            .collect()
+    };
+    let task_profiles = d.in_progress_task_profiles();
     let out: Vec<serde_json::Value> = sessions
         .into_iter()
         .map(|mut s| {
             let live_s = live.get(&s.id);
-            let alive = live_s.is_some_and(|l| !l.join.is_finished());
+            let alive = live_s.is_some_and(|(alive, _)| *alive);
             // A run left "running" by a killed worker stays stuck forever; with no loop
             // and no activity for 10 minutes it is not running.
             let now = std::time::SystemTime::now()
@@ -1747,9 +1798,9 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                 crate::session::compute_came_back(&s.id, &s.status, s.finished_at, s.user_seen_at)
                     && !alive;
             crate::session_stats::attach_running_since(&mut s);
-            let profile = live_s
-                .and_then(|l| l.profile.clone())
-                .or_else(|| state_path_for_id(&s.id).and_then(|p| d.resume_profile(&s.id, &p)));
+            let profile = live_s.and_then(|(_, p)| p.clone()).or_else(|| {
+                state_path_for_id(&s.id).and_then(|_| d.listed_profile(&s, &task_profiles))
+            });
             let mut v = serde_json::to_value(&s).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("running".into(), serde_json::json!(running));
