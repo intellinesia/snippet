@@ -137,6 +137,16 @@ pub(crate) fn provider_error_code(body: &str) -> Option<String> {
     code_field(&v, "code").or_else(|| code_field(&v, "type"))
 }
 
+pub(crate) fn context_overflow(code: Option<&str>, message: &str) -> bool {
+    matches!(
+        code,
+        Some("context_length_exceeded" | "context_window_exceeded")
+    ) || message.contains("context_length_exceeded")
+        || message
+            .to_ascii_lowercase()
+            .contains("exceeds the context window of this model")
+}
+
 /// Compose the final user-facing model error. `last_error` is already a friendly
 /// sentence; we only tack on the retry count when we actually retried, so a
 /// first-try failure (e.g. a rate limit surfaced immediately) reads cleanly.

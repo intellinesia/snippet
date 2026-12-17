@@ -6,6 +6,10 @@ impl CodingHarness {
         model: &mut dyn AgentModel,
         state: &mut HarnessState,
     ) -> Result<(), ToolError> {
+        // A CLI provider can compact privately while the next provider receives the full transcript.
+        state.last_prompt_tokens = state
+            .last_prompt_tokens
+            .max(estimate_prompt_tokens(&state.messages));
         self.compact_history_agentic(model, state, false).await
     }
 
