@@ -836,7 +836,8 @@ async fn parse_responses_sse(
     if let Some(err) = failure
         && (!incomplete || (text.is_empty() && calls.is_empty()))
     {
-        let fatal = err.contains("context_length")
+        let fatal = crate::llm::context_overflow(failure_code.as_deref(), &err)
+            || err.contains("context_length")
             || err.contains("insufficient_quota")
             || err.contains("usage_not_included");
         return Err(ToolError::ModelRequest {

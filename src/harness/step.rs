@@ -64,7 +64,7 @@ impl CodingHarness {
         // running (the orchestrator must know what it's waiting on).
         state.lanes = lanes.records().to_vec();
 
-        let request_messages = self.build_request(state, vars, model).await;
+        let mut request_messages = self.build_request(state, vars, model).await;
 
         self.lane_progress("model", MODEL_ACTIVITY_TEXT);
         self.presence("thinking", "");
@@ -76,7 +76,7 @@ impl CodingHarness {
         }
 
         let mut output = match self
-            .call_model(model, state, &request_messages, &definitions, sink)
+            .call_model(model, state, &mut request_messages, &definitions, sink)
             .await
         {
             Ok(output) => output,
@@ -224,10 +224,11 @@ impl CodingHarness {
         &self,
         model: &mut dyn AgentModel,
         state: &mut HarnessState,
-        request_messages: &[HarnessMessage],
+        request_messages: &mut Vec<HarnessMessage>,
         definitions: &[NativeToolDefinition],
         sink: Option<&StreamHandle>,
     ) -> Result<crate::llm::ModelOutput, StepResult> {
+        let mut compacted = false;
         let voice = sink.is_some_and(crate::llm::StreamBuffer::has_tool_tap)
             && voice_turn(request_messages);
         loop {
@@ -275,6 +276,24 @@ impl CodingHarness {
                 Err(error) => error,
             };
             let raw = error.to_string();
+            let overflow = crate::llm::context_overflow(error.provider_code(), &raw);
+            if overflow && !compacted {
+                compacted = true;
+                let before = estimate_prompt_tokens(&state.messages);
+                if self
+                    .compact_history_agentic(model, state, true)
+                    .await
+                    .is_ok()
+                    && estimate_prompt_tokens(&state.messages) < before
+                {
+                    *request_messages = state.messages.clone();
+                    self.inline_images(request_messages, model.supports_images());
+                    if let Some(sink) = sink {
+                        StreamBuffer::clear(sink);
+                    }
+                    continue;
+                }
+            }
             if crate::llm::is_effort_rejection(&raw)
                 && let Some(current) = model.swap_reasoning_effort(None)
             {
@@ -311,7 +330,7 @@ impl CodingHarness {
                 &raw,
             );
             return Err(StepResult::ModelError {
-                retryable: error.retryable(),
+                retryable: !overflow && error.retryable(),
                 message,
                 class,
             });
