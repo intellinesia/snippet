@@ -39,12 +39,10 @@ mod ambient_context;
 pub(crate) mod ambient_room;
 mod ambient_router;
 mod ambient_routes;
-mod ambient_stream;
 mod ambient_watch;
 mod assembly;
 mod call_detect;
 pub(crate) mod call_track;
-mod listener;
 mod recording_routes;
 mod speakers;
 pub(crate) use agent_routes::*;
@@ -324,7 +322,6 @@ impl Daemon {
     /// transiently fails (never wipes profiles on a bad read).
     async fn reload_config(&self) {
         if let Ok(fresh) = SnippetConfig::load(&self.config_path).await {
-            crate::tts::apply_config(&fresh);
             crate::recording_policy::sync(&fresh.recording);
             *self.config.lock().unwrap() = fresh;
         }
@@ -1257,41 +1254,7 @@ pub async fn run_serve(
     let _ = LIVE_DAEMON.set(daemon.clone());
     // Register the built-in agents before anything can address them.
     lead::register_builtin_agents(&daemon);
-    ambient_routes::resume(daemon.clone());
-    ambient_room::init(daemon.clone());
-    call_track::recover(daemon.clone());
     call_track::sweep_loop(daemon.clone());
-    ambient_routes::warm_voice(daemon.clone());
-    {
-        static RESUME: std::sync::OnceLock<(Shared, tokio::runtime::Handle)> =
-            std::sync::OnceLock::new();
-        let _ = RESUME.set((daemon.clone(), tokio::runtime::Handle::current()));
-        crate::speech::set_resume_hook(|| {
-            if let Some((d, handle)) = RESUME.get() {
-                let _guard = handle.enter();
-                autonomy::resume_after_barge_in(d.clone());
-            }
-        });
-    }
-    {
-        let d = daemon.clone();
-        let handle = tokio::runtime::Handle::current();
-        crate::ambient::set_mode_hook(Box::new(move |mode, reason| {
-            let d = d.clone();
-            let body = format!("Ambient mode is now {mode} ({reason}).");
-            handle.spawn(async move {
-                agent_routes::record_agent_message(
-                    &d,
-                    crate::lead::SESSION_ID,
-                    "ambient mode",
-                    &body,
-                    false,
-                )
-                .await;
-            });
-        }));
-    }
-
     // Background self-update: periodically check for a newer release, replace the
     // binary in place, wait for every session to be between turns (so nothing
     // in-flight is lost), then restart to run the new code.
@@ -1459,30 +1422,23 @@ pub async fn run_serve(
             get(vault_list).put(vault_set).delete(vault_delete),
         )
         .route("/ambient/events", get(ambient_routes::list))
-        .route("/ambient/stream", get(ambient_stream::stream))
-        .route("/ambient/lease", post(ambient_routes::lease))
         .route(
             "/ambient/recording",
-            get(recording_routes::get).post(recording_routes::set),
+            get(recording_routes::get).post(recording_routes::set_archive_retention),
         )
         .route("/ambient/recordings/delete", post(recording_routes::delete))
         .route("/ambient/call", get(call_track::status))
-        .route("/ambient/call/{call_id}/track", post(call_track::track))
-        .route("/ambient/call/{call_id}/ignore", post(call_track::ignore))
-        .route("/ambient/call/{call_id}/stop", post(call_track::stop))
         .route(
             "/ambient/tuning",
-            get(ambient_routes::get_tuning)
-                .post(ambient_routes::set_tuning)
-                .delete(ambient_routes::clear_tuning),
+            get(ambient_routes::get_tuning),
         )
         .route(
             "/ambient/settings",
-            get(ambient_routes::get_settings).post(ambient_routes::set_settings),
+            get(ambient_routes::get_settings),
         )
         .route(
             "/ambient/voiceprints",
-            post(ambient_routes::enroll_voiceprint).delete(ambient_routes::delete_voiceprint),
+            axum::routing::delete(ambient_routes::delete_voiceprint),
         )
         .route("/accounts", get(account_routes::list_accounts))
         .route("/accounts/add", post(account_routes::add_account))

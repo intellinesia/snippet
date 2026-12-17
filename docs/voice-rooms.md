@@ -84,3 +84,23 @@ Google does not document a Duplex generation-off setting for passive listening.
 No GitHub pushes, live provider calls, mic sessions, or deployments are required
 to run the current tests. The prototype must be verified with authorized hardware
 and provider credentials before being treated as working in production.
+
+
+## Legacy Ambient removal in this branch
+
+The old Ambient PCM WebSocket, lease, streaming STT listener, segment upload and
+automatic transcription replay are removed. The old capture entry points do not
+fallback when Duplex is unavailable. The daemon does not restart unfinished
+legacy capture jobs or send their contents to Lead on startup.
+
+The archive and manual voice notes are separate: keep existing recorded files and
+historical rows, allow authorized archive reads/deletion and retention changes,
+and keep transcription for deliberately attached voice notes. This change does
+not delete those records or migrate them into new desk conversations.
+
+The semantic classifier is still part of the replacement design, but it is not
+the old microphone pipeline. Feed it transient Duplex observations to decide
+whether to ignore, take a note, hand off, or ask for recording approval. It is
+not yet wired to the foreground Passive transport. Active and group media and
+new recording capture are also not wired; these draft changes are for testing,
+not production parity.
