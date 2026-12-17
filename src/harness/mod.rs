@@ -896,7 +896,7 @@ pub mod allow_rules;
 mod cli_agent;
 pub(crate) use cli_agent::{claude_binary, claude_supported_models};
 mod compactor;
-mod desk_cap;
+pub(crate) mod desk_cap;
 mod dispatch;
 mod events;
 mod guards;

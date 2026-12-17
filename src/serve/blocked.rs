@@ -38,6 +38,9 @@ fn waits_on_something(store: &Store, task: &Task, now: DateTime<Utc>) -> bool {
 
 fn reason(task: &Task) -> String {
     match &task.blocked_reason {
+        Some(BlockedReason::Limit { resets_at: Some(_) }) => {
+            "usage window ended, check scope before retrying".into()
+        }
         Some(BlockedReason::SessionFailed { class: Some(c) }) => format!("session failed ({c})"),
         Some(other) => serde_json::to_value(other)
             .ok()
@@ -193,6 +196,48 @@ mod tests {
             .filter(|e| e.kind == "blocked_tasks")
             .map(|e| e.id)
             .collect()
+    }
+
+    #[test]
+    fn reset_replaces_generic_deadline_and_resume_cancels_it() {
+        let store = Store::open_in_memory().unwrap();
+        for id in ["waiting", "resumed"] {
+            let mut t = Task::filed_by_human(
+                id.into(),
+                id.into(),
+                "d".into(),
+                id.into(),
+                0,
+                at(0).to_rfc3339(),
+            );
+            t.status = TaskStatus::InProgress;
+            t.reporting_session = Some(id.into());
+            store.create_task(&t).unwrap();
+            assert_eq!(
+                store
+                    .block_tasks_for_session(
+                        id,
+                        "limited",
+                        BlockedReason::Limit {
+                            resets_at: Some(at(2).timestamp())
+                        },
+                        &at(0).to_rfc3339()
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        store
+            .resume_limit_blocked("resumed", &at(1).to_rfc3339())
+            .unwrap();
+        let due = |h| {
+            store
+                .due_rows("blocked_idle", &at(h).to_rfc3339(), 10)
+                .unwrap()
+        };
+        assert!(due(1).is_empty());
+        assert_eq!(due(2).len(), 1);
+        assert_eq!(due(2)[0].subject, "waiting");
     }
 
     #[test]
