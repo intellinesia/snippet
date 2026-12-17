@@ -76,6 +76,7 @@ mod lead;
 pub use lead::{mission_error, validated_owned_paths};
 mod agent_wakes;
 mod blocked;
+mod disk;
 mod followups;
 mod groups;
 pub(crate) mod handoff;
