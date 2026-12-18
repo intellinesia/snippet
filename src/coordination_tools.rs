@@ -986,7 +986,7 @@ impl Tool for SendAgentMessage {
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
                     "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"},
-                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"]},
+                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"],"description":format!("For handoff_note: {}", crate::prompts::HANDOFF_TEXT)},
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
@@ -1951,7 +1951,7 @@ impl Tool for PassTurn {
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string", "description": "Any working agent, on the task or not"},
                     "done": {"type": "string", "description": "What is finished"},
-                    "next": {"type": "string", "description": "What the next agent should do"},
+                    "next": {"type": "string", "description": "What to do and how to check it. For multiple steps, use separate lines or bullets; do not repeat done or risks."},
                     "risks": {"type": "string", "description": "What could go wrong; open doubts"},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Files to look at. What actually changed is measured and added for you."}
                 }),
@@ -2154,7 +2154,7 @@ impl Tool for ClaimAndDispatchTask {
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to claim"},
                     "profile": {"type": "string", "description": "Optional inference profile name, for work that outgrew the session's model. Omit to keep its prompt cache."},
-                    "context": {"type": "string", "description": "What the worker should know from your memory, skills or past work that the brief does not say; added to its brief."}
+                    "context": {"type": "string", "description": "Add only the memory, skills or past work the worker still needs. Put separate constraints or checks on separate lines; keep exact source links."}
                 }),
                 &["task_id"],
             ),

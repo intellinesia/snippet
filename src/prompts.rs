@@ -10,6 +10,8 @@ pub const WORK_SESSION_LAYER: &str = include_str!("../prompts/work_session_layer
 pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
+
+pub(crate) const HANDOFF_TEXT: &str = "Lead with the outcome or next action. Keep small handoffs to a sentence or two. For longer briefs, use short paragraphs, labeled sections or bullets to separate context, constraints, and deliverables or checks. Keep exact requirements and source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
 pub const MEMORY_GUIDANCE_LAYER: &str = include_str!("../prompts/memory_layer.md");

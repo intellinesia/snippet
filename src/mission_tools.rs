@@ -538,7 +538,7 @@ impl Tool for SteerSession {
                 "allow_next_shell": {"type": "boolean"},
                 "resume": {"type": "boolean"},
                 "to_agent": {"type": "string"},
-                "note": {"type": "string"}
+                "note": {"type": "string", "description": crate::prompts::HANDOFF_TEXT}
             }), &["session_id"]),
         }
     }
@@ -2227,7 +2227,7 @@ pub struct CreateMissionTask;
 #[async_trait]
 impl Tool for CreateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string"}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
+        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string","description":crate::prompts::HANDOFF_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: CreateTaskArgs = serde_json::from_value(arguments)?;
@@ -2342,7 +2342,7 @@ impl Tool for StartTask {
             input_schema: schema(
                 json!({
                     "title": {"type": "string"},
-                    "description": {"type": "string", "description": "the worker's full brief"},
+                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "session": {"type": "string", "description": "existing session id, title fragment or path"},
                     "folder": {"type": "string"},
                     "workspace": {"type": "string", "enum": ["worktree", "folder"]},
@@ -3033,7 +3033,7 @@ impl Tool for DeliverToSession {
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "description": "Session id, title fragment or workspace path; `latest` selects the most recent match."},
-                    "brief": {"type": "string", "description": "the self-contained ask"},
+                    "brief": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "task_id": {"type": "string"},
                     "title": {"type": "string", "description": "optional; board title for a new task"},
                     "verify_mode": {"type": "string", "description": "self, reviewer, lead or user"},
@@ -3308,7 +3308,7 @@ impl Tool for FileFollowUpTask {
             input_schema: schema(
                 json!({
                     "title": {"type": "string"},
-                    "description": {"type": "string", "description": "the goal, what done looks like, and the context it needs"},
+                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "session_id": {"type": "string", "description": "optional; the session to run it in. Defaults to this one"},
                     "after_current": {"type": "boolean", "description": "default true: wait until the task you hold is done"},
                     "agent_id": {"type": "string", "description": "optional; a specialist to offer it to"}
@@ -3910,7 +3910,7 @@ impl Tool for TransferMissionTaskLease {
                 json!({
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string"},
-                    "next": {"type": "string", "description": "What the agent taking over should do"}
+                    "next": {"type": "string", "description": crate::prompts::HANDOFF_TEXT}
                 }),
                 &["task_id", "to_agent_id"],
             ),
@@ -5824,22 +5824,33 @@ mod tests {
         assert_eq!(roster[0].status, "active");
         assert_eq!(roster[0].work_session_id.as_deref(), Some("s-new"));
 
+        let brief = concat!(
+            "Fix the header\n\n",
+            "Constraints\n",
+            "- Preserve [the spec](https://example.test/ui?a=1&b=2).\n",
+            "- Keep the existing layout at widths < 400px.\n\n",
+            "Verify\n",
+            "- Check the narrow layout and attach a screenshot.",
+        );
         let filed = bind_direct_delivery(
             &db,
             None,
             "s-new",
             "snippet",
             None,
-            "Fix the header\nmore detail",
+            brief,
             "2026-01-01T00:00:02Z",
         )
         .unwrap();
         assert_eq!(filed.title, "Fix the header");
         assert_eq!(filed.reporting_session.as_deref(), Some("s-new"));
         assert_eq!(db.list_task_agents(&filed.id).unwrap()[0].status, "active");
-        assert!(
-            direct_brief_envelope(&filed, "Fix the header", "/w", "")
-                .contains(&format!("task.report (task_id {})", filed.id))
+        let envelope = direct_brief_envelope(&filed, brief, "/w", "");
+        assert!(envelope.contains(&format!("task.report (task_id {})", filed.id)));
+        assert_eq!(
+            crate::envelope::child(&envelope, "scope").as_deref(),
+            Some(brief),
+            "delivery must not flatten authored breaks, requirements or source links"
         );
 
         let mut blocked = queued.clone();
