@@ -19,6 +19,8 @@ use super::{Shared, api_error};
 
 const MAX_ROOMS: usize = 256;
 const OPEN_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+// A lost room-create response must not block a fresh Passive attempt for half an hour.
+const PASSIVE_ATTACH_TTL: Duration = Duration::from_secs(30);
 const CLOSED_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -220,6 +222,11 @@ impl Registry {
     fn prune(&mut self, now: Instant) {
         self.entries.retain(|_, entry| {
             let limit = match entry.view.state {
+                RoomState::Open
+                    if allows_passive_input(&entry.view) && entry.input_revoke.is_none() =>
+                {
+                    PASSIVE_ATTACH_TTL
+                }
                 RoomState::Open => OPEN_IDLE_LIMIT,
                 RoomState::Closed => CLOSED_LIMIT,
             };
@@ -710,6 +717,37 @@ mod tests {
                 .open(req(Mode::Ambient, Provider::GeminiLive), now)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn abandoned_passive_room_releases_only_its_unattached_slot() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let request = || req(Mode::Ambient, Provider::GeminiLive);
+        let old = registry.open(request(), now).unwrap();
+        let direct = registry
+            .open(req(Mode::Direct, Provider::GeminiLive), now)
+            .unwrap();
+        let group = registry
+            .open(req(Mode::Group, Provider::GeminiLive), now)
+            .unwrap();
+        assert!(
+            registry
+                .open(
+                    request(),
+                    now + PASSIVE_ATTACH_TTL - Duration::from_millis(1)
+                )
+                .is_err()
+        );
+        let now = now + PASSIVE_ATTACH_TTL;
+        let fresh = registry.open(request(), now).unwrap();
+        assert!(registry.attach_passive(&old.id, now).is_err());
+        assert!(registry.read(&direct.id, now).is_some());
+        assert!(registry.read(&group.id, now).is_some());
+        let revoke = registry.attach_passive(&fresh.id, now).unwrap();
+        assert!(registry.read(&fresh.id, now + OPEN_IDLE_LIMIT).is_some());
+        assert!(!*revoke.borrow());
+        assert!(registry.open(request(), now + OPEN_IDLE_LIMIT).is_err());
     }
 
     #[test]
