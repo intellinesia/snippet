@@ -1,6 +1,63 @@
 use super::*;
 
 #[tokio::test]
+async fn resume_disarms_the_old_approval_without_dequeueing_a_self_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = CodingHarness::new(
+        HarnessConfig {
+            state_path: Some(dir.path().join("state.json")),
+            memory_enabled: false,
+            ..HarnessConfig::default()
+        },
+        ToolRegistry::new(),
+        ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("store.db")),
+    );
+    let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+    state.status = HarnessStatus::WaitingForInput;
+    state.why = Some(StatusWhy::Approval);
+    state.events.push(HarnessEvent::ApprovalRequest {
+        tool_name: "bash".into(),
+        summary: "fixture".into(),
+        index: 1,
+        total: 1,
+        title: None,
+        reason: None,
+        rule: None,
+    });
+    state.queued_inputs.push(QueuedInput {
+        id: "wake:test".into(),
+        text: "<wake wake_id=\"test\"/>".into(),
+    });
+    let mut question_state = state.clone();
+    question_state.why = Some(StatusWhy::Question);
+    question_state.pending_question = Some(serde_json::json!({"questions": []}));
+    let state = harness
+        .resume_loaded_state(state, "fixture".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(state.status, HarnessStatus::Idle);
+    assert_eq!(state.why, Some(StatusWhy::Restarted));
+    assert!(!CodingHarness::has_pending_approval_event(&state));
+    assert_eq!(state.queued_inputs.len(), 1);
+    let stored = harness.store().unwrap();
+    let row = stored
+        .get_session_row(&harness.session_id().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "idle");
+    let state = harness
+        .resume_loaded_state(question_state, "fixture".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(state.status, HarnessStatus::WaitingForInput);
+    assert_eq!(state.why, Some(StatusWhy::Question));
+    assert!(state.pending_question.is_some());
+    assert_eq!(state.queued_inputs.len(), 1);
+}
+
+#[tokio::test]
 async fn tool_persistence_updates_store_without_activity_signal() {
     let dir = tempfile::tempdir().unwrap();
     let harness = CodingHarness::new(
@@ -745,6 +802,123 @@ mod steer_and_interrupt_tests {
         })
         .await
         .expect("session reached idle");
+    }
+
+    #[tokio::test]
+    async fn timed_self_wakes_behind_manual_approval_admit_once_and_skip_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.insert(GateTool {
+            name: "bash",
+            started: Arc::new(Notify::new()),
+            release: None,
+        });
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                manual_approval: true,
+                ..HarnessConfig::default()
+            },
+            tools,
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        let session = harness.session_id().unwrap();
+        let store = harness.store().unwrap();
+        let now = "2026-12-18T12:00:00Z";
+        let stage = |note| {
+            let f = store
+                .schedule_followup(&session, None, now, note, now)
+                .unwrap();
+            assert!(store.attempt_followup(&f.id, now, || Ok(())).unwrap());
+            QueuedInput {
+                id: format!("wake:{}", f.id),
+                text: crate::envelope::Envelope::new("wake")
+                    .attr("wake_id", &f.id)
+                    .child("wake_note", note)
+                    .render(),
+            }
+        };
+        let cancelled = stage("must not run");
+        let valid = stage("check once");
+        let cancelled_id = crate::coordination::followups::wake_id(&cancelled.text).unwrap();
+        let valid_id = crate::coordination::followups::wake_id(&valid.text).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut model = ScriptedModel {
+            outputs: Mutex::new(VecDeque::from([
+                tool_call_output("bash", "c1"),
+                text_output("First turn completed."),
+                text_output("Wake handled."),
+            ])),
+            seen_messages: seen.clone(),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = tokio::spawn(async move {
+            harness
+                .run_interactive(&mut model, Some("ask me to approve".into()), rx, None, None)
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if store
+                    .get_session_row(&session)
+                    .unwrap()
+                    .is_some_and(|row| row.status == "waiting_for_input")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("approval remains open");
+        for item in [cancelled.clone(), valid.clone(), valid.clone()] {
+            tx.send(LoopInput::Queue(item)).unwrap();
+        }
+        assert!(store.cancel_followup(&session, &cancelled_id).unwrap());
+        assert!(store.followup_receivable(&session, &valid_id).unwrap());
+        tx.send(LoopInput::Deny).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !store.followup_receivable(&session, &valid_id).unwrap() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the valid wake got a durable receipt");
+        wait_for_idle_final(&store, &session).await;
+        drop(tx);
+        let state = run.await.unwrap();
+        let wake_events = state
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::UserInput { text } | HarnessEvent::Steer { text }
+                    if crate::envelope::is(text, "wake") =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(wake_events, [valid.text.as_str()]);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            !calls[1]
+                .iter()
+                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+        );
+        assert!(
+            calls[2]
+                .iter()
+                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+        );
     }
 
     #[tokio::test]

@@ -1040,6 +1040,34 @@ pub fn register_builtin_agents(d: &Shared) {
 static SEAT_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static OPEN_THREAD_SWEEP_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 const OPEN_THREAD_SWEEP_EVERY_SECS: i64 = 60;
+const SEAT_SWEEP_EVERY_SECS: i64 = 60;
+
+fn seat_sweep_due(last: &std::sync::atomic::AtomicI64, now: i64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let previous = last.load(Relaxed);
+    if previous != 0 && now.saturating_sub(previous) < SEAT_SWEEP_EVERY_SECS {
+        return false;
+    }
+    last.store(now, Relaxed);
+    true
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn frequent_dispatch_ticks_do_not_postpone_seat_cleanup() {
+        let last = std::sync::atomic::AtomicI64::new(0);
+        assert!(seat_sweep_due(&last, 100));
+        for tick in (102..160).step_by(2) {
+            assert!(!seat_sweep_due(&last, tick));
+        }
+        assert!(seat_sweep_due(&last, 160));
+        assert!(!seat_sweep_due(&last, 162));
+        assert!(seat_sweep_due(&last, 220));
+    }
+}
 
 pub async fn dispatch_loop(daemon: Shared) {
     loop {
@@ -1062,9 +1090,7 @@ pub async fn dispatch_loop(daemon: Shared) {
             .map(|s| s.obligation_chase)
             .unwrap_or(false);
         let sweep_now = chrono::Utc::now();
-        let last_sweep =
-            SEAT_SWEEP_AT.swap(sweep_now.timestamp(), std::sync::atomic::Ordering::Relaxed);
-        if last_sweep == 0 || sweep_now.timestamp() - last_sweep >= 60 {
+        if seat_sweep_due(&SEAT_SWEEP_AT, sweep_now.timestamp()) {
             super::stall::seat_sweep(&daemon.store, sweep_now);
         }
         let open_thread_now = chrono::Utc::now();

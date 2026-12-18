@@ -2843,7 +2843,7 @@ impl CodingHarness {
                 && outbox.is_empty()
                 && !state.queued_inputs.is_empty()
             {
-                let held: Vec<QueuedInput> = std::mem::take(&mut state.queued_inputs);
+                let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
                     let text = item.text;
                     if i == 0 {
@@ -3365,7 +3365,7 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::SteerQueued(id) => {
-                            let Some(text) = take_queued(&mut state, &id) else {
+                            let Some(text) = take_steerable_queued(&mut state, &id) else {
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
                             };

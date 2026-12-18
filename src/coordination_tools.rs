@@ -972,15 +972,15 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 pub struct SendAgentMessage;
 
 pub(crate) const POST_BODY: &str = "Verdict first; lists use a markdown list, one per line with blank lines around it; never inline `1) ... 2)`. Ids/commits in code spans. Progress: one or two sentences. Let the app wrap prose. Use real list breaks, not `\\n` escapes.";
-pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
-pub(crate) const DESK_QUOTE: &str =
-    "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
+pub(crate) const REACTION_TARGET: &str =
+    "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
+pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
 #[async_trait]
 impl Tool for SendAgentMessage {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "send_agent_message".into(),
-            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); only a desk's reply to `human` quotes it.".into(),
+            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it.".into(),
             input_schema: schema(
                 json!({
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
@@ -1205,15 +1205,18 @@ impl Tool for SendAgentMessage {
                 .is_some_and(crate::session::is_inbox_session_id);
         let reply_to = reply_to.filter(|id| {
             reaction.is_some()
-                || (desk_to_user
-                    && db.event_by_id(id).ok().flatten().is_some_and(|e| {
-                        e.actor_kind == "human"
-                            && e.thread_id
-                                == crate::coordination::direct_thread_id(
-                                    ("agent", ctx.agent_id().unwrap_or_default()),
-                                    ("human", to_id),
-                                )
-                    }))
+                || db.event_by_id(id).ok().flatten().is_some_and(|e| {
+                    e.actor_kind == to_kind
+                        && e.actor_id == to_id
+                        && e.thread_id
+                            == crate::coordination::direct_thread_id(
+                                (sender_kind, &sender_id),
+                                (to_kind, to_id),
+                            )
+                        && !crate::coordination::unsend::is_unsent(&e.payload)
+                        && (desk_to_user
+                            || matches!(e.payload["kind"].as_str(), Some("question" | "blocker")))
+                })
         });
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,
@@ -5344,7 +5347,7 @@ mod tests {
     async fn send_agent_message_schema_and_reply_reaction_behavior() {
         let def = SendAgentMessage.definition();
         assert!(def.description.contains(
-            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); only a desk's reply to `human` quotes it."
+            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it."
         ));
         let props = &def.input_schema["properties"];
         assert_eq!(props["reply_to"]["type"], "string");
@@ -6313,7 +6316,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("real line breaks"));
-        for body in ["word ".repeat(200), format!("Intro\n{}", "word ".repeat(40))] {
+        for body in [
+            "word ".repeat(200),
+            format!("Intro\n{}", "word ".repeat(40)),
+        ] {
             GroupThread
                 .execute(
                     &ctx,

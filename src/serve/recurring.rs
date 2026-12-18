@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,9 +22,7 @@ pub(super) fn session_busy_for_recurring(id: &str) -> bool {
 }
 
 pub async fn tick_loop(daemon: Shared) {
-    if let Ok(store) = recurring::store_at(&daemon.recurring_root) {
-        let _ = store.interrupt_running_recurring_runs(chrono::Utc::now().timestamp());
-    }
+    resume_pending_attempts(&daemon);
     loop {
         super::followups::deliver_due(&daemon).await;
         let now = std::time::SystemTime::now()
@@ -31,13 +30,14 @@ pub async fn tick_loop(daemon: Shared) {
             .unwrap_or_default()
             .as_secs();
         let due = recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default();
+        let mut started = HashSet::new();
         for job in due {
             if let Some(wake) = &job.wake
                 && !wake_may_fire(&daemon, &job, wake, now)
             {
                 continue;
             }
-            if session_busy_for_recurring(&job.session_id) {
+            if started.contains(&job.session_id) || session_busy_for_recurring(&job.session_id) {
                 if !job.queued {
                     let _ = recurring::mark_queued(&daemon.recurring_root, &job.id);
                 }
@@ -55,26 +55,33 @@ pub async fn tick_loop(daemon: Shared) {
                 .filter(|p| p.is_dir());
             match job.render_goal(workspace.as_deref()) {
                 Ok(text) => {
-                    let seen = state_path_for_id(&job.session_id)
-                        .and_then(|sp| crate::session::read_session_state(&sp))
-                        .map(|s| s.events.len())
-                        .unwrap_or(0);
+                    let run = recurring::store_at(&daemon.recurring_root).and_then(|s| {
+                        s.insert_recurring_run(
+                            &job.id,
+                            job.wake.as_ref().map(|w| w.owner.as_str()),
+                            &job.session_id,
+                            now as i64,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    let run_id = match run {
+                        Ok(id) => id,
+                        Err(error) => {
+                            let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
+                            continue;
+                        }
+                    };
+                    let payload = crate::envelope::Envelope::new("scheduled_run")
+                        .attr("id", run_id.to_string())
+                        .attr("title", format!("Scheduled: {}", job.title.trim()))
+                        .child("body", text)
+                        .render();
                     daemon
-                        .deliver(&job.session_id, LoopInput::UserMessage(text))
+                        .deliver(&job.session_id, LoopInput::UserMessage(payload))
                         .await;
                     let _ = recurring::mark_fired(&daemon.recurring_root, &job.id, now);
-                    let run_id = recurring::store_at(&daemon.recurring_root)
-                        .and_then(|s| {
-                            s.insert_recurring_run(
-                                &job.id,
-                                job.wake.as_ref().map(|w| w.owner.as_str()),
-                                &job.session_id,
-                                now as i64,
-                            )
-                            .map_err(|e| e.to_string())
-                        })
-                        .ok();
-                    tokio::spawn(watch_run(daemon.clone(), job.clone(), run_id, seen));
+                    started.insert(job.session_id.clone());
+                    tokio::spawn(watch_run(daemon.clone(), job, run_id));
                 }
                 Err(error) => {
                     let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
@@ -141,52 +148,93 @@ async fn open_owner(daemon: &Shared, wake: &crate::agent_wakes::WakePolicy) -> R
     }
 }
 
-/// Wait for a scheduled run to finish, record it, and report it: by the wake
-/// policy for a wake schedule, else to Lead while automated wakes are on.
-async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<i64>, seen: usize) {
-    let finish = |status: &str, summary: Option<&str>, reported_to: Option<&str>| {
-        if let (Some(id), Ok(store)) = (run_id, recurring::store_at(&daemon.recurring_root)) {
-            let _ = store.finish_recurring_run(
+/// Only an approval or question on this exact attempt keeps its wait alive.
+fn attempt_waits_for_input(session: &str, run_id: i64, can_resume_after_restart: bool) -> bool {
+    let Some(path) = state_path_for_id(session) else {
+        return false;
+    };
+    // Usually the turn is running. Load the event log only for a potential pause.
+    let waiting = |state: &crate::harness::HarnessState| {
+        state.status == HarnessStatus::WaitingForInput
+            // A question lives in the durable session scalar. An approval may
+            // hold a live tool/process and cannot be resumed after restart.
+            && (!can_resume_after_restart
+                || state.why == Some(crate::harness::StatusWhy::Question))
+    };
+    read_session_meta(&path).as_ref().is_some_and(&waiting)
+        && crate::session::read_session_state(&path).is_some_and(|state| {
+            waiting(&state)
+                && recurring::active_attempt(&state.events).map(|(id, _)| id) == Some(run_id)
+        })
+}
+
+fn resume_pending_attempts(daemon: &Shared) {
+    let Ok(store) = recurring::store_at(&daemon.recurring_root) else {
+        return;
+    };
+    let Ok(attempts) = store.running_recurring_attempts() else {
+        return;
+    };
+    let Ok(jobs) = recurring::list_jobs(&daemon.recurring_root) else {
+        return;
+    };
+    for (id, job_id, session) in attempts {
+        if attempt_waits_for_input(&session, id, true)
+            && let Some(job) = jobs.iter().find(|job| job.id == job_id)
+        {
+            tokio::spawn(watch_run(daemon.clone(), job.clone(), id));
+        } else {
+            let _ = store.settle_recurring_attempt(
                 id,
-                status,
-                summary,
-                reported_to,
+                &session,
+                "interrupted",
+                None,
                 chrono::Utc::now().timestamp(),
             );
         }
-    };
-    let Some(sp) = state_path_for_id(&job.session_id) else {
-        finish("unknown", None, None);
+    }
+}
+
+/// Report the attempt outcome saved by the harness, never the current session's
+/// possibly unrelated turn. Approval time is not a completion or a timeout.
+async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: i64) {
+    let Ok(store) = recurring::store_at(&daemon.recurring_root) else {
         return;
     };
-    for _ in 0..(4 * 60 * 3) {
+    let mut checked_at = tokio::time::Instant::now();
+    let mut was_waiting = false;
+    let mut active_time = Duration::ZERO;
+    loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let Some(state) = crate::session::read_session_state(&sp) else {
-            continue;
-        };
-        if state.events.len() <= seen || state.status == HarnessStatus::Running {
-            continue;
-        }
-        let status = match (state.status, &state.why) {
-            (HarnessStatus::Failed, _) => "failed".to_string(),
-            (_, Some(crate::harness::StatusWhy::Interrupted)) => "interrupted".to_string(),
-            _ => "completed".to_string(),
-        };
-        let summary = state
-            .events
-            .iter()
-            .skip(seen)
-            .rev()
-            .find_map(|event| match event {
-                crate::harness::HarnessEvent::AssistantText { text, .. }
-                    if !text.trim().is_empty() =>
-                {
-                    Some(text.clone())
+        let (status, summary) = match store.recurring_attempt_outcome(run_id) {
+            Ok(Some((status, _))) if status == "timed_out" => return,
+            Ok(Some((status, summary))) if status != "running" => {
+                (status, summary.unwrap_or_default())
+            }
+            Ok(Some(_)) => {
+                let now = tokio::time::Instant::now();
+                let waiting = attempt_waits_for_input(&job.session_id, run_id, false);
+                // Don't spend timeout budget during any interval with a known
+                // input wait, including the interval in which the answer arrives.
+                if !waiting && !was_waiting {
+                    active_time += now.duration_since(checked_at);
                 }
-                _ => None,
-            })
-            .unwrap_or_default();
-        let summary = summary.trim().to_string();
+                checked_at = now;
+                was_waiting = waiting;
+                if !waiting && active_time >= Duration::from_secs(4 * 60 * 60) {
+                    let _ = store.settle_recurring_attempt(
+                        run_id,
+                        &job.session_id,
+                        "timed_out",
+                        None,
+                        chrono::Utc::now().timestamp(),
+                    );
+                }
+                continue;
+            }
+            Ok(None) => return,
+            _ => continue,
+        };
         let previous = job.last_result.clone();
         let _ = recurring::update_job(&daemon.recurring_root, &job.id, |j| {
             j.last_result = Some(if status == "completed" {
@@ -207,10 +255,9 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: Option<
             Some(group) => format!("{reported}; {group}"),
             None => reported,
         };
-        finish(&status, Some(&summary), Some(&reported));
+        let _ = store.note_recurring_attempt_reported(run_id, &reported);
         return;
     }
-    finish("timed_out", None, None);
 }
 
 async fn report_wake(

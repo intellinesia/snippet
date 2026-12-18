@@ -542,27 +542,31 @@ impl Store {
                     owes_reply
                 ],
             )?;
-            if is_reaction {
-                if sender.0 == "human"
+            let settles = if is_reaction {
+                sender.0 == "human"
                     && reaction.is_some_and(settles_question)
                     && !is_removed_reaction(&saved.payload)
-                    && let Some(target_id) = saved.payload.get("reply_to").and_then(|v| v.as_str())
-                {
-                    conn.execute(
-                        "UPDATE message_deliveries SET awaiting_reply = NULL
-                         WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id = ?2
-                           AND EXISTS (
-                               SELECT 1 FROM board_events
-                               WHERE event_id = ?2 AND thread_id = ?3 AND actor_kind = 'agent')",
-                        params![sender_ref, target_id, saved.thread_id],
-                    )?;
-                }
-            } else if !is_system {
+            } else {
+                !is_system
+                    && !super::unsend::is_unsent(&saved.payload)
+                    && matches!(saved.payload["kind"].as_str(), None | Some("result"))
+                    && saved.payload["body"].as_str().is_some_and(|body| !body.trim().is_empty())
+            };
+            // A reply is evidence only for the event it targets. A new topic, a
+            // status update or an acknowledgement does not answer older questions.
+            let quoted_target = saved.payload["reply_to"].as_str();
+            let relayed_target = (saved.payload["auto"].as_str() == Some("answer"))
+                .then(|| saved.payload["answer_to"].as_str())
+                .flatten();
+            if settles && let Some(target_id) = quoted_target.or(relayed_target) {
                 conn.execute(
                     "UPDATE message_deliveries SET awaiting_reply = NULL
-                     WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id IN (
-                         SELECT event_id FROM board_events WHERE thread_id = ?2 AND actor_id = ?3 AND actor_kind = ?4)",
-                    params![sender_ref, saved.thread_id, recipient.1, recipient.0],
+                     WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id = ?2
+                       AND EXISTS (SELECT 1 FROM board_events
+                           WHERE event_id = ?2 AND thread_id = ?3 AND actor_id = ?4 AND actor_kind = ?5
+                             AND sequence < ?6 AND json_extract(payload_json, '$.unsent') IS NULL
+                             AND (?7 OR json_extract(payload_json, '$.auto') = 'ask'))",
+                    params![sender_ref, target_id, saved.thread_id, recipient.1, recipient.0, saved.sequence, quoted_target.is_some()],
                 )?;
             }
             conn.execute(
@@ -581,6 +585,34 @@ impl Store {
         })?;
 
         Ok(saved)
+    }
+
+    /// The newest still-owed question a desk asked directly of the human.
+    pub fn latest_open_desk_question(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        let human = ("human", super::LOCAL_HUMAN_ID);
+        let thread = direct_thread_id(("agent", agent_id), human);
+        self.with_read_connection(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED}
+                 FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
+                 WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
+                   AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
+                   AND json_extract(e.payload_json, '$.kind')='question'
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
+                   AND json_extract(e.payload_json, '$.auto') IS NULL
+                   AND json_extract(e.payload_json, '$.attention_post') IS NULL
+                   AND json_extract(e.payload_json, '$.open_threads') IS NULL
+                 ORDER BY e.sequence DESC LIMIT 1"
+                ),
+                params![thread, agent_id, actor_ref(human.0, human.1)],
+                event_from_row,
+            )
+            .optional()
+        })
     }
 
     /// Questions and blockers still unanswered past `cutoff` and eligible for a nag:
@@ -1784,6 +1816,12 @@ mod tests {
                 .unwrap()
         );
 
+        let mut reply = serde_json::Map::new();
+        crate::coordination::typed::apply_reply_and_reaction(
+            &mut reply,
+            Some(&question.event_id),
+            None,
+        );
         db.send_direct_message_typed(
             ("agent", "a"),
             ("human", LOCAL_HUMAN_ID),
@@ -1793,7 +1831,7 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
+            reply,
         )
         .unwrap();
         assert!(

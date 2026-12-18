@@ -102,7 +102,12 @@ pub(crate) fn tool_result_envelope(tool: &str, output: &str) -> String {
 
 pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
     let text = item.text.trim().to_string();
-    if !text.is_empty() {
+    if !text.is_empty()
+        && !state
+            .queued_inputs
+            .iter()
+            .any(|queued| queued.id == item.id)
+    {
         state.queued_inputs.push(QueuedInput { id: item.id, text });
     }
 }
@@ -110,6 +115,57 @@ pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
 pub(super) fn take_queued(state: &mut HarnessState, id: &str) -> Option<String> {
     let i = state.queued_inputs.iter().position(|item| item.id == id)?;
     Some(state.queued_inputs.remove(i).text)
+}
+
+/// A timed wake shouldn't be turned into an answer or bypass a tool approval,
+/// including if an attached client tries to steer a queued copy explicitly.
+pub(super) fn take_steerable_queued(state: &mut HarnessState, id: &str) -> Option<String> {
+    let i = state.queued_inputs.iter().position(|item| item.id == id)?;
+    if crate::coordination::followups::wake_id(&state.queued_inputs[i].text).is_some() {
+        return None;
+    }
+    Some(state.queued_inputs.remove(i).text)
+}
+
+impl HarnessState {
+    /// Hide internal scheduled wake staging from the editable chat queue.
+    /// Call on a presentation copy only: the persisted entries arrange delivery.
+    pub(crate) fn hide_scheduled_wake_queue_entries(&mut self) {
+        self.queued_inputs.retain(|item| {
+            !item.id.strip_prefix("wake:").is_some_and(|id| {
+                crate::coordination::followups::wake_id(&item.text).as_deref() == Some(id)
+            })
+        });
+    }
+}
+
+impl CodingHarness {
+    /// Recheck the wake at the receiving turn, not when the transport enqueues
+    /// it. Approval waits, restart, cancellation and a stale retry can all
+    /// intervene. Normal queued text and pre-receipt legacy wakes are unchanged.
+    pub(super) fn take_admitted_queued(&self, state: &mut HarnessState) -> Vec<QueuedInput> {
+        use crate::coordination::followups::wake_id;
+
+        let mut seen = std::collections::HashSet::new();
+        std::mem::take(&mut state.queued_inputs)
+            .into_iter()
+            .filter(|item| {
+                let Some(id) = wake_id(&item.text) else {
+                    return true;
+                };
+                if !seen.insert(id.clone()) {
+                    return false;
+                }
+                self.store()
+                    .zip(self.session_id())
+                    .is_some_and(|(store, session)| {
+                        // A transient Store error is retryable: the sender has
+                        // not received a receipt, so it will try again.
+                        store.followup_receivable(&session, &id).unwrap_or(false)
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Insert synthetic error results for assistant tool calls that never received

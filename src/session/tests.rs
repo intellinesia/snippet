@@ -849,8 +849,19 @@ mod session_row_d2_tests {
                 "2026-11-16T01:00:00Z",
             )
             .unwrap();
+        let at = "2026-11-16T01:31:00Z";
         store
-            .mark_followup_delivered(&delivered.id, "2026-11-16T01:31:00Z", None)
+            .attempt_followup(&delivered.id, at, || Ok(()))
+            .unwrap();
+        let text = crate::envelope::Envelope::new("wake")
+            .attr("wake_id", &delivered.id)
+            .render();
+        store
+            .append_conversation_events(
+                "s1",
+                &[crate::harness::HarnessEvent::UserInput { text }],
+                at,
+            )
             .unwrap();
 
         let empty = HarnessState::blank("/tmp/proj", Some("Empty".into()));

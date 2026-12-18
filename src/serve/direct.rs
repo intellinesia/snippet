@@ -717,7 +717,9 @@ fn tell_desk_of_question(
     );
 }
 
-pub(super) fn fallback_still_pending(f: &crate::coordination::desk_fallbacks::DeskFallback) -> bool {
+pub(super) fn fallback_still_pending(
+    f: &crate::coordination::desk_fallbacks::DeskFallback,
+) -> bool {
     let Some(state) = crate::session::state_path_for_id(&f.session_id)
         .and_then(|path| crate::session::read_session_meta(&path))
     else {
@@ -3178,6 +3180,102 @@ mod tests {
             "<reaction from=\"human:local\" emoji=\"check\" to_message=\"e1\"/>"
         );
         assert!(!react_env.contains("history:"));
+    }
+
+    #[tokio::test]
+    async fn direct_send_settles_only_the_addressed_question() {
+        let daemon = test_daemon();
+        daemon.store.create_agent(&agent("a")).unwrap();
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let ask = |key, body| {
+            daemon
+                .store
+                .send_direct_message_typed(
+                    ("agent", "a"),
+                    human,
+                    body,
+                    key,
+                    "2026-01-01T00:00:00Z",
+                    None,
+                    None,
+                    None,
+                    crate::coordination::typed::payload_fields(
+                        Some("question"),
+                        crate::coordination::typed::Urgency::Normal,
+                        None,
+                    ),
+                )
+                .unwrap()
+        };
+        let q1 = ask("first", "First question?");
+        let q2 = ask("second", "Second question?");
+        let send = |id: &str, reply_to: Option<&str>, kind: Option<&str>| {
+            super::direct_send_message(
+                State(daemon.clone()),
+                Json(super::DirectSendReq {
+                    from_kind: "human".into(),
+                    from_id: human.1.into(),
+                    to_kind: "agent".into(),
+                    to_id: "a".into(),
+                    body: "This is a message".into(),
+                    origin_session: None,
+                    idempotency_key: id.into(),
+                    reply_to: reply_to.map(str::to_string),
+                    reaction: None,
+                    remove: false,
+                    kind: kind.map(str::to_string),
+                    attachments: Vec::new(),
+                }),
+            )
+        };
+        let pending = || {
+            daemon
+                .store
+                .latest_open_desk_question("a")
+                .unwrap()
+                .map(|e| e.event_id)
+        };
+        assert_eq!(pending().as_deref(), Some(q2.event_id.as_str()));
+        assert_eq!(
+            send("other", None, None).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            send("update", Some(&q2.event_id), Some("status"))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(pending().as_deref(), Some(q2.event_id.as_str()));
+        // Relayed answers may only target a relayed ask, not an ordinary question.
+        daemon
+            .store
+            .send_direct_message_typed(
+                human,
+                ("agent", "a"),
+                "This answers an approval card",
+                "wrong-relay-target",
+                "2026-01-01T00:01:00Z",
+                None,
+                None,
+                None,
+                serde_json::Map::from_iter([
+                    ("auto".into(), json!("answer")),
+                    ("answer_to".into(), json!(&q2.event_id)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(pending().as_deref(), Some(q2.event_id.as_str()));
+        assert_eq!(
+            send("answer-2", Some(&q2.event_id), None).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(pending().as_deref(), Some(q1.event_id.as_str()));
+        assert_eq!(
+            send("answer-1", Some(&q1.event_id), None).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(pending(), None);
     }
 
     #[tokio::test]

@@ -333,7 +333,10 @@ impl Daemon {
             return None;
         }
         let mut sessions = self.sessions.lock().await;
-        if let Some(s) = sessions.get(id) {
+        if let Some(s) = sessions.get(id)
+            && !s.join.is_finished()
+            && !s.input_tx.is_closed()
+        {
             return Some((s.input_tx.clone(), s.state_path.clone(), s.stream.clone()));
         }
         let sp = state_path_for_id(id)?;
