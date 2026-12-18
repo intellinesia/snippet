@@ -1007,6 +1007,10 @@ mod tests {
     fn shell_listings_paint_in_each_installed_shell() {
         let installed = |shell: &&str| std::path::Path::new(shell).is_file();
         let zsh = ["/usr/bin/zsh", "/bin/zsh"].into_iter().find(installed);
+        // A fresh HOME can otherwise trigger Zsh's new-user wizard, which
+        // consumes the first command. Do not use the developer's shell config.
+        let zdotdir = tempfile::tempdir().expect("isolated Zsh configuration");
+        std::fs::write(zdotdir.path().join(".zshrc"), "").expect("write empty .zshrc");
         for shell in [Some("/bin/bash"), Some("/usr/bin/fish"), zsh]
             .into_iter()
             .flatten()
@@ -1018,6 +1022,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args(["--exact", fixture, "--ignored", "--nocapture"])
                 .env("SHELL", shell)
+                .env("ZDOTDIR", zdotdir.path())
                 .output()
                 .expect("run shell fixture");
             let stdout = String::from_utf8_lossy(&output.stdout);
