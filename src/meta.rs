@@ -179,37 +179,37 @@ fn ask_user_tool() -> NativeToolDefinition {
                 "questions": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "One or more questions presented together.",
+                    "description": "Questions shown together.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string", "description": "Optional; only to tell several questions apart."},
-                            "text": {"type": "string", "description": "Question text shown to the user."},
-                            "header": {"type": "string", "description": "One or two words naming the question when several are asked together."},
+                            "id": {"type": "string", "description": "Optional disambiguator."},
+                            "text": {"type": "string", "description": "User-facing question."},
+                            "header": {"type": "string", "description": "1–2 words for multi-question prompts."},
                             "answer_kind": {
                                 "type": "object",
                                 "properties": {
                                     "kind": {
                                         "type": "string",
                                         "enum": ["free_text", "single_choice", "multi_choice", "yes_no", "confirm"],
-                                        "description": "The answer's shape."
+                                        "description": "Answer shape."
                                     },
                                     "choices": {
                                         "type": "array",
-                                        "description": "Options for single_choice or multi_choice, most likely first.",
+                                        "description": "Choice options, most likely first.",
                                         "items": {
                                             "type": "object",
                                             "properties": {
                                                 "value": {"type": "string"},
                                                 "label": {"type": "string", "description": "A few words."},
-                                                "description": {"type": "string", "description": "One line on what choosing this means or costs."},
-                                                "recommended": {"type": "boolean", "description": "The option you would pick; shown first and preselected. At most one for single_choice."}
+                                                "description": {"type": "string", "description": "One line on meaning or cost."},
+                                                "recommended": {"type": "boolean", "description": "Shown first and preselected; at most one for single_choice."}
                                             },
                                             "required": ["value", "label"]
                                         }
                                     },
-                                    "confirm_label": {"type": "string", "description": "confirm: label for the confirm action."},
-                                    "cancel_label": {"type": "string", "description": "confirm: label for the cancel action."}
+                                    "confirm_label": {"type": "string", "description": "Confirm action label."},
+                                    "cancel_label": {"type": "string", "description": "Cancel action label."}
                                 },
                                 "required": ["kind"]
                             }
@@ -219,7 +219,7 @@ fn ask_user_tool() -> NativeToolDefinition {
                 },
                 "context": {
                     "type": "string",
-                    "description": "Optional one-paragraph explanation of why you're asking, shown above the questions."
+                    "description": "Optional paragraph above questions explaining why."
                 }
             },
             "required": ["questions"],
@@ -238,33 +238,33 @@ fn delegate_task_tool() -> NativeToolDefinition {
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "A 2–5 word label for the lane, shown to the user (e.g. 'audit auth flow'). Required for a new lane."
+                    "description": "User-facing 2–5 word label (e.g. 'audit auth flow'); required for a new lane."
                 },
                 "description": {
                     "type": "string",
-                    "description": "The brief. State what to inspect/do, what to ignore, and the concrete output expected (e.g. a file to write or a finding to report). Minimum ~80 chars. With lane_id: your message to that lane, any length."
+                    "description": "Scope, exclusions and concrete output (file or finding); ~80 chars min. With lane_id: message of any length."
                 },
                 "lane_id": {
                     "type": "string",
-                    "description": "Talk to this lane instead of starting a new one: a running lane gets the description as a message; a finished one continues with it as a follow-up, context intact."
+                    "description": "Send description to a running lane, or resume a finished lane with its context."
                 },
                 "review_of": {
                     "type": "string",
-                    "description": "Finished lane id whose work this lane reviews; the lane runs read_only and gets that lane's report and changed files in its brief."
+                    "description": "Review this finished lane read_only, with its report and changed files."
                 },
                 "access": {
                     "type": "string",
                     "enum": ["full", "read_only"],
-                    "description": "read_only removes the lane's file-editing tools (investigation/review lanes). Default full."
+                    "description": "read_only removes edit tools for investigations/reviews; default full."
                 },
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Full-access lanes: the files or directories the lane may change. Edits elsewhere are refused; overlapping a running lane's paths is refused."
+                    "description": "Files/dirs a full-access lane may edit. Other edits and overlap with active lanes are refused."
                 },
                 "profile": {
                     "type": "string",
-                    "description": "A name from delegate.profiles; omitted, the lane runs on your profile."
+                    "description": "From delegate.profiles; defaults to yours."
                 }
             },
             "required": ["description"],

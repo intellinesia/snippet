@@ -20,13 +20,23 @@ use tokio_tungstenite::{
 };
 
 pub(super) const MODEL: &str = "gemini-live-duplex-1";
-const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
+pub(super) const ENDPOINT: &str =
+    "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WIRE_BYTES: usize = 256 * 1024;
 const MAX_INPUT_PCM: usize = 16_000; // 500ms mono PCM16 at 16kHz.
 const MAX_OUTPUT_PCM: usize = 96_000; // Bound any single provider delta to 2s.
 const MAX_TRANSCRIPT: usize = 8 * 1024;
+pub(super) const MAX_PROPOSAL_NOTE: usize = 240;
+pub(super) const PROPOSAL_TOOL: &str = "propose_observation";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ProposalCall {
+    pub(super) id: String,
+    name: String,
+    pub(super) note: Option<String>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
@@ -42,6 +52,7 @@ pub(super) enum Event {
         text: String,
     },
     Idle,
+    Proposal(ProposalCall),
     Reconnect,
     Closed,
     ProviderError,
@@ -58,7 +69,7 @@ pub(super) enum Error {
     ProviderRejected,
 }
 
-fn create(instructions: &str, mode: DuplexMode) -> Value {
+fn create(instructions: &str, mode: DuplexMode, proposals: bool) -> Value {
     // Duplex does not expose an output-off switch. Minimize unwanted generation
     // on a best-effort basis; MediaPolicy, not this prompt, enforces silence.
     let boundary = match mode {
@@ -70,12 +81,79 @@ fn create(instructions: &str, mode: DuplexMode) -> Value {
         }
     };
     let instructions = format!("{instructions}\n\n{boundary}");
-    json!({
+    let mut value = json!({
         "event_type":"interaction.create",
         "model":MODEL,
         "store":false,
         "system_instruction":instructions,
         "generation_config":{"audio_config":{"input_stream":"audio/pcm;rate=16000"}},
+    });
+    if proposals && mode == DuplexMode::Passive {
+        value["tools"] = json!([{
+            "type": "function",
+            "name": PROPOSAL_TOOL,
+            "description": "Silently propose one short paraphrased note about a clear, useful commitment, deadline, or decision. This only previews a draft and takes no action.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note": {"type": "string", "description": "One sentence, at most 240 characters. Omit private details and quotes."}
+                },
+                "required": ["note"]
+            }
+        }]);
+    }
+    value
+}
+
+fn proposal_call(v: &Value) -> Option<ProposalCall> {
+    let id = v.get("call_id")?.as_str()?;
+    let name = v.get("name")?.as_str()?;
+    // Provider call IDs are opaque. Bound them without assuming a prefix or
+    // excluding punctuation such as base64 padding.
+    let identifier =
+        |s: &str| !s.is_empty() && s.len() <= 256 && s.bytes().all(|c| c.is_ascii_graphic());
+    if !identifier(id) || !identifier(name) {
+        return None;
+    }
+    let note = (name == PROPOSAL_TOOL)
+        .then(|| v.get("arguments")?.as_object())
+        .flatten()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("note")?.as_str())
+        .filter(|text| text.len() <= MAX_PROPOSAL_NOTE * 4)
+        .map(str::trim)
+        .filter(|text| {
+            !text.is_empty()
+                && text.chars().count() <= MAX_PROPOSAL_NOTE
+                && !text.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+        })
+        .map(str::to_owned);
+    Some(ProposalCall {
+        id: id.into(),
+        name: name.into(),
+        note,
+    })
+}
+
+fn proposal_result(call: &ProposalCall) -> Value {
+    // No conversation data or authority goes into provider results. The Live
+    // Interactions API uses an object, not a text conversation turn.
+    let (error, message) = if call.note.is_some() {
+        (
+            false,
+            "Processed silently for preview only. No action taken.",
+        )
+    } else {
+        (true, "Invalid proposal. No action taken.")
+    };
+    json!({
+        "event_type": "function_result",
+        "call_id": call.id,
+        "name": call.name,
+        "is_error": error,
+        "result": {"status": message}
     })
 }
 
@@ -170,6 +248,12 @@ fn decode(text: &str, mode: DuplexMode) -> Result<Option<Event>, Error> {
                 text: text.into(),
             }
         }
+        Some("function_call") if mode == DuplexMode::Passive => {
+            let Some(call) = proposal_call(&v) else {
+                return Ok(None);
+            };
+            Event::Proposal(call)
+        }
         Some("interaction.status_update") => match v.get("status").and_then(Value::as_str) {
             Some("idle") => Event::Idle,
             Some("failed") => Event::ProviderError,
@@ -190,6 +274,7 @@ fn decode(text: &str, mode: DuplexMode) -> Result<Option<Event>, Error> {
 pub(super) struct DuplexSocket<S = MaybeTlsStream<TcpStream>> {
     ws: WebSocketStream<S>,
     mode: DuplexMode,
+    proposals: bool,
 }
 
 impl DuplexSocket {
@@ -197,11 +282,13 @@ impl DuplexSocket {
         api_key: &str,
         instructions: &str,
         mode: DuplexMode,
+        proposals: bool,
+        endpoint: &str,
     ) -> Result<Self, Error> {
         if api_key.trim().is_empty() || instructions.len() > 16 * 1024 {
             return Err(Error::Configuration);
         }
-        let mut request = ENDPOINT
+        let mut request = endpoint
             .into_client_request()
             .map_err(|_| Error::Configuration)?;
         let mut key = HeaderValue::from_str(api_key).map_err(|_| Error::Configuration)?;
@@ -217,7 +304,7 @@ impl DuplexSocket {
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Transport)?;
-        Self::start(ws, instructions, mode).await
+        Self::start(ws, instructions, mode, proposals).await
     }
 }
 
@@ -226,9 +313,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> DuplexSocket<S> {
         ws: WebSocketStream<S>,
         instructions: &str,
         mode: DuplexMode,
+        proposals: bool,
     ) -> Result<Self, Error> {
-        let mut socket = Self { ws, mode };
-        socket.send_message(create(instructions, mode)).await?;
+        let mut socket = Self {
+            ws,
+            mode,
+            proposals,
+        };
+        socket
+            .send_message(create(instructions, mode, proposals))
+            .await?;
         let event = timeout(HANDSHAKE_TIMEOUT, socket.next_event())
             .await
             .map_err(|_| Error::Timeout)??;
@@ -253,17 +347,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> DuplexSocket<S> {
         self.send_message(append_pcm(pcm)?).await
     }
 
+    pub(super) async fn acknowledge_proposal(&mut self, call: &ProposalCall) -> Result<(), Error> {
+        self.send_message(proposal_result(call)).await
+    }
+
     pub(super) async fn next_event(&mut self) -> Result<Event, Error> {
         while let Some(message) = self.ws.next().await {
             match message.map_err(|_| Error::Transport)? {
                 Message::Text(text) => {
                     if let Some(event) = decode(&text, self.mode)? {
-                        return Ok(event);
+                        if self.proposals || !matches!(event, Event::Proposal(_)) {
+                            return Ok(event);
+                        }
                     }
                 }
                 Message::Close(_) => return Ok(Event::Closed),
                 _ => {}
             }
+            // Don't let a flood of ignored frames hold the room actor's poll.
+            tokio::task::yield_now().await;
         }
         Ok(Event::Closed)
     }
@@ -342,7 +444,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut socket = DuplexSocket::start(client, "Speak briefly.", DuplexMode::Active)
+        let mut socket = DuplexSocket::start(client, "Speak briefly.", DuplexMode::Active, false)
             .await
             .unwrap();
         socket.send_pcm(&[0, 0, 1, 0]).await.unwrap();
@@ -359,7 +461,7 @@ mod tests {
 
     #[test]
     fn selects_duplex_and_disables_provider_storage() {
-        let start = create("Brief.", DuplexMode::Passive);
+        let start = create("Brief.", DuplexMode::Passive, false);
         assert!(
             start["system_instruction"]
                 .as_str()

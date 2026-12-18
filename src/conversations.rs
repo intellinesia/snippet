@@ -1732,6 +1732,9 @@ fn insert_event(
          VALUES (?1, ?2, ?3, ?4)",
         params![session_id, ordinal, payload, now],
     )?;
+    if let HarnessEvent::UserInput { text } | HarnessEvent::Steer { text } = event {
+        crate::coordination::followups::receipt_tx(conn, session_id, text, now)?;
+    }
     Ok(())
 }
 

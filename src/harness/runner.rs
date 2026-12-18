@@ -243,7 +243,7 @@ impl CodingHarness {
                             self.apply_input(&mut state, other);
                         }
                         LoopInput::SteerQueued(id) => {
-                            if let Some(text) = take_queued(&mut state, &id) {
+                            if let Some(text) = take_steerable_queued(&mut state, &id) {
                                 had_user_msg = true;
                                 if was_running {
                                     state.messages.push(HarnessMessage::User {
@@ -349,8 +349,11 @@ impl CodingHarness {
             // Held messages (typed while a run was in flight) fire as the next
             // turn once we're idle — never into waiting_for_input, where they'd
             // answer the agent's own question.
-            if state.status.is_parked() && !state.queued_inputs.is_empty() {
-                let held: Vec<QueuedInput> = std::mem::take(&mut state.queued_inputs);
+            if state.status.is_parked()
+                && state.pending_question.is_none()
+                && !state.queued_inputs.is_empty()
+            {
+                let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
                     let text = item.text;
                     if i == 0 {
@@ -770,7 +773,7 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         Some((LoopInput::SteerQueued(id), source)) => {
-                            if let Some(text) = take_queued(&mut state, &id) {
+                            if let Some(text) = take_steerable_queued(&mut state, &id) {
                                 if lane_prompt_shown {
                                     let (by, via) = super::events::decision_origin(source.as_ref(), &text);
                                     self.record_outdated_approval(&mut state, &by, &via);

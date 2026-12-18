@@ -888,7 +888,7 @@ impl CodingHarness {
                 false
             }
             LoopInput::SteerQueued(id) => {
-                if let Some(text) = take_queued(state, &id) {
+                if let Some(text) = take_steerable_queued(state, &id) {
                     state.messages.push(HarnessMessage::User {
                         content: steer_message(&text),
                     });
@@ -1550,17 +1550,6 @@ mod lane_report_tests {
             findings[2].claim,
             findings[2].location,
         );
-        let legacy_body = format!(
-            "Summary:\n{legacy_closing}\n\nFiles changed/created (3):\n- src/lanes.rs\n- src/harness/events.rs\n- src/meta.rs\n\n\
-             [reference_check]\nall 6 file:line reference(s) verified against the workspace."
-        );
-        let legacy_cue = "Every lane has reported, so you have the full picture: bring the results together into \
-             the deliverable now, checking the findings it rests on against their file:line first. If \
-             something is missing, follow up the lane that owns it rather than redoing the work.";
-        let before_envelope = format!(
-            "<lane_report subject=\"lane report\" status=\"Completed\" follow_up_id=\"lane-7\">\n<summary>\n{legacy_body}\n</summary>\n<orchestration>{legacy_cue}</orchestration>\n</lane_report>"
-        );
-
         let after_envelope = render_lane_report(
             &LaneResult {
                 id: "lane-7".into(),
@@ -1582,17 +1571,11 @@ mod lane_report_tests {
             0,
         );
 
-        println!(
-            "envelope bytes: before={}, after={}",
-            before_envelope.len(),
-            after_envelope.len()
-        );
         assert!(
             after_envelope.len() < 1400,
             "expected under 1400 bytes, got {}",
             after_envelope.len()
         );
-        assert!(before_envelope.len() > after_envelope.len());
     }
 
     #[test]

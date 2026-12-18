@@ -27,7 +27,7 @@ impl Tool for HandOffSession {
                 "type": "object",
                 "properties": {
                     "to_agent": { "type": "string" },
-                    "note": { "type": "string", "description": "Your handoff brief for the new owner: goal, current state with links, decisions, what is open, next step." }
+                    "note": { "type": "string", "description": format!("Tell the new owner the goal, current state with links, decisions and what remains. {}", crate::prompts::HANDOFF_TEXT) }
                 },
                 "required": ["to_agent", "note"],
                 "additionalProperties": false

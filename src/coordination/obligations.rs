@@ -116,14 +116,48 @@ fn settle_reason(
             }
         }
         "owed_reply" => "replied".to_string(),
-        "question" => "answered".to_string(),
+        "question" => {
+            // Older builds may have projected a wait state with no visible card.
+            let waiting: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status='waiting_for_input')",
+                [reference],
+                |r| r.get(0),
+            )?;
+            if waiting {
+                "not_visible".to_string()
+            } else {
+                "answered".to_string()
+            }
+        }
         _ => "closed".to_string(),
     })
 }
 
+/// A resolved obligation, progress, or a new owner makes every old rung
+/// obsolete, including an older notice that got presented but not settled.
+fn retire_obligation_rungs(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    cycle: i64,
+    now: &str,
+    resolution: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE desk_inbox SET resolved_at=?3,resolution=?4,updated_at=?3
+         WHERE kind='obligation' AND resolved_at IS NULL AND source_ref IN (?1,?2)",
+        params![
+            format!("obligation:{id}:{cycle}:0"),
+            format!("obligation:{id}:{cycle}:1"),
+            now,
+            resolution,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     fn obligation_sources(&self) -> Result<Vec<SourceItem>, StoreError> {
-        self.with_connection(|c| {
+        let (mut items, waiting) = self.with_connection(|c| {
             let mut items = Vec::new();
             {
                 let mut q = c.prepare(&format!(
@@ -192,37 +226,39 @@ impl Store {
                     });
                 }
             }
-            let has_sessions: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
-                [],
-                |r| r.get(0),
-            )?;
-            if has_sessions {
+            let waiting = {
                 let mut q = c.prepare(
-                    "SELECT id,title,updated_at FROM sessions WHERE status='waiting_for_input'",
+                    "SELECT id,title,updated_at FROM sessions
+                     WHERE status='waiting_for_input' AND settled_at IS NULL AND id NOT LIKE '%/lanes/%'",
                 )?;
                 let rows = q.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
                 })?;
-                for row in rows {
-                    let (id, title, updated_at) = row?;
-                    items.push(SourceItem {
-                        kind: "question",
-                        reference: id.clone(),
-                        owner: "human".to_string(),
-                        title: title.filter(|t| !t.trim().is_empty()).unwrap_or(id),
-                        thread_id: None,
-                        next_check_at: plus_minutes(&updated_at, 10),
-                        spell: updated_at,
-                    });
-                }
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            Ok((items, waiting))
+        })?;
+        // Same visibility predicate as Agent Now. Do not hold the Store lock
+        // while calling another Store reader (the in-memory store shares it).
+        for (id, title, updated_at) in waiting {
+            if let Some(ask) = self.current_attention(&id)? {
+                let request_id = ask["id"].as_str().unwrap_or(&updated_at);
+                let started_at = request_id
+                    .split_once(':')
+                    .map(|(_, ts)| ts)
+                    .unwrap_or(&updated_at);
+                items.push(SourceItem {
+                    kind: "question",
+                    reference: id.clone(),
+                    owner: "human".to_string(),
+                    title: title.filter(|t| !t.trim().is_empty()).unwrap_or(id),
+                    thread_id: None,
+                    next_check_at: plus_minutes(started_at, 10),
+                    spell: request_id.to_string(),
+                });
             }
-            Ok(items)
-        })
+        }
+        Ok(items)
     }
 
     pub fn project_obligations(&self, now: &str) -> Result<ObligationSync, StoreError> {
@@ -234,11 +270,11 @@ impl Store {
             let mut live: HashSet<(&str, &str)> = HashSet::new();
             for item in &items {
                 live.insert((item.kind, item.reference.as_str()));
-                let existing: Option<(String, String, i64, Option<String>)> = tx
+                let existing: Option<(String, String, i64, Option<String>, String)> = tx
                     .query_row(
-                        "SELECT id,state,cycle,chase_due_at FROM open_threads WHERE kind=?1 AND ref=?2",
+                        "SELECT id,state,cycle,chase_due_at,owner FROM open_threads WHERE kind=?1 AND ref=?2",
                         params![item.kind, item.reference],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()?;
                 match existing {
@@ -260,10 +296,11 @@ impl Store {
                         )?;
                         sync.opened += 1;
                     }
-                    Some((id, state, _, stored_spell)) if state == "open" => {
-                        if stored_spell.as_deref() != Some(item.spell.as_str()) {
+                    Some((id, state, cycle, stored_spell, owner)) if state == "open" => {
+                        if stored_spell.as_deref() != Some(item.spell.as_str()) || owner != item.owner {
+                            retire_obligation_rungs(&tx, &id, cycle, &now, "superseded")?;
                             tx.execute(
-                                "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?6,updated_at=?7 WHERE id=?1",
+                                "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?6,updated_at=?7,cycle=cycle+1,version=version+1 WHERE id=?1",
                                 params![
                                     id,
                                     item.owner,
@@ -282,7 +319,7 @@ impl Store {
                         }
                         sync.refreshed += 1;
                     }
-                    Some((id, _, cycle, _)) => {
+                    Some((id, _, cycle, _, _)) => {
                         tx.execute(
                             "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,updated_at=?6,state='open',phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?7,cycle=?8,settled_via=NULL,settled_link=NULL WHERE id=?1",
                             params![
@@ -300,20 +337,21 @@ impl Store {
                     }
                 }
             }
-            let orphans: Vec<(String, String, String)> = {
+            let orphans: Vec<(String, String, String, i64)> = {
                 let mut q = tx.prepare(
-                    "SELECT id,kind,COALESCE(ref,'') FROM open_threads WHERE kind<>'thread' AND state='open'",
+                    "SELECT id,kind,COALESCE(ref,''),cycle FROM open_threads WHERE kind<>'thread' AND state='open'",
                 )?;
                 let rows = q.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for (id, kind, reference) in orphans {
+            for (id, kind, reference, cycle) in orphans {
                 if live.contains(&(kind.as_str(), reference.as_str())) {
                     continue;
                 }
                 let reason = settle_reason(&tx, &kind, &reference)?;
+                retire_obligation_rungs(&tx, &id, cycle, &now, "superseded")?;
                 tx.execute(
                     "UPDATE open_threads SET state='done',settled_via=?2,settled_link=NULL,updated_at=?3 WHERE id=?1",
                     params![id, reason, now],
@@ -405,6 +443,7 @@ impl Store {
                 Ok(SweepOutcome::Sent) => sweep.sent += 1,
                 Ok(SweepOutcome::Retried) => sweep.retried += 1,
                 Ok(SweepOutcome::Digested) => sweep.digested += 1,
+                Ok(SweepOutcome::Superseded) => {}
                 Err(error) => {
                     let msg: String = error.to_string().chars().take(400).collect();
                     let _ = self.with_connection(|c| {
@@ -422,6 +461,17 @@ impl Store {
     fn sweep_obligation_row(&self, row: &SweepRow, now: &str) -> Result<SweepOutcome, StoreError> {
         self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM open_threads
+                 WHERE id=?1 AND state='open' AND owner=?2 AND cycle=?3 AND rung=?4
+                   AND phase=?5 AND next_check_at<=?6)",
+                params![row.id, row.owner, row.cycle, row.rung, row.phase, now],
+                |r| r.get(0),
+            )?;
+            if !current {
+                tx.commit()?;
+                return Ok(SweepOutcome::Superseded);
+            }
             if row.phase == "sent" {
                 let receipt = match row.check_inbox_id.as_deref() {
                     Some(id) => tx.query_row(
@@ -468,6 +518,7 @@ enum SweepOutcome {
     Sent,
     Retried,
     Digested,
+    Superseded,
 }
 
 struct SweepRow {
@@ -596,6 +647,53 @@ mod tests {
             .unwrap()
     }
 
+    fn add_visible_approval(store: &Store, session: &str, now: &str) {
+        exec(
+            store,
+            "INSERT INTO session_events(session_id,ordinal,payload_json,created_at)
+             VALUES(?1,1,json_object('kind','approval_request','summary','Run tests'),?2)",
+            &[&session, &now],
+        )
+    }
+
+    #[test]
+    fn obligation_requires_a_visible_current_ask() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        exec(
+            &store,
+            "INSERT INTO sessions(id,workspace_key,workspace,title,status,created_at,updated_at)
+             VALUES('visible','wk','/tmp','Run tests','waiting_for_input',?1,?1),
+                   ('hidden','wk','/tmp','Hidden approval','waiting_for_input',?1,?1)",
+            &[&now],
+        );
+        assert_eq!(store.project_obligations(now).unwrap().opened, 0);
+        add_visible_approval(&store, "visible", now);
+        let projected = store.project_obligations(now).unwrap();
+        assert_eq!(projected.opened, 1);
+        assert!(crate::serve::agent_now::visible_session_ask(&store, "hidden").is_none());
+        assert!(crate::serve::agent_now::visible_session_ask(&store, "visible").is_some());
+        let items = store.list_obligations(None, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].reference, "visible");
+        assert_eq!(items[0].next_check_at, "2026-12-15T10:10:00Z");
+        assert!(store.obligation_gaps().unwrap().is_healthy());
+
+        exec(
+            &store,
+            "DELETE FROM session_events WHERE session_id='visible'",
+            &[],
+        );
+        assert_eq!(store.project_obligations(now).unwrap().settled, 1);
+        assert!(store.list_obligations(None, 10).unwrap().is_empty());
+        let reason: String = scalar(
+            &store,
+            "SELECT settled_via FROM open_threads WHERE kind='question' AND ref='visible'",
+            &[],
+        );
+        assert_eq!(reason, "not_visible");
+    }
+
     #[test]
     fn projects_sources_and_settles_them() {
         let store = Store::open_in_memory().unwrap();
@@ -639,6 +737,7 @@ mod tests {
             "INSERT INTO sessions(id,workspace_key,workspace,title,status,created_at,updated_at) VALUES('sess-q','wk','/tmp','Waiting on you','waiting_for_input',?1,?1)",
             &[&now],
         );
+        add_visible_approval(&store, "sess-q", now);
 
         let sync = store.project_obligations(now).unwrap();
         assert_eq!(
@@ -748,6 +847,7 @@ mod tests {
             "INSERT INTO sessions(id,workspace_key,workspace,title,status,created_at,updated_at) VALUES('sess-q','wk','/tmp',NULL,'waiting_for_input',?1,?1)",
             &[&now],
         );
+        add_visible_approval(&store, "sess-q", now);
         let sync = store.project_obligations(now).unwrap();
         assert_eq!(sync.opened, 1);
         assert!(store.obligation_gaps().unwrap().is_healthy());
@@ -904,5 +1004,36 @@ mod tests {
             &[],
         );
         assert_eq!(next, "2026-12-15T12:20:00Z");
+        assert_eq!(
+            store.obligation_sweep(&next, 10).unwrap().sent,
+            1,
+            "a new stall must send a fresh owner notice, not inherit an old receipt"
+        );
+        let (_, rung, inbox, _) = row_state(&store);
+        assert_eq!(rung, 0);
+        let (new_owner, old_resolution, new_delivered): (String, String, Option<String>) = store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT d.agent_id, old.resolution, d.delivered_at
+                 FROM desk_inbox d JOIN desk_inbox old ON old.agent_id='w1'
+                 WHERE d.id=?1 AND old.id<>d.id AND old.kind='obligation'",
+                    [inbox.unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(new_owner, "w1");
+        assert_eq!(old_resolution, "superseded");
+        assert!(new_delivered.is_none());
+        assert_eq!(
+            store
+                .obligation_sweep("2026-12-15T12:40:00Z", 10)
+                .unwrap()
+                .retried,
+            1,
+            "without a fresh receipt do not prematurely climb to Lead"
+        );
+        let cycle = store.list_obligations(Some("w1"), 10).unwrap()[0].cycle;
+        assert_eq!(cycle, 2);
     }
 }

@@ -387,6 +387,26 @@ fn refuse_if_archived(conn: &rusqlite::Connection, thread_id: &str) -> Result<()
     }
 }
 
+pub(crate) fn answer_group_round_on(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    agent_id: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE group_rounds SET lead_acked_at = ?2
+         WHERE thread_id = ?1 AND status = 'open' AND lead_acked_at IS NULL",
+        params![thread_id, now],
+    )?;
+    conn.execute(
+        "UPDATE desk_inbox SET resolved_at = ?2, resolution = 'noop', updated_at = ?2
+         WHERE kind = 'round' AND thread_id = ?1 AND agent_id != ?3
+           AND resolved_at IS NULL AND presented_at IS NULL",
+        params![thread_id, now, agent_id],
+    )?;
+    Ok(())
+}
+
 /// The lead a no-mention post goes to: the configured lead while it is still
 /// a member, else the agent the human last addressed, else the first agent.
 fn resolve_lead(
@@ -1990,20 +2010,7 @@ impl Store {
         now: &str,
     ) -> Result<(), StoreError> {
         let now = ts(now)?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE group_rounds SET lead_acked_at = ?2
-                 WHERE thread_id = ?1 AND status = 'open' AND lead_acked_at IS NULL",
-                params![thread_id, now],
-            )?;
-            conn.execute(
-                "UPDATE desk_inbox SET resolved_at = ?2, resolution = 'noop', updated_at = ?2
-                 WHERE kind = 'round' AND thread_id = ?1 AND agent_id != ?3
-                   AND resolved_at IS NULL AND presented_at IS NULL",
-                params![thread_id, now, agent_id],
-            )
-            .map(|_| ())
-        })
+        self.with_connection(|conn| answer_group_round_on(conn, thread_id, agent_id, &now))
     }
 
     /// Whether the agent's desk has been shown this thread's posts since
@@ -3373,7 +3380,10 @@ mod round_tests {
         );
 
         let a = open_events(&db, "a");
-        assert!(a.is_empty(), "the assigner is not told of its own act: {a:?}");
+        assert!(
+            a.is_empty(),
+            "the assigner is not told of its own act: {a:?}"
+        );
 
         let b = open_events(&db, "b");
         assert_eq!(b.len(), 1);

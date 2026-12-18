@@ -80,120 +80,120 @@ const WEB: Surface = Surface {
 
 const PROCESS: Surface = Surface {
     name: "process",
-    intro: "Manage background processes and file watches.",
+    intro: "Processes and file watches.",
     acts: &[
         fixed(
             "list",
             "manage_process",
             "list",
-            "this session's running background processes (all: true for every one).",
+            "running processes; all includes other sessions.",
         ),
         fixed(
             "log",
             "manage_process",
             "log",
-            "trailing lines of a process's log (id, lines).",
+            "tail a process log.",
         ),
         fixed(
             "wait",
             "manage_process",
             "wait",
-            "block until a process exits or its log matches pattern, up to timeout_seconds; use this instead of sleeping.",
+            "wait for exit or a log match, with timeout; don't sleep.",
         ),
         fixed(
             "kill",
             "manage_process",
             "kill",
-            "terminate a process (id).",
+            "stop a process.",
         ),
         fixed(
             "watch",
             "monitor",
             "add",
-            "watch a file for appended text matching filter (path, label); matches wake you as [file_watch].",
+            "wake on new file text matching filter ([file_watch]).",
         ),
         fixed(
             "unwatch",
             "monitor",
             "remove",
-            "remove a file watch (watch_id, path or label).",
+            "remove a watch by id, path or label.",
         ),
-        fixed("watches", "monitor", "list", "list your file watches."),
+        fixed("watches", "monitor", "list", "list watches."),
     ],
 };
 
 const PRESENT: Surface = Surface {
     name: "present",
-    intro: "Present files or artifacts to the user, or share artifacts.",
+    intro: "Present or share files and artifacts.",
     acts: &[
         act(
             "show",
             "present_file",
-            "show a file to the user; a title makes it a versioned artifact (artifact_id adds a version).",
+            "show the user a file; title creates an artifact, artifact_id adds a version.",
         ),
         act(
             "share",
             "share_artifact",
-            "send an artifact or file to the user, an agent, a group or a channel (to).",
+            "send a file or artifact to the user, an agent, group or channel.",
         ),
     ],
 };
 
 const CANVAS: Surface = Surface {
     name: "canvas",
-    intro: "Free-form HTML canvas (Blitz renderer, max 4000x8000 px, scale 0.25..=3.0). HTML/CSS: block/inline/flex/grid, abs/rel pos, borders/radii, box-shadow, gradients, transforms, inline SVG (explicit fill/font-family on text; no foreignObject or external <use>), raster data:image/* only. No JS, external URLs, filters, animations, sticky, subgrid, non-Latin scripts (emoji ok). Avoid <select>, <input placeholder>, text-overflow:ellipsis, background-clip:text; put frame bg on a full-height wrapper div. Elements use `data-cv-id` (preserved across `set_html`).",
+    intro: "Blitz HTML canvas: max 4000x8000px, scale .25–3. CSS block/inline/flex/grid, abs/rel, borders/radii, shadows, gradients, transforms. Inline SVG: text needs fill/font-family; no foreignObject or external <use>. Raster data:image/* only. No JS, external URLs, filters, animation, sticky, subgrid or non-Latin (emoji OK). Avoid select, input placeholder, text-overflow:ellipsis, background-clip:text. Frame bg: full-height div. set_html keeps data-cv-id.",
     acts: &[
         act(
             "read",
             "canvas_read",
-            "read frames/ops (frame_id, bbox, since_rev).",
+            "read frames or ops.",
         ),
         act(
             "apply",
             "canvas_apply",
-            "apply atomic batch (label, ops[]) -> rev, created_ids, canvas: links.",
+            "atomic ops -> rev, created_ids, canvas: links.",
         ),
         act(
             "thumbnail",
             "canvas_thumbnail",
-            "render frame PNG into context (frame_id, scale 0.25..=3.0).",
+            "render frame PNG into context; scale .25–3.",
         ),
         act(
             "create",
             "canvas_create",
-            "create a new titled canvas (title) -> canvas_id for the other canvas actions.",
+            "create a titled canvas -> canvas_id.",
         ),
         act(
             "list",
             "canvas_list",
-            "list canvases (canvas_id, title, frames, rev, updated_at).",
+            "list canvases (id, title, frames, rev, updated_at).",
         ),
         op(
             "pins",
             "canvas_pins",
-            "list, reply, or resolve frame pins (op: list|reply|resolve).",
+            "list, reply to or resolve pins.",
         ),
     ],
 };
 
 const DELEGATE: Surface = Surface {
     name: "delegate",
-    intro: "Delegate background lanes, cancel them, or list profiles.",
+    intro: "Background lanes and their profiles.",
     acts: &[
         act(
             "run",
             "delegate_task",
-            "start a background lane with a written brief, or message one by lane_id.",
+            "brief a new lane or message one by lane_id.",
         ),
         act(
             "cancel",
             "cancel_delegated_task",
-            "stop a running lane and take its scope back (lane_id, reason).",
+            "stop a lane and retake its scope.",
         ),
         act(
             "profiles",
             "list_profiles",
-            "list inference profiles a lane can run on.",
+            "list lane inference profiles.",
         ),
     ],
 };
@@ -213,111 +213,111 @@ const SKILL: Surface = Surface {
 
 const MESSAGE: Surface = Surface {
     name: "message",
-    intro: "Send direct messages, chat posts, task-room updates, group messages, or push notifications.",
+    intro: "Direct, task-room and group messages or push alerts.",
     acts: &[
         act(
             "send",
             "send_agent_message",
-            "direct message to an agent, the user (human), session:<id> or task:<id>; reaction alone acknowledges.",
+            "DM an agent, human, session:<id> or task:<id>; reaction alone acks.",
         ),
         act(
             "task",
             "post_task_coordination",
-            "post to a task room; to names who must act, urgency urgent interrupts.",
+            "post to a task room; to names who must act, urgent interrupts.",
         ),
         op(
             "group",
             "group_thread",
-            "create or post in group threads, set the lead, add members.",
+            "create or post in groups, set lead, add members.",
         ),
         act(
             "unsend",
             "unsend_message",
-            "unsend your own group post or direct message within 30 minutes; no notice, notifications withdrawn, readers keep what they read.",
+            "unsend your post/DM within 30 min; no notice, alerts withdrawn, reads unchanged.",
         ),
-        act("push", "ping_user", "push-notify the user's phone."),
+        act("push", "ping_user", "notify the user's phone."),
     ],
 };
 
 const READ: Surface = Surface {
     name: "read",
-    intro: "Read chats, threads, boards, group threads, and sessions.",
+    intro: "Read chats, boards and sessions.",
     acts: &[
         act(
             "chats",
             "chats",
-            "your chat threads, most recent first, with unread counts.",
+            "recent chats with unread counts.",
         ),
         act(
             "thread",
             "read_chat",
-            "read one thread (group, room or direct) by thread_id; read.agent reads a direct thread by peer.",
+            "group, room or DM by thread_id; read.agent takes a peer.",
         ),
         act(
             "agent",
             "read_agent_thread",
-            "your direct thread with one agent or human.",
+            "DM with an agent or human.",
         ),
         act(
             "room",
             "read_coordination_thread",
-            "the coordination room's messages.",
+            "room messages.",
         ),
         act("inbox", "read_agent_inbox", "an agent's inbox items."),
         act(
             "board",
             "read_coordination_board",
-            "an agent's board (progress, reports, notes), newest first.",
+            "agent board: recent progress, reports and notes.",
         ),
-        fixed("groups", "group_thread", "list", "list your group threads."),
+        fixed("groups", "group_thread", "list", "your groups."),
         fixed(
             "group",
             "group_thread",
             "read",
-            "read one group thread (thread_id).",
+            "group by thread_id.",
         ),
         act(
             "session",
             "inspect_session",
-            "inspect one session's state and recent activity.",
+            "session state and activity.",
         ),
-        act("sessions", "list_sessions", "recent sessions (50); pass next_offset as offset for more, full for metadata."),
+        act("sessions", "list_sessions", "50 recent sessions; offset=next_offset, full for metadata."),
     ],
 };
 
 const TASK: Surface = Surface {
     name: "task",
-    intro: "Work on, inspect, claim, hand off, or report tasks.",
+    intro: "Inspect and manage tasks.",
     acts: &[
         act(
             "report",
             "report_mission_task",
-            "report your Lead task done, blocked or failed.",
+            "report done, blocked or failed.",
         ),
         act(
             "ledger",
             "task_ledger",
-            "read a task's shared ledger and its version.",
+            "read ledger and version.",
         ),
         act(
             "update",
             "update_task_state",
-            "patch the task ledger (expected_version from ledger).",
+            "patch ledger using its expected_version.",
         ),
         act(
             "pass",
             "pass_turn",
-            "hand the task turn to another agent with done, next and risks.",
+            "pass the turn: done, next, risks.",
         ),
         act(
             "invite",
             "invite_task_agent",
-            "bring a specialist onto your task with a self-contained ask.",
+            "invite a specialist with a full brief.",
         ),
         act(
             "review",
             "submit_review",
-            "give your review verdict: approve or changes with findings.",
+            "approve or request changes with findings.",
         ),
         act(
             "answer",
@@ -332,12 +332,12 @@ const TASK: Surface = Surface {
         act(
             "follow_up",
             "file_follow_up_task",
-            "file a small follow-up task that starts when yours is done.",
+            "file a follow-up that starts after yours.",
         ),
         act(
             "hand_off",
             "hand_off_session",
-            "pass this whole session to another agent.",
+            "hand the whole session to another agent.",
         ),
         act(
             "inspect",
@@ -363,7 +363,13 @@ const TASK: Surface = Surface {
         act(
             "settle",
             "settle_blocked_task",
-            "retry or cancel a blocked task you own.",
+            "retry blocked work or cancel an open task you own.",
+        ),
+        fixed(
+            "cancel",
+            "settle_blocked_task",
+            "cancel",
+            "cancel an open task you own (task_id, reason).",
         ),
     ],
 };
@@ -388,35 +394,35 @@ const CODE: Surface = Surface {
 
 const CALLS: Surface = Surface {
     name: "calls",
-    intro: "Your tool calls: list them, run one again with changes, or choose how you call tools. Direct mode, the default: one call per step, and you see each result. Code mode: a script makes many calls in one round trip and returns only what you need, which saves context and quota on chains, loops and large output; it pauses to show you images and to ask you decisions. Switch when the work changes shape; a session setting overrides your agent-wide one.",
+    intro: "Direct (default): one call per step, each result visible. Code: script calls tools in one round trip, returning only what you need to save context/quota on chains, loops and large output; can pause for images or decisions. Switch as needed; session mode overrides agent mode.",
     acts: &[
         act("list", "calls_list", "recent calls with ids, newest first."),
         act(
             "retry",
             "calls_retry",
-            "run a past call again with some arguments changed.",
+            "retry a call with edited arguments.",
         ),
         act(
             "mode",
             "tool_mode",
-            "show or choose direct calls or code scripts, for this session or all yours, from the next turn.",
+            "show/set direct or code next turn, for this session or all yours.",
         ),
     ],
 };
 
 const WAKE: Surface = Surface {
     name: "wake",
-    intro: "Wakes: once or on a schedule.",
+    intro: "One-off or scheduled wakes.",
     acts: &[
         act(
             "once",
             "schedule_wake",
-            "wake this seat once, in_seconds or in_minutes from now, with a note.",
+            "wake this seat with a note, in seconds or minutes.",
         ),
         op(
             "every",
             "wake_schedule",
-            "recurring wake with a brief (show, set, clear).",
+            "recurring wake with a brief.",
         ),
         op(
             "automation",
@@ -428,11 +434,11 @@ const WAKE: Surface = Surface {
 
 const LOOSE: Surface = Surface {
     name: "loose",
-    intro: "Track and manage Open Threads on your desk.",
+    intro: "Desk Open Threads.",
     acts: &[
-        act("track", "loose_track", "track an Open Thread."),
-        act("list", "loose_list", "list your Open Threads."),
-        act("update", "loose_update", "update one Open Thread."),
+        act("track", "loose_track", "track a thread."),
+        act("list", "loose_list", "list threads."),
+        act("update", "loose_update", "update a thread."),
     ],
 };
 
@@ -540,7 +546,7 @@ const PROGRESS: Surface = Surface {
     acts: &[act(
         "report",
         "progress_report",
-        "what changed since your last update (summary); never wakes the desk.",
+        "quiet delta (summary), or finding when it changes your desk's plan.",
     )],
 };
 
@@ -680,7 +686,7 @@ fn surfaces_for(role: SeatRole) -> &'static [&'static Surface] {
     match role {
         SeatRole::Work => &[
             &PROCESS, &WEB, &PRESENT, &CANVAS, &DELEGATE, &MESSAGE, &READ, &SKILL, &TASK, &WAKE,
-            &CODE, &CALLS, &LOOSE,
+            &CODE, &CALLS, &LOOSE, &PROGRESS,
         ],
         SeatRole::Desk => &[],
         SeatRole::Lane => &[&PROCESS, &WEB, &CANVAS, &SKILL],

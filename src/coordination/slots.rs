@@ -76,6 +76,17 @@ pub struct DeskParallelism {
     pub basis_window: Option<u64>,
 }
 
+pub(crate) fn mark_session_progress_reported_tx(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE session_progress SET last_reported_round = tool_rounds, updated_at = ?2 WHERE session_id = ?1",
+        params![session_id, now],
+    ).map(|_| ())
+}
+
 impl Store {
     /// A manual cap holds as set; an auto cap follows the current window.
     pub fn get_desk_parallelism(
@@ -260,13 +271,7 @@ impl Store {
         now: &str,
     ) -> Result<(), StoreError> {
         let now = normalize_ts(now)?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE session_progress SET last_reported_round = tool_rounds, updated_at = ?2 WHERE session_id = ?1",
-                params![session_id, now],
-            )
-            .map(|_| ())
-        })
+        self.with_connection(|conn| mark_session_progress_reported_tx(conn, session_id, &now))
     }
 }
 

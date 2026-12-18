@@ -296,8 +296,9 @@ fn brief_request_envelope(to: &str, by: &str, request_note: &str) -> String {
         .child(
             "note",
             format!(
-                "{} is handing this session to {to}. Before it switches, write {to}'s handoff brief as your final reply: the goal, the current state (branch, commits, deployed or not, with file and session links), decisions and why, what is open and the next step, and traps to avoid. Check live state where your memory may be stale. Write it for {to}, start no new work, and end your turn; the session switches to {to} when this turn ends.",
-                capitalise(who)
+                "{} is handing this session to {to}. Before it switches, write {to}'s handoff brief as your final reply: the goal, the current state (branch, commits, deployed or not, with file and session links), decisions and why, what is open and the next step, and traps to avoid. {} Check live state where your memory may be stale. Write it for {to}, start no new work, and end your turn; the session switches to {to} when this turn ends.",
+                capitalise(who),
+                crate::prompts::HANDOFF_TEXT,
             ),
         )
         .render()

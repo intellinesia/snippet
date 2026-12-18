@@ -529,7 +529,7 @@ impl Tool for SteerSession {
                 "allow_next_shell": {"type": "boolean"},
                 "resume": {"type": "boolean"},
                 "to_agent": {"type": "string"},
-                "note": {"type": "string"}
+                "note": {"type": "string", "description": crate::prompts::HANDOFF_TEXT}
             }), &["session_id"]),
         }
     }
@@ -1603,7 +1603,7 @@ pub struct CreateMissionTask;
 #[async_trait]
 impl Tool for CreateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string"}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
+        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string","description":crate::prompts::HANDOFF_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: CreateTaskArgs = serde_json::from_value(arguments)?;
@@ -1648,14 +1648,14 @@ struct SettleTaskArgs {
     reason: String,
 }
 
-/// A desk settles a blocked task it owns: run it again or close it.
+/// A desk retries blocked work or cancels a task it owns.
 pub struct SettleBlockedTask;
 #[async_trait]
 impl Tool for SettleBlockedTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "settle_blocked_task".into(),
-            description: "Settle a blocked task you own: action=retry re-queues it for dispatch; action=cancel closes it (reason required).".into(),
+            description: "Retry a blocked task you own, or cancel your open task with a reason. Cancelled work does not retry.".into(),
             input_schema: schema(json!({
                 "task_id": {"type": "string"},
                 "action": {"type": "string", "enum": ["retry", "cancel"]},
@@ -1672,7 +1672,7 @@ impl Tool for SettleBlockedTask {
             .get_task(id)
             .map_err(|e| ToolError::msg(e.to_string()))?
             .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-        if task.status != TaskStatus::Blocked {
+        if args.action == "retry" && task.status != TaskStatus::Blocked {
             return Err(ToolError::msg(format!(
                 "task `{id}` is {:?}, not blocked",
                 task.status
@@ -1718,7 +1718,7 @@ impl Tool for StartTask {
             input_schema: schema(
                 json!({
                     "title": {"type": "string"},
-                    "description": {"type": "string", "description": "the worker's full brief"},
+                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "session": {"type": "string", "description": "existing session id, title fragment or path"},
                     "folder": {"type": "string"},
                     "workspace": {"type": "string", "enum": ["worktree", "folder"]},
@@ -2409,7 +2409,7 @@ impl Tool for DeliverToSession {
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "description": "Session id, title fragment or workspace path; `latest` selects the most recent match."},
-                    "brief": {"type": "string", "description": "the self-contained ask"},
+                    "brief": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "task_id": {"type": "string"},
                     "title": {"type": "string", "description": "optional; board title for a new task"},
                     "verify_mode": {"type": "string", "description": "self, reviewer, lead or user"},
@@ -2468,7 +2468,7 @@ impl Tool for DeliverToSession {
             require_working_agent(&store, id)?;
         }
         let now = now_rfc3339();
-        let task = bind_direct_delivery(
+        let (task, attempt) = bind_direct_delivery(
             &store,
             args.task_id
                 .as_deref()
@@ -2511,11 +2511,11 @@ impl Tool for DeliverToSession {
         );
         let envelope = direct_brief_envelope(&task, brief, &state.workspace, &ledger);
         store
-            .send_task_notice(
+            .send_task_brief(
                 ("agent", lead::SESSION_ID),
                 &session_id,
                 &task.id,
-                "task_brief",
+                attempt,
                 &envelope,
                 &now,
             )
@@ -2539,8 +2539,8 @@ fn bind_direct_delivery(
     title: Option<&str>,
     brief: &str,
     now: &str,
-) -> Result<Task, ToolError> {
-    let task = match task_id {
+) -> Result<(Task, i64), ToolError> {
+    let (task, attempt) = match task_id {
         Some(id) => {
             let current = store
                 .get_task(id)
@@ -2579,7 +2579,7 @@ fn bind_direct_delivery(
                 )));
             }
             store
-                .update_task_by(id, now, "claim", |t| {
+                .update_task_by_with_attempt(id, now, "claim", |t| {
                     t.session_id = session_id.to_string();
                     t.reporting_session = Some(session_id.to_string());
                     t.status = TaskStatus::InProgress;
@@ -2623,7 +2623,7 @@ fn bind_direct_delivery(
             store
                 .create_task(&task)
                 .map_err(|e| ToolError::msg(format!("create task: {e}")))?;
-            task
+            (task, 0)
         }
     };
     let roster = store.list_task_agents(&task.id).unwrap_or_default();
@@ -2649,7 +2649,7 @@ fn bind_direct_delivery(
             now,
         )
         .map_err(|e| ToolError::msg(format!("seat worker: {e}")))?;
-    Ok(task)
+    Ok((task, attempt))
 }
 
 fn direct_brief_envelope(task: &Task, brief: &str, workspace: &str, ledger: &str) -> String {
@@ -2684,7 +2684,7 @@ impl Tool for FileFollowUpTask {
             input_schema: schema(
                 json!({
                     "title": {"type": "string"},
-                    "description": {"type": "string", "description": "the goal, what done looks like, and the context it needs"},
+                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "session_id": {"type": "string", "description": "optional; the session to run it in. Defaults to this one"},
                     "after_current": {"type": "boolean", "description": "default true: wait until the task you hold is done"},
                     "agent_id": {"type": "string", "description": "optional; a specialist to offer it to"}
@@ -3286,7 +3286,7 @@ impl Tool for TransferMissionTaskLease {
                 json!({
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string"},
-                    "next": {"type": "string", "description": "What the agent taking over should do"}
+                    "next": {"type": "string", "description": crate::prompts::HANDOFF_TEXT}
                 }),
                 &["task_id", "to_agent_id"],
             ),
@@ -3507,7 +3507,21 @@ impl Tool for CancelMissionTask {
             store
                 .send_task_notice(sender, session, task_id, "task_cancelled", &body, &now)
                 .map_err(|e| ToolError::msg(format!("notify worker: {e}")))?;
-            if session_is_running(&store, session) {
+            // Sessions may be reused. Cancelling one task is not permission to
+            // stop a different task that now owns the running session.
+            let other_work = store
+                .list_tasks(None, Some(&TaskStatus::InProgress))
+                .map(|tasks| {
+                    tasks.iter().any(|task| {
+                        task.id != task_id
+                            && crate::conversations::canonical_session_id(
+                                task.reporting_session
+                                    .as_deref()
+                                    .unwrap_or(&task.session_id),
+                            ) == crate::conversations::canonical_session_id(session)
+                    })
+                });
+            if session_is_running(&store, session) && matches!(&other_work, Ok(false)) {
                 stopped = match interrupt_session(
                     session,
                     &format!("task {task_id} cancelled: {reason}"),
@@ -3518,6 +3532,12 @@ impl Tool for CancelMissionTask {
                     Ok(_) => json!(session),
                     Err(e) => json!({"session": session, "error": e.to_string()}),
                 };
+            } else if session_is_running(&store, session) {
+                stopped = json!({"session":session, "error":if other_work.is_ok() {
+                    "The session was left running for another active task."
+                } else {
+                    "Could not verify that stopping the session would leave other tasks alone."
+                }});
             }
         }
         let released: Vec<String> = store
@@ -5060,6 +5080,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desk_can_cancel_its_queued_work_without_touching_another_desks_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let db = Store::open(&path).unwrap();
+        for (id, owner) in [("mac", "design"), ("android", "mobile")] {
+            db.create_task(&Task::dispatched_to(
+                id.into(),
+                "worker".into(),
+                id.into(),
+                "work".into(),
+                vec![],
+                HandoffMode::Resume,
+                "agent",
+                owner,
+                "2026-01-01T00:00:00Z".into(),
+            ))
+            .unwrap();
+        }
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("inbox-design")
+            .with_agent_id("design")
+            .with_store_path(path);
+        assert!(
+            SettleBlockedTask
+                .execute(
+                    &ctx,
+                    json!({"task_id":"android","action":"cancel","reason":"Mac only"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            SettleBlockedTask
+                .execute(&ctx, json!({"task_id":"mac","action":"retry"}),)
+                .await
+                .is_err()
+        );
+        // The hard-cap wrap-up alias must lower to an owned cancellation,
+        // even if a caller tries to supply a different action.
+        let (tool, args) = crate::surface::lower_dotted(
+            "task.cancel",
+            &json!({"task_id":"mac","action":"retry","reason":"Mobile only now"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tool, "settle_blocked_task");
+        assert_eq!(args["action"], "cancel");
+        SettleBlockedTask.execute(&ctx, args).await.unwrap();
+        assert_eq!(
+            db.get_task("mac").unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
+        assert_eq!(
+            db.get_task("android").unwrap().unwrap().status,
+            TaskStatus::Todo
+        );
+    }
+
+    #[tokio::test]
     async fn cancel_needs_a_reason_tells_the_worker_and_releases_waiters() {
         let dir = tempfile::tempdir().unwrap();
         let db = Store::open(dir.path().join("snippet.db")).unwrap();
@@ -5177,7 +5257,7 @@ mod tests {
         })
         .unwrap();
 
-        let bound = bind_direct_delivery(
+        let (bound, _) = bind_direct_delivery(
             &db,
             Some("t-q"),
             "s-new",
@@ -5200,22 +5280,33 @@ mod tests {
         assert_eq!(roster[0].status, "active");
         assert_eq!(roster[0].work_session_id.as_deref(), Some("s-new"));
 
-        let filed = bind_direct_delivery(
+        let brief = concat!(
+            "Fix the header\n\n",
+            "Constraints\n",
+            "- Preserve [the spec](https://example.test/ui?a=1&b=2).\n",
+            "- Keep the existing layout at widths < 400px.\n\n",
+            "Verify\n",
+            "- Check the narrow layout and attach a screenshot.",
+        );
+        let (filed, _) = bind_direct_delivery(
             &db,
             None,
             "s-new",
             "snippet",
             None,
-            "Fix the header\nmore detail",
+            brief,
             "2026-01-01T00:00:02Z",
         )
         .unwrap();
         assert_eq!(filed.title, "Fix the header");
         assert_eq!(filed.reporting_session.as_deref(), Some("s-new"));
         assert_eq!(db.list_task_agents(&filed.id).unwrap()[0].status, "active");
-        assert!(
-            direct_brief_envelope(&filed, "Fix the header", "/w", "")
-                .contains(&format!("task.report (task_id {})", filed.id))
+        let envelope = direct_brief_envelope(&filed, brief, "/w", "");
+        assert!(envelope.contains(&format!("task.report (task_id {})", filed.id)));
+        assert_eq!(
+            crate::envelope::child(&envelope, "scope").as_deref(),
+            Some(brief),
+            "delivery must not flatten authored breaks, requirements or source links"
         );
 
         let mut blocked = queued.clone();

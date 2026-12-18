@@ -98,6 +98,7 @@ struct Registry {
 struct Control {
     enabled: bool,
     passive_api_key: Option<Arc<str>>,
+    passive_proposals: bool,
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -106,6 +107,7 @@ struct Capabilities {
     enabled: bool,
     media_ready: bool,
     passive_input_ready: bool,
+    passive_proposals_ready: bool,
     modes: [Mode; 3],
     providers: [Provider; 1],
     gemini_model: &'static str,
@@ -124,15 +126,20 @@ pub(super) fn router() -> Router<Shared> {
         } else {
             None
         };
-    router_with_config(enabled, passive_api_key)
+    let passive_proposals = std::env::var("SNIPPET_VOICE_PASSIVE_PROPOSALS").as_deref() == Ok("1");
+    router_with_config(enabled, passive_api_key, passive_proposals)
 }
 
 #[cfg(test)]
 fn router_with_flag(enabled: bool) -> Router<Shared> {
-    router_with_config(enabled, None)
+    router_with_config(enabled, None, false)
 }
 
-fn router_with_config(enabled: bool, passive_api_key: Option<Arc<str>>) -> Router<Shared> {
+fn router_with_config(
+    enabled: bool,
+    passive_api_key: Option<Arc<str>>,
+    passive_proposals: bool,
+) -> Router<Shared> {
     Router::new()
         .route("/voice/v1/capabilities", get(capabilities))
         .route("/voice/v1/rooms", post(open_room))
@@ -142,6 +149,7 @@ fn router_with_config(enabled: bool, passive_api_key: Option<Arc<str>>) -> Route
         .layer(Extension(Control {
             enabled,
             passive_api_key,
+            passive_proposals,
             registry: Default::default(),
         }))
 }
@@ -151,6 +159,9 @@ async fn capabilities(Extension(control): Extension<Control>) -> Json<Capabiliti
         enabled: control.enabled,
         media_ready: false,
         passive_input_ready: control.enabled && control.passive_api_key.is_some(),
+        passive_proposals_ready: control.enabled
+            && control.passive_api_key.is_some()
+            && control.passive_proposals,
         modes: [Mode::Direct, Mode::Group, Mode::Ambient],
         providers: [Provider::GeminiLive],
         gemini_model: super::voice_duplex_wire::MODEL,
@@ -401,7 +412,12 @@ async fn passive_audio(
             };
             // On scope loss, let the actor observe revocation, drop its
             // provider, and send the same safe ended status as explicit stop.
-            let actor = super::voice_passive_input::run(socket, api_key, revoked);
+            let actor = super::voice_passive_input::run(
+                socket,
+                api_key,
+                revoked,
+                control.passive_proposals,
+            );
             tokio::pin!(actor);
             tokio::select! {
                 biased;
@@ -562,6 +578,7 @@ mod tests {
         assert_eq!(disabled_caps["enabled"], false);
         assert_eq!(disabled_caps["media_ready"], false);
         assert_eq!(disabled_caps["passive_input_ready"], false);
+        assert_eq!(disabled_caps["passive_proposals_ready"], false);
         assert_eq!(disabled_caps["gemini_model"], "gemini-live-duplex-1");
         let body = serde_json::json!({"mode":"group","provider":"gemini_live","group_id":group.id})
             .to_string();
@@ -593,6 +610,26 @@ mod tests {
             request(&enabled_app, "POST", &close_url, "").await.1["state"],
             "closed"
         );
+    }
+
+    #[tokio::test]
+    async fn proposal_capability_requires_usable_passive_configuration_and_separate_opt_in() {
+        let daemon = Arc::new(super::super::tests::test_daemon());
+        for (enabled, key, proposals, expected) in [
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            let app = router_with_config(
+                enabled,
+                key.then(|| Arc::from("not-a-provider-key")),
+                proposals,
+            )
+            .with_state(daemon.clone());
+            let (_, caps) = request(&app, "GET", "/voice/v1/capabilities", "").await;
+            assert_eq!(caps["passive_proposals_ready"], expected);
+        }
     }
 
     #[test]
@@ -629,7 +666,7 @@ mod tests {
         let mut daemon = super::super::tests::test_daemon();
         daemon.token = "fixture-token".into();
         let daemon = Arc::new(daemon);
-        let app = router_with_config(true, Some(Arc::from("not-a-provider-key")))
+        let app = router_with_config(true, Some(Arc::from("not-a-provider-key")), false)
             .layer(axum::middleware::from_fn_with_state(
                 daemon.clone(),
                 super::super::require_token,

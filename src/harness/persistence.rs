@@ -45,7 +45,19 @@ impl CodingHarness {
             state.history_rewritten = true;
         }
         repair_unanswered_tool_events(&mut state.events, 0);
-        if Self::has_pending_approval_event(&state)
+        // The process-local approval receiver was lost on restart. Preserve
+        // persisted questions, but don't leave the queue behind a tool call
+        // that is already interrupted and can no longer be approved.
+        let abandoned_approval = state.status == HarnessStatus::WaitingForInput
+            && state.pending_question.is_none()
+            && matches!(
+                state.why.as_ref(),
+                Some(StatusWhy::Approval | StatusWhy::Vault)
+            );
+        if abandoned_approval {
+            self.record_outdated_approval(&mut state, "system", "restart");
+            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Restarted));
+        } else if Self::has_pending_approval_event(&state)
             && state.status != HarnessStatus::WaitingForInput
         {
             self.record_outdated_approval(&mut state, "human", "app");
@@ -63,6 +75,8 @@ impl CodingHarness {
             });
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
+            self.persist_state(&mut state).await?;
+        } else if abandoned_approval {
             self.persist_state(&mut state).await?;
         }
         Ok(state)
@@ -389,6 +403,11 @@ impl CodingHarness {
                     on_busy(|| store.append_conversation_events(&id, &state.events[from..], &now))
                         .await?;
                 }
+            }
+            if let Some((run_id, status, summary)) = crate::recurring::settled_attempt(state) {
+                let at = Utc::now().timestamp();
+                on_busy(|| store.settle_recurring_attempt(run_id, &id, status, Some(&summary), at))
+                    .await?;
             }
             if has_new_decision {
                 crate::session::emit_device_event(serde_json::json!({

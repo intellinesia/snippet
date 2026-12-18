@@ -42,7 +42,7 @@ Google does not document a Duplex generation-off setting for passive listening.
   live turn, the documented silence frames may be necessary to maintain Duplex
   inference; account for them in the same cap. Show degraded status rather than
   silently reverting to a second protocol.
-  [Google Live Interactions guide](https://aistudio.google.com/docs/live-api/live-interactions.md)
+  [Google Live Interactions guide](https://aistudio.google.com/docs/live-api/live-interactions)
 
 ## Code boundaries and gates
 
@@ -104,3 +104,40 @@ whether to ignore, take a note, hand off, or ask for recording approval. It is
 not yet wired to the foreground Passive transport. Active and group media and
 new recording capture are also not wired; these draft changes are for testing,
 not production parity.
+
+## Passive proposal smoke test (draft only)
+
+Use the existing opt-in Passive microphone settings and, on the daemon, set
+`SNIPPET_VOICE_PASSIVE_PROPOSALS=1` in addition to the voice-room, Passive input,
+and Gemini key settings above. The capabilities endpoint advertises
+`passive_proposals_ready` only when both experiments and the key are configured.
+An ordinary Passive mic session with this flag off is unchanged.
+
+- The foreground-only test declares one proposal function using the [Gemini
+  Live Interactions wire events][duplex-wire]. Duplex may call it silently; the
+  daemon validates one short plain-text paraphrase and gives a fixed function
+  result. It never runs a desk tool or feeds a verdict back as conversation.
+- On the authorized Passive socket, `provider_ready` means a provider handshake
+  and first PCM send succeeded; `provider_idle` means the provider socket was
+  dropped and waits for new activity. The only content event is
+  `{"type":"proposal","note":"..."}`. Keep it in memory, never as a transcript or
+  in chat. The
+  daemon limits notes to 240 characters and 12 per room, suppresses duplicates,
+  and drops pending previews on cancellation. Passive still discards audio.
+- Consent with everyone present, then speak some Hindi/English side chatter or
+  play a brief TV clip. Expect no useful suggestion. Say a clear commitment
+  without addressing the app (e.g. “I need to send the draft to my team by
+  Tuesday”). Look for at most one short proposal, never playback, desk activity,
+  a saved recording, or a transcript. Stop and verify capture and previews
+  clear. Repeat using navigation, backgrounding, and a new room. A false or
+  missing proposal is a model-quality finding, not a verified task. The
+  initial ready event still means the daemon mic lease is ready, not that
+  Gemini received speech.
+- Verify on a real phone with a Gemini-enabled daemon before wider use. The
+  wire/socket tests use a fake provider. The request sets `store: false`;
+  that is not a promise about provider handling or retention. See provider
+  terms. Google's guidance says not to use Duplex 1 in always-on applications;
+  this test is explicit, foreground, visible, bounded, and not evidence of
+  permanent background support, per-agent listening, or production parity.
+
+[duplex-wire]: https://aistudio.google.com/docs/live-api/live-interactions#tools

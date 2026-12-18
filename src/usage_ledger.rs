@@ -388,15 +388,6 @@ impl AgentModel for MeteredModel {
 mod tests {
     use super::*;
 
-    fn usage(read: u64) -> TokenUsage {
-        TokenUsage {
-            prompt_tokens: 50_000,
-            completion_tokens: 1,
-            cache_read_tokens: read,
-            ..TokenUsage::default()
-        }
-    }
-
     #[test]
     fn resume_context_is_the_prompt_without_counting_cache_twice() {
         let store = Store::open_in_memory().unwrap();

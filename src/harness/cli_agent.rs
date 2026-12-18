@@ -2843,7 +2843,7 @@ impl CodingHarness {
                 && outbox.is_empty()
                 && !state.queued_inputs.is_empty()
             {
-                let held: Vec<QueuedInput> = std::mem::take(&mut state.queued_inputs);
+                let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
                     let text = item.text;
                     if i == 0 {
@@ -3365,7 +3365,7 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::SteerQueued(id) => {
-                            let Some(text) = take_queued(&mut state, &id) else {
+                            let Some(text) = take_steerable_queued(&mut state, &id) else {
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
                             };
@@ -6287,36 +6287,19 @@ mod preamble_tests {
     use super::{CliKind, tool_prompt_preamble};
 
     #[test]
-    fn each_preamble_names_its_runtime_and_stays_small() {
+    fn cli_preambles_include_the_provider_tool_protocol_and_stay_small() {
         let cases: [(CliKind, &[&str]); 3] = [
             (
                 CliKind::ClaudeCode,
-                &[
-                    "Claude Code",
-                    "stream-json",
-                    "/compact",
-                    "mcp__snippet__bash",
-                ],
+                &["stream-json", "/compact", "mcp__snippet__bash"],
             ),
             (
                 CliKind::Devin,
-                &[
-                    "`devin acp`",
-                    "AGENTS.md",
-                    "own context compaction",
-                    "mcp_call_tool",
-                    "arguments",
-                ],
+                &["`devin acp`", "mcp_call_tool", "\"arguments\""],
             ),
             (
                 CliKind::Antigravity,
-                &[
-                    "`agy acp`",
-                    "own context compaction",
-                    "mcp_snippet_bash",
-                    "view_file",
-                    ".gemini",
-                ],
+                &["`agy acp`", "mcp_snippet_bash", "view_file", ".gemini"],
             ),
         ];
         for (kind, facts) in cases {
