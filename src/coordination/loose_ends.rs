@@ -9,6 +9,7 @@ const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
      AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
           OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))";
 const LATEST_TEXT_LIMIT: usize = 280;
+const DEFAULT_CHECK_HOURS: i64 = 12;
 const STATES: &[&str] = &["open", "tasked", "asked", "done", "dropped", "dormant"];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenThread {
@@ -128,7 +129,7 @@ pub(crate) struct OpenThreadReplyBinding {
 
 /// Bind an eligible human reply to exactly one live ask, inside the caller's
 /// desk-inbox transaction. The transition is deliberately narrow: the user has
-/// replied, not chosen Do/Later/Drop, so the owner gets a fresh check in 24h
+/// replied, not chosen Do/Later/Drop, so the owner gets a fresh check in 12h
 /// and no textual decision is inferred.
 pub(crate) fn bind_open_thread_reply_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -185,7 +186,8 @@ pub(crate) fn bind_open_thread_reply_tx(
     let base = DateTime::parse_from_rfc3339(now)
         .map_err(|_| rusqlite::Error::InvalidQuery)?
         .to_utc();
-    let due = (base + Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let due = (base + Duration::hours(DEFAULT_CHECK_HOURS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let new_version = item.version + 1;
     let changed = tx.execute(
         "UPDATE open_threads SET state='open',phase='scheduled',next_check_at=?2,reply_message=?3,
@@ -330,7 +332,7 @@ fn track_open_thread_origin_tx(
     let default_due = (DateTime::parse_from_rfc3339(now)
         .map_err(|_| rusqlite::Error::InvalidQuery)?
         .to_utc()
-        + Duration::hours(24))
+        + Duration::hours(DEFAULT_CHECK_HOURS))
     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let origin: Option<(Option<String>, i64)> = tx
         .query_row(
@@ -711,8 +713,9 @@ impl Store {
         }
         let id = format!("le-{}", Uuid::new_v4());
         let default_due = norm(
-            &(DateTime::parse_from_rfc3339(&now).unwrap().to_utc() + Duration::hours(24))
-                .to_rfc3339(),
+            &(DateTime::parse_from_rfc3339(&now).unwrap().to_utc()
+                + Duration::hours(DEFAULT_CHECK_HOURS))
+            .to_rfc3339(),
         )?;
         self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
@@ -4012,6 +4015,56 @@ mod tests {
                 .is_empty(),
             "a second sweep in the same local day must not duplicate the row"
         );
+    }
+
+    #[test]
+    fn default_follow_up_is_twelve_hours_and_explicit_check_in_wins() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let plain = store
+            .track_open_thread("a", "plain", None, None, None, now, "plain-key")
+            .unwrap();
+        assert_eq!(plain.next_check_at, "2026-12-15T22:00:00Z");
+        assert_eq!(plain.snoozes, 0);
+        let custom = store
+            .track_open_thread_with_check(
+                "a",
+                "custom",
+                None,
+                None,
+                None,
+                now,
+                "custom-key",
+                Some("2026-12-17T10:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(custom.next_check_at, "2026-12-17T10:00:00Z");
+        seed_review_candidate(&store, "a", "msg-origin", "in-01", now, "follow up");
+        let origin = store
+            .track_open_thread_origin_with_check(
+                "a",
+                "origin",
+                None,
+                "msg-origin",
+                "origin-key",
+                now,
+                None,
+            )
+            .unwrap();
+        assert_eq!(origin.next_check_at, "2026-12-15T22:00:00Z");
+        seed_review_candidate(&store, "a", "msg-custom", "in-02", now, "later");
+        let origin_custom = store
+            .track_open_thread_origin_with_check(
+                "a",
+                "origin custom",
+                None,
+                "msg-custom",
+                "origin-custom-key",
+                now,
+                Some("2026-12-16T09:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(origin_custom.next_check_at, "2026-12-16T09:00:00Z");
     }
 
     #[test]

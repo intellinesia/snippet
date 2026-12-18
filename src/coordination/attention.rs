@@ -1697,7 +1697,7 @@ mod tests {
             after.reply_message.as_deref(),
             Some(reply.event_id.as_str())
         );
-        assert_eq!(after.next_check_at, "2026-12-16T12:20:00Z");
+        assert_eq!(after.next_check_at, "2026-12-16T00:20:00Z");
         assert!(after.asked_message.is_none());
         assert_eq!(store.open_thread_needs_you_count("acra").unwrap(), 0);
         assert_eq!(
