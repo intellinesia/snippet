@@ -1147,6 +1147,16 @@ impl Daemon {
             LoopInput::UserMessage(text) => {
                 LoopInput::UserMessage(self.with_transcripts(text).await)
             }
+            LoopInput::Queue(item)
+                if item.id.starts_with("checklist:")
+                    && crate::envelope::is(
+                        &item.text,
+                        crate::coordination::checklist_notice::TAG,
+                    ) =>
+            {
+                // This is already a structured internal contract, not an upload.
+                LoopInput::Queue(item)
+            }
             LoopInput::Queue(mut item) => {
                 item.text = self.with_transcripts(item.text).await;
                 LoopInput::Queue(item)

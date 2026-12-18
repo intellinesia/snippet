@@ -3998,7 +3998,7 @@ const HANDOFF_SUMMARY_CHARS: usize = 600;
 fn overflow_refusal(route: &str, id: &str) -> String {
     match route {
         "delegate" => format!(
-            "Not deferred: overflow policy `delegate` routes `{id}` to a work session. Delegate it now: `session.create` then `task.start ... re={id}`."
+            "Not deferred: overflow policy `delegate` routes `{id}` to work. For a confirmed follow-up to an active task you created, add it with `task.checklist ... re={id}`. Otherwise use `session.create` then `task.start ... re={id}`."
         ),
         _ => format!(
             "Not deferred: overflow policy `answer` requires an answer to `{id}` now. Reply with re={id}, or event.noop if it needs nothing."
@@ -4067,7 +4067,7 @@ async fn route_overflow(
 }
 
 enum OverflowPlace {
-    Session(String),
+    Task(Box<crate::coordination::Task>, String),
     Home(std::path::PathBuf),
 }
 
@@ -4085,7 +4085,8 @@ fn works_on(seat: &crate::coordination::TaskAgent, agent: &str) -> bool {
         && seat.role != "reviewer"
 }
 
-/// Only explicit task or thread context, or the agent's own home, is a safe place to start work unasked.
+/// A task room identifies one job. A matching requester DM links context, not
+/// scope: do not add to an arbitrary ticket just because it came from that DM.
 fn overflow_place(
     ctx: &ToolContext,
     db: &Store,
@@ -4098,47 +4099,23 @@ fn overflow_place(
             event.kind
         ));
     }
-    let threads: Vec<&str> = [event.thread_id.as_deref(), event.reply_thread.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|t| !t.trim().is_empty())
-        .collect();
-    for thread in &threads {
-        let Some(task) = db.get_task_by_thread(thread).ok().flatten() else {
-            continue;
-        };
-        let seat = db
+    if let Some(thread) = event.thread_id.as_deref()
+        && let Some(task) = db.get_task_by_thread(thread).map_err(|e| e.to_string())?
+        && let Some(seat) = db
             .list_task_agents(&task.id)
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|a| works_on(a, agent));
-        if let Some(seat) = seat {
-            let session = seat
-                .work_session_id
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(task.session_id);
-            if is_work_session(&session) {
-                return Ok(OverflowPlace::Session(session));
-            }
-        }
-    }
-    if let Some(work) = db
-        .desk_work_sessions(agent, 50)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|w| {
-            w.reply_thread
-                .as_deref()
-                .is_some_and(|r| threads.contains(&r))
-                && is_work_session(&w.session_id)
-                && db
-                    .list_task_agents(&w.task_id)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|a| works_on(a, agent))
-        })
+            .find(|a| works_on(a, agent))
     {
-        return Ok(OverflowPlace::Session(work.session_id));
+        let session = seat
+            .work_session_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| task.reporting_session.clone())
+            .unwrap_or_else(|| task.session_id.clone());
+        if !is_work_session(&session) {
+            return Err("this task room does not have a work session".into());
+        }
+        return Ok(OverflowPlace::Task(Box::new(task), session));
     }
     let root = crate::coordination::agents_root(
         &ctx.lead_root()
@@ -4146,11 +4123,12 @@ fn overflow_place(
     );
     match crate::coordination::AgentHome::new(root, agent) {
         Ok(home) if home.root().is_dir() => Ok(OverflowPlace::Home(home.root().to_path_buf())),
-        _ => Err("no task, thread session or agent home to place it in".into()),
+        _ => Err("no task room or agent home to place it in".into()),
     }
 }
 
-/// Same effect as the desk calling `task.start ... re=<id>` itself.
+/// Route a task-room commitment to its existing work, or start independent
+/// work in a fresh session in the desk's own home.
 async fn delegate_overflow(
     ctx: &ToolContext,
     db: &Store,
@@ -4158,7 +4136,29 @@ async fn delegate_overflow(
     event: &crate::coordination::desk_inbox::DeskEvent,
     now: &str,
 ) -> Result<ToolResult, String> {
-    let place = overflow_place(ctx, db, agent, event)?;
+    let path = match overflow_place(ctx, db, agent, event)? {
+        OverflowPlace::Task(task, session) => {
+            let (checklist, saved) = db
+                .append_overflow_commitment(&task.id, agent, &event.id, now)
+                .map_err(|e| e.to_string())?;
+            if let Some(saved) = saved {
+                crate::session::emit_device_event(json!({
+                    "kind": "coordination_event", "event": saved,
+                }));
+            }
+            return Ok(ToolResult::success(json!({
+                "routed": "delegate",
+                "event_id": event.id,
+                "task_id": task.id,
+                "session_id": session,
+                "link": format!("[{}](task:{})", task.title, task.id),
+                "placed_in": "task session",
+                "checklist_revision": checklist.revision,
+                "note": "Added to the existing task's checklist and acknowledged this event. End this turn now.",
+            })));
+        }
+        OverflowPlace::Home(path) => path,
+    };
     let headline: String = event
         .summary
         .lines()
@@ -4184,24 +4184,19 @@ async fn delegate_overflow(
         "Desk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
         event.id, event.kind
     );
-    let mut args = json!({
+    let isolation = if path.join(".git").exists() {
+        "worktree"
+    } else {
+        "folder"
+    };
+    let args = json!({
         "title": format!("Overflow: {headline}"),
         "description": description,
         "verify_mode": "self",
+        "folder": path.display().to_string(),
+        "workspace": isolation,
+        "force_new": true,
     });
-    match &place {
-        OverflowPlace::Session(id) => args["session"] = json!(id),
-        OverflowPlace::Home(path) => {
-            let isolation = if path.join(".git").exists() {
-                "worktree"
-            } else {
-                "folder"
-            };
-            args["folder"] = json!(path.display().to_string());
-            args["workspace"] = json!(isolation);
-            args["force_new"] = json!(true);
-        }
-    }
     let started = crate::mission_tools::StartTask
         .execute(ctx, args)
         .await
@@ -4216,7 +4211,7 @@ async fn delegate_overflow(
         "task_id": data["task_id"],
         "session_id": data["session_id"],
         "link": data["link"],
-        "placed_in": match place { OverflowPlace::Session(_) => "task session", OverflowPlace::Home(_) => "agent home" },
+        "placed_in": "agent home",
         "note": "Not deferred: started as a task and acked on your desk; its report arrives as an event. End this turn now.",
     })))
 }
@@ -7448,6 +7443,46 @@ mod group_round_tool_tests {
         let out = overflow(room.id.clone()).await;
         assert_eq!(out["placed_in"], "task session", "{out}");
         assert_eq!(out["session_id"], json!(task.session_id));
+        assert_eq!(out["task_id"], json!(task.id));
+        let checklist = db.task_checklist(&task.id).unwrap();
+        assert_eq!(checklist.items[0].text, "follow up on the task");
+        assert_eq!(checklist.items.len(), 1);
+        assert_eq!(
+            db.list_tasks(Some(&task.session_id), None).unwrap().len(),
+            1
+        );
+        let settled = db.get_desk_event("a", &room.id).unwrap().unwrap();
+        assert_eq!(settled.resolution.as_deref(), Some("ack"));
+        assert!(
+            DeskEventDefer
+                .execute(&ctx, json!({"id": room.id, "in_minutes": 5}))
+                .await
+                .is_err()
+        );
+
+        let ambiguous = db
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "task_report".into(),
+                    thread_id: Some(task.thread_id.clone()),
+                    summary: "work is waiting on an answer".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+        let out = overflow(ambiguous.id.clone()).await;
+        assert!(out["task_id"].is_null(), "{out}");
+        assert!(
+            db.get_desk_event("a", &ambiguous.id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert_eq!(db.task_checklist(&task.id).unwrap().items.len(), 1);
 
         let reviewed = crate::coordination::Task::dispatched_to(
             "rev-1".into(),

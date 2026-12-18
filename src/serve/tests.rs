@@ -788,7 +788,7 @@ fn removed_members_and_quiet_events_wake_no_one() {
 fn queued_task(id: &str, paths: &[&str]) -> crate::coordination::Task {
     crate::coordination::Task::dispatched_to(
         id.into(),
-        "work-1".into(),
+        format!("work-{id}"),
         id.into(),
         "do it".into(),
         paths.iter().map(PathBuf::from).collect(),
@@ -1016,6 +1016,10 @@ async fn a_self_started_task_is_never_offered_back() {
     assert_eq!(offers(&events), 0, "the desk was offered its own task");
 
     // Contrast: a task filed the old way (offered roster) IS offered back.
+    let routed_folder = tempfile::tempdir().unwrap();
+    let routed_session = crate::session::create_blank_session(
+        routed_folder.path(), "Routed work", true, crate::session::WorkspaceMode::Folder,
+    ).unwrap();
     let lead_ctx = crate::tools::ToolContext::lead(dir.path())
         .unwrap()
         .with_store_path(dir.path().join("snippet.db"))
@@ -1025,7 +1029,7 @@ async fn a_self_started_task_is_never_offered_back() {
         serde_json::json!({
             "title": "routed task",
             "description": "brief",
-            "session": session.id,
+            "session": routed_session.id,
             "agent_id": "desk-agent",
         }),
     )
@@ -1071,7 +1075,7 @@ async fn a_blocked_self_started_task_starts_without_an_offer() {
     .unwrap();
     let blocker = crate::coordination::Task::dispatched_to(
         "blk".into(),
-        session.id.clone(),
+        "blocker-work".into(),
         "blocker".into(),
         "d".into(),
         vec![],
@@ -1227,12 +1231,12 @@ fn task_in_review(store: &crate::store::Store, id: &str) {
         id.into(),
         "T".into(),
         "d".into(),
-        "s1".into(),
+        format!("session-{id}"),
         0,
         "2026-01-01T00:00:00Z".into(),
     );
     task.status = crate::coordination::TaskStatus::InProgress;
-    task.reporting_session = Some("s1".into());
+    task.reporting_session = Some(format!("session-{id}"));
     store.create_task(&task).unwrap();
     store
         .update_task_in(id, "t", |t| {
@@ -1247,6 +1251,46 @@ fn task_in_review(store: &crate::store::Store, id: &str) {
             });
         })
         .unwrap();
+}
+
+#[tokio::test]
+async fn tracked_verdict_needs_the_checklist_version_actually_displayed() {
+    use crate::coordination::{
+        TaskStatus, VerifyMode,
+        checklist::{ChecklistStatus, TaskChecklist},
+    };
+    let d = authed_daemon();
+    task_in_review(&d.store, "tracked");
+    d.store
+        .modify_task_state("tracked", "t", |s| {
+            s.verify_mode = Some(VerifyMode::User);
+            s.checklist = TaskChecklist::new(&["Receipt".into()], "t").unwrap();
+            s.checklist.items[0].status = ChecklistStatus::Done;
+            s.checklist.revision = 3;
+            s.held_checklist_revision = Some(3);
+        })
+        .unwrap();
+    let send = |verdict: &str, revision: Option<u64>| {
+        coordination::task_verdict(
+            State(d.clone()),
+            axum::extract::Path("tracked".to_string()),
+            Json(coordination::TaskVerdictReq {
+                verdict: verdict.to_owned(),
+                checklist_revision: revision,
+                findings: vec!["review".into()],
+            }),
+        )
+    };
+    for verdict in ["approve", "waive", "changes"] {
+        for rev in [None, Some(1)] {
+            assert_eq!(send(verdict, rev).await.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                d.store.get_task("tracked").unwrap().unwrap().status,
+                TaskStatus::InReview
+            );
+        }
+    }
+    assert_eq!(send("approve", Some(3)).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1266,6 +1310,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "maybe".into(),
             findings: vec![],
         }),
@@ -1277,6 +1322,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt2".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "changes".into(),
             findings: vec![],
         }),
@@ -1288,6 +1334,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt2".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "changes".into(),
             findings: vec!["src/a.rs:1 fix it".into()],
         }),
@@ -1303,6 +1350,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -1317,6 +1365,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -1330,6 +1379,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
             State(d.clone()),
             axum::extract::Path(id.to_owned()),
             Json(coordination::TaskVerdictReq {
+                checklist_revision: None,
                 verdict: "waive".into(),
                 findings: vec![],
             }),
@@ -1354,6 +1404,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d),
         axum::extract::Path("nope".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -2126,4 +2177,123 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn task_detail_api_tracks_the_assigned_sessions_checklist() {
+    use crate::coordination::checklist::{Actor, Change, ChecklistStatus, TaskChecklist};
+    use crate::coordination::{Task, TaskStatus};
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    async fn read_task(app: Router, id: &str) -> serde_json::Value {
+        let response = app
+            .oneshot(
+                axum::http::Request::get(format!("/coordination/tasks/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap()
+    }
+
+    const NOW: &str = "2026-12-01T14:30:00Z";
+    let d = Arc::new(test_daemon());
+    let app = super::coordination::router().with_state(d.clone());
+    let legacy = Task::filed_by_human(
+        "legacy".into(),
+        "Older task".into(),
+        "".into(),
+        "other-session".into(),
+        0,
+        NOW.into(),
+    );
+    d.store.create_task(&legacy).unwrap();
+    assert!(
+        read_task(app.clone(), "legacy")
+            .await
+            .get("checklist")
+            .is_none()
+    );
+
+    let mut task = Task::filed_by_human(
+        "contract".into(),
+        "Polish reply UI".into(),
+        "".into(),
+        "worker-one".into(),
+        0,
+        NOW.into(),
+    );
+    task.created_by_kind = "agent".into();
+    task.created_by_id = "desk-one".into();
+    task.status = TaskStatus::InProgress;
+    task.reporting_session = Some("worker-one".into());
+    let list = TaskChecklist::new(&["Reply fits at large text size".into()], NOW).unwrap();
+    d.store
+        .create_task_with_contract(&task, &[], &list)
+        .unwrap();
+    let opened = read_task(app.clone(), "contract").await;
+    let first = &opened["checklist"]["items"][0];
+    let item = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["removed"], false);
+
+    let (progress, event) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Session("worker-one"),
+            Some(list.revision),
+            Some(Change::Progress {
+                id: item.clone(),
+                status: ChecklistStatus::InProgress,
+                note: None,
+            }),
+            NOW,
+        )
+        .unwrap();
+    let event = event.unwrap();
+    assert_eq!(event.event_type, "task.checklist_updated");
+    assert_eq!(event.payload["task_id"], task.id);
+    assert_eq!(
+        read_task(app.clone(), "contract").await["checklist"]["items"][0]["status"],
+        "in_progress"
+    );
+
+    let (expanded, _) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Desk("desk-one"),
+            Some(progress.revision),
+            Some(Change::Add("Verify the same layout on desktop".into())),
+            NOW,
+        )
+        .unwrap();
+    let (done, _) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Session("worker-one"),
+            Some(expanded.revision),
+            Some(Change::Progress {
+                id: item.clone(),
+                status: ChecklistStatus::Done,
+                note: Some("Phone widget test passed".into()),
+            }),
+            NOW,
+        )
+        .unwrap();
+    let updated = read_task(app, "contract").await;
+    assert_eq!(updated["checklist"]["revision"], done.revision);
+    assert_eq!(updated["checklist"]["items"][0]["id"], item);
+    assert_eq!(updated["checklist"]["items"][0]["status"], "done");
+    assert_eq!(
+        updated["checklist"]["items"][0]["note"],
+        "Phone widget test passed"
+    );
+    assert_eq!(updated["checklist"]["items"][1]["status"], "pending");
+    assert_eq!(updated["status"], "in_progress");
 }

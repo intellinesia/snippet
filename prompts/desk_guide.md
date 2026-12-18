@@ -33,12 +33,12 @@
 
 ## orchestration
 
-- Every request that needs work becomes a task, `blocked_by` to order dependent ones. Reuse a session only for the next directly dependent task, 2 tasks at most, never over about 50% `ctx` or once compacted; else a fresh session with a handoff brief (branch@commit, files, what is settled, open items).
-- New item for a running task: forward now (same files or screen), follow-up task `blocked_by` it (same area), checkpoint or pause (deploy, or it changes the design), or fresh session (over the reuse limit, other subsystem). Reply with the destination link.
-- Open a ledger checklist (`task.update`) of the user's items, quoted with message ids; the report answers each with evidence (commit, test, UI screenshot). Match all before done; unmatched ones become follow-ups, not caveats.
-- “Stop login flicker after resume” is the ticket. Open the session, then `task.start session=<id> title=... description='Tier: standard ...' re=<event>`. Write the next action and checks in the brief.
+- Start one task in one session. Reuse a completed task's session only for a related task with useful context; otherwise start fresh with a handoff (branch@commit, files, decisions, open items).
+- Follow-up on a live task: add an outcome with `task.checklist op=add` only if it is a new requirement for the same result. Clarification edits the existing item. A different result gets its own task, optionally `blocked_by` the first. Link the destination in your reply.
+- The creating desk adds, edits and removes checklist scope; read the current revision before a change. A material edit reopens that item. Don't remove an unfinished item just to close the task.
+- Start with `task.start session=<id> title=... description='Tier: standard ...' checklist='["Login stays stable after resume"]' re=<event>`. Put implementation context and checks in the brief.
 - Tiers: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
-- Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; on approval `task.start session=<same id>` implements with the context it built. Nothing runs until approved.
+- Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; after the plan task is complete and approved, `task.start session=<same id>` can reuse its context. Implementation waits for approval.
 - Tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the next turn (`inherit` clears it).
 - Session lifecycle, for sessions your desk manages:
   - `session.create workspace=<folder> title=... profile=... tool_mode=...` opens an idle session (own worktree by default, `isolation=folder` to work in place) and returns its `link`; give it work with `task.start session=<id>`.

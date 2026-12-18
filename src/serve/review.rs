@@ -50,6 +50,10 @@ pub(super) fn review_brief(
     } else {
         "submit_review"
     };
+    let revision = state
+        .held_checklist_revision
+        .map(|v| format!(", checklist_revision {v}"))
+        .unwrap_or_default();
     let room = if seated {
         format!("read.room with thread_id `task:{}`", task.id)
     } else {
@@ -67,10 +71,14 @@ pub(super) fn review_brief(
          3. Are there tests for new behaviour, and do they pass?\n\
          4. Anything unsafe, hard-coded or fragile; any claim in the report the diff does not support.\n\
          5. Content work: does it fit the audience, length, tone and definition of good in the ledger? Would its real reader accept it? For ideas and proposals, is each one specific and worth paying for?\n\n\
-         Finish by calling {review_tool} (task_id {id}): verdict approve only if the scope is delivered and the report holds up, and say what you ran; otherwise changes with one finding per problem (file:line, what is wrong, what to do).",
+         Finish by calling {review_tool} (task_id {id}{revision}): verdict approve only if the scope is delivered and the report holds up, and say what you ran; otherwise changes with one finding per problem (file:line, what is wrong, what to do).",
         title = task.title,
         id = task.id,
-        ledger = state.render(true),
+        ledger = format!(
+            "{}{}",
+            state.render(true),
+            crate::review_tools::review_checklist(&state.checklist)
+        ),
         summary = report.summary,
         workspace = workspace.display(),
     )
@@ -224,6 +232,7 @@ async fn review_due(
         });
         return;
     }
+    let contract = crate::review_tools::review_checklist(&state.checklist);
     match action {
         ReviewDue::Nudge => {
             let nudges = state.review_nudges + 1;
@@ -239,7 +248,7 @@ async fn review_due(
                 .attr("task_id", &task.id)
                 .attr("title", &task.title)
                 .attr("in_review_minutes", age_minutes.to_string())
-                .child("report", report)
+                .child("report", format!("{report}{contract}"))
                 .child("note", format!("No verdict has arrived. {tool} takes verdict approve, or changes with findings."))
                 .render();
             if desk_owned {
@@ -263,7 +272,7 @@ async fn review_due(
                 .attr("title", &task.title)
                 .attr("in_review_minutes", age_minutes.to_string())
                 .attr("escalated", "true")
-                .child("report", report)
+                .child("report", format!("{report}{contract}"))
                 .child("note", "Still no verdict after every reminder. Decide now with task.review, or ask the user in your own words if only they can.")
                 .render();
             tell_review_owner(
@@ -431,19 +440,29 @@ mod tests {
             summary: "changed a".into(),
             artifacts: vec![],
         });
+        state.checklist = crate::coordination::checklist::TaskChecklist::new(
+            &(1..=15)
+                .map(|n| format!("Check outcome {n} in full"))
+                .collect::<Vec<_>>(),
+            "t",
+        )
+        .unwrap();
+        state.checklist.items[0].removed = true;
+        state.held_checklist_revision = Some(state.checklist.revision);
         let brief = review_brief(&task, &state, dir.path(), true);
         for needle in [
             "<task_ledger version=\"1\">",
             "worker's report:\nchanged a",
             "a.txt",
             "thread_id `task:r1`",
-            "task.review (task_id r1)",
+            "task.review (task_id r1, checklist_revision 1)",
+            "Check outcome 15 in full",
             "Checklist",
         ] {
             assert!(brief.contains(needle), "missing {needle}: {brief}");
         }
         assert!(
-            !brief.contains("+two"),
+            !brief.contains("Check outcome 1 in full") && !brief.contains("+two"),
             "the diff itself stays out of the brief: {brief}"
         );
     }

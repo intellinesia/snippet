@@ -70,6 +70,9 @@ pub struct Decision {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskState {
+    /// Desk-owned outcomes; deliberately not writable via the general ledger patch.
+    #[serde(default, skip_serializing_if = "super::checklist::TaskChecklist::untouched")]
+    pub checklist: super::checklist::TaskChecklist,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -103,6 +106,9 @@ pub struct TaskState {
     pub revises_task_id: String,
     #[serde(default)]
     pub pending_report: Option<PendingReport>,
+    /// Contract the worker completed before this report could enter review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_checklist_revision: Option<u64>,
     /// Reviews that sent the work back.
     #[serde(default)]
     pub review_rounds: u32,
@@ -164,6 +170,18 @@ fn set_text(slot: &mut String, new: &Option<String>, name: &str, changes: &mut V
 }
 
 impl TaskState {
+    /// Compare the reviewer's observed contract, not one read on their behalf.
+    pub(crate) fn check_reviewed_revision(&self, seen: Option<u64>) -> Result<(), StoreError> {
+        if self.checklist.revision != 0
+            && (self.held_checklist_revision != seen || seen != Some(self.checklist.revision))
+        {
+            return Err(StoreError::ChecklistConflict(
+                "The task checklist changed. Read the current report and submit its checklist_revision.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn seeded(task: &super::Task) -> Self {
         let brief = task
             .handoff
@@ -384,7 +402,7 @@ pub(super) fn read_state(
     .transpose()
 }
 
-fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
+pub(super) fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
     conn.execute(
         "INSERT INTO task_state (task_id, version, state_json, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(task_id) DO UPDATE SET version = ?2, state_json = ?3, updated_at = ?4",
@@ -405,7 +423,11 @@ impl Store {
             if let Some(state) = read_state(conn, task_id)? {
                 return Ok(Some(state));
             }
-            let task = conn
+            // A concurrent first checklist edit may seed this ledger on another
+            // connection. Never overwrite that contract with a stale empty seed.
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(state)=read_state(&tx,task_id)?{return Ok(Some(state));}
+            let task = tx
                 .query_row(
                     &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
                     params![task_id],
@@ -414,7 +436,8 @@ impl Store {
                 .optional()?;
             let Some(task) = task else { return Ok(None) };
             let state = TaskState::seeded(&task);
-            write_state(conn, &state)?;
+            write_state(&tx, &state)?;
+            tx.commit()?;
             Ok(Some(state))
         })
     }
