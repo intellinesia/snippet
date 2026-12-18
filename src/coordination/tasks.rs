@@ -154,6 +154,13 @@ pub enum BlockedReason {
     Manual,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TransitionGrant {
+    Normal,
+    ReopenCancelled,
+    HumanVerdict,
+}
+
 /// One allowed status move: from any of `from`, to `to`, by `actor`.
 pub struct TaskMove<'a> {
     pub from: &'a [TaskStatus],
@@ -932,7 +939,7 @@ impl Store {
         mv: TaskMove<'_>,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, TaskStatus, bool), StoreError> {
-        self.transition_task_inner(id, now, mv, false, f)
+        self.transition_task_inner(id, now, mv, TransitionGrant::Normal, f)
     }
 
     fn transition_task_inner(
@@ -940,22 +947,21 @@ impl Store {
         id: &str,
         now: &str,
         mv: TaskMove<'_>,
-        allow_cancelled_reopen: bool,
+        grant: TransitionGrant,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, TaskStatus, bool), StoreError> {
         let mut was = None;
         let mut moved = false;
-        let (task, _) =
-            self.update_task_by_inner(id, now, mv.actor, allow_cancelled_reopen, None, |task| {
-                was = Some(task.status.clone());
-                if !mv.from.contains(&task.status) {
-                    return;
-                }
-                moved = true;
-                task.status = mv.to.clone();
-                task.blocked_reason = mv.reason.clone();
-                f(task);
-            })?;
+        let (task, _) = self.update_task_by_inner(id, now, mv.actor, grant, None, |task| {
+            was = Some(task.status.clone());
+            if !mv.from.contains(&task.status) {
+                return;
+            }
+            moved = true;
+            task.status = mv.to.clone();
+            task.blocked_reason = mv.reason.clone();
+            f(task);
+        })?;
         let was = was.unwrap_or_else(|| task.status.clone());
         Ok((task, was, moved))
     }
@@ -968,7 +974,7 @@ impl Store {
         actor: &str,
         f: impl FnOnce(&mut Task),
     ) -> Result<Task, StoreError> {
-        self.update_task_by_inner(id, now, actor, false, None, f)
+        self.update_task_by_inner(id, now, actor, TransitionGrant::Normal, None, f)
             .map(|(task, _)| task)
     }
 
@@ -980,7 +986,7 @@ impl Store {
         actor: &str,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, i64), StoreError> {
-        self.update_task_by_inner(id, now, actor, false, None, f)
+        self.update_task_by_inner(id, now, actor, TransitionGrant::Normal, None, f)
     }
 
     /// Do not let an old dispatch mutate a newly claimed attempt.
@@ -992,7 +998,7 @@ impl Store {
         actor: &str,
         f: impl FnOnce(&mut Task),
     ) -> Result<Task, StoreError> {
-        self.update_task_by_inner(id, now, actor, false, Some(attempt), f)
+        self.update_task_by_inner(id, now, actor, TransitionGrant::Normal, Some(attempt), f)
             .map(|(task, _)| task)
     }
 
@@ -1001,7 +1007,7 @@ impl Store {
         id: &str,
         now: &str,
         actor: &str,
-        allow_cancelled_reopen: bool,
+        grant: TransitionGrant,
         expected_attempt: Option<i64>,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, i64), StoreError> {
@@ -1024,7 +1030,24 @@ impl Store {
             }
             let from = task.status.clone();
             f(&mut task);
-            if from == TaskStatus::Cancelled && task.status != from && !allow_cancelled_reopen {
+            // Check the persisted gate in the same transaction as the status write:
+            // neither a stale report nor an alternative board/status tool can complete it.
+            if from != TaskStatus::Done && task.status == TaskStatus::Done {
+                let state = super::task_state::read_state(&tx, id)?;
+                if grant == TransitionGrant::HumanVerdict {
+                    let same_report = state.and_then(|s| s.pending_report)
+                        .zip(task.result.as_ref())
+                        .is_some_and(|(pending, result)| pending.summary == result.summary
+                            && pending.artifacts.iter().map(std::path::Path::new)
+                                .eq(result.artifacts.iter().map(|p| p.as_path())));
+                    if !same_report {
+                        return Ok(Err(StoreError::InvalidInput("The report changed. Reopen the task before reviewing.".into())));
+                    }
+                } else if state.is_some_and(|s| s.requires_human_verdict()) {
+                    return Ok(Err(StoreError::HumanReviewRequired(id.to_owned())));
+                }
+            }
+            if from == TaskStatus::Cancelled && task.status != from && grant != TransitionGrant::ReopenCancelled {
                 return Ok(Err(StoreError::AlreadyTerminal { id: id.to_owned(), status: from.to_string() }));
             }
             if from != TaskStatus::InProgress && task.status == TaskStatus::InProgress {
@@ -1178,6 +1201,33 @@ impl Store {
         result: TaskResult,
         now: &str,
     ) -> Result<Task, StoreError> {
+        self.complete_with_grant(id, status, result, now, TransitionGrant::Normal)
+    }
+
+    /// Called only for an explicit verdict from the authenticated human review route.
+    pub(crate) fn complete_human_review(
+        &self,
+        id: &str,
+        result: TaskResult,
+        now: &str,
+    ) -> Result<Task, StoreError> {
+        self.complete_with_grant(
+            id,
+            TaskStatus::Done,
+            result,
+            now,
+            TransitionGrant::HumanVerdict,
+        )
+    }
+
+    fn complete_with_grant(
+        &self,
+        id: &str,
+        status: TaskStatus,
+        result: TaskResult,
+        now: &str,
+        grant: TransitionGrant,
+    ) -> Result<Task, StoreError> {
         if !status.is_terminal() {
             return Err(StoreError::NotTerminal(format!("{status:?}")));
         }
@@ -1187,8 +1237,13 @@ impl Store {
             TaskStatus::Cancelled => "cancelled",
             _ => "info",
         };
-        let mv = TaskMove::new(OPEN_STATUSES, status.clone(), "complete");
-        let (task, was, moved) = self.transition_task(id, now, mv, |task| {
+        let from = if grant == TransitionGrant::HumanVerdict {
+            &[TaskStatus::InReview][..]
+        } else {
+            OPEN_STATUSES
+        };
+        let mv = TaskMove::new(from, status.clone(), "complete");
+        let (task, was, moved) = self.transition_task_inner(id, now, mv, grant, |task| {
             task.completed_at = Some(now.to_string());
             task.result = Some(result.clone());
             task.owned_paths.clear();
@@ -1281,18 +1336,28 @@ impl Store {
             TaskStatus::Todo,
             if reopen { "move" } else { "retry" },
         );
-        let (task, was, moved) = self.transition_task_inner(id, now, mv, reopen, |task| {
-            task.dispatch_failures = 0;
-            task.reporting_session = None;
-            task.completed_at = None;
-            task.result = None;
-            task.notifications.retain(|n| {
-                !matches!(
-                    n.kind.as_str(),
-                    "stalled" | "offer_stuck" | "offer_unclaimed" | "not_started"
-                ) && !n.target.starts_with("offer:")
-            });
-        })?;
+        let (task, was, moved) = self.transition_task_inner(
+            id,
+            now,
+            mv,
+            if reopen {
+                TransitionGrant::ReopenCancelled
+            } else {
+                TransitionGrant::Normal
+            },
+            |task| {
+                task.dispatch_failures = 0;
+                task.reporting_session = None;
+                task.completed_at = None;
+                task.result = None;
+                task.notifications.retain(|n| {
+                    !matches!(
+                        n.kind.as_str(),
+                        "stalled" | "offer_stuck" | "offer_unclaimed" | "not_started"
+                    ) && !n.target.starts_with("offer:")
+                });
+            },
+        )?;
         if !moved {
             return Err(StoreError::NotRetryable {
                 id: id.to_string(),

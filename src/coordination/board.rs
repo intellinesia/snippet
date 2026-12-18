@@ -208,6 +208,27 @@ fn plan_finding_origin(
 }
 
 impl Store {
+    /// A user verdict belongs to the human who actually requested the task, not to an
+    /// arbitrary reply alias. Share the same ambiguity and audience checks as desk findings/follow-ups.
+    pub(crate) fn task_review_origin(
+        &self,
+        desk: &str,
+        task: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.with_connection(|conn| {
+            let Some(thread) = plan_finding_origin(conn, desk, Some(task))? else { return Ok(None) };
+            let mut stmt = conn.prepare("SELECT e.event_id FROM desk_inbox d
+                JOIN board_events e ON e.event_id=d.source_ref AND e.actor_kind='human' AND e.thread_id=?3
+                WHERE d.agent_id=?1 AND d.settled_via='task.start' AND d.settled_link=?2")?;
+            for event in stmt.query_map(params![desk, task, &thread], |r| r.get::<_,String>(0))? {
+                if super::attention::human_origin_problem(conn, desk, &event?, &thread)?.is_none() {
+                    return Ok(Some(thread));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Append one row to an agent's board.
     ///
     /// Append-only on purpose: the board is a record of what happened, so an

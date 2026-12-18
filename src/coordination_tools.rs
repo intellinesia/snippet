@@ -1168,7 +1168,31 @@ impl Tool for SendAgentMessage {
                 "note": "your desk decides what reaches the user",
             })));
         }
-        let redirect = if requested_kind == "human" {
+        let (sender_kind, sender_id) = actor(ctx)?;
+        let quoted = reply_to
+            .as_deref()
+            .filter(|_| reaction.is_none())
+            .and_then(|id| db.event_by_id(id).ok().flatten());
+        let valid_quote = |recipient: (&str, &str)| {
+            quoted.as_ref().filter(|e| {
+                e.actor_kind == recipient.0
+                    && e.actor_id == recipient.1
+                    && e.thread_id
+                        == crate::coordination::direct_thread_id(
+                            (sender_kind, &sender_id),
+                            recipient,
+                        )
+                    && !crate::coordination::unsend::is_unsent(&e.payload)
+            })
+        };
+        let is_ask = |e: &CoordinationEvent| {
+            matches!(e.payload["kind"].as_str(), Some("question" | "blocker"))
+        };
+        // An explicit answer to a typed question belongs to its original DM.
+        // A later human message in another session cannot retarget that reply.
+        let redirect = if requested_kind == "human"
+            && !valid_quote((requested_kind, requested_id)).is_some_and(is_ask)
+        {
             ctx.agent_id()
                 .and_then(|agent_id| reply_session_for_agent(&db, agent_id, requested_id))
         } else {
@@ -1241,7 +1265,6 @@ impl Tool for SendAgentMessage {
                 }
             }
         }
-        let (sender_kind, sender_id) = actor(ctx)?;
         let (kind, urgency) = if reaction.is_some() {
             (
                 Some("reaction"),
@@ -1261,20 +1284,9 @@ impl Tool for SendAgentMessage {
             && ctx
                 .durable_session_id()
                 .is_some_and(crate::session::is_inbox_session_id);
-        let reply_to = reply_to.filter(|id| {
+        let reply_to = reply_to.filter(|_| {
             reaction.is_some()
-                || db.event_by_id(id).ok().flatten().is_some_and(|e| {
-                    e.actor_kind == to_kind
-                        && e.actor_id == to_id
-                        && e.thread_id
-                            == crate::coordination::direct_thread_id(
-                                (sender_kind, &sender_id),
-                                (to_kind, to_id),
-                            )
-                        && !crate::coordination::unsend::is_unsent(&e.payload)
-                        && (desk_to_user
-                            || matches!(e.payload["kind"].as_str(), Some("question" | "blocker")))
-                })
+                || valid_quote((to_kind, to_id)).is_some_and(|e| desk_to_user || is_ask(e))
         });
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,

@@ -14,7 +14,7 @@ fn voice_turn(messages: &[HarnessMessage]) -> bool {
         .iter()
         .rev()
         .find_map(|m| match m {
-            HarnessMessage::User { content } => Some(content.contains("<ambient_turn")),
+            HarnessMessage::User { content, .. } => Some(content.contains("<ambient_turn")),
             _ => None,
         })
         .unwrap_or(false)
@@ -142,16 +142,14 @@ impl CodingHarness {
         apply_turn_guards(vars, &stats, conversation_mode, false);
 
         if let Some(nudge) = self.note_tool_round() {
-            state.messages.push(HarnessMessage::User { content: nudge });
+            state.messages.push(HarnessMessage::user(nudge));
         }
         if self
             .session_id()
             .is_some_and(|id| crate::session::is_inbox_session_id(&id))
         {
             if vars.turns_this_request == 20 {
-                state.messages.push(HarnessMessage::User {
-                    content: "<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining calls together immediately and end your turn to free the desk.</system-reminder>".to_string(),
-                });
+                state.messages.push(HarnessMessage::user("<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining calls together immediately and end your turn to free the desk.</system-reminder>".to_string()));
             } else if vars.turns_this_request >= 25 {
                 return StepResult::TurnEnded {
                     kind: TurnEndKind::Complete,

@@ -218,17 +218,17 @@ const MESSAGE: Surface = Surface {
         act(
             "send",
             "send_agent_message",
-            "DM an agent, human, session:<id> or task:<id>; reaction alone acks.",
+            "chat only. For a session reply copy the incoming reply_to as to; reply_to on your post is the exact message event id.",
         ),
         act(
             "task",
             "post_task_coordination",
-            "post to a task room; to names who must act, urgent interrupts.",
+            "chat in the named task room; to names who must act. A post is not a task verdict.",
         ),
         op(
             "group",
             "group_thread",
-            "create or post in groups, set lead, add members.",
+            "post chat to the exact group thread; in_reply_to targets the message. Also create groups or manage membership.",
         ),
         act(
             "unsend",
@@ -292,7 +292,7 @@ const TASK: Surface = Surface {
         act(
             "report",
             "report_mission_task",
-            "report done, blocked or failed.",
+            "report done, blocked or failed on your assigned task id; give evidence, not a chat acknowledgement.",
         ),
         act(
             "ledger",
@@ -317,7 +317,7 @@ const TASK: Surface = Surface {
         act(
             "review",
             "submit_review",
-            "approve or request changes with findings.",
+            "give your assigned verdict; human review stays with the requester.",
         ),
         act(
             "answer",
@@ -359,7 +359,7 @@ const TASK: Surface = Surface {
             "decline_task",
             "decline an offered task with a reason.",
         ),
-        act("start", "start_task", "start a task that is ready."),
+        act("start", "start_task", "start scoped work with a ticket brief, not a chat reply; keep the returned task and session ids."),
         act(
             "settle",
             "settle_blocked_task",
@@ -546,7 +546,7 @@ const PROGRESS: Surface = Surface {
     acts: &[act(
         "report",
         "progress_report",
-        "quiet delta (summary), or finding when it changes your desk's plan.",
+        "quiet progress or a finding that changes the owning desk's plan; neither closes the task.",
     )],
 };
 
@@ -557,7 +557,7 @@ const TASKS: Surface = Surface {
         act(
             "create",
             "create_mission_task",
-            "file a task: what, where, why, and what done looks like.",
+            "file a ticket with outcome, scope and verification; copy requester reply_to when supplied.",
         ),
         act(
             "update",
@@ -590,12 +590,12 @@ const TASKS: Surface = Surface {
         act(
             "review",
             "submit_review",
-            "approve a task in review or send it back with findings.",
+            "give your assigned verdict; human review stays with the requester.",
         ),
         act(
             "report",
             "report_mission_task",
-            "report a task done, blocked or failed.",
+            "report a task outcome against its exact task id; give evidence, not a chat acknowledgement.",
         ),
     ],
 };
@@ -612,7 +612,7 @@ const SESSIONS: Surface = Surface {
         act(
             "deliver",
             "deliver_to_session",
-            "deliver a message into a session.",
+            "dispatch work to the named session, not chat: supply task_id for queued work; otherwise this files a task. Check the receipt.",
         ),
         act("stop", "stop_session", "stop a session's run."),
         act("state", "session_state", "a session's live state."),

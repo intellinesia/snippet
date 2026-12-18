@@ -568,7 +568,7 @@ impl HarnessState {
     /// part of the session metadata or public wire model.
     pub fn initial_request(&self) -> Option<&str> {
         self.messages.iter().find_map(|message| match message {
-            HarnessMessage::User { content } => Some(content.as_str()),
+            HarnessMessage::User { content, .. } => Some(content.as_str()),
             _ => None,
         })
     }
@@ -688,6 +688,7 @@ pub enum LoopInput {
         input: Box<LoopInput>,
         by: String,
         via: String,
+        human_direction: Option<String>,
     },
 }
 
@@ -696,6 +697,7 @@ pub enum LoopInput {
 pub struct DecisionSource {
     pub by: String,
     pub via: String,
+    pub(crate) human_direction: Option<String>,
 }
 
 impl LoopInput {
@@ -706,15 +708,59 @@ impl LoopInput {
                 input: Box::new(other),
                 by: by.into(),
                 via: via.into(),
+                human_direction: None,
+            },
+        }
+    }
+
+    /// Only call at a verified human ingress, with the original text rather than its envelope.
+    pub(crate) fn with_human_direction(self, via: impl Into<String>, text: String) -> Self {
+        self.with_decision_source(DecisionSource {
+            by: "human".into(),
+            via: via.into(),
+            human_direction: Some(text),
+        })
+    }
+
+    /// Attributing text for a later summary must not turn its containing
+    /// envelope or batch into a human answer or approval.
+    pub(crate) fn with_compaction_direction(self, text: String) -> Self {
+        self.with_decision_source(DecisionSource {
+            by: String::new(),
+            via: String::new(),
+            human_direction: Some(text),
+        })
+    }
+
+    pub(crate) fn with_decision_source(self, source: DecisionSource) -> Self {
+        match self {
+            LoopInput::Sourced { .. } => self,
+            other => LoopInput::Sourced {
+                input: Box::new(other),
+                by: source.by,
+                via: source.via,
+                human_direction: source.human_direction,
             },
         }
     }
 
     pub fn unwrap_source(self) -> (LoopInput, Option<DecisionSource>) {
         match self {
-            LoopInput::Sourced { input, by, via } => {
+            LoopInput::Sourced {
+                input,
+                by,
+                via,
+                human_direction,
+            } => {
                 let (inner, nested) = input.unwrap_source();
-                (inner, nested.or(Some(DecisionSource { by, via })))
+                (
+                    inner,
+                    nested.or(Some(DecisionSource {
+                        by,
+                        via,
+                        human_direction,
+                    })),
+                )
             }
             other => (other, None),
         }

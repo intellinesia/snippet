@@ -148,6 +148,7 @@ mod tests {
         let source = crate::harness::DecisionSource {
             by: "daemon".into(),
             via: "self_review".into(),
+            human_direction: None,
         };
         accept(&ctx, text, Some(&source));
         let mut tools = crate::session::coordination_tool_registry(None);

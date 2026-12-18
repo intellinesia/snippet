@@ -163,8 +163,10 @@ pub struct OwedReply {
     pub event_id: String,
     pub recipient: String,
     pub sender: String,
+    pub sender_kind: String,
     pub thread_id: String,
     pub since: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -654,7 +656,7 @@ impl Store {
     }
 
     /// Questions and blockers still unanswered past `cutoff` and eligible for a nag:
-    /// (event_id, recipient agent, sender id, thread, queued_at). Marks nothing.
+    /// Includes the original message and participants. Marks nothing.
     pub fn owed_replies(
         &self,
         cutoff: &str,
@@ -675,7 +677,8 @@ impl Store {
     ) -> Result<Vec<OwedReply>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT d.event_id, d.recipient_id, e.actor_id, e.thread_id, d.awaiting_reply
+                "SELECT d.event_id, d.recipient_id, e.actor_id, e.actor_kind, e.thread_id, d.awaiting_reply,
+                        COALESCE(e.payload_json->>'body', '')
                  FROM message_deliveries d JOIN board_events e ON e.event_id = d.event_id
                  JOIN due_rows r ON r.subject=d.event_id AND r.owner=d.recipient_id
                  WHERE r.kind='owed_reply' AND r.done_at IS NULL AND r.due_at <= ?3
@@ -687,8 +690,10 @@ impl Store {
                     event_id: row.get(0)?,
                     recipient: row.get(1)?,
                     sender: row.get(2)?,
-                    thread_id: row.get(3)?,
-                    since: row.get(4)?,
+                    sender_kind: row.get(3)?,
+                    thread_id: row.get(4)?,
+                    since: row.get(5)?,
+                    body: row.get(6)?,
                 })
             })?;
             rows.collect()

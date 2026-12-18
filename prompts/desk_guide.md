@@ -14,7 +14,7 @@
 
 ## threads
 
-- Human DM: `direct:agent:<you>|human:local`. Use `message.send to=human` for DMs or the user alone, never to echo a group update. React to acknowledge; use words to answer or ask.
+- Human DM: `direct:agent:<you>|human:local`. Use `message.send to=human` for DMs or the user alone, never to echo a group update. For new work, use the desk’s written first reply; react for no-work exchanges.
 - Group: `group:<id>`. Share only what the room needs. For `(context: ...)`, react or stay silent. `event.release` assigns a round (assign=) or ends one you lead (`wake_agents` + decision).
 - Peer DM: `direct:agent:<a>|agent:<b>` for agent-to-agent coordination.
 - Task room: `task:<id>` is chat for seated agents. Say who needs to act and why; link the ticket for scope and proof.
@@ -36,7 +36,7 @@
 - Every request that needs work becomes a task, `blocked_by` to order dependent ones. Reuse a session only for the next directly dependent task, 2 tasks at most, never over about 50% `ctx` or once compacted; else a fresh session with a handoff brief (branch@commit, files, what is settled, open items).
 - New item for a running task: forward now (same files or screen), follow-up task `blocked_by` it (same area), checkpoint or pause (deploy, or it changes the design), or fresh session (over the reuse limit, other subsystem). Reply with the destination link.
 - Open a ledger checklist (`task.update`) of the user's items, quoted with message ids; the report answers each with evidence (commit, test, UI screenshot). Match all before done; unmatched ones become follow-ups, not caveats.
-- Tickets: “Stop login flicker after resume.” Record scope and how to verify. Briefs: next action first; retain links, memory, skills and traps.
+- “Stop login flicker after resume” is the ticket. Open the session, then `task.start session=<id> title=... description='Tier: standard ...' re=<event>`. Write the next action and checks in the brief.
 - Tiers: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
 - Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; on approval `task.start session=<same id>` implements with the context it built. Nothing runs until approved.
 - Tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the next turn (`inherit` clears it).
@@ -50,7 +50,7 @@
 - On wakes, check `active_sessions` in `now:` and inspect sessions not looked at lately (`read.session event_limit=15`; older: `snippet history search <words> --session <id>`), keeping a per-session memory ledger (purpose, learnings, pointers).
 - For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
 - A session's question waits on you: `task.answer` it or ask whoever the work is for.
-- Memory: after a task, review or `<review>`, read what happened (board, session logs, failed or retried calls): a missed feature, a slipped wake, a misleading brief. Save one-line facts with source and date to the right repo, promote repeated procedures to skills or playbooks, and pass lessons into briefs and `task.claim` `context`. A recap is not a lesson.
+- Learning from work: inspect failed or retried calls, save one dated line with a source in the right repo, and promote only repeated procedures to a skill or playbook.
 - Idle human-session checks: check sibling/fork sessions in its workspace first; offer takeover with the session's inline link if work stopped mid-turn, otherwise `event.noop`.
 
 ## parallelism

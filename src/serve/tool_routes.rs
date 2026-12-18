@@ -698,6 +698,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desk_status_acknowledgement_leaves_the_typed_ask_open_until_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let at = "2026-01-01T00:00:00Z";
+        let question = d
+            .store
+            .send_direct_message_typed(
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                ("agent", "scout"),
+                "Did the Android build pass?",
+                "user-build-question",
+                at,
+                None,
+                None,
+                None,
+                serde_json::Map::from_iter([("kind".into(), json!("question"))]),
+            )
+            .unwrap();
+        let intake = d
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "scout".into(),
+                    kind: "dm".into(),
+                    thread_id: Some(question.thread_id.clone()),
+                    summary: "Did the Android build pass?".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                at,
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let send = |args: Value| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::post("/api/tools/run?token=secret-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({
+                                "session_id": "inbox-scout", "tool": "message.send", "arguments": args,
+                            }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let owed = || d.store.owed_replies("2999-01-01T00:00:00Z", at).unwrap();
+        let ack = send(json!({
+            "to": "human", "kind": "status", "body": "I’ll check the Android build.",
+            "reply_to": question.event_id,
+        }))
+        .await;
+        assert_eq!(ack["data"]["thread_id"], question.thread_id.as_str());
+        assert_eq!(
+            d.store.list_open_desk_events("scout", 10).unwrap()[0].id,
+            intake.id
+        );
+        assert_eq!(owed()[0].event_id, question.event_id);
+
+        let result = send(json!({
+            "to": "human", "kind": "result", "body": "Yes, the Android build passed.",
+            "reply_to": question.event_id, "re": intake.id,
+        }))
+        .await;
+        assert_eq!(result["data"]["thread_id"], question.thread_id.as_str());
+        assert_eq!(result["re_acked"], json!([intake.id]));
+        assert!(owed().is_empty());
+    }
+
+    #[tokio::test]
     async fn desk_re_argument_acks_events_and_finishes_their_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon_with_disk_store(dir.path());

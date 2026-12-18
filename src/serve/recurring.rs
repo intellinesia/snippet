@@ -346,35 +346,8 @@ fn post_to_task_room(
     task_id: &str,
     body: &str,
 ) -> Result<(), String> {
-    let task = daemon
-        .store
-        .get_task(task_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("task `{task_id}` not found"))?;
-    let actor_kind = match wake.owner_kind {
-        crate::agent_wakes::OwnerKind::Agent => "agent",
-        crate::agent_wakes::OwnerKind::Session => "session",
-        crate::agent_wakes::OwnerKind::Lead => "system",
-    };
-    let event = crate::coordination::types::CoordinationEvent {
-        event_id: uuid::Uuid::new_v4().to_string(),
-        thread_id: task.thread_id.clone(),
-        partition_key: format!("thread:{}", task.thread_id),
-        sequence: 0,
-        event_type: "message.posted".into(),
-        actor_kind: actor_kind.into(),
-        actor_id: wake.owner.clone(),
-        payload_version: 1,
-        payload: serde_json::json!({"body": body, "task_id": task_id, "origin_session": crate::agent_wakes::session_for(&wake.owner, wake.owner_kind)}),
-        causation_id: None,
-        correlation_id: Some(task_id.to_string()),
-        idempotency_key: uuid::Uuid::new_v4().to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    };
-    let saved = daemon
-        .store
-        .append_event(&event)
-        .map_err(|e| e.to_string())?;
+    let saved = daemon.store.append_wake_task_report(task_id, &wake.owner, wake.owner_kind, body)
+        .map_err(|e| e.to_string())?.ok_or("this wake owner can no longer post to that task room")?;
     crate::session::emit_device_event(
         serde_json::json!({"kind": "coordination_event", "event": saved.clone()}),
     );

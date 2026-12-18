@@ -153,6 +153,16 @@ fn route_problem_tx(
     let Some(thread) = item.thread_id.as_deref() else {
         return Ok(Some("originless"));
     };
+    human_origin_problem(tx, &item.owner, origin, thread)
+}
+
+/// Shared audience check for a desk carrying a question back to an original human conversation.
+pub(super) fn human_origin_problem(
+    tx: &rusqlite::Connection,
+    owner: &str,
+    origin: &str,
+    thread: &str,
+) -> rusqlite::Result<Option<&'static str>> {
     let origin_row: Option<(String, String)> = tx
         .query_row(
             "SELECT thread_id,payload_json FROM board_events WHERE event_id=?1",
@@ -180,12 +190,11 @@ fn route_problem_tx(
         .optional()?;
     match scope.as_deref() {
         Some("direct") => {
-            let expected =
-                direct_thread_id(("agent", item.owner.as_str()), ("human", LOCAL_HUMAN_ID));
+            let expected = direct_thread_id(("agent", owner), ("human", LOCAL_HUMAN_ID));
             if thread != expected {
                 return Ok(Some("dm_counterpart_invalid"));
             }
-            for (kind, id) in [("agent", item.owner.as_str()), ("human", LOCAL_HUMAN_ID)] {
+            for (kind, id) in [("agent", owner), ("human", LOCAL_HUMAN_ID)] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_kind=?2 AND actor_id=?3)",
                     params![thread, kind, id],
@@ -209,7 +218,7 @@ fn route_problem_tx(
             if archived.is_some() {
                 return Ok(Some("group_archived"));
             }
-            for (kind, id) in [("agent", item.owner.as_str()), ("human", "human")] {
+            for (kind, id) in [("agent", owner), ("human", "human")] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM board_participants WHERE thread_id=?1 AND actor_kind=?2 AND actor_id=?3)",
                     params![thread, kind, id],

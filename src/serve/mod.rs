@@ -432,19 +432,19 @@ impl Daemon {
                 .as_ref()
                 .and_then(|s| s.agent_id.clone())
                 .unwrap_or_else(|| session_id.trim_start_matches("inbox-").to_string());
-            let identity = crate::coordination::AgentHome::new(
+            let home = crate::coordination::AgentHome::new(
                 crate::coordination::agents_root(&self.lead_root),
                 &agent_id,
             )
-            .ok()
-            .and_then(|home| match home.read_identity() {
+            .ok();
+            let identity = home.as_ref().and_then(|home| match home.read_identity() {
                 Ok(identity) => Some(identity),
                 Err(error) => {
                     eprintln!("[coordination] inbox `{agent_id}` has no identity ({error}); using the minimal one");
                     None
                 }
             });
-            return crate::session::start_inbox_session(
+            return crate::session::start_inbox_session_at(
                 cfg,
                 sp,
                 initial,
@@ -452,6 +452,7 @@ impl Daemon {
                 stream(),
                 &agent_id,
                 identity,
+                home.map(|h| h.identity_path()),
             );
         }
         if let Some(agent_id) = sidecar.as_ref().and_then(|s| s.agent_id.as_deref()) {
@@ -1141,6 +1142,7 @@ impl Daemon {
             crate::session::wake_settled(id);
         }
         let (inner, source) = input.unwrap_source();
+        let has_human_direction = source.as_ref().is_some_and(|s| s.human_direction.is_some());
         let inner = match inner {
             LoopInput::UserMessage(text) => {
                 LoopInput::UserMessage(self.with_transcripts(text).await)
@@ -1152,7 +1154,7 @@ impl Daemon {
             other => other,
         };
         let input = match source {
-            Some(src) => inner.with_source(src.by, src.via),
+            Some(src) => inner.with_decision_source(src),
             None => inner,
         };
         let mut sessions = self.sessions.lock().await;
@@ -1189,6 +1191,7 @@ impl Daemon {
             return Err(format!("cannot read session `{id}` metadata"));
         };
         let initial = if guard.is_some()
+            || has_human_direction
             || state.pending_question.is_some()
             || matches!(input.inner(), LoopInput::Answer(_))
         {

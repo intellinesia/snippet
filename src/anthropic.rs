@@ -991,7 +991,7 @@ fn prepare_messages(
                     text_block(crate::llm::system_reminder(content)),
                 );
             }
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 push_block(&mut prepared, "user", text_block(content.clone()));
             }
             HarnessMessage::Assistant {
@@ -1050,7 +1050,7 @@ fn prepare_messages(
                     },
                 );
             }
-            HarnessMessage::Summary { kind, content } => {
+            HarnessMessage::Summary { kind, content, .. } => {
                 let text = crate::harness::summary_envelope(kind, content);
                 push_block(&mut prepared, "user", text_block(text));
             }

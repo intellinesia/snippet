@@ -2227,7 +2227,7 @@ pub struct CreateMissionTask;
 #[async_trait]
 impl Tool for CreateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string","description":crate::prompts::TICKET_TITLE}, "description":{"type":"string","description":crate::prompts::TICKET_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
+        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string","description":crate::prompts::TICKET_TITLE}, "description":{"type":"string","description":crate::prompts::TICKET_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion: self, assigned reviewer, supervising desk/Lead, or the human requester. User review waits for their verdict in the task. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: CreateTaskArgs = serde_json::from_value(arguments)?;
@@ -3472,7 +3472,7 @@ impl Tool for UpdateMissionTask {
                     "profile": {"type": "string"},
                     "context_note": {"type": "string", "description": "Task-room message to the assigned agents: what's changed, what to do or decide"},
 "revise": {"type": "object", "properties": {"feedback": {"type": "string"}}, "required": ["feedback"], "description": "On a done task: reopen it in the same session with this feedback and its previous result, instead of filing a new task."},
-                    "waive_verification": {"type": "string", "description": "Only when the user said to skip checking this task: their words. Drops review; a task waiting in review completes."}
+                    "waive_verification": {"type": "string", "description": "For an agent-reviewed task only: quote the user’s explicit waiver. Human review must be waived in the task by the user."}
                 }),
                 &["task_id"],
             ),
@@ -3521,8 +3521,17 @@ impl Tool for UpdateMissionTask {
             .filter(|r| !r.is_empty())
         {
             let state = store
-                .modify_task_state(task_id, &now, |s| s.waiver = reason.to_string())
+                .modify_task_state(task_id, &now, |s| {
+                    if s.verify_mode != Some(crate::coordination::VerifyMode::User) {
+                        s.waiver = reason.to_owned();
+                    }
+                })
                 .map_err(|e| ToolError::msg(format!("record waiver: {e}")))?;
+            if state.verify_mode == Some(crate::coordination::VerifyMode::User) {
+                return Err(ToolError::msg(
+                    crate::store::StoreError::HumanReviewRequired(task_id.to_owned()).to_string(),
+                ));
+            }
             let patch = crate::coordination::StatePatch {
                 add_decisions: vec![format!("verification waived: {reason}")],
                 ..Default::default()
@@ -3537,7 +3546,7 @@ impl Tool for UpdateMissionTask {
                     &store,
                     &held,
                     &state,
-                    "user",
+                    crate::review_tools::VerdictBy::Agent(crate::lead::SESSION_ID),
                     "accepted without review at the user's word",
                     now.clone(),
                 )?;
@@ -5016,46 +5025,52 @@ impl Tool for ReportMissionTask {
         }
         let now = now_rfc3339();
         let summary = report_text(&args, &status, is_mc)?;
-        if status == TaskStatus::Done && !is_mc {
+        if status == TaskStatus::Done {
             let current = store
                 .get_task(&args.task_id)
                 .map_err(|e| ToolError::msg(format!("load task: {e}")))?
                 .ok_or_else(|| ToolError::msg("unknown task"))?;
-            if current.status == TaskStatus::InReview {
-                let held = crate::review_tools::supersede_report(
-                    ctx,
-                    &store,
-                    &current,
-                    &summary,
-                    &args.artifacts,
-                    &now,
-                )?;
-                let state = store
-                    .task_state(&held.id)
-                    .map_err(|e| ToolError::msg(e.to_string()))?
-                    .unwrap_or_default();
-                let mode = crate::review_tools::review_route(&store, &held, &state);
-                return Ok(ToolResult::success(json!({
-                    "task": task_view(&held),
-                    "in_review": mode.as_str(),
-                    "note": "This report superseded the pending one and restarted the review. You will get the verdict in this session; if changes are asked for, fix them and report again.",
-                })));
-            }
-            if let Some(mode) = crate::review_tools::gate_done(&store, &current, &now)? {
-                let held = crate::review_tools::submit_for_review(
-                    ctx,
-                    &store,
-                    &current,
-                    mode,
-                    &summary,
-                    &args.artifacts,
-                    &now,
-                )?;
-                return Ok(ToolResult::success(json!({
-                    "task": task_view(&held),
-                    "in_review": mode.as_str(),
-                    "note": "Held for verification. You will get the verdict in this session; if changes are asked for, fix them and report again.",
-                })));
+            let held_for_human = store
+                .task_state(&current.id)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .is_some_and(|s| s.requires_human_verdict());
+            if !is_mc || held_for_human {
+                if current.status == TaskStatus::InReview {
+                    let held = crate::review_tools::supersede_report(
+                        ctx,
+                        &store,
+                        &current,
+                        &summary,
+                        &args.artifacts,
+                        &now,
+                    )?;
+                    let state = store
+                        .task_state(&held.id)
+                        .map_err(|e| ToolError::msg(e.to_string()))?
+                        .unwrap_or_default();
+                    let mode = crate::review_tools::review_route(&store, &held, &state);
+                    return Ok(ToolResult::success(json!({
+                        "task": task_view(&held),
+                        "in_review": mode.as_str(),
+                        "note": "This report superseded the pending one and restarted the review. You will get the verdict in this session; if changes are asked for, fix them and report again.",
+                    })));
+                }
+                if let Some(mode) = crate::review_tools::gate_done(&store, &current, &now)? {
+                    let held = crate::review_tools::submit_for_review(
+                        ctx,
+                        &store,
+                        &current,
+                        mode,
+                        &summary,
+                        &args.artifacts,
+                        &now,
+                    )?;
+                    return Ok(ToolResult::success(json!({
+                        "task": task_view(&held),
+                        "in_review": mode.as_str(),
+                        "note": "Held for verification. You will get the verdict in this session; if changes are asked for, fix them and report again.",
+                    })));
+                }
             }
         }
         let summary_for_board = summary.clone();

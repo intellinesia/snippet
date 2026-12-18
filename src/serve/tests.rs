@@ -1255,6 +1255,13 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
     task_in_review(&d.store, "vt1");
     task_in_review(&d.store, "vt2");
 
+    for id in ["vt1", "vt2"] {
+        d.store
+            .modify_task_state(id, "t", |s| {
+                s.verify_mode = Some(crate::coordination::VerifyMode::User)
+            })
+            .unwrap();
+    }
     let bad = coordination::task_verdict(
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
@@ -1316,6 +1323,32 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
     )
     .await;
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // No standing waiver: it only accepts a finished report already held for this human.
+    let waive = |id: &str| {
+        coordination::task_verdict(
+            State(d.clone()),
+            axum::extract::Path(id.to_owned()),
+            Json(coordination::TaskVerdictReq {
+                verdict: "waive".into(),
+                findings: vec![],
+            }),
+        )
+    };
+    assert_eq!(waive("vt2").await.status(), StatusCode::CONFLICT);
+    task_in_review(&d.store, "vt3");
+    d.store
+        .modify_task_state("vt3", "t", |s| {
+            s.verify_mode = Some(crate::coordination::VerifyMode::User)
+        })
+        .unwrap();
+    assert_eq!(waive("vt3").await.status(), StatusCode::OK);
+    let revised =
+        crate::review_tools::revise_task(&d.store, "vt3", "New scope", "lead", "t").unwrap();
+    assert_eq!(
+        crate::review_tools::gate_done(&d.store, &revised, "t").unwrap(),
+        Some(crate::coordination::VerifyMode::User)
+    );
 
     let missing = coordination::task_verdict(
         State(d),

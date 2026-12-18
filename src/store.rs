@@ -8,6 +8,10 @@ use rusqlite::{Connection, OpenFlags};
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "Task {0} requires a human verdict. Show the report to its requester; use the task’s review controls to approve, request changes, or waive review."
+    )]
+    HumanReviewRequired(String),
     #[error("database path has no parent: {0}")]
     NoParent(PathBuf),
     #[error("database lock poisoned")]

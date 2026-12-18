@@ -474,12 +474,14 @@ impl App {
                     | LoopInput::Deny
             );
             let tagged = match input {
+                LoopInput::UserMessage(ref text) | LoopInput::Answer(ref text) => {
+                    let original = text.clone();
+                    input.with_human_direction("tui", original)
+                }
                 LoopInput::Approve
                 | LoopInput::ApproveAll
                 | LoopInput::ApproveRule
                 | LoopInput::Deny
-                | LoopInput::Answer(_)
-                | LoopInput::UserMessage(_)
                 | LoopInput::Interrupt => input.with_source("human", "tui"),
                 other => other,
             };

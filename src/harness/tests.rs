@@ -413,7 +413,7 @@ mod notice_tests {
         assert_eq!(state.events.len(), 1);
         assert_eq!(state.messages.len(), 1);
         match &state.messages[0] {
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 assert_eq!(
                     crate::envelope::attr(content, "by").as_deref(),
                     Some("You"),
@@ -910,14 +910,14 @@ mod steer_and_interrupt_tests {
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert!(
-            !calls[1]
-                .iter()
-                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+            !calls[1].iter().any(
+                |m| matches!(m, HarnessMessage::User { content, .. } if content == &valid.text)
+            )
         );
         assert!(
-            calls[2]
-                .iter()
-                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+            calls[2].iter().any(
+                |m| matches!(m, HarnessMessage::User { content, .. } if content == &valid.text)
+            )
         );
     }
 
@@ -990,7 +990,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content } if content == &steer_message("use sqlite instead")
+                HarnessMessage::User { content, .. } if content == &steer_message("use sqlite instead")
             )),
             "second model call saw steered User message: {:?}",
             calls[1]
@@ -1060,7 +1060,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content }
+                HarnessMessage::User { content, .. }
                     if content == envelope && !content.contains("The user sent this")
             )),
             "{:?}",
@@ -1140,7 +1140,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content } if content == "stop: hold the deploy"
+                HarnessMessage::User { content, .. } if content == "stop: hold the deploy"
             )),
             "second model call received stop message as next input: {:?}",
             calls[1]

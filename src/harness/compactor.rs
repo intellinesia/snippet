@@ -61,9 +61,7 @@ impl CodingHarness {
             preview_text(&raw, limit)
         };
 
-        let summarize_window = |messages: &[HarnessMessage],
-                                original_request: &str|
-         -> (String, String, usize) {
+        let summarize_window = |messages: &[HarnessMessage]| -> (String, String, usize) {
             let mut objective = Vec::new();
             let mut actions = Vec::new();
             let mut outcomes = Vec::new();
@@ -82,10 +80,18 @@ impl CodingHarness {
 
             for message in messages {
                 match message {
-                    HarnessMessage::User { content } => {
+                    HarnessMessage::User {
+                        content,
+                        human_direction: None,
+                    } => {
                         let text = preview_text(content, 320);
-                        push_unique(&mut objective, format!("- USER {text}"), MAX_SECTION_ITEMS);
+                        push_unique(
+                            &mut objective,
+                            format!("- Unattributed context: {text}"),
+                            MAX_SECTION_ITEMS,
+                        );
                     }
+                    HarnessMessage::User { .. } => {}
                     HarnessMessage::Assistant {
                         content,
                         tool_calls,
@@ -134,7 +140,7 @@ impl CodingHarness {
                             );
                         }
                     }
-                    HarnessMessage::Summary { kind, content } => {
+                    HarnessMessage::Summary { kind, content, .. } => {
                         push_unique(
                             &mut outcomes,
                             format!("- Prior {kind}: {}", preview_text(content, 360)),
@@ -169,83 +175,21 @@ impl CodingHarness {
                 }
             }
 
-            if objective.is_empty() && !original_request.trim().is_empty() {
-                objective.push(format!(
-                    "- Original request: {}",
-                    preview_text(original_request, 320)
-                ));
-            }
-
-            let now = Utc::now().to_rfc3339();
-            let mut summary = format!(
-                "<CONTEXT_SUMMARY>\n\
-                 The following is a summary of the conversation history that has been truncated to fit within the context window:\n\n\
-                 This summary was generated at {now}.\n\n"
-            );
-
-            let user_reqs = extract_user_requests("", messages, original_request);
-            if !user_reqs.is_empty() {
-                summary.push_str("# User Requests\n");
-                summary.push_str(
-                    "The following were the most recent user requests in chronological order:\n",
-                );
-                for (i, req) in user_reqs.iter().enumerate() {
-                    summary.push_str(&format!("{}. {}\n", i + 1, req));
-                }
-                summary.push('\n');
-            }
-
-            summary.push_str("# Previous Session Summary:\n<summary>\n");
-            let mut section_idx = 1;
-            if !objective.is_empty() {
-                summary.push_str(&format!(
-                    "### {section_idx}. Task Overview\n{}\n\n",
-                    objective.join("\n")
-                ));
-                section_idx += 1;
-            }
-            if !outcomes.is_empty() {
-                summary.push_str(&format!(
-                    "### {section_idx}. Progress\n{}\n\n",
-                    outcomes.join("\n")
-                ));
-                section_idx += 1;
-            }
-            if !decisions.is_empty() || !errors_open.is_empty() {
-                let mut tech = decisions.clone();
-                tech.extend(errors_open.clone());
-                summary.push_str(&format!(
-                    "### {section_idx}. Key Findings & Technical Decisions\n{}\n\n",
-                    tech.join("\n")
-                ));
-                section_idx += 1;
-            }
-            if !actions.is_empty() {
-                summary.push_str(&format!(
-                    "### {section_idx}. Next Steps\n{}\n\n",
-                    actions.join("\n")
-                ));
-            }
-            summary.push_str("</summary>\n</CONTEXT_SUMMARY>");
-
-            // The compacted window targets ~6k tokens so it stays cheap to carry
-            // forward. Approximate at ~3.5 chars/token and trim the tail if over.
-            const COMPACTION_BUDGET_CHARS: usize = 21_000;
-            if summary.chars().count() > COMPACTION_BUDGET_CHARS {
-                summary = summary
-                    .chars()
-                    .take(COMPACTION_BUDGET_CHARS)
-                    .collect::<String>()
-                    + "\n…[compacted summary trimmed to fit the 6k-token budget]";
-            }
+            let mut sections = BTreeMap::new();
+            sections.insert("task_overview", objective.join("\n"));
+            sections.insert("progress", outcomes.join("\n"));
+            decisions.extend(errors_open);
+            sections.insert("key_facts", decisions.join("\n"));
+            sections.insert("next_steps", actions.join("\n"));
+            let summary = assemble_sections(&sections);
 
             let recent_start = messages.len().saturating_sub(RECENT_DETAIL_KEEP);
             let recent_tail = &messages[recent_start..];
             let mut recent = String::new();
             for message in recent_tail.iter().take(8) {
                 let line = match message {
-                    HarnessMessage::User { content } => {
-                        format!("- user: {}", preview_text(content, 220))
+                    HarnessMessage::User { content, .. } => {
+                        format!("- input: {}", preview_text(content, 220))
                     }
                     HarnessMessage::Assistant {
                         content,
@@ -269,7 +213,7 @@ impl CodingHarness {
                     } => {
                         format!("- tool {tool_name}: {}", preview_json(content, 220))
                     }
-                    HarnessMessage::Summary { kind, content } => {
+                    HarnessMessage::Summary { kind, content, .. } => {
                         format!("- {kind}: {}", preview_text(content, 220))
                     }
                     HarnessMessage::System { content } => {
@@ -319,8 +263,12 @@ impl CodingHarness {
                 break;
             }
 
-            let original_request = state.initial_request().unwrap_or("");
-            let (summary, recent, recent_len) = summarize_window(&older, original_request);
+            let (summary, recent, recent_len) = summarize_window(&older);
+            let directions = collect_human_directions(
+                preserved_prefix.iter().rev().find(|message| {
+                    matches!(message, HarnessMessage::Summary { kind, .. } if kind == "compacted_window")
+                }).into_iter().chain(&older)
+            );
             preserved_recent_count = recent_len;
 
             let store = self.context.store().ok();
@@ -329,10 +277,7 @@ impl CodingHarness {
             let final_summary = if let (Some(store), Some(session_id)) = (&store, session_id) {
                 match crate::history_archive::archive_messages(store, session_id, &older, &now) {
                     Ok(summaries) => {
-                        let micro = crate::history_archive::render_micro_pointers(
-                            original_request,
-                            &summaries,
-                        );
+                        let micro = bounded_history_links(&summaries);
                         format!("{summary}\n\n{micro}")
                     }
                     Err(_) => summary,
@@ -342,14 +287,8 @@ impl CodingHarness {
             };
 
             let mut next = vec![
-                HarnessMessage::Summary {
-                    kind: "compacted_window".to_string(),
-                    content: final_summary,
-                },
-                HarnessMessage::Summary {
-                    kind: "recent_activity".to_string(),
-                    content: recent,
-                },
+                compacted_message("compacted_window", final_summary, directions),
+                HarnessMessage::summary("recent_activity".to_string(), recent),
             ];
             next.extend(recent_tail.iter().cloned());
 
@@ -358,11 +297,11 @@ impl CodingHarness {
                 .any(|m| matches!(m, HarnessMessage::User { .. }));
             if !tail_has_user
                 && let Some(last_user) = state.messages.iter().rev().find_map(|m| match m {
-                    HarnessMessage::User { content } => Some(content.clone()),
+                    HarnessMessage::User { content, .. } => Some(content.clone()),
                     _ => None,
                 })
             {
-                next.push(HarnessMessage::User { content: last_user });
+                next.push(HarnessMessage::user(last_user));
             }
 
             if next.len() >= working.len() {
@@ -378,7 +317,24 @@ impl CodingHarness {
         let mut messages = vec![HarnessMessage::System {
             content: system_prompt,
         }];
-        messages.extend(preserved_prefix.into_iter().skip(1));
+        // The new table carries attributed directions. Older reference tables may
+        // still contain useful facts, but should not repeat their direction block.
+        messages.extend(
+            preserved_prefix
+                .into_iter()
+                .skip(1)
+                .map(|message| match message {
+                    HarnessMessage::Summary {
+                        kind,
+                        content,
+                        human_directions,
+                    } if !human_directions.is_empty() => HarnessMessage::summary(
+                        kind,
+                        summary_reference(&content, &human_directions).into(),
+                    ),
+                    other => other,
+                }),
+        );
         messages.extend(working);
         state.messages = messages;
         // Compaction replaces a span of history with a summary, so the stored
@@ -446,13 +402,10 @@ impl CodingHarness {
             .messages
             .iter()
             .rev()
-            .find_map(|m| match m {
-                HarnessMessage::Summary { kind, content } if kind == "compacted_window" => {
-                    Some(content.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+            .find(
+                |m| matches!(m, HarnessMessage::Summary { kind, .. } if kind == "compacted_window"),
+            )
+            .cloned();
 
         // Summarize the ENTIRE conversation (minus the system prompt and the prior
         // table) into one table — no verbatim tail kept. The summarizer is told to
@@ -488,8 +441,21 @@ impl CodingHarness {
         // thinking). Restore the session's effort before returning either way.
         let prev_effort = model.swap_reasoning_effort(Some("off".to_string()));
 
-        let original_request = state.initial_request().unwrap_or("");
-        let window_text = render_window(&prior_table, &older, original_request, RECENT_FOCUS);
+        // Pending inputs remain verbatim after compaction; don't send them to the
+        // summarizer or repeat them in the attributed history.
+        let pending_users = older
+            .iter()
+            .rev()
+            .take_while(|m| matches!(m, HarnessMessage::User { .. }))
+            .count();
+        let to_archive = &older[..older.len() - pending_users];
+        if to_archive.is_empty() {
+            model.swap_reasoning_effort(prev_effort);
+            state.compacting = false;
+            return Ok(());
+        }
+        let directions = collect_human_directions(prior_table.iter().chain(to_archive));
+        let window_text = render_window(prior_table.as_ref(), to_archive, RECENT_FOCUS);
         let table = match self.run_agentic_summary(model, &window_text).await {
             Ok(table) => table,
             // Model unavailable / failed — fall back to the heuristic compaction.
@@ -508,17 +474,10 @@ impl CodingHarness {
         let store = self.context.store().ok();
         let session_id = self.context.durable_session_id();
         let now = chrono::Utc::now().to_rfc3339();
-        let pending_users = older
-            .iter()
-            .rev()
-            .take_while(|m| matches!(m, HarnessMessage::User { .. }))
-            .count();
-        let to_archive = &older[..older.len() - pending_users];
         let compacted_content = if let (Some(store), Some(session_id)) = (&store, session_id) {
             match crate::history_archive::archive_messages(store, session_id, to_archive, &now) {
                 Ok(summaries) => {
-                    let micro =
-                        crate::history_archive::render_micro_pointers(original_request, &summaries);
+                    let micro = bounded_history_links(&summaries);
                     format!("{table}\n\n{micro}")
                 }
                 Err(e) => {
@@ -550,10 +509,7 @@ impl CodingHarness {
             HarnessMessage::System {
                 content: system_prompt,
             },
-            HarnessMessage::Summary {
-                kind: "compacted_window".to_string(),
-                content: compacted_content,
-            },
+            compacted_message("compacted_window", compacted_content, directions),
         ];
         state.messages.extend(trailing_user);
         // The whole conversation became the table, so this is the largest rewrite
@@ -583,7 +539,7 @@ impl CodingHarness {
             Some(at) => format!(
                 "{}\n\n{}",
                 &system_prompt[..at],
-                crate::memory::render_prompt(&self.memory_scopes())
+                crate::memory::render_for_seat(&self.memory_scopes(), self.config.seat_role)
             ),
             None => system_prompt,
         }

@@ -679,6 +679,12 @@ async fn handle_ws(
                 }
                 let parsed_val = serde_json::from_str::<serde_json::Value>(t.as_str()).ok();
                 if let Ok(input) = serde_json::from_str::<LoopInput>(t.as_str()) {
+                    let typed_text = match input.inner() {
+                        LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    };
                     let input = with_attachments(input, parsed_val.as_ref());
                     let via = parsed_val
                         .as_ref()
@@ -797,15 +803,21 @@ async fn handle_ws(
                     {
                         daemon.deliver(&session, LoopInput::ContinueLean).await;
                     }
-                    let input = match input {
-                        LoopInput::Approve
-                        | LoopInput::ApproveAll
-                        | LoopInput::ApproveRule
-                        | LoopInput::Deny
-                        | LoopInput::Answer(_)
-                        | LoopInput::UserMessage(_)
-                        | LoopInput::Interrupt => input.with_source(by, via),
-                        other => other,
+                    let input = if let Some(original) =
+                        typed_text.filter(|_| by == "human" && via != "agent")
+                    {
+                        input.with_human_direction(via, original)
+                    } else {
+                        match input {
+                            LoopInput::Approve
+                            | LoopInput::ApproveAll
+                            | LoopInput::ApproveRule
+                            | LoopInput::Deny
+                            | LoopInput::Answer(_)
+                            | LoopInput::UserMessage(_)
+                            | LoopInput::Interrupt => input.with_source(by, via),
+                            other => other,
+                        }
                     };
                     daemon.deliver(&session, input).await;
                 }

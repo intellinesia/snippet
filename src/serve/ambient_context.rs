@@ -118,7 +118,7 @@ fn summarize_tool(tc: &crate::llm::ToolCallRecord) -> Option<String> {
 fn quiet_voice_reply(before: &[crate::conversations::StoredMessage]) -> bool {
     for row in before.iter().rev() {
         match &row.message {
-            crate::llm::HarnessMessage::User { content } => {
+            crate::llm::HarnessMessage::User { content, .. } => {
                 return content.contains("<ambient_turn");
             }
             crate::llm::HarnessMessage::Assistant { tool_calls, .. }
@@ -152,7 +152,7 @@ pub(crate) fn lead(d: &Shared) -> Value {
             .unwrap_or(3600);
         let when = bucket_ago(secs);
         match &row.message {
-            crate::llm::HarnessMessage::User { content } => {
+            crate::llm::HarnessMessage::User { content, .. } => {
                 if skip_prev_user_ambient && super::ambient_watch::inner_turn(content).is_some() {
                     skip_prev_user_ambient = false;
                     continue;
@@ -180,7 +180,7 @@ pub(crate) fn lead(d: &Shared) -> Value {
                     .iter()
                     .rev()
                     .find_map(|r| match &r.message {
-                        crate::llm::HarnessMessage::User { content } => {
+                        crate::llm::HarnessMessage::User { content, .. } => {
                             Some(crate::harness::is_daemon_envelope(content))
                         }
                         _ => None,

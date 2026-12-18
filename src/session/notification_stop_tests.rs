@@ -75,9 +75,7 @@ fn notification_stop_generation_survives_writes_but_not_resumption() {
     store
         .append_conversation_messages(
             "worker",
-            &[crate::llm::HarnessMessage::User {
-                content: "resume".into(),
-            }],
+            &[crate::llm::HarnessMessage::user("resume".into())],
             "later",
         )
         .unwrap();
