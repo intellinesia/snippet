@@ -25,10 +25,8 @@ fn attachment_path(line: &str) -> Option<PathBuf> {
         return None;
     }
     let resolved = std::fs::canonicalize(raw).ok()?;
-    let allowed_roots = [
-        std::env::temp_dir().join("snippet-uploads"),
-        crate::config::snippet_home(),
-    ];
+    let mut allowed_roots = crate::scratch::upload_roots();
+    allowed_roots.push(crate::config::snippet_home());
     allowed_roots
         .iter()
         .filter_map(|r| std::fs::canonicalize(r).ok())
