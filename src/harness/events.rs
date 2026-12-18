@@ -84,6 +84,7 @@ impl CodingHarness {
             } else {
                 text.clone()
             },
+            human_direction: source.and_then(|source| source.human_direction),
         });
         Self::note_human_wait(state, &text, false);
         // Shutdown already logged a visible `daemon_restart` decision; keep
@@ -309,7 +310,7 @@ impl CodingHarness {
             .map_or(0, |i| i + 1);
         let mut images = Vec::new();
         for message in &mut state.messages[tail_start..] {
-            let HarnessMessage::User { content } = message else {
+            let HarnessMessage::User { content, .. } = message else {
                 continue;
             };
             if !MARKER.is_match(content) {
@@ -662,6 +663,7 @@ impl CodingHarness {
             .map(|r| r.title.clone())
             .unwrap_or_else(|| progress.id.clone());
         state.messages.push(HarnessMessage::User {
+            human_direction: None,
             content: crate::envelope::Envelope::new("lane_message")
                 .attr("lane", &progress.id)
                 .attr("subject", &title)
@@ -822,7 +824,7 @@ impl CodingHarness {
     /// loop stays parked, because a notice is information, not a request.
     pub(super) fn record_notice(&self, state: &mut HarnessState, event: HarnessEvent) {
         if let Some(text) = notice_text(&event) {
-            state.messages.push(HarnessMessage::User { content: text });
+            state.messages.push(HarnessMessage::user(text));
         }
         state.events.push(event);
     }
@@ -847,9 +849,10 @@ impl CodingHarness {
                         state.pending_question = None;
                     }
                     crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
-                    state.messages.push(HarnessMessage::User {
-                        content: steer_message(&text),
-                    });
+                    state.messages.push(HarnessMessage::directed_user(
+                        steer_message(&text),
+                        source.and_then(|source| source.human_direction),
+                    ));
                     state.events.push(HarnessEvent::Steer { text });
                     self.bump_activity();
                 }
@@ -889,9 +892,9 @@ impl CodingHarness {
             }
             LoopInput::SteerQueued(id) => {
                 if let Some(text) = take_steerable_queued(state, &id) {
-                    state.messages.push(HarnessMessage::User {
-                        content: steer_message(&text),
-                    });
+                    state
+                        .messages
+                        .push(HarnessMessage::user(steer_message(&text)));
                     state.events.push(HarnessEvent::Steer { text });
                     self.bump_activity();
                 }
@@ -961,6 +964,7 @@ impl CodingHarness {
         // scrub the appended text like any tool result.
         let appended = crate::vault::Vault::load().scrub_str(event.appended.trim_end());
         state.messages.push(HarnessMessage::User {
+            human_direction: None,
             content: crate::envelope::Envelope::new("file_watch")
                 .attr("subject", &event.label)
                 .attr("path", &event.path)
@@ -993,9 +997,10 @@ impl CodingHarness {
             return;
         }
         let outstanding = lanes.active_count();
-        state.messages.push(HarnessMessage::User {
-            content: render_lane_report(result, outstanding),
-        });
+        state.messages.push(HarnessMessage::user(render_lane_report(
+            result,
+            outstanding,
+        )));
         state.events.push(HarnessEvent::LaneCompleted {
             id: result.id.clone(),
             title: result.title.clone(),
@@ -1111,13 +1116,31 @@ pub(super) fn turn_changes_event(entries: Vec<(String, u64, u64)>) -> Option<Har
 }
 
 pub(super) fn decision_origin(source: Option<&DecisionSource>, text: &str) -> (String, String) {
-    if let Some(src) = source {
+    if let Some(src) = source.filter(|src| !src.by.is_empty()) {
         return (src.by.clone(), src.via.clone());
     }
     if text.contains("<ambient_turn") {
         return ("human".to_string(), "voice".to_string());
     }
     ("human".to_string(), "app".to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn compaction_attribution_does_not_override_decision_origin() {
+    let body = "<desk_events>mixed input</desk_events>";
+    let (input, source) = LoopInput::UserMessage(body.to_string())
+        .with_compaction_direction("One saved group post".into())
+        .unwrap_source();
+    assert!(matches!(input, LoopInput::UserMessage(text) if text == body));
+    assert_eq!(
+        decision_origin(source.as_ref(), body),
+        decision_origin(None, body)
+    );
+    assert_eq!(
+        source.and_then(|s| s.human_direction).as_deref(),
+        Some("One saved group post")
+    );
 }
 
 fn extract_ambient_text(raw: &str) -> Option<String> {
@@ -1715,6 +1738,7 @@ mod d1_decision_record_harness_tests {
                 Some(DecisionSource {
                     by: "lead".into(),
                     via: "agent".into(),
+                    human_direction: None,
                 }),
             )
             .await;

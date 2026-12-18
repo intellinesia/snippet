@@ -459,7 +459,7 @@ fn build_contents(
                 "user",
                 vec![json!({ "text": crate::llm::system_reminder(content) })],
             ),
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 push_content(&mut contents, "user", vec![json!({ "text": content })])
             }
             HarnessMessage::Assistant {
@@ -511,7 +511,7 @@ fn build_contents(
                 }
                 push_content(&mut contents, "user", parts);
             }
-            HarnessMessage::Summary { kind, content } => push_content(
+            HarnessMessage::Summary { kind, content, .. } => push_content(
                 &mut contents,
                 "user",
                 vec![json!({ "text": crate::harness::summary_envelope(kind, content) })],

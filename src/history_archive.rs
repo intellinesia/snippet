@@ -384,7 +384,7 @@ pub fn render_turn(turn: &ArchivedTurnDetail) -> String {
         _ => format!("#{} {}", turn.archive_id, turn.role),
     };
     let body = match serde_json::from_value::<HarnessMessage>(turn.payload.clone()) {
-        Ok(HarnessMessage::User { content }) => content,
+        Ok(HarnessMessage::User { content, .. }) => content,
         Ok(HarnessMessage::Assistant {
             content,
             tool_calls,
@@ -667,7 +667,7 @@ fn extract_message_metadata(
     msg: &HarnessMessage,
 ) -> (String, Option<String>, String, String, String, String) {
     match msg {
-        HarnessMessage::User { content } => {
+        HarnessMessage::User { content, .. } => {
             let first_line = content.lines().next().unwrap_or("").trim();
             let summary = if first_line.chars().count() > 80 {
                 first_line.chars().take(80).collect::<String>() + "…"
@@ -868,7 +868,7 @@ fn extract_message_metadata(
                 searchable,
             )
         }
-        HarnessMessage::Summary { kind, content } => (
+        HarnessMessage::Summary { kind, content, .. } => (
             "summary".to_string(),
             Some(kind.clone()),
             format!("summary ({kind})"),
@@ -906,9 +906,7 @@ mod tests {
     fn archive_recall_and_fts_search() {
         let store = Store::open_in_memory().expect("open store");
         let messages = vec![
-            HarnessMessage::User {
-                content: "Please fix compiler error E0308 in auth.rs".to_string(),
-            },
+            HarnessMessage::user("Please fix compiler error E0308 in auth.rs".to_string()),
             HarnessMessage::ToolResult {
                 tool_call_id: "call_1".to_string(),
                 tool_name: "bash".to_string(),

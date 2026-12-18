@@ -70,9 +70,7 @@ impl CodingHarness {
             transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
-            state.messages.push(HarnessMessage::User {
-                content: request.clone(),
-            });
+            state.messages.push(HarnessMessage::user(request.clone()));
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
             self.persist_state(&mut state).await?;
@@ -115,9 +113,7 @@ impl CodingHarness {
         let mut events = Vec::new();
         let (running, title) = match request.as_ref() {
             Some(text) => {
-                messages.push(HarnessMessage::User {
-                    content: text.clone(),
-                });
+                messages.push(HarnessMessage::user(text.clone()));
                 events.push(HarnessEvent::UserInput { text: text.clone() });
                 (true, Some(text.clone()))
             }
@@ -253,7 +249,7 @@ impl CodingHarness {
         }
         format!(
             "{prompt}{guidance}\n\n{}",
-            crate::memory::render_prompt(&self.memory_scopes())
+            crate::memory::render_for_seat(&self.memory_scopes(), self.config.seat_role)
         )
     }
 

@@ -25,16 +25,12 @@ mod fork_tests {
         }))
         .expect("sample state");
         s.messages = vec![
-            HarnessMessage::User {
-                content: "hi".into(),
-            },
+            HarnessMessage::user("hi".into()),
             HarnessMessage::Assistant {
                 content: "hello".into(),
                 tool_calls: Vec::new(),
             },
-            HarnessMessage::User {
-                content: "again".into(),
-            },
+            HarnessMessage::user("again".into()),
         ];
         s.events = vec![
             HarnessEvent::UserInput { text: "hi".into() },

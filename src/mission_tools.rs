@@ -4,9 +4,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::coordination::{
-    HandoffMode, NotificationMarker, Task, TaskResult, TaskStatus, types::CoordinationEvent,
-};
+use crate::coordination::{HandoffMode, Task, TaskResult, TaskStatus, types::CoordinationEvent};
 use crate::lead;
 use crate::llm::NativeToolDefinition;
 use crate::session::{
@@ -828,10 +826,10 @@ impl Tool for PingUser {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "ping_user".into(),
-            description: "Send the user a phone notification. During quiet hours a non-urgent ping is held until morning; kind urgent is delivered. The notification is separate from your reply, which is what the user reads when they open the chat.".into(),
+            description: "Send the user a phone notification. During quiet hours a non-urgent ping is held until morning; kind urgent is delivered. Write it as an alert, not as the full chat reply or proof that a result arrived.".into(),
             input_schema: schema(json!({
                 "title": {"type": "string", "description": "Short headline the notification shows, under 60 characters."},
-                "message": {"type": "string", "description": "One or two sentences: what happened and what you need from them, if anything."},
+                "message": {"type": "string", "description": "Lock-screen preview: what happened and any action needed. A line or two, no private detail."},
                 "kind": {"type": "string", "enum": ["decision", "done", "blocked", "update", "urgent"]}
             }), &["title", "message"]),
         }
@@ -969,6 +967,7 @@ impl Tool for ReachPolicyTool {
 }
 
 pub fn add_worker_report_tool(registry: &mut ToolRegistry) {
+    registry.insert(crate::task_checklist_tool::TaskChecklistTool);
     registry.insert(ReportMissionTask);
     registry.insert(crate::task_state_tools::UpdateTaskState);
     registry.insert(crate::task_state_tools::TaskLedger);
@@ -1540,6 +1539,8 @@ async fn open_folder_session(
 
 #[derive(Deserialize)]
 struct CreateTaskArgs {
+    #[serde(default)]
+    checklist: Vec<String>,
     title: String,
     description: String,
     #[serde(alias = "session")]
@@ -1603,7 +1604,7 @@ pub struct CreateMissionTask;
 #[async_trait]
 impl Tool for CreateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string"}, "description":{"type":"string","description":crate::prompts::HANDOFF_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion. `self` skips review; `reviewer` uses a read-only agent; `lead` or `user` leaves the verdict with you. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
+        NativeToolDefinition { name: "create_mission_task".into(), description: "Create a task for project work requested by the user or an agent. Prerequisites link with `blocked_by`. The description is the worker's full brief and scope. `resume` continues the target session's context, `fresh` starts clean; `agent_id` names a specialist; `crew` seats reviewers or advisors before work starts.".into(), input_schema: schema(json!({"title":{"type":"string","description":crate::prompts::TICKET_TITLE}, "description":{"type":"string","description":crate::prompts::TICKET_TEXT}, "session":{"type":"string","description":"Session id, title fragment or workspace path; `latest` selects the most recent match."}, "supersedes":{"type":"string","description":"optional; id of the cancelled task this one replaces"}, "handoff_mode":{"type":"string","enum":["resume","fresh"]}, "owned_paths":{"type":"array","items":{"type":"string"}}, "agent_id":{"type":"string","description":"Specialist agent id from snippet tool list_coordination_agents."}, "crew":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"role":{"type":"string","description":"reviewer (default), advisor or tester"}},"required":["agent_id"]},"description":"Agents seated beside the worker; they wait until called."}, "profile":{"type":"string","description":"Profile from snippet tool list_profiles that fits the work. Moving an existing session restarts it and loses its prompt cache."}, "reply_to":{"type":"string","description":"Exact `reply_to` value from the request message, such as `session:<id>` or `agent:<id>`."}, "blocked_by":{"type":"array","items":{"type":"string"},"description":"Task ids that must finish first."}, "read_only":{"type":"boolean","description":"investigation that changes nothing"}, "verify_mode":{"type":"string","enum":["self","reviewer","lead","user"],"description":"Who confirms completion: self, assigned reviewer, supervising desk/Lead, or the human requester. User review waits for their verdict in the task. Defaults to reviewer (self when read_only)."}, "reviewer":{"type":"string","description":"Agent id for the reviewer; defaults to the worker in a fresh lane."}, "revises_task_id":{"type":"string","description":"optional; the finished task this one revises"}, "audience":{"type":"string","description":"Intended audience for content work."}, "definition_of_good":{"type":"string","description":"Quality bar for content work."}, "goal":{"type":"string","description":"Open goal id this task serves."}, "expected_minutes":{"type":"integer","description":"Expected duration in minutes; flagged stalled after twice this (minimum 20). Defaults by verify_mode."}}), &["title","description","session"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: CreateTaskArgs = serde_json::from_value(arguments)?;
@@ -1613,6 +1614,8 @@ impl Tool for CreateMissionTask {
 
 #[derive(Deserialize)]
 struct StartTaskArgs {
+    #[serde(default)]
+    checklist: Vec<String>,
     title: String,
     /// The worker's full brief: what, where, why, done criteria, what is ruled out.
     description: String,
@@ -1717,8 +1720,9 @@ impl Tool for StartTask {
             description: "Start your own task in one call: continue a warm `session` that already holds the context, or open a fresh one in `folder` (`workspace`: worktree|folder). Big or multi-step work always goes to a session. `blocked_by` queues it behind other tasks; it starts by itself when they finish.".into(),
             input_schema: schema(
                 json!({
-                    "title": {"type": "string"},
-                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
+                    "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
+                    "description": {"type": "string", "description": crate::prompts::TICKET_TEXT},
+                    "checklist": {"type":"array","items":{"type":"string"},"description":"Requested outcomes the assigned session must complete."},
                     "session": {"type": "string", "description": "existing session id, title fragment or path"},
                     "folder": {"type": "string"},
                     "workspace": {"type": "string", "enum": ["worktree", "folder"]},
@@ -1745,6 +1749,16 @@ impl Tool for StartTask {
         if agent_id == crate::lead::SESSION_ID {
             return Err(ToolError::msg(
                 "Lead routes work and never starts tasks itself; use tasks.create",
+            ));
+        }
+        // Validate before claiming a warm session or creating a new one.
+        crate::coordination::checklist::TaskChecklist::new(&args.checklist, "")
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        if !args.checklist.is_empty()
+            && !crate::task_checklist_tool::is_creator_desk(ctx, &agent_id)
+        {
+            return Err(ToolError::msg(
+                "only the creating desk sets the task checklist",
             ));
         }
         let tool_mode = work_tool_mode(args.tool_mode.as_deref())?;
@@ -1788,17 +1802,6 @@ impl Tool for StartTask {
                             row.workspace
                         )));
                     }
-                    if row.managed_by == "human" {
-                        let _ = store.set_session_role(
-                            &resolved,
-                            crate::session::role_str(crate::session::SessionRole::Standard),
-                            Some(&agent_id),
-                        );
-                        let _ = store.set_session_managed_by(&resolved, "agent");
-                        if let Some(mode) = tool_mode.as_deref() {
-                            set_work_session_tool_mode(&resolved, mode)?;
-                        }
-                    }
                 }
                 (query.to_string(), false)
             }
@@ -1837,6 +1840,7 @@ impl Tool for StartTask {
         let mut task_args: CreateTaskArgs = serde_json::from_value(json!({
             "title": args.title,
             "description": description,
+            "checklist": args.checklist,
             "session": session_ref,
             "handoff_mode": if fresh { "fresh" } else { "resume" },
             "agent_id": agent_id,
@@ -1859,11 +1863,29 @@ impl Tool for StartTask {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        if !fresh
-            && let Some(mode) = tool_mode.as_deref()
-            && !session_id.is_empty()
-        {
-            set_work_session_tool_mode(&session_id, mode)?;
+        if !fresh && !session_id.is_empty() {
+            // Only adopt or configure a human-managed session after this desk
+            // actually reserved its task. A rejected start must not retarget
+            // the session that is still doing somebody else's work.
+            if session_id != crate::lead::SESSION_ID
+                && !crate::session::is_inbox_session_id(&session_id)
+                && let Some(store) = crate::session::store_for_sessions()
+                && store
+                    .get_session_row(&session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.managed_by == "human")
+            {
+                let _ = store.set_session_role(
+                    &session_id,
+                    crate::session::role_str(crate::session::SessionRole::Standard),
+                    Some(&agent_id),
+                );
+                let _ = store.set_session_managed_by(&session_id, "agent");
+            }
+            if let Some(mode) = tool_mode.as_deref() {
+                set_work_session_tool_mode(&session_id, mode)?;
+            }
         }
         let waiting_on: Vec<String> =
             serde_json::from_value(data["waiting_on"].clone()).unwrap_or_default();
@@ -1999,6 +2021,15 @@ async fn create_task(
     args: CreateTaskArgs,
     created_by: (&str, &str),
 ) -> Result<ToolResult, ToolError> {
+    create_task_inner(ctx, args, created_by, None).await
+}
+
+async fn create_task_inner(
+    ctx: &ToolContext,
+    args: CreateTaskArgs,
+    created_by: (&str, &str),
+    deferred_after: Option<(&str, &str)>,
+) -> Result<ToolResult, ToolError> {
     {
         if args.title.trim().is_empty() || args.description.trim().is_empty() {
             return Err(ToolError::msg("title and description must be non-empty"));
@@ -2058,13 +2089,35 @@ async fn create_task(
             .list_tasks(Some(&session_id), None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| !t.status.is_terminal())
+            .filter(|t| {
+                !t.status.is_terminal()
+                    && t.created_by_kind == created_by.0
+                    && t.created_by_id == created_by.1
+                    && t.description.trim() == args.description.trim()
+            })
             .filter(|t| t.title.trim().eq_ignore_ascii_case(args.title.trim()))
             .find(|t| {
                 chrono::DateTime::parse_from_rfc3339(&t.created_at)
                     .is_ok_and(|at| at >= recent_cutoff)
             })
         {
+            // A retry may reuse this task, but must not silently discard a changed
+            // list of requested outcomes. Updates go through the desk's revision guard.
+            let current = store
+                .task_checklist(&existing.id)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            if !current
+                .items
+                .iter()
+                .filter(|i| !i.removed)
+                .map(|i| i.text.as_str())
+                .eq(args.checklist.iter().map(|s| s.trim()))
+            {
+                return Err(ToolError::msg(format!(
+                    "Task {} already exists with different checklist items. Read task.checklist and edit that task instead of filing another.",
+                    existing.id
+                )));
+            }
             return Ok(ToolResult::success(json!({
                 "task": task_view(&existing),
                 "note": "This task was already filed a moment ago and is on its way; nothing new was created.",
@@ -2230,9 +2283,26 @@ async fn create_task(
                 removed_at: None,
             });
         }
-        store
-            .create_task_with_agents(&task, &roster)
-            .map_err(|e| ToolError::msg(format!("create task: {e}")))?;
+        if !args.checklist.is_empty()
+            && !crate::task_checklist_tool::is_creator_desk(ctx, created_by.1)
+        {
+            return Err(ToolError::msg(
+                "only the creating desk sets the task checklist",
+            ));
+        }
+        let contract =
+            crate::coordination::checklist::TaskChecklist::new(&args.checklist, &task.created_at)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+        let predecessor = deferred_after.and_then(|(own_session, prior)| {
+            (crate::conversations::canonical_session_id(own_session) == session_id
+                && blockers.iter().any(|b| b.id == prior))
+            .then_some(prior)
+        });
+        match predecessor {
+            Some(prior) => store.create_deferred_task_follow_up(&task, &roster, &contract, prior),
+            None => store.create_task_with_contract(&task, &roster, &contract),
+        }
+        .map_err(|e| ToolError::msg(format!("create task: {e}")))?;
         if let Some(old) = supersedes {
             store
                 .update_task_in(old, &task.created_at, |t| {
@@ -2261,6 +2331,9 @@ async fn create_task(
             });
         }
         for blocker in &blockers {
+            if predecessor == Some(blocker.id.as_str()) {
+                continue; // Already recorded atomically with the deferred ticket.
+            }
             store
                 .link_tasks(&crate::coordination::TaskLink {
                     from_task_id: blocker.id.clone(),
@@ -2411,7 +2484,7 @@ impl Tool for DeliverToSession {
                     "session": {"type": "string", "description": "Session id, title fragment or workspace path; `latest` selects the most recent match."},
                     "brief": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
                     "task_id": {"type": "string"},
-                    "title": {"type": "string", "description": "optional; board title for a new task"},
+                    "title": {"type": "string", "description": "Optional issue title when this creates a new task."},
                     "verify_mode": {"type": "string", "description": "self, reviewer, lead or user"},
                     "reviewer": {"type": "string", "description": "any agent id to review this work, on its own profile; omitted, the agent doing the work reviews it in a fresh lane"}
                 }),
@@ -2680,11 +2753,11 @@ impl Tool for FileFollowUpTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "file_follow_up_task".into(),
-            description: "File a follow-up to the task you hold. By default it waits on your current task and starts by itself when you report it done. The description is the whole briefing for whoever picks it up.".into(),
+            description: "File a distinct follow-up to the task you hold. By default it waits until the current task finishes, with at most one deferred follow-up for the same session. With after_current=false, pick a different idle session. For the same outcome, ask its creating desk to extend the checklist. The description is the whole briefing.".into(),
             input_schema: schema(
                 json!({
-                    "title": {"type": "string"},
-                    "description": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
+                    "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
+                    "description": {"type": "string", "description": crate::prompts::TICKET_TEXT},
                     "session_id": {"type": "string", "description": "optional; the session to run it in. Defaults to this one"},
                     "after_current": {"type": "boolean", "description": "default true: wait until the task you hold is done"},
                     "agent_id": {"type": "string", "description": "optional; a specialist to offer it to"}
@@ -2719,9 +2792,10 @@ impl Tool for FileFollowUpTask {
         let speaker = crate::coordination_tools::speaks_as(ctx);
         let (kind, who) = speaker.unwrap_or(("session", own.clone()));
         let args = CreateTaskArgs {
+            checklist: Vec::new(),
             title: text("title").unwrap_or_default(),
             description: text("description").unwrap_or_default(),
-            session_id: text("session_id").unwrap_or(own),
+            session_id: text("session_id").unwrap_or_else(|| own.clone()),
             handoff_mode: Some("resume".into()),
             owned_paths: Vec::new(),
             agent_id: text("agent_id"),
@@ -2739,7 +2813,11 @@ impl Tool for FileFollowUpTask {
             expected_minutes: None,
             self_claim: false,
         };
-        create_task(ctx, args, (kind, &who)).await
+        let deferred_after = current
+            .as_ref()
+            .filter(|_| after_current)
+            .map(|(id, _)| (own.as_str(), id.as_str()));
+        create_task_inner(ctx, args, (kind, &who), deferred_after).await
     }
 }
 
@@ -2760,6 +2838,8 @@ struct UpdateMissionTaskArgs {
     context_note: Option<String>,
     #[serde(default)]
     waive_verification: Option<String>,
+    #[serde(default)]
+    checklist_revision: Option<u64>,
     #[serde(default)]
     revise: Option<ReviseArg>,
 }
@@ -2841,14 +2921,15 @@ impl Tool for UpdateMissionTask {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
-                                    "title": {"type": "string"},
-                "description": {"type": "string"},
+                    "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
+                    "description": {"type": "string", "description": crate::prompts::TICKET_TEXT},
                     "plan": {"type": "string"},
                     "status": {"type": "string", "enum": ["todo", "blocked", "done"]},
                     "profile": {"type": "string"},
-                    "context_note": {"type": "string", "description": "Optional context update posted to the task board thread for all assigned agents"},
+                    "context_note": {"type": "string", "description": "Task-room message to the assigned agents: what's changed, what to do or decide"},
 "revise": {"type": "object", "properties": {"feedback": {"type": "string"}}, "required": ["feedback"], "description": "On a done task: reopen it in the same session with this feedback and its previous result, instead of filing a new task."},
-                    "waive_verification": {"type": "string", "description": "Only when the user said to skip checking this task: their words. Drops review; a task waiting in review completes."}
+                    "checklist_revision": {"type":"integer","minimum":0,"description":"For a checklist task, waiving agent review applies only to this reviewed revision."},
+                    "waive_verification": {"type": "string", "description": "For an agent-reviewed task only: quote the user’s explicit waiver. Human review must be waived in the task by the user."}
                 }),
                 &["task_id"],
             ),
@@ -2897,13 +2978,22 @@ impl Tool for UpdateMissionTask {
             .filter(|r| !r.is_empty())
         {
             let state = store
-                .modify_task_state(task_id, &now, |s| s.waiver = reason.to_string())
+                .modify_task_state(task_id, &now, |s| {
+                    if s.verify_mode != Some(crate::coordination::VerifyMode::User)
+                        && s.checklist.untouched()
+                    {
+                        s.waiver = reason.to_owned();
+                    }
+                })
                 .map_err(|e| ToolError::msg(format!("record waiver: {e}")))?;
-            let patch = crate::coordination::StatePatch {
-                add_decisions: vec![format!("verification waived: {reason}")],
-                ..Default::default()
-            };
-            let _ = store.patch_task_state(task_id, &patch, None, "user", &now);
+            if state.verify_mode == Some(crate::coordination::VerifyMode::User) {
+                return Err(ToolError::msg(
+                    crate::store::StoreError::HumanReviewRequired(task_id.to_owned()).to_string(),
+                ));
+            }
+            state
+                .check_reviewed_revision(args.checklist_revision)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
             let held = store
                 .get_task(task_id)
                 .map_err(|e| ToolError::msg(e.to_string()))?;
@@ -2913,11 +3003,20 @@ impl Tool for UpdateMissionTask {
                     &store,
                     &held,
                     &state,
-                    "user",
+                    crate::review_tools::VerdictBy::Agent(crate::lead::SESSION_ID),
                     "accepted without review at the user's word",
                     now.clone(),
                 )?;
+            } else if !state.checklist.untouched() {
+                return Err(ToolError::msg(
+                    "Only the current finished checklist report can be waived.",
+                ));
             }
+            let patch = crate::coordination::StatePatch {
+                add_decisions: vec![format!("verification waived: {reason}")],
+                ..Default::default()
+            };
+            let _ = store.patch_task_state(task_id, &patch, None, "user", &now);
         }
         let mut updated_task = store
             .update_task_in(task_id, &now, |t| {
@@ -4293,6 +4392,8 @@ pub(crate) fn announce_report(
 #[derive(Deserialize)]
 struct ReportArgs {
     task_id: String,
+    #[serde(default)]
+    checklist_revision: Option<u64>,
     status: String,
     #[serde(default)]
     summary: String,
@@ -4342,10 +4443,18 @@ fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<St
         .join("\n"))
 }
 pub struct ReportMissionTask;
+
+/// A delegated lane may share its parent session's durable ID, but its
+/// authority cannot be used to report the parent’s checklist.
+pub(crate) fn checklist_reporter(ctx: &ToolContext) -> Option<&str> {
+    ctx.durable_session_id()
+        .filter(|_| ctx.lane_origin().is_none())
+}
+
 #[async_trait]
 impl Tool for ReportMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "report_mission_task".into(), description: "Report a Lead task's completion, failure, or blocker. Use only for the <lead_task> envelope delivered to this session. A done report is three short parts: scope, done and how; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "scope":{"type":"string","description":"done: what the scope was, and anything that changed and why"}, "done":{"type":"string","description":"done: how much got done, and anything left out and why"}, "how":{"type":"string","description":"done: how it was done and checked"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
+        NativeToolDefinition { name: "report_mission_task".into(), description: "Report a Lead task's completion, failure, or blocker. Use only for the <lead_task> envelope delivered to this session. A done report is three short parts: scope, done and how; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, read the latest revision after every item is done and include it in the done report."}, "scope":{"type":"string","description":"done: what the scope was, and anything that changed and why"}, "done":{"type":"string","description":"done: how much got done, and anything left out and why"}, "how":{"type":"string","description":"done: checks and evidence links; what wasn't verified"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: ReportArgs = serde_json::from_value(arguments)?;
@@ -4392,83 +4501,83 @@ impl Tool for ReportMissionTask {
         }
         let now = now_rfc3339();
         let summary = report_text(&args, &status, is_mc)?;
-        if status == TaskStatus::Done && !is_mc {
+        if status == TaskStatus::Done {
             let current = store
                 .get_task(&args.task_id)
                 .map_err(|e| ToolError::msg(format!("load task: {e}")))?
                 .ok_or_else(|| ToolError::msg("unknown task"))?;
-            if current.status == TaskStatus::InReview {
-                let held = crate::review_tools::supersede_report(
-                    ctx,
-                    &store,
-                    &current,
-                    &summary,
-                    &args.artifacts,
-                    &now,
-                )?;
-                let state = store
-                    .task_state(&held.id)
-                    .map_err(|e| ToolError::msg(e.to_string()))?
-                    .unwrap_or_default();
-                let mode = crate::review_tools::review_route(&store, &held, &state);
-                return Ok(ToolResult::success(json!({
-                    "task": task_view(&held),
-                    "in_review": mode.as_str(),
-                    "note": "This report superseded the pending one and restarted the review. You will get the verdict in this session; if changes are asked for, fix them and report again.",
-                })));
-            }
-            if let Some(mode) = crate::review_tools::gate_done(&store, &current, &now)? {
-                let held = crate::review_tools::submit_for_review(
-                    ctx,
-                    &store,
-                    &current,
-                    mode,
-                    &summary,
-                    &args.artifacts,
-                    &now,
-                )?;
-                return Ok(ToolResult::success(json!({
-                    "task": task_view(&held),
-                    "in_review": mode.as_str(),
-                    "note": "Held for verification. You will get the verdict in this session; if changes are asked for, fix them and report again.",
-                })));
+            let state = store
+                .task_state(&current.id)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            let requires_gate =
+                state.is_some_and(|s| s.requires_human_verdict() || !s.checklist.untouched());
+            if !is_mc || requires_gate {
+                if current.status == TaskStatus::InReview {
+                    let held = crate::review_tools::supersede_report(
+                        ctx,
+                        &store,
+                        &current,
+                        &summary,
+                        &args.artifacts,
+                        &now,
+                        args.checklist_revision,
+                    )?;
+                    let state = store
+                        .task_state(&held.id)
+                        .map_err(|e| ToolError::msg(e.to_string()))?
+                        .unwrap_or_default();
+                    let mode = crate::review_tools::review_route(&store, &held, &state);
+                    return Ok(ToolResult::success(json!({
+                        "task": task_view(&held),
+                        "in_review": mode.as_str(),
+                        "note": "Your report is with its verifier. If changes are requested, fix them and report again.",
+                    })));
+                }
+                if let Some(mode) = crate::review_tools::gate_done(&store, &current, &now)? {
+                    let held = crate::review_tools::submit_for_review(
+                        ctx,
+                        &store,
+                        &current,
+                        mode,
+                        &summary,
+                        &args.artifacts,
+                        &now,
+                        args.checklist_revision,
+                    )?;
+                    return Ok(ToolResult::success(json!({
+                        "task": task_view(&held),
+                        "in_review": mode.as_str(),
+                        "note": "Held for verification. You will get the verdict in this session; if changes are asked for, fix them and report again.",
+                    })));
+                }
             }
         }
         let summary_for_board = summary.clone();
         let status_for_board = status.clone();
-        if status.is_terminal()
-            && let Ok(Some(current)) = store.get_task(&args.task_id)
-            && let Some(workspace) = crate::members::task_workspace(&store, &current)
-        {
-            crate::members::close_turn(&store, &current, &workspace, &now);
-        }
         let task = if status.is_terminal() {
-            store
-                .complete_task(
+            let result = TaskResult {
+                summary,
+                artifacts: args.artifacts.into_iter().map(PathBuf::from).collect(),
+                authoritative: true,
+            };
+            let saved = store
+                .complete_reported_task(
                     &args.task_id,
                     status,
-                    TaskResult {
-                        summary,
-                        artifacts: args.artifacts.into_iter().map(PathBuf::from).collect(),
-                        authoritative: true,
-                    },
+                    result,
                     &now,
+                    checklist_reporter(ctx),
+                    args.checklist_revision,
                 )
-                .map_err(|e| ToolError::msg(format!("complete task: {e}")))?
+                .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
+            // Do not close the worker's turn when its report was refused.
+            if let Some(workspace) = crate::members::task_workspace(&store, &saved) {
+                crate::members::close_turn(&store, &saved, &workspace, &now);
+            }
+            saved
         } else {
             store
-                .update_task_by(&args.task_id, &now, "report", |task| {
-                    task.status = status;
-                    task.blocked_reason = Some(crate::coordination::BlockedReason::WorkerReport);
-                    let target = task.notification_target();
-                    task.notifications.push(NotificationMarker {
-                        target,
-                        kind: "blocked".into(),
-                        message: summary,
-                        delivered: false,
-                        origin_reported: false,
-                    });
-                })
+                .block_reported_task(&args.task_id, &now, checklist_reporter(ctx), summary)
                 .map_err(|e| ToolError::msg(format!("update task: {e}")))?
         };
         announce_report(
@@ -4563,17 +4672,24 @@ mod tests {
         .unwrap();
         let ctx = desk_ctx(dir.path(), "desk-agent");
 
-        let res = StartTask
-            .execute(
-                &ctx,
-                json!({
-                    "title": "Fix the flaky test",
-                    "description": "the full brief",
-                    "session": session.id,
-                }),
-            )
+        let args = json!({
+            "title": "Fix the flaky test", "description": "the full brief", "session": session.id,
+            "checklist": ["Reproduce the intermittent failure", "Verify the fix"],
+        });
+        let res = StartTask.execute(&ctx, args.clone()).await.unwrap();
+        let duplicate = StartTask.execute(&ctx, args.clone()).await.unwrap();
+        assert_eq!(
+            res.value["data"]["task_id"],
+            duplicate.value["data"]["task_id"]
+        );
+        let mut altered = args;
+        altered["checklist"] = json!(["Fix the crash"]);
+        let err = StartTask
+            .execute(&ctx, altered)
             .await
-            .unwrap();
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different checklist"), "{err}");
         let data = &res.value["data"];
         assert_eq!(data["session_id"], session.id);
         let task_id = data["task_id"].as_str().unwrap().to_string();
@@ -4657,6 +4773,91 @@ mod tests {
         StartTask.execute(&ctx, args).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_work_session_can_defer_one_follow_up_but_not_take_it_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path().join("snippet.db")).unwrap();
+        db.create_agent(&worker("desk-agent")).unwrap();
+        let session = crate::session::create_blank_session(
+            dir.path(),
+            "Do the work",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let desk = desk_ctx(dir.path(), "desk-agent");
+        let task = StartTask.execute(&desk, json!({
+            "title":"Current work", "description":"Ship the small fix", "session":session.id,
+        })).await.unwrap();
+        let current = task.value["data"]["task_id"].as_str().unwrap();
+        let now = now_rfc3339();
+        db.claim_task_for_dispatch(current, &now).unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id(&session.id)
+            .with_store_path(dir.path().join("snippet.db"))
+            .with_agent_id("desk-agent");
+        let immediate = FileFollowUpTask
+            .execute(
+                &ctx,
+                json!({
+                    "title":"Don't do this in parallel", "description":"Audit downstream callers",
+                    "after_current":false, "agent_id":"desk-agent",
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            immediate.contains("already has unfinished task"),
+            "{immediate}"
+        );
+
+        let result = FileFollowUpTask.execute(&ctx, json!({
+            "title":"Audit the callers next", "description":"Review adjacent files for the same pattern",
+            "agent_id":"desk-agent",
+        })).await.unwrap();
+        let next = result.value["data"]["task"]["id"].as_str().unwrap();
+        assert_eq!(db.blockers_of(next).unwrap(), vec![current]);
+        assert_eq!(
+            db.get_task(next).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+        assert!(
+            db.get_task(next)
+                .unwrap()
+                .unwrap()
+                .reporting_session
+                .is_none()
+        );
+        assert!(db.current_lease(next).unwrap().is_none());
+        let extra = FileFollowUpTask
+            .execute(
+                &ctx,
+                json!({
+                    "title":"Also audit the configs", "description":"Check each runtime profile",
+                    "agent_id":"desk-agent",
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(extra.contains(next), "{extra}");
+        assert_eq!(
+            db.claim_task_for_dispatch(next, &now).unwrap().status,
+            TaskStatus::Blocked
+        );
+        db.move_task(current, TaskStatus::Done, "verified", &now)
+            .unwrap();
+        assert_eq!(db.unblock_ready_tasks(&now).unwrap(), vec![next]);
+        let active = db.claim_task_for_dispatch(next, &now).unwrap();
+        assert_eq!(active.status, TaskStatus::InProgress);
+        assert_eq!(
+            active.reporting_session.as_deref(),
+            Some(session.id.as_str())
+        );
+    }
+
     /// With no `session`, `start_task` opens a fresh session in `folder`.
     #[tokio::test]
     async fn start_task_opens_a_folder_session() {
@@ -4713,7 +4914,7 @@ mod tests {
         .unwrap();
         let blocker = Task::dispatched_to(
             "blk-1".into(),
-            session.id.clone(),
+            "blocker-session".into(),
             "first things first".into(),
             "d".into(),
             vec![],
@@ -4740,11 +4941,10 @@ mod tests {
         let data = &res.value["data"];
         assert_eq!(data["status"], "blocked");
         assert_eq!(data["waiting_on"], json!(["blk-1"]));
-        assert!(
-            data["warning"].as_str().is_some_and(|w| w
-                .contains("[first things first](task:blk-1)")
-                && w.contains("own session")),
-            "{data}"
+        assert_eq!(data["session_id"], session.id);
+        assert_eq!(
+            db.get_task("blk-1").unwrap().unwrap().session_id,
+            "blocker-session"
         );
         let task_id = data["task_id"].as_str().unwrap().to_string();
         let task = db.get_task(&task_id).unwrap().unwrap();
@@ -5087,7 +5287,7 @@ mod tests {
         for (id, owner) in [("mac", "design"), ("android", "mobile")] {
             db.create_task(&Task::dispatched_to(
                 id.into(),
-                "worker".into(),
+                format!("worker-{id}"),
                 id.into(),
                 "work".into(),
                 vec![],
@@ -5147,7 +5347,11 @@ mod tests {
         let mk = |id: &str| {
             Task::dispatched_to(
                 id.into(),
-                "s-w".into(),
+                if id == "t-old" {
+                    "s-w".into()
+                } else {
+                    format!("s-{id}")
+                },
                 id.into(),
                 "do it".into(),
                 vec![],
@@ -5280,6 +5484,13 @@ mod tests {
         assert_eq!(roster[0].status, "active");
         assert_eq!(roster[0].work_session_id.as_deref(), Some("s-new"));
 
+        db.complete_task(
+            "t-q",
+            TaskStatus::Done,
+            TaskResult::default(),
+            "2026-01-01T00:00:02Z",
+        )
+        .unwrap();
         let brief = concat!(
             "Fix the header\n\n",
             "Constraints\n",
@@ -5343,8 +5554,7 @@ mod tests {
         for i in 0..20 {
             let mut t = Task::dispatched_to(
                 format!("00000000-0000-0000-0000-{i:012}"),
-                "research-beb1adba29b2f946/conversations/275420ba-17b3-427c-8a47-bda2be9b6933"
-                    .into(),
+                format!("research-beb1adba29b2f946/conversations/275420ba-17b3-427c-8a47-{i:012}"),
                 format!("Task {i}: {}", "a fairly long descriptive title ".repeat(4)),
                 long.clone(),
                 vec![],

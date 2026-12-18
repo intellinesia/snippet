@@ -533,11 +533,7 @@ fn round_envelope(
 
     let brief = mission_autonomy::read_brief();
     out.push_str("\n\n## Your brief\n");
-    out.push_str(if brief.trim().is_empty() {
-        "(empty; start one with update_brief: the user's goals, priorities, preferences and open threads)"
-    } else {
-        brief.trim()
-    });
+    out.push_str(&crate::prompts::lead_brief_context(&brief, true));
     crate::envelope::Envelope::new("automated_wake")
         .attr(
             "time",

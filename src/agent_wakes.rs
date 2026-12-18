@@ -141,6 +141,31 @@ pub fn session_for(owner: &str, kind: OwnerKind) -> String {
     }
 }
 
+impl OwnerKind {
+    pub(crate) fn board_actor(self) -> &'static str {
+        match self { Self::Agent => "agent", Self::Session => "session", Self::Lead => "system" }
+    }
+}
+
+/// Same task-room audience as a direct post: Lead, a current board participant
+/// (kind AND id), or the session to which the task is dispatched. The *owner*
+/// posts, irrespective of who set the schedule. No content is read to check it.
+pub(crate) fn permitted_task_room(
+    conn: &rusqlite::Connection, owner: &str, kind: OwnerKind, task_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::{params, OptionalExtension};
+    if kind == OwnerKind::Lead && owner != crate::lead::SESSION_ID { return Ok(None); }
+    let lead = kind == OwnerKind::Lead;
+    conn.query_row(
+        "SELECT t.thread_id FROM tasks t JOIN board_threads b ON b.id=t.thread_id
+         WHERE t.id=?1 AND (?2 OR t.session_id=?3 OR EXISTS (
+           SELECT 1 FROM board_participants p WHERE p.thread_id=t.thread_id
+             AND p.actor_kind=?4 AND p.actor_id=?5))",
+        params![task_id, lead, session_for(owner, kind), kind.board_actor(), owner],
+        |row| row.get(0),
+    ).optional()
+}
+
 /// An agent id, Lead, or an existing session id.
 pub fn resolve_owner(store: &crate::store::Store, owner: &str) -> Result<OwnerKind, String> {
     let owner = owner.trim();
@@ -304,13 +329,14 @@ pub fn set(
         .report
         .or_else(|| current.as_ref().map(|w| w.report.clone()))
         .unwrap_or_default();
-    if report.to == ReportTo::TaskRoom
-        && report
-            .task_id
-            .as_deref()
-            .is_none_or(|t| t.trim().is_empty())
-    {
-        return Err("report to task_room needs task_id".into());
+    if report.to == ReportTo::TaskRoom {
+        let task = report.task_id.as_deref().filter(|v| !v.trim().is_empty())
+            .ok_or("report to task_room needs task_id")?;
+        let store = recurring::store_at(root)?;
+        if store.with_connection(|conn| permitted_task_room(conn, &owner, kind, task))
+            .map_err(|e| e.to_string())?.is_none() {
+            return Err("this wake owner cannot post to that task room".into());
+        }
     }
     if report.to == ReportTo::Group {
         let group = report
@@ -526,7 +552,7 @@ pub fn goal_addendum(
             "group {} (posted for you, so don't post it there yourself)",
             policy.report.group.as_deref().unwrap_or("?")
         ),
-        ReportTo::None => "the run log only".to_string(),
+        ReportTo::None => "the run log".to_string(),
     };
     let mut out =
         format!("\n\n---\n\nThis is your scheduled wake. Your final reply summary goes to {dest}");
@@ -973,6 +999,32 @@ mod tests {
 
     fn ist() -> chrono::FixedOffset {
         chrono::FixedOffset::east_opt(330 * 60).unwrap()
+    }
+
+    #[test]
+    fn scheduled_task_reports_require_the_owners_current_seat() {
+        let r = root();
+        let store = recurring::store_at(r.path()).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let task = crate::coordination::Task::filed_by_human("test".into(), "Research".into(), "Read only".into(), "worker".into(), 0, now.into());
+        store.create_task(&task).unwrap();
+        store.create_agent(&crate::coordination::types::Agent {
+            id: "peer".into(), display_name:"Peer".into(), handle:"peer".into(),
+            kind:crate::coordination::types::AgentKind::Worker, status:crate::coordination::types::AgentStatus::Active, capabilities:vec![],
+        }).unwrap();
+        store.add_task_agent("test", "peer", "reviewer", now).unwrap();
+        let schedule = || WakeSpec { report: Some(ReportPolicy { to: ReportTo::TaskRoom, task_id: Some("test".into()), ..Default::default() }), ..spec("every 1h") };
+        set(r.path(), "peer", OwnerKind::Agent, schedule(), Setter::User, T0).unwrap();
+        // Owning the target session, participating as an agent, and Lead all still work.
+        for (actor, kind) in [("peer", OwnerKind::Agent), ("worker", OwnerKind::Session), ("lead", OwnerKind::Lead)] {
+            let event = store.append_wake_task_report("test", actor, kind, "result").unwrap().unwrap();
+            assert_eq!((event.thread_id.as_str(), event.actor_id.as_str()), ("task:test", actor));
+        }
+        assert!(store.append_wake_task_report("test", "peer", OwnerKind::Session, "wrong identity kind").unwrap().is_none());
+        store.remove_task_agent("test", "peer", now).unwrap();
+        assert!(store.append_wake_task_report("test", "peer", OwnerKind::Agent, "later report").unwrap().is_none());
+        // A human configuring it doesn't confer the human's own membership on the posting agent.
+        assert!(set(r.path(), "peer", OwnerKind::Agent, schedule(), Setter::User, T0).is_err());
     }
 
     #[test]

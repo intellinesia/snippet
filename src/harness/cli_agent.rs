@@ -279,7 +279,7 @@ fn transcript_mark(messages: &[HarnessMessage], upto: usize) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     upto.hash(&mut h);
     match &messages[upto - 1] {
-        HarnessMessage::User { content } => ("user", content.as_str()).hash(&mut h),
+        HarnessMessage::User { content, .. } => ("user", content.as_str()).hash(&mut h),
         HarnessMessage::Assistant {
             content,
             tool_calls,
@@ -294,7 +294,7 @@ fn transcript_mark(messages: &[HarnessMessage], upto: usize) -> String {
             tool_call_id,
             ..
         } => ("tool", tool_name.as_str(), tool_call_id.as_str()).hash(&mut h),
-        HarnessMessage::Summary { kind, content } => {
+        HarnessMessage::Summary { kind, content, .. } => {
             ("summary", kind.as_str(), content.as_str()).hash(&mut h)
         }
         HarnessMessage::System { .. } => "system".hash(&mut h),
@@ -390,7 +390,7 @@ fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
     let mut summary: Option<String> = None;
     for m in messages {
         match m {
-            HarnessMessage::User { content } if !content.trim().is_empty() => {
+            HarnessMessage::User { content, .. } if !content.trim().is_empty() => {
                 entries.push(format!("user: {}", clip_chars(content, 2_000)));
             }
             HarnessMessage::Assistant {
@@ -430,7 +430,7 @@ fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
     let dropped_requests: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
-            HarnessMessage::User { content } if !content.trim().is_empty() => {
+            HarnessMessage::User { content, .. } if !content.trim().is_empty() => {
                 Some(content.as_str())
             }
             _ => None,
@@ -1053,19 +1053,34 @@ fn empty_call_example(name: &str, schema: &Value) -> Value {
 fn tool_prompt_preamble(kind: CliKind) -> String {
     match kind {
         CliKind::ClaudeCode => format!(
-            "## Tools in this runtime\n\nYou run as Claude Code over stream-json; Snippet drives each turn and compacts your context with Claude Code's native /compact when it grows. The tools named in this prompt are served to you as `{MCP_PREFIX}<name>`: where it says `bash`, call `{MCP_PREFIX}bash`, and so on. These are your only tools: you have no built-in ones in this session. Read and search files with `bash` (cat, sed -n, rg, ls), and make every change, command, question and delegation through the snippet tools."
+            "## Tools in this runtime\n\nYou run as Claude Code over stream-json; Snippet drives each turn and compacts your context with Claude Code's native /compact when it grows. The tools named in this prompt are served to you as `{MCP_PREFIX}<name>`: where it says `bash`, call `{MCP_PREFIX}bash`, and so on. Use only the tools exposed for this seat; the host's built-ins are disabled. A tool being named elsewhere does not grant it."
         ),
         CliKind::Devin => format!(
-            "## Tools in this runtime\n\nYou run as Devin over `devin acp`; these instructions are your AGENTS.md, and you manage your own context compaction. Snippet's tools come from the `{MCP_SERVER}` MCP server and are listed below, so skip `mcp_list_tools`. Call each via `mcp_call_tool` with `server_name: \"{MCP_SERVER}\"`, `tool_name` (`bash`, `change_files`, `code`, ...) and a nested `arguments` object carrying the tool's own fields in full on every call, for example `{{\"server_name\": \"{MCP_SERVER}\", \"tool_name\": \"bash\", \"arguments\": {{\"command\": \"ls\", \"label\": \"list files\"}}}}`; without it the tool gets nothing and fails. Your built-in tools (`exec`, `read`, `write`, `edit`, `grep`, `glob`, `skill`, `ask_user_question`, `todo_write`) are disabled: read and search with `bash`, edit with `change_files`, and run every command, question and delegation through the snippet tools."
+            "## Tools in this runtime\n\nYou run as Devin over `devin acp`; these instructions are your AGENTS.md, and you manage your own context compaction. Snippet's tools come from the `{MCP_SERVER}` MCP server and are listed below, so skip `mcp_list_tools`. Call each via `mcp_call_tool` with `server_name: \"{MCP_SERVER}\"`, `tool_name` from this seat's catalog and a nested `arguments` object carrying the tool's own fields in full on every call, for example `{{\"server_name\": \"{MCP_SERVER}\", \"tool_name\": \"bash\", \"arguments\": {{\"command\": \"ls\", \"label\": \"list files\"}}}}`; without it the tool gets nothing and fails. Use only this seat's catalog; your built-in tools are disabled."
         ),
         CliKind::Antigravity => format!(
-            "## Tools in this runtime\n\nYou run as Antigravity over `agy acp` and manage your own context compaction. Snippet's tools are served directly as `{0}<name>`: `bash` is `{0}bash`, `change_files` is `{0}change_files`, `code` is `{0}code`, and so on. These are your only working tools; your built-in ones are switched off. Read and search files with `{0}bash` (cat, sed -n, rg, ls), edit with `{0}change_files`, and run every command, question and delegation through the snippet tools. One exception: a file Snippet saved inside your own `.gemini` folder (a tool output or an image) is opened with `view_file`.",
+            "## Tools in this runtime\n\nYou run as Antigravity over `agy acp` and manage your own context compaction. Snippet's tools are served directly as `{0}<name>`: for example, `bash` is `{0}bash`. Only this seat's catalog is callable; built-in tools are switched off. One exception: a file Snippet saved inside your own `.gemini` folder (a tool output or an image) is opened with `view_file`.",
             crate::antigravity::ACP_TOOL_PREFIX,
         ),
     }
 }
 
-fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
+/// Preserve action-specific guidance for human-visible writes. Use only actions actually
+/// projected for this seat; the seat tool registry remains the authority.
+fn routed_action_guide(def: &NativeToolDefinition) -> Vec<String> {
+    let actionable = matches!(def.name.as_str(), "message" | "task" | "tasks" | "session" | "sessions" | "progress" | "present" | "delegate");
+    if !actionable { return vec![]; }
+    let Some(actions) = def.input_schema.pointer("/properties/action/enum").and_then(Value::as_array) else { return vec![]; };
+    let Some(surface) = crate::surface::SURFACES.iter().find(|s| s.name == def.name) else { return vec![]; };
+    surface.acts.iter().filter(|a| actions.iter().any(|v| v.as_str() == Some(a.action)))
+        .filter(|a| matches!(a.tool, "send_agent_message" | "post_task_coordination" | "group_thread" |
+            "report_mission_task" | "start_task" | "create_mission_task" | "claim_and_dispatch_task" |
+            "desk_session_create" | "create_mission_session" | "deliver_to_session" | "present_file" |
+            "share_artifact" | "progress_report" | "delegate_task" | "pass_turn" | "submit_review" | "settle_blocked_task"))
+        .map(|a| format!("  {}: {}", a.action, a.about)).collect()
+}
+
+fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition], script_defs: &[NativeToolDefinition]) -> String {
     let header = match kind {
         CliKind::Devin => {
             "## Snippet tools and their arguments\n\nCall each through `mcp_call_tool` with `server_name: \"snippet\"` and `tool_name` set to the name below. Pass every required argument by its exact name; optional ones in brackets.\n"
@@ -1092,6 +1107,25 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition]) -> String {
             args.join(", "),
             summary.trim_end_matches('.')
         ));
+        for line in routed_action_guide(def) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    // In code mode these are *not* direct MCP tools. A transport change must not
+    // turn a script-only function into an advertised direct call.
+    if let Some(code) = defs.iter().find(|d| d.name == "code")
+        && let Some(index) = code.description.lines().find(|line| line.starts_with("Functions ONLY inside"))
+    {
+        out.push_str(index);
+        out.push('\n');
+        let callable = crate::code_mode::runner::globals(script_defs);
+        for def in script_defs.iter().filter(|d| callable.surfaces.iter().any(|(name, _)| name == &d.name)
+                && !defs.iter().any(|direct| direct.name == d.name)) {
+            for line in routed_action_guide(def) {
+                out.push_str(&format!("  {}.{}\n", def.name, line.trim_start()));
+            }
+        }
     }
     out
 }
@@ -2704,7 +2738,7 @@ impl CodingHarness {
         let mut advertised_tools = script_tools.clone();
         let inner_log: InnerLog = Default::default();
         let kind = CliKind::of(&profile.provider);
-        let guide = tool_guide(kind, &bridge_tools);
+        let guide = tool_guide(kind, &bridge_tools, &script_tools);
         let steers: SteerQueue = Default::default();
         let served: ServedResults = Default::default();
         let (mut mcp_url, mut mcp_rx, mut mcp_tx) =
@@ -2747,7 +2781,7 @@ impl CodingHarness {
         > = FuturesUnordered::new();
         let mut outbox: Vec<String> = Vec::new();
         let mut report_nudges = 0usize;
-        let mut held_envelopes: Vec<String> = Vec::new();
+        let mut held_envelopes: Vec<(String, Option<DecisionSource>)> = Vec::new();
         let mut last_heard = tokio::time::Instant::now();
         let mut stall_restarts = 0u8;
         let is_desk_inbox = crate::session::is_inbox_session_id(&session_key);
@@ -2758,7 +2792,7 @@ impl CodingHarness {
 
         if state.status == HarnessStatus::Running
             && let Some(text) = state.messages.iter().rev().find_map(|m| match m {
-                HarnessMessage::User { content } => Some(content.clone()),
+                HarnessMessage::User { content, .. } => Some(content.clone()),
                 _ => None,
             })
         {
@@ -2850,15 +2884,13 @@ impl CodingHarness {
                         self.accept_user_message(&mut state, &mut vars, text.clone())
                             .await;
                         let message = match state.messages.last() {
-                            Some(HarnessMessage::User { content }) => content.clone(),
+                            Some(HarnessMessage::User { content, .. }) => content.clone(),
                             _ => text,
                         };
                         outbox.push(message);
                     } else {
                         let steered = super::steer_message(&text);
-                        state.messages.push(HarnessMessage::User {
-                            content: steered.clone(),
-                        });
+                        state.messages.push(HarnessMessage::user(steered.clone()));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();
@@ -2929,7 +2961,7 @@ impl CodingHarness {
                         wanted,
                     );
                     let notice = crate::code_mode::runner::switch_notice(wanted, &bridge);
-                    let guide = tool_guide(kind, &bridge);
+                    let guide = tool_guide(kind, &bridge, &scripts);
                     if let Ok((url, rx, tx)) =
                         start_mcp_server(bridge, steers.clone(), parse.served.clone(), true).await
                     {
@@ -3224,6 +3256,7 @@ impl CodingHarness {
                     let Some(input) = input else { break };
                     save_at = None;
                     let (input, source) = input.unwrap_source();
+                    let Some(input)=self.checklist_input(&state,input, pending_approval.is_none() && !lane_prompt_shown && process.is_some()) else {continue};
                     match input {
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             let text = text.trim().to_string();
@@ -3231,7 +3264,7 @@ impl CodingHarness {
                                 continue;
                             }
                             if state.pending_question.is_some() && is_held_envelope(&text) {
-                                held_envelopes.push(text);
+                                held_envelopes.push((text, source));
                                 continue;
                             }
                             crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
@@ -3240,7 +3273,7 @@ impl CodingHarness {
                                 transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let answer = match state.messages.last() {
-                                    Some(HarnessMessage::User { content }) => content.clone(),
+                                    Some(HarnessMessage::User { content, .. }) => content.clone(),
                                     _ => text,
                                 };
                                 if mid_turn && matches!(kind, CliKind::Antigravity | CliKind::Devin) {
@@ -3255,7 +3288,7 @@ impl CodingHarness {
                                 if !crate::envelope::is(&text, "daemon_restart") {
                                     state.events.push(HarnessEvent::Steer { text: text.clone() });
                                 }
-                                state.messages.push(HarnessMessage::User { content: text.clone() });
+                                state.messages.push(HarnessMessage::directed_user(text.clone(), source.and_then(|s| s.human_direction)));
                                 self.bump_activity();
                                 if matches!(kind, CliKind::Antigravity | CliKind::Devin) && process.is_some() {
                                     if let Ok(mut queue) = steers.lock() {
@@ -3270,10 +3303,10 @@ impl CodingHarness {
                                 outbox.push(text);
                             }
                             if state.pending_question.is_none() {
-                                for held in held_envelopes.drain(..) {
+                                for (held, source) in held_envelopes.drain(..) {
                                     Self::note_human_wait(&mut state, &held, true);
                                     state.events.push(HarnessEvent::Steer { text: held.clone() });
-                                    state.messages.push(HarnessMessage::User { content: held.clone() });
+                                    state.messages.push(HarnessMessage::directed_user(held.clone(), source.and_then(|s| s.human_direction)));
                                     outbox.push(held);
                                 }
                             }
@@ -3374,7 +3407,7 @@ impl CodingHarness {
                                 if !crate::envelope::is(&text, "daemon_restart") {
                                     state.events.push(HarnessEvent::Steer { text: text.clone() });
                                 }
-                                state.messages.push(HarnessMessage::User { content: text.clone() });
+                                state.messages.push(HarnessMessage::user(text.clone()));
                                 self.bump_activity();
                                 if matches!(kind, CliKind::Antigravity | CliKind::Devin) {
                                     if let Ok(mut queue) = steers.lock() {
@@ -3389,7 +3422,7 @@ impl CodingHarness {
                                 }
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
                                 let message = match state.messages.last() {
-                                    Some(HarnessMessage::User { content }) => content.clone(),
+                                    Some(HarnessMessage::User { content, .. }) => content.clone(),
                                     _ => text,
                                 };
                                 outbox.push(message);
@@ -3462,7 +3495,7 @@ impl CodingHarness {
                         }
                         other => {
                             let wrapped = match source {
-                                Some(src) => other.with_source(src.by, src.via),
+                                Some(src) => other.with_decision_source(src),
                                 None => other,
                             };
                             if self.apply_input(&mut state, wrapped) {
@@ -3748,9 +3781,7 @@ impl CodingHarness {
                                     && report_nudges < LANE_REPORT_NUDGES
                                 {
                                     report_nudges += 1;
-                                    state.messages.push(HarnessMessage::User {
-                                        content: lane_report_nudge(),
-                                    });
+                                    state.messages.push(HarnessMessage::user(lane_report_nudge()));
                                     outbox.push(lane_report_nudge());
                                     transition(&mut state, HarnessStatus::Running, None);
                                     self.persist(&mut state, &lanes).await?;
@@ -3808,7 +3839,7 @@ impl CodingHarness {
                             super::desk_cap::CapStep::RunWithWarning => {
                                 self.mark_desk_cap_pressure(&session_key, true);
                                 let warn = super::desk_cap::SOFT_WARNING.to_string();
-                                state.messages.push(HarnessMessage::User { content: warn.clone() });
+                                state.messages.push(HarnessMessage::user(warn.clone()));
                                 if kind.is_acp() && process.is_some() {
                                     if let Ok(mut queue) = steers.lock() {
                                         queue.push(warn);
@@ -3826,7 +3857,7 @@ impl CodingHarness {
                     if !call.inner
                         && let Some(nudge) = self.note_tool_round()
                     {
-                        state.messages.push(HarnessMessage::User { content: nudge.clone() });
+                        state.messages.push(HarnessMessage::user(nudge.clone()));
                         if kind.is_acp() && process.is_some() {
                             if let Ok(mut queue) = steers.lock() {
                                 queue.push(nudge);
@@ -4194,7 +4225,7 @@ impl CodingHarness {
     }
 
     fn wake_with_last_message(&self, state: &mut HarnessState, outbox: &mut Vec<String>) {
-        if let Some(HarnessMessage::User { content }) = state.messages.last() {
+        if let Some(HarnessMessage::User { content, .. }) = state.messages.last() {
             outbox.push(content.clone());
         }
         if state.status.is_parked() {
@@ -5873,6 +5904,28 @@ mod devinrel_tests {
     }
 
     #[test]
+    fn acp_guide_preserves_scoped_actions_across_direct_and_code_modes() {
+        use crate::{surface::SeatRole, config::ToolMode, tools::Tool};
+        let tools = vec![crate::coordination_tools::SendAgentMessage.definition(),
+            crate::coordination_tools::PostTaskCoordination.definition()];
+        for kind in [CliKind::Devin, CliKind::Antigravity] {
+            for mode in [ToolMode::Direct, ToolMode::Code] {
+                let (direct, scripts) = crate::code_mode::runner::seat_tools(SeatRole::Work, tools.clone(), mode);
+                let guide = tool_guide(kind, &direct, &scripts);
+                assert!(guide.contains("incoming reply_to as to") && guide.contains("exact message event id"));
+                assert!(guide.contains("named task room"));
+                assert!(!guide.contains("in_reply_to targets the message")); // no group tool
+                if mode == ToolMode::Code {
+                    assert!(guide.contains("ONLY inside") && guide.contains("message.send:"));
+                    assert!(!guide.contains("- `message`("));
+                }
+            }
+            let (direct, scripts) = crate::code_mode::runner::seat_tools(SeatRole::Lane, tools.clone(), ToolMode::Direct);
+            assert!(!tool_guide(kind, &direct, &scripts).contains("incoming reply_to"));
+        }
+    }
+
+    #[test]
     fn guide_shows_enum_values_and_array_item_fields() {
         let schema = json!({
             "type": "object",
@@ -6304,6 +6357,7 @@ mod preamble_tests {
         ];
         for (kind, facts) in cases {
             let text = tool_prompt_preamble(kind);
+            assert!(!text.contains("change_files"), "a common preamble must not promise an editor to a read-only desk");
             assert!(
                 text.len() <= 1100,
                 "{kind:?} preamble is {} bytes",

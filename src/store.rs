@@ -8,6 +8,10 @@ use rusqlite::{Connection, OpenFlags};
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "Task {0} requires a human verdict. Show the report to its requester; use the task’s review controls to approve, request changes, or waive review."
+    )]
+    HumanReviewRequired(String),
     #[error("database path has no parent: {0}")]
     NoParent(PathBuf),
     #[error("database lock poisoned")]
@@ -16,6 +20,14 @@ pub enum StoreError {
     HandoffDecode(String),
     #[error("task {id} was already terminal ({status}); refusing to overwrite its result")]
     AlreadyTerminal { id: String, status: String },
+    #[error(
+        "Session {session} already has unfinished task {task_id} ({status}). For the same outcome, ask its creating desk to extend that checklist. Otherwise choose another session or wait until this task finishes."
+    )]
+    SessionAssigned {
+        session: String,
+        task_id: String,
+        status: String,
+    },
     #[error("task {id} is {status}; finished work cannot be retried")]
     NotRetryable { id: String, status: String },
     #[error(
@@ -40,6 +52,8 @@ pub enum StoreError {
         expected: u64,
         actual: u64,
     },
+    #[error("{0}")]
+    ChecklistConflict(String),
     #[error("stored record is malformed: {0}")]
     AppDecode(String),
     #[error("{0}")]
@@ -590,7 +604,7 @@ mod tests {
                     id.into(),
                     id.into(),
                     "d".into(),
-                    "s".into(),
+                    if id == "t1" { "s" } else { "s2" }.into(),
                     0,
                     at.into(),
                 ))
@@ -606,7 +620,10 @@ mod tests {
             }
             db.with_connection(|c| {
                 c.execute_batch(
-                    "UPDATE task_agents SET lease_token = NULL, lease_at = NULL;
+                    // This fixture represents a pre-upgrade overlap. Both tickets
+                    // originally shared a session and its fencing counter.
+                    "UPDATE tasks SET session_id = 's' WHERE id = 't2';
+                     UPDATE task_agents SET lease_token = NULL, lease_at = NULL;
                      CREATE TABLE session_leases (
                          lease_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
                          session_id TEXT NOT NULL, agent_id TEXT NOT NULL,

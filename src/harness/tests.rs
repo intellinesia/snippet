@@ -413,7 +413,7 @@ mod notice_tests {
         assert_eq!(state.events.len(), 1);
         assert_eq!(state.messages.len(), 1);
         match &state.messages[0] {
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 assert_eq!(
                     crate::envelope::attr(content, "by").as_deref(),
                     Some("You"),
@@ -910,15 +910,129 @@ mod steer_and_interrupt_tests {
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert!(
-            !calls[1]
-                .iter()
-                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+            !calls[1].iter().any(
+                |m| matches!(m, HarnessMessage::User { content, .. } if content == &valid.text)
+            )
         );
         assert!(
-            calls[2]
-                .iter()
-                .any(|m| matches!(m, HarnessMessage::User { content } if content == &valid.text))
+            calls[2].iter().any(
+                |m| matches!(m, HarnessMessage::User { content, .. } if content == &valid.text)
+            )
         );
+    }
+
+    #[tokio::test]
+    async fn amended_checklist_reaches_the_working_model_before_its_next_step_once() {
+        use crate::coordination::{
+            HandoffMode, Task,
+            checklist::{Actor, Change},
+            checklist_notice,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut tools = ToolRegistry::new();
+        tools.insert(GateTool {
+            name: "bash",
+            started: started.clone(),
+            release: Some(release.clone()),
+        });
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                ..HarnessConfig::default()
+            },
+            tools,
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        let session = harness.session_id().unwrap();
+        let store = harness.store().unwrap();
+        let now = "2026-12-01T00:00:00Z";
+        let task = Task::dispatched_to(
+            "t".into(),
+            session.clone(),
+            "Build".into(),
+            "Change".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "desk",
+            now.into(),
+        );
+        store.create_task(&task).unwrap();
+        store.claim_task_for_dispatch(&task.id, now).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut model = ScriptedModel {
+            outputs: Mutex::new(VecDeque::from([
+                tool_call_output("bash", "c1"),
+                text_output("Revision handled."),
+            ])),
+            seen_messages: seen.clone(),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let join = tokio::spawn(async move {
+            harness
+                .run_interactive(&mut model, Some("start work".into()), rx, None, None)
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+        let (list, _) = store
+            .checklist_call(
+                &task.id,
+                Actor::Desk("desk"),
+                Some(0),
+                Some(Change::Add("Use the staging branch".into())),
+                now,
+            )
+            .unwrap();
+        let event = store
+            .list_pending_direct_deliveries(10, "9999")
+            .unwrap()
+            .into_iter()
+            .find(|p| p.event.payload["notice"] == checklist_notice::TAG)
+            .unwrap()
+            .event;
+        let envelope = checklist_notice::envelope(
+            &task.id,
+            &event.event_id,
+            list.revision,
+            event.payload["body"].as_str().unwrap(),
+            &list.brief(),
+            false,
+        );
+        let item = QueuedInput {
+            id: format!("checklist:{}", event.event_id),
+            text: envelope.clone(),
+        };
+        // A redelivery selected before the first durable receipt must not create
+        // another turn or allow a worker to miss the changed scope mid-run.
+        tx.send(LoopInput::Queue(item.clone())).unwrap();
+        tx.send(LoopInput::Queue(item)).unwrap();
+        tokio::task::yield_now().await;
+        release.notify_one();
+        wait_for_idle_final(&store, &session).await;
+        drop(tx);
+        let state = join.await.unwrap();
+        assert!(
+            !store
+                .checklist_notice_current(&session, &event.event_id)
+                .unwrap()
+        );
+        assert_eq!(
+            state
+                .events
+                .iter()
+                .filter(|e| matches!(e,HarnessEvent::Steer{text} if text==&envelope))
+                .count(),
+            1
+        );
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].iter().any(|m|matches!(m,HarnessMessage::User{content,..} if content.contains("Use the staging branch"))));
     }
 
     #[tokio::test]
@@ -990,7 +1104,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content } if content == &steer_message("use sqlite instead")
+                HarnessMessage::User { content, .. } if content == &steer_message("use sqlite instead")
             )),
             "second model call saw steered User message: {:?}",
             calls[1]
@@ -1060,7 +1174,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content }
+                HarnessMessage::User { content, .. }
                     if content == envelope && !content.contains("The user sent this")
             )),
             "{:?}",
@@ -1140,7 +1254,7 @@ mod steer_and_interrupt_tests {
         assert!(
             calls[1].iter().any(|m| matches!(
                 m,
-                HarnessMessage::User { content } if content == "stop: hold the deploy"
+                HarnessMessage::User { content, .. } if content == "stop: hold the deploy"
             )),
             "second model call received stop message as next input: {:?}",
             calls[1]

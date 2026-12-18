@@ -392,9 +392,7 @@ impl Summariser for LiveSummariser<'_> {
             HarnessMessage::System {
                 content: system.to_string(),
             },
-            HarnessMessage::User {
-                content: prompt.to_string(),
-            },
+            HarnessMessage::user(prompt.to_string()),
         ];
 
         let mut tried_non_cli = false;

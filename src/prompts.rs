@@ -11,7 +11,9 @@ pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
-pub(crate) const HANDOFF_TEXT: &str = "Outcome or next action first. Keep short notes short. Group longer briefs by context, constraints and checks; keep exact requirements and links.";
+pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";
+pub(crate) const TICKET_TEXT: &str = "Issue, not a chat reply: outcome, why, scope and how to verify. Keep exact requirements and links; use sections only when useful.";
+pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
 pub const MEMORY_GUIDANCE_LAYER: &str = include_str!("../prompts/memory_layer.md");
@@ -178,11 +180,81 @@ pub fn coordination_prompt(_context: &PromptContext) -> String {
     [HARNESS_CORE.trim(), DESK_LAYER.trim()].join("\n\n")
 }
 
+/// Budget only optional file contents, never the seat's tool/permission rules or user messages.
+/// The two dynamic allocations add up across prompt composition; memory reseeds use the same
+/// limits. Source references always survive. Budgets are bytes, not characters or model tokens.
+pub(crate) fn dynamic_limits(role: crate::surface::SeatRole) -> (usize, usize) {
+    use crate::surface::SeatRole::*;
+    // Identity (or Lead brief), memory block
+    match role {
+        Lane => (1_200, 3_200),
+        Work => (2_400, 6_000),
+        Desk => (3_200, 5_000),
+        Lead => (3_200, 5_000),
+    }
+}
+
+/// Omit incomplete lines, not half a constraint (including in a multibyte character).
+pub(crate) fn excerpt(text: &str, bytes: usize) -> &str {
+    if text.len() <= bytes { return text; }
+    let end = text.as_bytes()[..bytes].iter().rposition(|b| *b == b'\n').unwrap_or(0);
+    text[..end].trim_end()
+}
+
+/// Use a short shell-readable path when it really is relative to HOME. Never invent a
+/// stock path for an alternate workspace. If a locator *itself* exceeds the excerpt
+/// budget, retaining the exact locator takes precedence over truncating an address.
+pub(crate) fn prompt_path(path: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Ok(relative) = path.strip_prefix(std::path::Path::new(&home))
+    {
+        return format!("~/{}", relative.display());
+    }
+    path.display().to_string()
+}
+
+fn identity_context(agent_id: &str, body: &str, role: crate::surface::SeatRole, source: Option<&std::path::Path>) -> String {
+    let body = body.trim();
+    let (limit, _) = dynamic_limits(role);
+    if body.len() <= limit { return body.to_owned(); }
+    let path = source.map(std::path::Path::to_owned).unwrap_or_else(||
+        crate::coordination::agents_root(&crate::config::snippet_home().join("lead"))
+            .join(agent_id).join("identity.md"));
+    let reference = format!("Identity preview only. Read the full role and preferences at {} with a read-only file lookup before applying them.", prompt_path(&path));
+    format!("{reference}\n\n{}", excerpt(body, limit.saturating_sub(reference.len() + 2)))
+}
+
+/// Live lease handoffs use the exact same budget as a session started with this identity.
+pub(crate) fn work_identity_at(home: &crate::coordination::AgentHome) -> Result<String, crate::coordination::IdentityError> {
+    Ok(identity_context(home.agent_id(), &home.read_identity()?, crate::surface::SeatRole::Work, Some(&home.identity_path())))
+}
+
+pub(crate) fn lead_brief_context(brief: &str, wake: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let brief = brief.trim();
+    if brief.is_empty() {
+        return if wake { "No standing brief yet.".into() } else { String::new() };
+    }
+    // An immutable reference per content revision works across process restarts and resumed CLI
+    // sessions. No "already seen" cache that could hide a changed brief from a live seat.
+    let hash = format!("{:x}", Sha256::digest(brief.as_bytes()));
+    let revision = format!("Standing brief revision {}.", &hash[..16]);
+    if wake {
+        return format!("{revision} If you haven't read this revision, read `update_brief` without content before acting.");
+    }
+    let (budget, _) = dynamic_limits(crate::surface::SeatRole::Lead);
+    if brief.len() + revision.len() + 2 <= budget {
+        return format!("{revision}\n\n{brief}");
+    }
+    let note = format!("{revision} Preview only; read `update_brief` without content before acting on priorities or replacing the brief.");
+    format!("{note}\n\n{}", excerpt(brief, budget.saturating_sub(note.len() + 2)))
+}
+
 pub fn lead_system_prompt() -> String {
     // Orchestrator only. Do not stack CODING_AGENT_LAYER — its
     // identities ("full filesystem", "own the task end to end") made Mission
     // Control advertise as a general engineer and skip list_sessions.
-    let brief = crate::mission_autonomy::read_brief();
+    let brief = lead_brief_context(&crate::mission_autonomy::read_brief(), false);
     if brief.trim().is_empty() {
         [HARNESS_CORE.trim(), LEAD_LAYER.trim()].join("\n\n")
     } else {
@@ -201,16 +273,19 @@ pub fn lead_system_prompt() -> String {
 pub struct SpecializedAgentPromptContext<'a> {
     pub agent_id: &'a str,
     pub identity: &'a str,
+    pub identity_path: Option<&'a std::path::Path>,
     pub context: &'a PromptContext,
 }
 
-/// The identity overlay appended to whichever base a session runs on.
-///
-/// One definition so a specialized coding session and a coordination session
-/// cannot disagree about how the agent is introduced to itself.
-fn identity_overlay(agent_id: &str, identity: &str) -> String {
+/// Introduce an agent without giving a delegated lane its desk's duties.
+fn identity_overlay(agent_id: &str, identity: &str, reflect: bool) -> String {
+    let reflection = if reflect {
+        "\n\n## Improving yourself\n\nJudge how the playbook held up. Where memory writes are enabled, keep what changes future work in the agent's playbook. Put role-changing lessons on the board for your desk to weigh; if it changes your identity, the user and Lead are told."
+    } else {
+        ""
+    };
     format!(
-        "## Your identity: {agent_id}\n\nThis section is injected from your agent identity: it sets your expertise, judgment and voice. Everything above still governs how you work, talk and finish.\n\n{identity}\n\n## Improving yourself\n\nAfter a task, judge the run against your playbook for that kind of work and update the playbook in your agent memory with what held up or failed. A lesson that changes how your role itself should work goes on your board: your desk weighs it when it reflects and may change your identity, and the user and Lead are told.\n",
+        "## Your identity: {agent_id}\n\nThis sets your expertise, judgment and voice. Your seat's rules still govern how you work and finish.\n\n{identity}{reflection}\n",
         identity = identity.trim(),
     )
 }
@@ -223,7 +298,14 @@ pub fn lane_prompt(context: &PromptContext, identity: Option<(&str, &str)>) -> S
     parts.push(LANE_LAYER.trim().to_string());
     let base = parts.join("\n\n");
     match identity {
-        Some((agent_id, body)) => format!("{base}\n\n{}", identity_overlay(agent_id, body)),
+        Some((agent_id, body)) => format!(
+            "{base}\n\n{}",
+            identity_overlay(
+                agent_id,
+                &identity_context(agent_id, body, crate::surface::SeatRole::Lane, None),
+                false,
+            )
+        ),
         None => base,
     }
 }
@@ -232,7 +314,11 @@ pub fn specialized_agent_system_prompt(context: SpecializedAgentPromptContext<'_
     format!(
         "{base}\n\n{overlay}",
         base = conversation_prompt(context.context),
-        overlay = identity_overlay(context.agent_id, context.identity),
+        overlay = identity_overlay(
+            context.agent_id,
+            &identity_context(context.agent_id, context.identity, crate::surface::SeatRole::Work, context.identity_path),
+            true,
+        ),
     )
 }
 
@@ -246,7 +332,11 @@ pub fn specialized_coordination_prompt(context: SpecializedAgentPromptContext<'_
     format!(
         "{base}\n\n{overlay}",
         base = coordination_prompt(context.context),
-        overlay = identity_overlay(context.agent_id, context.identity),
+        overlay = identity_overlay(
+            context.agent_id,
+            &identity_context(context.agent_id, context.identity, crate::surface::SeatRole::Desk, context.identity_path),
+            true,
+        ),
     )
 }
 
@@ -261,12 +351,46 @@ mod seat_layer_tests {
     const LANE_LAYER_MAX_BYTES: usize = 1_900;
 
     #[test]
+    fn live_identity_preview_points_to_its_actual_agent_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::coordination::AgentHome::new(tmp.path(), "builder").unwrap();
+        std::fs::create_dir_all(home.root()).unwrap();
+        let body = "Preference from the custom home.\n".repeat(900);
+        std::fs::write(home.identity_path(), &body).unwrap();
+        let preview = work_identity_at(&home).unwrap();
+        assert!(preview.contains(&prompt_path(&home.identity_path())));
+        assert!(preview.contains("Preference from the custom home."));
+        assert_eq!(home.read_identity().unwrap(), body);
+    }
+
+    #[test]
+    fn long_sources_do_not_displace_role_rules_and_resumed_wakes_identify_changes() {
+        let body = format!("Preference: concise updates.\n{}TAIL", "words 🦀\n".repeat(10_000));
+        for role in [crate::surface::SeatRole::Desk, crate::surface::SeatRole::Work, crate::surface::SeatRole::Lane] {
+            let preview = identity_context("builder", &body, role, None);
+            assert!(preview.len() <= dynamic_limits(role).0);
+            assert!(preview.contains("builder/identity.md") && preview.contains("Preference: concise updates."));
+            assert!(!preview.contains("TAIL"));
+        }
+        let seed = lead_brief_context(&body, false);
+        let wake = lead_brief_context(&body, true);
+        assert!(seed.len() <= dynamic_limits(crate::surface::SeatRole::Lead).0);
+        assert!(seed.starts_with(wake.split_once(". ").unwrap().0));
+        assert!(wake.len() < 220 && !wake.contains("Preference:"));
+        let edited = body.replace("TAIL", "changed");
+        assert_ne!(wake, lead_brief_context(&edited, true)); // edit outside preview survives
+        assert!(lead_brief_context(&edited, false).contains(lead_brief_context(&edited, true).split_once('.').unwrap().0));
+        assert_eq!(excerpt("🦀x", 2), "");
+    }
+
+    #[test]
     fn every_seat_prompt_includes_harness_core_exactly_once() {
         let ctx = PromptContext::default();
         let identity = "Finds primary sources.";
         let seat = || SpecializedAgentPromptContext {
             agent_id: "researcher",
             identity,
+            identity_path: None,
             context: &ctx,
         };
         let specialized_work = specialized_agent_system_prompt(seat());
@@ -293,6 +417,22 @@ mod seat_layer_tests {
                 "{name} expected `{heading}` once, found {count} times"
             );
         }
+    }
+
+    #[test]
+    fn specialized_lane_keeps_expertise_without_memory_write_or_desk_reflection() {
+        let ctx = PromptContext {
+            memory: true,
+            memory_writable: false,
+            ..PromptContext::default()
+        };
+        let identity = "Finds primary sources.";
+        let prompt = lane_prompt(&ctx, Some(("researcher", identity)));
+        assert_eq!(prompt.matches(identity).count(), 1);
+        assert!(prompt.contains(MEMORY_GUIDANCE_LAYER.trim()));
+        assert!(!prompt.contains(MEMORY_WRITE_LAYER.trim()));
+        assert!(!prompt.contains("## Improving yourself"));
+        assert!(prompt.contains("message_parent"));
     }
 
     #[test]

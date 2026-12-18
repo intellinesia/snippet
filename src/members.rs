@@ -350,26 +350,38 @@ pub fn pass_turn(
     handover: &Handover,
     now: &str,
 ) -> Result<Passed, String> {
+    if handover.task_id != task.id || handover.to_agent != to {
+        return Err("Handover no longer matches its task or addressee.".into());
+    }
     seat_holder(store, task);
+    let lease = store
+        .lease_of(&task.id)
+        .map_err(|e| e.to_string())?
+        .filter(|l| l.agent_id == handover.from_agent)
+        .ok_or_else(|| "The outgoing agent no longer holds this task.".to_string())?;
     let session = seat(store, task, to, now)?;
     let workspace = task_workspace(store, task);
+    let previous = store.open_turn_of(&task.id).map_err(|e| e.to_string())?;
     let (files, commits) = workspace
         .as_deref()
-        .map(|w| close_turn(store, task, w, now))
+        .zip(previous.as_ref())
+        .map(|(w, t)| attributed(store, t, w))
         .unwrap_or_default();
-    store.create_handoff(handover).map_err(|e| e.to_string())?;
-    store
-        .ack_handoff(&task.id, to, now)
-        .map_err(|e| e.to_string())?;
     let snap = workspace
         .as_deref()
         .map(|w| serde_json::to_string(&snapshot(w)).unwrap_or_default())
         .unwrap_or_default();
-    let _ = store.open_turn(&task.id, to, &session, &snap, now);
     store
-        .update_task_in(&task.id, now, |t| {
-            t.reporting_session = Some(session.clone())
-        })
+        .commit_work_pass(
+            handover,
+            &session,
+            lease.fencing_token,
+            previous.map(|t| t.id),
+            &files,
+            &commits,
+            &snap,
+            now,
+        )
         .map_err(|e| e.to_string())?;
     Ok(Passed {
         session,

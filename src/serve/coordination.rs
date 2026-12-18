@@ -198,6 +198,8 @@ pub struct CoordinationTaskLinkReq {
 pub struct TaskVerdictReq {
     pub verdict: String,
     #[serde(default)]
+    pub checklist_revision: Option<u64>,
+    #[serde(default)]
     pub findings: Vec<String>,
 }
 
@@ -208,13 +210,14 @@ pub(super) async fn task_verdict(
     Path(task_id): Path<String>,
     Json(req): Json<TaskVerdictReq>,
 ) -> Response {
+    let waiver = req.verdict.trim() == "waive";
     let approve = match req.verdict.trim() {
-        "approve" => true,
+        "approve" | "waive" => true,
         "changes" => false,
         other => {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                format!("verdict must be approve or changes, got `{other}`"),
+                format!("verdict must be approve, changes or waive, got `{other}`"),
             );
         }
     };
@@ -240,18 +243,35 @@ pub(super) async fn task_verdict(
             );
         }
     };
+    let state = match d.store.task_state(&task_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "task ledger not found"),
+        Err(e) => return store_error(e),
+    };
+    if let Err(error) = state.check_reviewed_revision(req.checklist_revision) {
+        return api_error(StatusCode::CONFLICT, error.to_string());
+    }
+    // A human can explicitly accept this held report without checking it. This
+    // is a verdict on that report only, never a standing waiver on future work.
+    if waiver && !state.requires_human_verdict() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Only human review on a finished report may be waived here",
+        );
+    }
     if task.status != TaskStatus::InReview {
         return api_error(
             StatusCode::CONFLICT,
             format!("task `{task_id}` is {}, not in_review", task.status),
         );
     }
-    let state = d
-        .store
-        .task_state(&task_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let mut findings = findings;
+    if waiver {
+        findings.insert(
+            0,
+            "User explicitly waived review of this report.".to_owned(),
+        );
+    }
     let workspace =
         crate::members::task_workspace(&d.store, &task).unwrap_or_else(|| d.lead_root.clone());
     let ctx = crate::ToolContext::with_owner(workspace, "user")
@@ -265,7 +285,7 @@ pub(super) async fn task_verdict(
         &state,
         approve,
         &findings,
-        "user",
+        crate::review_tools::VerdictBy::Human,
         chrono::Utc::now().to_rfc3339(),
     ) {
         Ok(done) => Json(serde_json::json!({
@@ -416,6 +436,9 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
     }
     match d.store.create_task(&task) {
         Ok(()) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(error @ crate::store::StoreError::SessionAssigned { .. }) => {
+            api_error(StatusCode::CONFLICT, error.to_string())
+        }
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("create task: {error}"),
@@ -509,7 +532,9 @@ pub(super) fn store_error(error: crate::store::StoreError) -> Response {
     use crate::store::StoreError;
     let code = match &error {
         StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => StatusCode::NOT_FOUND,
-        StoreError::AlreadyTerminal { .. }
+        StoreError::ChecklistConflict(_)
+        | StoreError::HumanReviewRequired(_)
+        | StoreError::AlreadyTerminal { .. }
         | StoreError::NotRetryable { .. }
         | StoreError::InvalidTransition { .. }
         | StoreError::NotRevisable { .. }
@@ -697,10 +722,13 @@ async fn transfer_task_lease(
         return api_error(StatusCode::BAD_REQUEST, "to_agent_id is required");
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let live_task = d.store.get_task(&task_id).ok().flatten().filter(|task| {
-        task.status == TaskStatus::InProgress
-            && crate::members::task_workspace(&d.store, task).is_some()
-    });
+    // An in-progress assignment always goes through the atomic turn handoff.
+    // A missing workspace may prevent seating a new worker; it must not
+    // downgrade the operation into changing the lease without the reporter.
+    let live_task = match d.store.get_task(&task_id) {
+        Ok(task) => task.filter(|t| t.status == TaskStatus::InProgress),
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let mut body = format!("Session lease transferred from {agent_id} to {to_agent}");
     let moved = match &live_task {
         Some(task) => {
@@ -1225,7 +1253,7 @@ pub(super) fn identity_overlay(d: &super::Daemon, agent_id: &str, session_id: &s
         crate::coordination::agents_root(&d.lead_root),
         agent_id,
     )
-    .and_then(|home| home.read_identity());
+    .and_then(|home| crate::prompts::work_identity_at(&home));
     match identity {
         Ok(identity) => format!(
             "{}\n",
@@ -1321,7 +1349,10 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
     }
     let room = crate::members::room_line(&roster);
     let ledger = task.as_ref().map(|t| {
-        let ledger = crate::task_state_tools::ledger_block(&d.store, t, false);
+        let mut ledger = crate::task_state_tools::ledger_block(&d.store, t, false);
+        if saved.event_type == "task.lease_transferred" {
+            ledger.push_str(&crate::task_state_tools::checklist_block(&d.store, t));
+        }
         if room.is_empty() {
             ledger
         } else {

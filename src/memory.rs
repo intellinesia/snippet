@@ -22,7 +22,6 @@ use std::sync::Mutex;
 
 pub const ENTRY_FILE: &str = "MEMORY.md";
 const INDEX_HEADING: &str = "## Index";
-pub const ENTRY_PROMPT_CHARS: usize = 4_000;
 const ARCHIVE_DIR: &str = "session-memory-archive";
 pub const MAX_ENTRY_CHARS: usize = 400;
 const IGNORED: &[&str] = &[".lock", ".tmp-*", ".snippet/"];
@@ -618,7 +617,14 @@ pub fn scopes_for(workspace: Option<&Path>, agent: Option<&str>) -> Vec<MemoryRe
 
 /// The `<memory>` block appended to the system prompt.
 pub fn render_prompt(repos: &[MemoryRepo]) -> String {
-    let mut out = String::from("<memory>\n");
+    render_for_seat(repos, crate::surface::SeatRole::Work)
+}
+
+pub(crate) fn render_for_seat(repos: &[MemoryRepo], role: crate::surface::SeatRole) -> String {
+    let (_, limit) = crate::prompts::dynamic_limits(role);
+    let header = "<memory>\nEach repo's MEMORY.md is its full index. If a preview is incomplete, read the relevant index before relying on preferences, constraints or decisions.\n";
+    let footer = "</memory>";
+    let mut sections = Vec::new();
     for repo in repos {
         let scope = match repo.kind {
             ScopeKind::Global => "Global".to_string(),
@@ -627,14 +633,31 @@ pub fn render_prompt(repos: &[MemoryRepo]) -> String {
             ScopeKind::Session => "Session".to_string(),
             ScopeKind::Task => format!("Task ({})", repo.label),
         };
-        out.push_str(&format!(
-            "\n### {scope} memory: {}\nHolds {}.\n\n{}\n",
-            repo.root.display(),
-            repo.kind.purpose(),
-            clip(repo.entry_point().trim(), ENTRY_PROMPT_CHARS)
-        ));
+        let path = crate::prompts::prompt_path(&repo.root);
+        sections.push(format!("\n### {scope} memory: {path}\nHolds {}.\n", repo.kind.purpose()));
     }
-    format!("{}\n</memory>", out.trim_end())
+    const MORE: &str = "[preview incomplete: read MEMORY.md]\n";
+    // Reserve every scope reference first. A long identity or task cannot crowd out global
+    // preferences. Share remaining space; unused quota flows on to the next scope.
+    let mut remaining = limit.saturating_sub(header.len() + footer.len() +
+        sections.iter().map(|s| s.len() + MORE.len() + 1).sum::<usize>());
+    let weight = |repo: &MemoryRepo| if repo.kind == ScopeKind::Global { 2 } else { 1 };
+    let mut weights: usize = repos.iter().map(weight).sum();
+    let mut out = header.to_owned();
+    for (repo, section) in repos.iter().zip(sections) {
+        out.push_str(&section);
+        let entry = repo.entry_point();
+        let entry = entry.trim();
+        let quota = remaining * weight(repo) / weights;
+        let preview = crate::prompts::excerpt(entry, quota);
+        if preview.len() < entry.len() { out.push_str(MORE); }
+        out.push_str(preview);
+        out.push('\n');
+        remaining -= preview.len();
+        weights -= weight(repo);
+    }
+    out.push_str(footer);
+    out
 }
 
 /// The project memory folder for a workspace, keyed by its repository so every
@@ -845,6 +868,30 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 #[cfg(test)]
 mod task_scope_tests {
     use super::*;
+
+    #[test]
+    fn seeded_memory_has_a_shared_budget_and_all_sources_remain_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repos = vec![MemoryRepo::global(), MemoryRepo::agent("builder").unwrap(),
+            MemoryRepo::task("ticket-1").unwrap()];
+        let entry = format!("Known preference\n{}late requirement", "another line 🦀\n".repeat(2_000));
+        for repo in &mut repos {
+            repo.root = temp.path().join(&repo.key.replace(':', "-"));
+            fs::create_dir_all(&repo.root).unwrap();
+            fs::write(repo.root.join(ENTRY_FILE), &entry).unwrap();
+        }
+        for role in [crate::surface::SeatRole::Lane, crate::surface::SeatRole::Lead, crate::surface::SeatRole::Desk, crate::surface::SeatRole::Work] {
+            let rendered = render_for_seat(&repos, role);
+            assert!(rendered.starts_with("<memory>\n") && rendered.ends_with("</memory>"));
+            assert!(rendered.len() <= crate::prompts::dynamic_limits(role).1);
+            assert_eq!(rendered.matches("preview incomplete: read MEMORY.md").count(), repos.len());
+            assert_eq!(rendered.matches("Known preference").count(), repos.len());
+            for repo in &repos {
+                assert!(rendered.contains(&crate::prompts::prompt_path(&repo.root)));
+                assert_eq!(repo.entry_point(), entry);
+            }
+        }
+    }
 
     #[test]
     fn a_task_scope_has_a_key_and_is_never_listed_among_the_persons_scopes() {

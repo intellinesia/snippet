@@ -32,6 +32,25 @@ pub fn ledger_block(store: &Store, task: &Task, full: bool) -> String {
     }
 }
 
+/// Also used on a turn transfer: the incoming worker needs the current scope,
+/// not a change notice that was addressed to a previous assignment.
+pub(crate) fn checklist_block(store: &Store, task: &Task) -> String {
+    store
+        .task_checklist(&task.id)
+        .ok()
+        .filter(|list| !list.untouched())
+        .map(|list| {
+            format!(
+                "\n{}",
+                crate::envelope::Envelope::new("task_checklist")
+                    .attr("task_id", &task.id)
+                    .child("items", list.brief())
+                    .render()
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn memory_line(task: &Task) -> String {
     crate::memory::MemoryRepo::task(&task.id)
         .filter(|r| r.exists())
@@ -61,14 +80,15 @@ pub fn dispatch_ledger(
         });
     }
     crate::members::open_first_turn(store, task, workspace, now);
+    let checklist = checklist_block(store, task);
     let Ok(Some(mut state)) = store.task_state(&task.id) else {
-        return String::new();
+        return checklist;
     };
     if state.brief.trim() == scope.trim() {
         state.brief.clear();
     }
     format!(
-        "{}{}{}",
+        "{}{}{}{checklist}",
         state.render(true),
         memory_line(task),
         crate::progress::ledger_log(store, &task.id),
@@ -161,7 +181,7 @@ pub fn content_warnings(
 /// Ledger fields for the task HTTP API. Additive: a client that predates the
 /// ledger ignores them. Reads without creating a ledger.
 pub fn api_fields(store: &Store, task: &Task) -> serde_json::Map<String, Value> {
-    let state = store.peek_task_state(&task.id).ok().flatten();
+    let mut state = store.peek_task_state(&task.id).ok().flatten();
     let mut out = serde_json::Map::new();
     let mode = state.as_ref().map(|s| s.effective_mode().as_str());
     out.insert(
@@ -182,6 +202,18 @@ pub fn api_fields(store: &Store, task: &Task) -> serde_json::Map<String, Value> 
             "waived": (!s.waiver.is_empty()).then(|| s.waiver.clone()),
         }))),
     );
+    if let Some(state) = state.as_mut().filter(|s| !s.checklist.untouched()) {
+        let list = std::mem::take(&mut state.checklist);
+        let active = list.items.iter().filter(|i| !i.removed);
+        use crate::coordination::checklist::ChecklistStatus::*;
+        out.insert("checklist_summary".into(),json!({
+            "total":active.clone().count(),
+            "done":active.clone().filter(|i|i.status==Done).count(),
+            "blocked":active.clone().filter(|i|i.status==Blocked).count(),
+            "current_text":active.clone().find(|i|i.status==InProgress).map(|i| &i.text),
+        }));
+        out.insert("checklist".into(), json!(list));
+    }
     out.insert("ledger".into(), json!(state));
     out
 }
@@ -433,7 +465,7 @@ impl Tool for UpdateTaskState {
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in progress in this session."},
                 "expected_version":{"type":"integer"},
-                "patch":{"type":"object","description":"Any of: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
+                "patch":{"type":"object","description":"Ticket record, not chat. Update only what changed: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
             },"required":["patch","expected_version"]}),
         }
     }

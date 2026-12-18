@@ -71,6 +71,7 @@ pub fn start_specialized_agent_session(
         stream,
         SessionConfig::for_agent(AgentBinding {
             agent_id: agent_home.agent_id().to_string(),
+            identity_path: Some(agent_home.identity_path()),
             identity,
         }),
     ))
@@ -87,6 +88,13 @@ pub fn start_inbox_session(
     agent_id: &str,
     identity: Option<String>,
 ) -> SessionHandle {
+    start_inbox_session_at(config, state_path, initial, resume, stream, agent_id, identity, None)
+}
+
+pub(crate) fn start_inbox_session_at(
+    config: &SnippetConfig, state_path: PathBuf, initial: Option<String>, resume: bool,
+    stream: Option<StreamHandle>, agent_id: &str, identity: Option<String>, identity_path: Option<PathBuf>,
+) -> SessionHandle {
     let identity = identity.unwrap_or_else(|| minimal_inbox_identity(agent_id));
     start_session_with_role(
         config,
@@ -96,18 +104,14 @@ pub fn start_inbox_session(
         stream,
         SessionConfig::coordination(AgentBinding {
             agent_id: agent_id.to_string(),
+            identity_path,
             identity,
         }),
     )
 }
 
 pub(crate) fn minimal_inbox_identity(agent_id: &str) -> String {
-    format!(
-        "You are `{agent_id}`'s inbox. Answer messages and look things up (read-only shell, web) yourself; \
-         anything that changes files, has side effects or takes long goes to Lead as a task request. \
-         If the ask needs more than your desk budget, do not drop it: hand it to your work session, a lane or Lead in the same turn, and say so. \
-         Your channels and the kinds of message each carries are in snippet tool reach_policy; a reply goes back on the channel the message came from, and a question for the user that cannot wait goes through its question channels."
-    )
+    format!("You are `{agent_id}`'s desk.")
 }
 
 pub fn start_lead_session(
@@ -151,6 +155,7 @@ pub enum SessionRole {
 /// researched identity, not the one captured when the session first started.
 struct AgentBinding {
     agent_id: String,
+    identity_path: Option<PathBuf>,
     identity: String,
 }
 
@@ -321,7 +326,7 @@ struct RuntimeInputs {
 }
 
 /// A researched, versioned identity overlaid on the snippet runtime.
-type AgentIdentity<'a> = (&'a str, &'a str);
+type AgentIdentity<'a> = (&'a str, &'a str, Option<&'a Path>);
 
 impl AgentRuntime {
     /// Lead: routing and orchestration only.
@@ -369,10 +374,10 @@ impl AgentRuntime {
             .with_store_path(crate::store::default_db_path())
             // A specialized session acts as its directory agent, so lease tools can
             // attribute turn ownership to the right identity.
-            .with_agent_id_opt(identity.map(|(agent_id, _)| agent_id.to_string()));
+            .with_agent_id_opt(identity.map(|(agent_id, _, _)| agent_id.to_string()));
 
         let custom_dir =
-            crate::agent_tools::tools_dir(identity.map_or("snippet", |(agent_id, _)| agent_id));
+            crate::agent_tools::tools_dir(identity.map_or("snippet", |(agent_id, _, _)| agent_id));
         if let Some(dir) = custom_dir.as_ref() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -383,10 +388,11 @@ impl AgentRuntime {
             .as_deref()
             .map(crate::agent_tools::prompt_section);
         let prompt = match identity {
-            Some((agent_id, body)) => crate::prompts::specialized_agent_system_prompt(
+            Some((agent_id, body, identity_path)) => crate::prompts::specialized_agent_system_prompt(
                 crate::prompts::SpecializedAgentPromptContext {
                     agent_id,
                     identity: body,
+                    identity_path,
                     context: &prompt_ctx,
                 },
             ),
@@ -445,7 +451,7 @@ impl AgentRuntime {
     /// place, but not Lead's task tools — the runtime owns task state,
     /// and a peer managing it would be a second owner.
     fn coordination(i: RuntimeInputs, identity: AgentIdentity<'_>) -> Result<Self, ToolError> {
-        let (agent_id, body) = identity;
+        let (agent_id, body, identity_path) = identity;
         let context = ToolContext::new(i.workspace)?
             .with_durable_session_id_opt(i.durable_id)
             .with_store_path(crate::store::default_db_path())
@@ -465,6 +471,7 @@ impl AgentRuntime {
                 crate::prompts::SpecializedAgentPromptContext {
                     agent_id,
                     identity: body,
+                    identity_path,
                     context: &prompt_ctx,
                 },
             ),
@@ -491,7 +498,7 @@ impl AgentRuntime {
                 config
                     .agent
                     .as_ref()
-                    .map(|a| (a.agent_id.as_str(), a.identity.as_str())),
+                    .map(|a| (a.agent_id.as_str(), a.identity.as_str(), a.identity_path.as_deref())),
             ),
             SessionRole::Coordination => {
                 let identity = config.agent.as_ref().ok_or_else(|| {
@@ -501,7 +508,7 @@ impl AgentRuntime {
                 })?;
                 Self::coordination(
                     inputs,
-                    (identity.agent_id.as_str(), identity.identity.as_str()),
+                    (identity.agent_id.as_str(), identity.identity.as_str(), identity.identity_path.as_deref()),
                 )
             }
         }
@@ -572,6 +579,7 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     crate::coordination_tools::add_desk_event_tools(&mut tools);
     crate::mission_tools::add_coordination_session_tools(&mut tools);
     tools.insert(crate::mission_tools::StartTask);
+    tools.insert(crate::task_checklist_tool::TaskChecklistTool);
     tools.insert(crate::mission_tools::SettleBlockedTask);
     tools.insert(crate::mission_tools::AnswerSession);
     tools.insert(crate::mission_tools::SteerSession);

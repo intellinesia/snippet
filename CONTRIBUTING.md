@@ -12,6 +12,7 @@ Thanks for your interest! Issues and pull requests are welcome.
 - Keep code comments lean and sparse; match the surrounding style.
 - Verify a third-party API against its live docs before coding against it.
 - Never log or expose the user's API key or the serve token.
+- For daemon development, start with `snippet --help` and the route definitions in `src/serve/`. Commands that take a session ID can default to `$SNIPPET_SESSION_ID` in an agent shell. Leave the harness recovery snapshots in `$SNIPPET_SHADOW_GIT` alone.
 - No AI/tool branding in commit messages.
 
 ## Conduct

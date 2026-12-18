@@ -54,9 +54,7 @@ impl CodingHarness {
             state.iterations = iteration;
             if let Some(mailbox) = &self.config.lane_mailbox {
                 for text in mailbox.drain() {
-                    state.messages.push(HarnessMessage::User {
-                        content: text.clone(),
-                    });
+                    state.messages.push(HarnessMessage::user(text.clone()));
                     state.events.push(HarnessEvent::Steer { text });
                 }
             }
@@ -204,6 +202,11 @@ impl CodingHarness {
                 let mut woke = false;
                 for input in std::mem::take(&mut pending_inputs) {
                     let (inner, source) = input.unwrap_source();
+                    let Some(inner) =
+                        self.checklist_input(&state, inner, was_running && !lane_prompt_shown)
+                    else {
+                        continue;
+                    };
                     match inner {
                         // Buffered /compact must actually run — `apply_input`
                         // treated it as a no-op, silently swallowing the request.
@@ -246,9 +249,9 @@ impl CodingHarness {
                             if let Some(text) = take_steerable_queued(&mut state, &id) {
                                 had_user_msg = true;
                                 if was_running {
-                                    state.messages.push(HarnessMessage::User {
-                                        content: steer_message(&text),
-                                    });
+                                    state
+                                        .messages
+                                        .push(HarnessMessage::user(steer_message(&text)));
                                     Self::note_human_wait(&mut state, &text, true);
                                     state.events.push(HarnessEvent::Steer { text });
                                     self.bump_activity();
@@ -281,9 +284,9 @@ impl CodingHarness {
                             }
                             if was_running {
                                 // Mid-run steer: the step continues; fold it in.
-                                state.messages.push(HarnessMessage::User {
-                                    content: steer_message(&text),
-                                });
+                                state
+                                    .messages
+                                    .push(HarnessMessage::user(steer_message(&text)));
                                 Self::note_human_wait(&mut state, &text, true);
                                 state.events.push(HarnessEvent::Steer { text });
                                 self.bump_activity();
@@ -316,7 +319,7 @@ impl CodingHarness {
                                 needs_persist = true;
                             }
                             let wrapped = match source {
-                                Some(src) => other.with_source(src.by, src.via),
+                                Some(src) => other.with_decision_source(src),
                                 None => other,
                             };
                             self.apply_input(&mut state, wrapped);
@@ -360,9 +363,9 @@ impl CodingHarness {
                         self.accept_user_message(&mut state, &mut vars, text).await;
                         consecutive_errors = 0;
                     } else {
-                        state.messages.push(HarnessMessage::User {
-                            content: steer_message(&text),
-                        });
+                        state
+                            .messages
+                            .push(HarnessMessage::user(steer_message(&text)));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();
@@ -464,7 +467,7 @@ impl CodingHarness {
                                 // Queue/unqueue/drop land after this step — `state`
                                 // is borrowed by the in-flight tool/model call.
                                 Some((other, source)) => pending_inputs.push(match source {
-                                    Some(src) => other.with_source(src.by, src.via),
+                                    Some(src) => other.with_decision_source(src),
                                     None => other,
                                 }),
                             },
@@ -536,7 +539,7 @@ impl CodingHarness {
                             .iter()
                             .rev()
                             .find_map(|m| match m {
-                                HarnessMessage::User { content } => {
+                                HarnessMessage::User { content, .. } => {
                                     Some(content.contains("<ambient_turn"))
                                 }
                                 _ => None,
@@ -1016,7 +1019,7 @@ fn trim_spoken_calls(state: &mut HarnessState, evt_mark: usize) {
 /// Ids of the latest user message when it is an ambient turn (resumes carry none).
 fn voice_turn_ids(messages: &[HarnessMessage]) -> Option<(Vec<String>, bool)> {
     let content = messages.iter().rev().find_map(|m| match m {
-        HarnessMessage::User { content } => Some(content),
+        HarnessMessage::User { content, .. } => Some(content),
         _ => None,
     })?;
     let turn = content.contains("<ambient_turn");
@@ -1079,6 +1082,7 @@ mod outcome_tests {
 
     fn user() -> HarnessMessage {
         HarnessMessage::User {
+            human_direction: None,
             content: "<ambient_turn mode=\"active\" ids=\"x,y\" parts=\"2\">hi</ambient_turn>"
                 .into(),
         }
@@ -1146,12 +1150,7 @@ mod outcome_tests {
             "quiet"
         );
 
-        let typed = [
-            HarnessMessage::User {
-                content: "hello".into(),
-            },
-            reply,
-        ];
+        let typed = [HarnessMessage::user("hello".into()), reply];
         assert!(classify_voice_turn(&typed, &mut []).is_none());
     }
 

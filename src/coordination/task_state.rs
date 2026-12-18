@@ -70,6 +70,9 @@ pub struct Decision {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskState {
+    /// Desk-owned outcomes; deliberately not writable via the general ledger patch.
+    #[serde(default, skip_serializing_if = "super::checklist::TaskChecklist::untouched")]
+    pub checklist: super::checklist::TaskChecklist,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -103,6 +106,9 @@ pub struct TaskState {
     pub revises_task_id: String,
     #[serde(default)]
     pub pending_report: Option<PendingReport>,
+    /// Contract the worker completed before this report could enter review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_checklist_revision: Option<u64>,
     /// Reviews that sent the work back.
     #[serde(default)]
     pub review_rounds: u32,
@@ -164,6 +170,18 @@ fn set_text(slot: &mut String, new: &Option<String>, name: &str, changes: &mut V
 }
 
 impl TaskState {
+    /// Compare the reviewer's observed contract, not one read on their behalf.
+    pub(crate) fn check_reviewed_revision(&self, seen: Option<u64>) -> Result<(), StoreError> {
+        if self.checklist.revision != 0
+            && (self.held_checklist_revision != seen || seen != Some(self.checklist.revision))
+        {
+            return Err(StoreError::ChecklistConflict(
+                "The task checklist changed. Read the current report and submit its checklist_revision.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn seeded(task: &super::Task) -> Self {
         let brief = task
             .handoff
@@ -264,9 +282,15 @@ impl TaskState {
         changes
     }
 
-    /// The mode in force: the one set, else a reviewer when there is something
-    /// to check against, else the worker's own word. A waiver always wins.
+    pub fn requires_human_verdict(&self) -> bool {
+        // Unknown/legacy agent waiver strings never confer human authority.
+        self.verify_mode == Some(VerifyMode::User)
+    }
+
     pub fn effective_mode(&self) -> VerifyMode {
+        if self.requires_human_verdict() {
+            return VerifyMode::User;
+        }
         if !self.waiver.is_empty() {
             return VerifyMode::SelfCheck;
         }
@@ -364,7 +388,7 @@ fn decode(row: (String, i64, String, String)) -> Result<TaskState, rusqlite::Err
     Ok(state)
 }
 
-fn read_state(
+pub(super) fn read_state(
     conn: &rusqlite::Connection,
     task_id: &str,
 ) -> Result<Option<TaskState>, rusqlite::Error> {
@@ -378,7 +402,7 @@ fn read_state(
     .transpose()
 }
 
-fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
+pub(super) fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
     conn.execute(
         "INSERT INTO task_state (task_id, version, state_json, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(task_id) DO UPDATE SET version = ?2, state_json = ?3, updated_at = ?4",
@@ -399,7 +423,11 @@ impl Store {
             if let Some(state) = read_state(conn, task_id)? {
                 return Ok(Some(state));
             }
-            let task = conn
+            // A concurrent first checklist edit may seed this ledger on another
+            // connection. Never overwrite that contract with a stale empty seed.
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(state)=read_state(&tx,task_id)?{return Ok(Some(state));}
+            let task = tx
                 .query_row(
                     &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
                     params![task_id],
@@ -408,7 +436,8 @@ impl Store {
                 .optional()?;
             let Some(task) = task else { return Ok(None) };
             let state = TaskState::seeded(&task);
-            write_state(conn, &state)?;
+            write_state(&tx, &state)?;
+            tx.commit()?;
             Ok(Some(state))
         })
     }
@@ -459,7 +488,18 @@ impl Store {
             let mut state =
                 read_state(&tx, task_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             if let Some(expected) = expected_version.filter(|v| *v != state.version) {
-                return Ok(Err((expected, state.version)));
+                return Ok(Err(StoreError::StaleTaskState {
+                    task_id: task_id.to_owned(),
+                    expected,
+                    actual: state.version,
+                }));
+            }
+            if state.verify_mode == Some(VerifyMode::User)
+                && patch
+                    .verify_mode
+                    .is_some_and(|mode| mode != VerifyMode::User)
+            {
+                return Ok(Err(StoreError::HumanReviewRequired(task_id.to_owned())));
             }
             let changes = state.apply(patch, author, now);
             if !changes.is_empty() {
@@ -470,11 +510,7 @@ impl Store {
             tx.commit()?;
             Ok(Ok((state, changes)))
         })?;
-        outcome.map_err(|(expected, actual)| StoreError::StaleTaskState {
-            task_id: task_id.to_string(),
-            expected,
-            actual,
-        })
+        outcome
     }
 }
 

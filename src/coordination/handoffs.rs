@@ -55,6 +55,53 @@ fn from_row(r: &rusqlite::Row<'_>) -> Result<Handover, rusqlite::Error> {
 }
 
 impl Store {
+    /// Commit a work-session pass as one fenced transition. Files and commits
+    /// were attributed outside the write lock; reject if that turn moved.
+    pub(crate) fn commit_work_pass(
+        &self,
+        h: &Handover,
+        session: &str,
+        token: u64,
+        old_turn: Option<i64>,
+        files: &[String],
+        commits: &[String],
+        snapshot: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|c| {
+            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_agents outgoing ON outgoing.task_id=t.id
+                   JOIN task_agents incoming ON incoming.task_id=t.id WHERE t.id=?1 AND t.status='in_progress'
+                   AND outgoing.agent_id=?2 AND outgoing.status='active' AND outgoing.removed_at IS NULL
+                   AND outgoing.lease_token=?3 AND incoming.agent_id=?4 AND incoming.removed_at IS NULL
+                   AND incoming.work_session_id=?5 AND NOT EXISTS(
+                       SELECT 1 FROM handoffs WHERE task_id=t.id AND acked_at IS NULL))",
+                params![h.task_id,h.from_agent,token,h.to_agent,session],|r| r.get(0))?;
+            let turn: Option<i64> = tx.query_row("SELECT id FROM task_turns WHERE task_id=?1 AND ended_at IS NULL ORDER BY id DESC LIMIT 1",
+                [&h.task_id], |r|r.get(0)).optional()?;
+            if !valid || turn!=old_turn {
+                return Ok(Err(StoreError::InvalidInput("Task or turn changed; read the task before passing again.".into())));
+            }
+            if let Some(conflict) = super::tasks::session_conflict_on(&tx,&h.task_id,session,true)? {
+                return Ok(Err(conflict));
+            }
+            if let Some(old_turn)=old_turn {
+                tx.execute("UPDATE task_turns SET ended_at=?2,files_json=?3,commits_json=?4 WHERE id=?1",
+                    params![old_turn,now,serde_json::json!(files).to_string(),serde_json::json!(commits).to_string()])?;
+            }
+            tx.execute(&format!("INSERT INTO handoffs ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
+                params![h.id,h.task_id,h.from_agent,h.to_agent,h.done,h.next,h.risks,serde_json::json!(h.files).to_string(),h.created_at,now])?;
+            super::tasks::transfer_lease_on(&tx,&h.task_id,&h.from_agent,&h.to_agent,now)?;
+            tx.execute("INSERT INTO task_turns (task_id,agent_id,session_id,started_at,snapshot) VALUES (?1,?2,?3,?4,?5)",
+                params![h.task_id,h.to_agent,session,now,snapshot])?;
+            tx.execute("UPDATE tasks SET reporting_session=?2,updated_at=?3 WHERE id=?1",
+                params![h.task_id,session,now])?;
+            tx.commit()?;
+            Ok(Ok(()))
+        })?
+    }
+
     /// Record a handover. The lease stays with `from_agent` until it is acked.
     pub fn create_handoff(&self, h: &Handover) -> Result<(), StoreError> {
         if let Some(open) = self.pending_handoff(&h.task_id)? {

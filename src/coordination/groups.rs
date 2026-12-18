@@ -1502,6 +1502,40 @@ impl Store {
         })
     }
 
+    /// Recover the latest current human request addressed to this desk from the
+    /// stable origin map, not from a coalesced inbox body's most recent author.
+    pub(crate) fn group_desk_human_origin(
+        &self,
+        inbox: &str,
+        owner: &str,
+        thread: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED}
+                 FROM loose_origins o
+                 JOIN board_events e ON e.event_id=o.message_id AND e.thread_id=o.thread_id
+                 JOIN message_deliveries d ON d.event_id=e.event_id AND d.recipient_id=o.owner
+                    AND d.recipient_kind='group'
+                 JOIN board_participants p ON p.thread_id=e.thread_id AND p.actor_id=o.owner
+                    AND p.actor_kind='agent'
+                 WHERE o.inbox_id=?1 AND o.owner=?2 AND o.thread_id=?3 AND o.eligible=1
+                    AND e.actor_kind='human' AND e.actor_id='human' AND e.event_type='group_message'
+                    AND json_extract(e.payload_json,'$.unsent') IS NULL
+                    AND json_extract(e.payload_json,'$.reaction') IS NULL
+                    AND NOT EXISTS (
+                       SELECT 1 FROM group_meta m WHERE m.thread_id=e.thread_id
+                         AND m.archived_at IS NOT NULL)
+                 ORDER BY e.sequence DESC LIMIT 1"
+                ),
+                params![inbox, owner, thread],
+                event_from_row,
+            )
+            .optional()
+        })
+    }
+
     /// Push one agent's deferred wake for a post to `retry_at`, while whoever
     /// was woken first is still working on it.
     pub fn postpone_group_delivery(

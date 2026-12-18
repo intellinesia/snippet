@@ -74,6 +74,7 @@ pub mod sse;
 pub mod store;
 pub mod surface;
 pub mod task_state_tools;
+mod task_checklist_tool;
 pub mod term;
 pub mod tools;
 pub mod tts;
