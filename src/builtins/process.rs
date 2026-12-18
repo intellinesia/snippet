@@ -246,29 +246,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manage_process_kill_missing_id() {
+    async fn invalid_process_requests_return_action_specific_errors() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(temp.path()).unwrap();
-        let tool = ManageProcessTool;
-
-        let err = tool
-            .execute(&ctx, json!({"action": "kill"}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Missing required argument 'id'"));
-    }
-
-    #[tokio::test]
-    async fn test_manage_process_log_missing_id() {
-        let temp = tempfile::tempdir().unwrap();
-        let ctx = ToolContext::new(temp.path()).unwrap();
-        let tool = ManageProcessTool;
-
-        let err = tool
-            .execute(&ctx, json!({"action": "log"}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Missing required argument 'id'"));
+        for (request, expected) in [
+            (json!({"action": "kill"}), "Missing required argument 'id'"),
+            (json!({"action": "log"}), "Missing required argument 'id'"),
+            (
+                json!({"action": "restart", "id": "abc"}),
+                "Invalid action 'restart'",
+            ),
+        ] {
+            let error = ManageProcessTool
+                .execute(&ctx, request.clone())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{request}: {error}");
+        }
     }
 
     #[tokio::test]
@@ -314,19 +308,6 @@ mod tests {
                 .unwrap()
                 .contains("listening on port 3000")
         );
-    }
-
-    #[tokio::test]
-    async fn test_manage_process_invalid_action() {
-        let temp = tempfile::tempdir().unwrap();
-        let ctx = ToolContext::new(temp.path()).unwrap();
-        let tool = ManageProcessTool;
-
-        let err = tool
-            .execute(&ctx, json!({"action": "restart", "id": "abc"}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Invalid action 'restart'"));
     }
 
     fn spawn_recorded(

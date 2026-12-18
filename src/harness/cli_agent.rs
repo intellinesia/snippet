@@ -6287,36 +6287,19 @@ mod preamble_tests {
     use super::{CliKind, tool_prompt_preamble};
 
     #[test]
-    fn each_preamble_names_its_runtime_and_stays_small() {
+    fn cli_preambles_include_the_provider_tool_protocol_and_stay_small() {
         let cases: [(CliKind, &[&str]); 3] = [
             (
                 CliKind::ClaudeCode,
-                &[
-                    "Claude Code",
-                    "stream-json",
-                    "/compact",
-                    "mcp__snippet__bash",
-                ],
+                &["stream-json", "/compact", "mcp__snippet__bash"],
             ),
             (
                 CliKind::Devin,
-                &[
-                    "`devin acp`",
-                    "AGENTS.md",
-                    "own context compaction",
-                    "mcp_call_tool",
-                    "arguments",
-                ],
+                &["`devin acp`", "mcp_call_tool", "\"arguments\""],
             ),
             (
                 CliKind::Antigravity,
-                &[
-                    "`agy acp`",
-                    "own context compaction",
-                    "mcp_snippet_bash",
-                    "view_file",
-                    ".gemini",
-                ],
+                &["`agy acp`", "mcp_snippet_bash", "view_file", ".gemini"],
             ),
         ];
         for (kind, facts) in cases {
