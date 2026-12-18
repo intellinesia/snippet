@@ -290,6 +290,58 @@ fn emit_bound_open_threads(changes: &[(String, i64, i64)]) {
     }
 }
 
+pub(crate) const PLAN_FINDING: &str = "plan_finding";
+
+/// One pending wake per work session/task, with a short latest finding and a
+/// durable board receipt for every distinct report. A claimed batch is frozen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_plan_finding_tx(
+    tx: &rusqlite::Transaction<'_>,
+    desk: &str,
+    session: &str,
+    source: &str,
+    thread: Option<&str>,
+    task: Option<&str>,
+    board_entry: i64,
+    finding: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let pending: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT id, COALESCE(json_extract(payload_json, '$.count'), 1) FROM desk_inbox
+         WHERE agent_id=?1 AND source_ref=?2 AND kind=?3
+           AND delivered_at IS NULL AND presented_at IS NULL AND resolved_at IS NULL
+           AND deadline_at IS NULL ORDER BY created_at LIMIT 1",
+            params![desk, source, PLAN_FINDING],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let count = pending.as_ref().map_or(1, |(_, n)| n.saturating_add(1));
+    let payload =
+        json!({"session":session, "task_id":task, "board_entry":board_entry, "count":count});
+    let lead = if count == 1 {
+        format!("Plan-changing finding from [work session](session:{session}):")
+    } else {
+        format!(
+            "{count} plan-changing findings from [work session](session:{session}); see the board for all. Latest:"
+        )
+    };
+    let summary = clip(&format!("{lead}\n{finding}"), SUMMARY_PART_CHARS);
+    if let Some((id, _)) = pending {
+        tx.execute(
+            "UPDATE desk_inbox SET summary=?2,payload_json=?3,thread_id=?4,reply_thread=?4,updated_at=?5 WHERE id=?1",
+            params![id, summary, payload.to_string(), thread, now],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,summary,payload_json,wake,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?4,?5,0,?6,?7,1,?8,?8)",
+            params![new_id(), desk,PLAN_FINDING,thread,source,summary,payload.to_string(),now],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Chat kinds with a thread coalesce into that thread's open row; every
     /// other kind is a new ordered row. A relay (approval or question) with a

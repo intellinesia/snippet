@@ -24,6 +24,8 @@ struct OpenThreadTrackArgs {
     #[serde(default)]
     review_id: Option<String>,
     #[serde(default)]
+    require_artifact_delivery: bool,
+    #[serde(default)]
     ids: Vec<String>,
 }
 pub struct OpenThreadTrack;
@@ -34,7 +36,7 @@ impl Tool for OpenThreadTrack {
             name: "loose_track".into(),
             description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Keep a file request open until present.share delivers the exact version here"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
                 &[],
             ),
         }
@@ -55,6 +57,7 @@ impl Tool for OpenThreadTrack {
                 || a.check_in.is_some()
                 || a.message_id.is_some()
                 || a.request_key.is_some()
+                || a.require_artifact_delivery
             {
                 return Ok(ToolResult::error(
                     "review acceptance is exclusive: pass only review_id and ids",
@@ -79,6 +82,14 @@ impl Tool for OpenThreadTrack {
         let Some(title) = a.title.as_deref().filter(|title| !title.trim().is_empty()) else {
             return Ok(ToolResult::error("title is required"));
         };
+        if a.require_artifact_delivery {
+            desk_agent(ctx)?;
+            if a.message_id.is_none() {
+                return Ok(ToolResult::error(
+                    "artifact delivery tracking requires the original human message_id",
+                ));
+            }
+        }
         if a.message_id.is_none() && a.request_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
             return Ok(ToolResult::error(
                 "originless Open Threads require a stable request_key",
@@ -88,7 +99,7 @@ impl Tool for OpenThreadTrack {
         let now = chrono::Utc::now().to_rfc3339();
         match ctx.store().and_then(|s| {
             if let Some(message_id) = a.message_id.as_deref() {
-                s.track_open_thread_origin_with_check(
+                s.track_open_thread_origin_with_delivery(
                     owner,
                     title,
                     a.detail.as_deref(),
@@ -96,6 +107,7 @@ impl Tool for OpenThreadTrack {
                     &key,
                     &now,
                     a.check_in.as_deref(),
+                    a.require_artifact_delivery,
                 )
             } else {
                 s.track_open_thread_with_check(
@@ -180,6 +192,12 @@ struct OpenThreadUpdateArgs {
     detail: Option<String>,
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default)]
+    select_artifact: Option<String>,
+    #[serde(default)]
+    artifact_version: Option<u32>,
+    #[serde(default)]
+    artifact_session: Option<String>,
 }
 pub struct OpenThreadUpdate;
 #[async_trait]
@@ -187,9 +205,9 @@ impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_update".into(),
-            description: "Update an Open Thread using its current version: mark done, snooze the next check, link a task, edit title/detail, or pass it to another agent desk with owner=.".into(),
+            description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
                 &["id", "version"],
             ),
         }
@@ -241,6 +259,7 @@ impl Tool for OpenThreadUpdate {
             a.task_id.is_some(),
             a.title.is_some() || a.detail.is_some(),
             a.owner.is_some(),
+            a.select_artifact.is_some(),
         ]
         .into_iter()
         .filter(|v| *v)
@@ -252,7 +271,46 @@ impl Tool for OpenThreadUpdate {
                 "loose.update requires exactly one operation; done requires reason, Drop is user-only",
             ));
         }
+        if a.select_artifact.is_none()
+            && (a.artifact_version.is_some() || a.artifact_session.is_some())
+        {
+            return Ok(ToolResult::error(
+                "artifact_version and artifact_session require select_artifact",
+            ));
+        }
+        let output = if let Some(id) = a.select_artifact.as_deref() {
+            desk_agent(ctx)?;
+            let own = ctx
+                .durable_session_id()
+                .ok_or_else(|| ToolError::msg("a desk session is required"))?;
+            let session = artifact_source(ctx, own, a.artifact_session.as_deref())?;
+            let version = a.artifact_version.filter(|n| *n > 0).ok_or_else(|| {
+                ToolError::msg("select_artifact requires its positive artifact_version")
+            })?;
+            if !crate::artifacts::get(&session, id)
+                .is_some_and(|a| a.versions.iter().any(|v| v.n == version))
+            {
+                return Err(ToolError::msg(
+                    "selected artifact version not found in this session",
+                ));
+            }
+            Some(json!({"session":session, "id":id, "version":version}))
+        } else {
+            None
+        };
         match ctx.store().and_then(|s| {
+            if let Some(selected) = &output {
+                return s.edit_open_thread_with_output(
+                    &a.id,
+                    owner,
+                    a.version,
+                    None,
+                    None,
+                    Some(selected),
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
+            }
             if let Some(dest) = a.owner.as_deref() {
                 return s
                     .pass_open_thread_owner(
@@ -971,22 +1029,22 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Verdict first; lists use a markdown list, one per line with blank lines around it; never inline `1) ... 2)`. Ids/commits in code spans. Progress: one or two sentences. Let the app wrap prose. Use real list breaks, not `\\n` escapes.";
-pub(crate) const REACTION_TARGET: &str = "event id a reaction acknowledges";
-pub(crate) const DESK_QUOTE: &str =
-    "event id a reaction acknowledges, or the user's message your reply to `human` quotes";
+pub(crate) const POST_BODY: &str = "Answer or verdict first. Let the app wrap prose. Progress: one or two sentences. If a markdown list helps the reader, leave blank lines around it; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+pub(crate) const REACTION_TARGET: &str =
+    "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
+pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
 #[async_trait]
 impl Tool for SendAgentMessage {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "send_agent_message".into(),
-            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); only a desk's reply to `human` quotes it.".into(),
+            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it.".into(),
             input_schema: schema(
                 json!({
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
                     "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"},
-                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"]},
+                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"],"description":format!("For handoff_note: {}", crate::prompts::HANDOFF_TEXT)},
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
@@ -1205,15 +1263,18 @@ impl Tool for SendAgentMessage {
                 .is_some_and(crate::session::is_inbox_session_id);
         let reply_to = reply_to.filter(|id| {
             reaction.is_some()
-                || (desk_to_user
-                    && db.event_by_id(id).ok().flatten().is_some_and(|e| {
-                        e.actor_kind == "human"
-                            && e.thread_id
-                                == crate::coordination::direct_thread_id(
-                                    ("agent", ctx.agent_id().unwrap_or_default()),
-                                    ("human", to_id),
-                                )
-                    }))
+                || db.event_by_id(id).ok().flatten().is_some_and(|e| {
+                    e.actor_kind == to_kind
+                        && e.actor_id == to_id
+                        && e.thread_id
+                            == crate::coordination::direct_thread_id(
+                                (sender_kind, &sender_id),
+                                (to_kind, to_id),
+                            )
+                        && !crate::coordination::unsend::is_unsent(&e.payload)
+                        && (desk_to_user
+                            || matches!(e.payload["kind"].as_str(), Some("question" | "blocker")))
+                })
         });
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,
@@ -1951,7 +2012,7 @@ impl Tool for PassTurn {
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string", "description": "Any working agent, on the task or not"},
                     "done": {"type": "string", "description": "What is finished"},
-                    "next": {"type": "string", "description": "What the next agent should do"},
+                    "next": {"type": "string", "description": "What to do and how to check it. For multiple steps, use separate lines or bullets; do not repeat done or risks."},
                     "risks": {"type": "string", "description": "What could go wrong; open doubts"},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Files to look at. What actually changed is measured and added for you."}
                 }),
@@ -2154,7 +2215,7 @@ impl Tool for ClaimAndDispatchTask {
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to claim"},
                     "profile": {"type": "string", "description": "Optional inference profile name, for work that outgrew the session's model. Omit to keep its prompt cache."},
-                    "context": {"type": "string", "description": "What the worker should know from your memory, skills or past work that the brief does not say; added to its brief."}
+                    "context": {"type": "string", "description": "Add only the memory, skills or past work the worker still needs. Put separate constraints or checks on separate lines; keep exact source links."}
                 }),
                 &["task_id"],
             ),
@@ -2941,7 +3002,27 @@ pub(crate) fn artifact_payload(
     }))
 }
 
+fn artifact_download_readable(secret: &str, link: &Value) -> bool {
+    let Some(url) = link.as_str().and_then(|url| url.strip_prefix("/a/")) else {
+        return false;
+    };
+    let mut parts = url.splitn(3, '/');
+    let expiry = parts
+        .next()
+        .and_then(|p| p.parse::<i64>().ok())
+        .unwrap_or(0);
+    let sig = parts.next().unwrap_or_default();
+    let Ok(rest) = urlencoding::decode(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    crate::artifacts::resolve_signed(secret, expiry, sig, &rest)
+        .is_some_and(|p| p.is_file() && std::fs::File::open(p).is_ok())
+}
+
 fn artifact_signing_secret() -> String {
+    if let Some(token) = crate::serve::live_artifact_signing_token() {
+        return token;
+    }
     let home = crate::config::snippet_home();
     if let Ok(bytes) = std::fs::read(home.join("serve.json"))
         && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -2972,6 +3053,10 @@ struct ShareArtifactArgs {
     note: Option<String>,
     #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 /// A `canvas:<id>` (optionally `/<frame>[/<el>][@rev]`) reference: its canvas id
@@ -3197,7 +3282,9 @@ impl Tool for ShareArtifactTool {
                     "title": {"type": "string"},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
                     "note": {"type": "string"},
-                    "session": {"type": "string"}
+                    "session": {"type": "string"},
+                    "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
+                    "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
                 }),
                 &["to"],
             ),
@@ -3230,6 +3317,19 @@ impl Tool for ShareArtifactTool {
             .durable_session_id()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::msg("present.share requires a durable session"))?;
+        if args.request_id.is_some() {
+            desk_agent(ctx)?;
+            if artifact_id.is_none_or(|id| id.starts_with("canvas:"))
+                || path.is_some()
+                || args.version.is_none_or(|v| v == 0)
+            {
+                return Err(ToolError::msg(
+                    "request_id requires an existing artifact_id and its exact version",
+                ));
+            }
+        } else if args.version.is_some() {
+            return Err(ToolError::msg("version is used with request_id"));
+        }
         if let Some(raw) = path.or(artifact_id).filter(|r| r.starts_with("canvas:")) {
             if artifact_id.is_some() && path.is_some() {
                 return Err(ToolError::msg(
@@ -3281,6 +3381,10 @@ impl Tool for ShareArtifactTool {
                     .artifact
             }
         };
+        let mut artifact = artifact;
+        if let Some(version) = args.version {
+            artifact.versions.retain(|v| v.n == version);
+        }
         let artifact_payload =
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
@@ -3295,6 +3399,56 @@ impl Tool for ShareArtifactTool {
 
         let db = db(ctx)?;
         let (sender_kind, sender_id) = actor(ctx)?;
+        if let Some(request) = args.request_id.as_deref() {
+            let secret = artifact_signing_secret();
+            let readable = |link: &Value| artifact_download_readable(&secret, link);
+            if !readable(&artifact_payload["url"]) {
+                return Err(ToolError::msg(
+                    "the exact artifact version is not readable; no new delivery was recorded",
+                ));
+            }
+            let now = now_rfc3339();
+            let mut attempt = 0;
+            let (event, replay, refreshed) = loop {
+                match db.deliver_open_thread_artifact(
+                    request,
+                    &sender_id,
+                    target,
+                    &body,
+                    &artifact_payload,
+                    &now,
+                    readable,
+                ) {
+                    Ok(receipt) => break receipt,
+                    Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) && attempt < 2 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                    }
+                    Err(err) => {
+                        return Err(ToolError::msg(format!(
+                            "artifact delivery not confirmed; the request stays open unless already delivered: {err}"
+                        )));
+                    }
+                }
+            };
+            if !replay || refreshed {
+                if !replay && event.event_type == "direct_message.sent" {
+                    let _ = db.note_agent_last_message(&sender_id, &body, &now, "agent");
+                }
+                crate::session::emit_device_event(
+                    json!({"kind": "coordination_event", "event": event}),
+                );
+            }
+            return Ok(ToolResult::success(json!({
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
+                "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
+            })));
+        }
         let to_user = target == "human" || matches!(target, "channel:chat" | "channel:push");
         if to_user && crate::coordination::origin::managing_desk(&db, session).is_some() {
             mirror_artifact_to_desk(&db, session, &artifact);
@@ -4694,6 +4848,46 @@ impl Tool for DeskGuideTool {
 #[derive(Deserialize)]
 struct ProgressReportArgs {
     summary: String,
+    finding: Option<PlanFinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanFinding {
+    proof: FindingProof,
+    evidence: String,
+    open: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FindingProof {
+    Verified,
+    Unverified,
+}
+
+impl PlanFinding {
+    fn render(&self, summary: &str) -> Result<String, ToolError> {
+        let (summary, evidence, open) = (summary.trim(), self.evidence.trim(), self.open.trim());
+        for (name, text, max) in [
+            ("summary", summary, 200),
+            ("evidence", evidence, 200),
+            ("open", open, 150),
+        ] {
+            if text.is_empty() || text.chars().count() > max {
+                return Err(ToolError::msg(format!(
+                    "a plan finding needs {name} with 1 to {max} characters"
+                )));
+            }
+        }
+        let proof = match self.proof {
+            FindingProof::Verified => "verified",
+            FindingProof::Unverified => "unverified",
+        };
+        Ok(format!(
+            "{summary}\nEvidence ({proof}): {evidence}\nStill open: {open}"
+        ))
+    }
 }
 
 pub struct ProgressReportTool;
@@ -4702,8 +4896,20 @@ impl Tool for ProgressReportTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "progress_report".into(),
-            description: "Note on your board what changed since your last update: a short delta (done, found, next), never a recap. It never wakes your desk; when the desk must act, message.send it a question or blocker.".into(),
-            input_schema: schema(json!({"summary": {"type": "string"}}), &["summary"]),
+            description: "Quiet board update. Only a plan-changing finding wakes the owning desk; include proof, evidence and what's open. Never posts or completes work. Lanes report quietly.".into(),
+            input_schema: schema(json!({
+                "summary": {"type": "string", "description":"What changed; no recap."},
+                "finding": {
+                    "type":"object",
+                    "properties":{
+                        "proof":{"type":"string","enum":["verified","unverified"]},
+                        "evidence":{"type":"string","description":"What you checked or observed."},
+                        "open":{"type":"string","description":"What still needs deciding or checking."}
+                    },
+                    "required":["proof","evidence","open"],
+                    "additionalProperties":false
+                }
+            }), &["summary"]),
         }
     }
 
@@ -4726,6 +4932,21 @@ impl Tool for ProgressReportTool {
             ));
         }
         let db = db(ctx)?;
+        if let Some(finding) = args.finding {
+            if lane.is_some() {
+                return Err(ToolError::msg(
+                    "lanes report findings to their parent, not a desk",
+                ));
+            }
+            let body = finding.render(&args.summary)?;
+            let workspace = ctx.workspace_root().display().to_string();
+            let (entry, desk) = db
+                .record_plan_finding(&session, &workspace, &body, &now_rfc3339())
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            return Ok(ToolResult::success(
+                json!({"board_entry": entry, "agent": desk}),
+            ));
+        }
         let desk = crate::coordination::origin::managing_desk(&db, &session)
             .ok_or_else(|| ToolError::msg("no desk manages this session; nothing to report to"))?;
         let summary = match lane.as_deref() {
@@ -5344,7 +5565,7 @@ mod tests {
     async fn send_agent_message_schema_and_reply_reaction_behavior() {
         let def = SendAgentMessage.definition();
         assert!(def.description.contains(
-            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); only a desk's reply to `human` quotes it."
+            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it."
         ));
         let props = &def.input_schema["properties"];
         assert_eq!(props["reply_to"]["type"], "string");
@@ -5752,6 +5973,204 @@ mod tests {
             .to_string();
         assert!(bad_chan.contains("supported targets"), "{bad_chan}");
 
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn apk_request_survives_worker_done_and_failed_send_then_delivers_once_to_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let owner = format!("desk-{}", Uuid::new_v4());
+        db.create_agent(&Agent {
+            id: owner.clone(),
+            display_name: owner.clone(),
+            handle: owner.clone(),
+            kind: AgentKind::Worker,
+            status: AgentStatus::Active,
+            capabilities: vec![],
+        })
+        .unwrap();
+        let session = format!("inbox-{owner}");
+        let ctx = context(dir.path(), &session).with_agent_id(&owner);
+        let now = "2026-12-18T00:00:00Z";
+        let group = db
+            .create_group(
+                "Release chat",
+                ("human", "human"),
+                &[owner.clone()],
+                None,
+                now,
+            )
+            .unwrap();
+        let origin = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Send the Android APK",
+                &[],
+                None,
+                "human-request",
+                now,
+            )
+            .unwrap();
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                VALUES('inbox-event',?1,?2,?3,1)",
+                rusqlite::params![origin.event_id, owner, group.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let tracked = OpenThreadTrack.execute(&ctx, json!({
+            "title":"Send the Android APK", "message_id":origin.event_id, "require_artifact_delivery":true,
+        })).await.unwrap();
+        assert_eq!(tracked.value["status"], "success", "{:?}", tracked.value);
+        let request = tracked.value["data"]["id"].as_str().unwrap();
+        let task = crate::coordination::Task::dispatched_to(
+            "release".into(),
+            "worker".into(),
+            "Build the APK".into(),
+            "Android only".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            &owner,
+            now.into(),
+        );
+        db.create_task(&task).unwrap();
+        db.link_open_thread_task(request, &owner, 1, &task.id, now)
+            .unwrap()
+            .unwrap();
+        db.move_task(&task.id, TaskStatus::Done, "Build succeeded", now)
+            .unwrap();
+        assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
+        let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
+        assert_eq!(open.state, "open");
+        assert!(
+            db.update_open_thread(
+                request,
+                &owner,
+                open.version,
+                Some("done"),
+                None,
+                None,
+                Some("worker done"),
+                &owner,
+                "incorrect-close",
+                now
+            )
+            .is_err()
+        );
+
+        let apk = dir.path().join("test.apk");
+        std::fs::write(&apk, "test fixture, not an actual build").unwrap();
+        let built =
+            crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
+        let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
+            "request_id":request, "note":"The APK is ready."});
+        // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let selection = OpenThreadUpdate.execute(&ctx, json!({
+            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_version":built.version
+        })).await.unwrap();
+        assert_eq!(selection.value["status"], "success", "{}", selection.value);
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, "a real but different deliverable").unwrap();
+        let other = crate::artifacts::present(&session, &other, Some("Notes"), None, None).unwrap();
+        let mut wrong_file = send.clone();
+        wrong_file["artifact_id"] = json!(other.artifact.id);
+        wrong_file["version"] = json!(other.version);
+        assert!(ShareArtifactTool.execute(&ctx, wrong_file).await.is_err());
+        std::fs::write(&apk, "another real APK version").unwrap();
+        let later = crate::artifacts::present(
+            &session,
+            &apk,
+            Some("Android APK"),
+            Some(&built.artifact.id),
+            None,
+        )
+        .unwrap();
+        assert_ne!(built.version, later.version);
+        let mut wrong_existing_version = send.clone();
+        wrong_existing_version["version"] = json!(later.version);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_existing_version)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
+        let mut wrong_chat = send.clone();
+        wrong_chat["to"] = json!("human");
+        assert!(ShareArtifactTool.execute(&ctx, wrong_chat).await.is_err());
+        let mut wrong_version = send.clone();
+        wrong_version["version"] = json!(999);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_version)
+                .await
+                .is_err()
+        );
+
+        // Inject a failure after the chat event has been appended inside the transaction.
+        db.with_connection(|c| c.execute_batch(
+            "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads WHEN NEW.settled_via='artifact_delivery'
+             BEGIN SELECT RAISE(ABORT,'test delivery transaction failure'); END;"
+        )).unwrap();
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_delivery"))
+            .unwrap();
+
+        let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        let replay = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        assert_eq!(replay.value["data"]["link_refreshed"], false);
+        assert_eq!(first.value["data"]["request_closed"], true);
+        assert_eq!(replay.value["data"]["replayed"], true);
+        assert_eq!(
+            first.value["data"]["event_id"],
+            replay.value["data"]["event_id"]
+        );
+        // Synthetic expiry: the original card no longer resolves, but the
+        // exact selected file is still present. A retry repairs the same card.
+        let event_id = first.value["data"]["event_id"].as_str().unwrap();
+        db.with_connection(|c| c.execute(
+            "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+            [event_id],
+        )).unwrap();
+        let repaired = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(repaired.value["data"]["replayed"], true);
+        assert_eq!(repaired.value["data"]["link_refreshed"], true);
+        assert_eq!(repaired.value["data"]["event_id"], event_id);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &repaired.value["data"]["artifact"]["url"]
+        ));
+        let events = db.events_for_thread(&group.id, 0, 20).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].payload["artifact"]["url"],
+            repaired.value["data"]["artifact"]["url"]
+        );
+        assert_eq!(events[1].payload["artifact"]["version"], built.version);
+        assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
+        let done = db
+            .list_open_threads(Some(&owner), Some("done"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            done.settled_link.as_deref(),
+            first.value["data"]["event_id"].as_str()
+        );
         crate::artifacts::delete_session(&session);
     }
 
@@ -6313,7 +6732,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("real line breaks"));
-        for body in ["word ".repeat(200), format!("Intro\n{}", "word ".repeat(40))] {
+        for body in [
+            "word ".repeat(200),
+            format!("Intro\n{}", "word ".repeat(40)),
+        ] {
             GroupThread
                 .execute(
                     &ctx,
@@ -7196,5 +7618,89 @@ mod group_round_tool_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn plan_finding_is_owned_and_receipt_rolls_back_on_enqueue_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        db.import_session(
+            "finding",
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        let context = |session: &str| {
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_durable_session_id(session)
+                .with_store_path(dir.path().join("snippet.db"))
+        };
+        let ctx = context("finding");
+        let args = json!({
+            "summary": "The retry loses data",
+            "finding": {"proof":"unverified","evidence":"One restart trace","open":"Reproduce before choosing a fix"},
+            "to": "lead",
+        });
+        let report = ProgressReportTool;
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "human-owned session"
+        );
+        db.set_session_managed_by("finding", "agent").unwrap();
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "legacy implicit owner"
+        );
+        db.set_session_role("finding", "standard", Some("a"))
+            .unwrap();
+        assert!(
+            report
+                .execute(
+                    &context("finding/lanes/l1").with_lane_origin("finding", "l1"),
+                    args.clone()
+                )
+                .await
+                .is_err(),
+            "a lane cannot use its parent's owning desk"
+        );
+        let mut invalid = args.clone();
+        invalid["finding"]["open"] = json!("");
+        assert!(
+            report.execute(&ctx, invalid).await.is_err(),
+            "say what remains open"
+        );
+        db.with_connection(|c| {
+            c.execute_batch(
+            "CREATE TRIGGER fail_finding BEFORE INSERT ON desk_inbox WHEN NEW.kind='plan_finding'
+             BEGIN SELECT RAISE(ABORT,'injected wake write failure'); END;"
+        )
+        })
+        .unwrap();
+        assert!(report.execute(&ctx, args.clone()).await.is_err());
+        assert!(
+            db.read_board("a", &Default::default(), 5)
+                .unwrap()
+                .is_empty()
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_finding"))
+            .unwrap();
+        let first = report.execute(&ctx, args.clone()).await.unwrap();
+        let now = now_rfc3339();
+        assert_eq!(first.value["data"]["agent"], "a");
+        let pending = db.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].reply_thread.is_none(), "do not invent an origin");
+        assert!(
+            db.list_open_desk_events(crate::lead::SESSION_ID, 10)
+                .unwrap()
+                .is_empty()
+        );
+        db.ack_desk_events("a", &[pending[0].id.clone()], &now)
+            .unwrap();
+        assert_eq!(report.execute(&ctx, args).await.unwrap().value, first.value);
+        assert!(db.list_open_desk_events("a", 10).unwrap().is_empty());
+        assert_eq!(db.read_board("a", &Default::default(), 5).unwrap().len(), 1);
     }
 }

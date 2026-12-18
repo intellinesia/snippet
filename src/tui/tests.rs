@@ -58,14 +58,6 @@ fn frame_text(width: u16, height: u16) -> String {
     snapshot(width, height).join("\n")
 }
 
-/// Print a frame so a human can read it: `cargo test -- --nocapture`.
-#[test]
-fn dump_frame_for_review() {
-    for row in snapshot(90, 24) {
-        println!("|{row}|");
-    }
-}
-
 /// A model that is not connected is the one case the footer must not stay
 /// quiet about: without it the screen is a silent prompt.
 #[test]

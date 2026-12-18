@@ -932,18 +932,30 @@ impl Store {
         mv: TaskMove<'_>,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, TaskStatus, bool), StoreError> {
+        self.transition_task_inner(id, now, mv, false, f)
+    }
+
+    fn transition_task_inner(
+        &self,
+        id: &str,
+        now: &str,
+        mv: TaskMove<'_>,
+        allow_cancelled_reopen: bool,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<(Task, TaskStatus, bool), StoreError> {
         let mut was = None;
         let mut moved = false;
-        let task = self.update_task_by(id, now, mv.actor, |task| {
-            was = Some(task.status.clone());
-            if !mv.from.contains(&task.status) {
-                return;
-            }
-            moved = true;
-            task.status = mv.to.clone();
-            task.blocked_reason = mv.reason.clone();
-            f(task);
-        })?;
+        let (task, _) =
+            self.update_task_by_inner(id, now, mv.actor, allow_cancelled_reopen, None, |task| {
+                was = Some(task.status.clone());
+                if !mv.from.contains(&task.status) {
+                    return;
+                }
+                moved = true;
+                task.status = mv.to.clone();
+                task.blocked_reason = mv.reason.clone();
+                f(task);
+            })?;
         let was = was.unwrap_or_else(|| task.status.clone());
         Ok((task, was, moved))
     }
@@ -956,6 +968,43 @@ impl Store {
         actor: &str,
         f: impl FnOnce(&mut Task),
     ) -> Result<Task, StoreError> {
+        self.update_task_by_inner(id, now, actor, false, None, f)
+            .map(|(task, _)| task)
+    }
+
+    /// Snapshot the attempt at the same commit that binds the reporting session.
+    pub(crate) fn update_task_by_with_attempt(
+        &self,
+        id: &str,
+        now: &str,
+        actor: &str,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<(Task, i64), StoreError> {
+        self.update_task_by_inner(id, now, actor, false, None, f)
+    }
+
+    /// Do not let an old dispatch mutate a newly claimed attempt.
+    pub(crate) fn update_task_for_attempt(
+        &self,
+        id: &str,
+        attempt: i64,
+        now: &str,
+        actor: &str,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<Task, StoreError> {
+        self.update_task_by_inner(id, now, actor, false, Some(attempt), f)
+            .map(|(task, _)| task)
+    }
+
+    fn update_task_by_inner(
+        &self,
+        id: &str,
+        now: &str,
+        actor: &str,
+        allow_cancelled_reopen: bool,
+        expected_attempt: Option<i64>,
+        f: impl FnOnce(&mut Task),
+    ) -> Result<(Task, i64), StoreError> {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             let mut task: Task = tx
@@ -966,8 +1015,18 @@ impl Store {
                 )
                 .optional()?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let mut attempt: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(rowid),0) FROM task_transitions WHERE task_id=?1",
+                [id], |r| r.get(0),
+            )?;
+            if let Some(expected) = expected_attempt && (attempt != expected || task.status != TaskStatus::InProgress) {
+                return Ok(Ok((task, attempt)));
+            }
             let from = task.status.clone();
             f(&mut task);
+            if from == TaskStatus::Cancelled && task.status != from && !allow_cancelled_reopen {
+                return Ok(Err(StoreError::AlreadyTerminal { id: id.to_owned(), status: from.to_string() }));
+            }
             if from != TaskStatus::InProgress && task.status == TaskStatus::InProgress {
                 task.last_progress_at = Some(now.to_string());
             }
@@ -977,6 +1036,21 @@ impl Store {
             task.updated_at = now.to_string();
             write_task(&tx, &task)?;
             if from != task.status {
+                if task.status == TaskStatus::Cancelled {
+                    // Keep the notice visible as history, but retire any queued work brief.
+                    tx.execute(
+                        "UPDATE message_deliveries SET skipped_at=?2,retry_at=NULL
+                         WHERE recipient_kind='session' AND delivered_at IS NULL AND skipped_at IS NULL
+                           AND EXISTS (
+                             SELECT 1 FROM board_events e
+                              WHERE e.event_id=message_deliveries.event_id
+                                AND e.event_type='direct_message.sent'
+                                AND json_extract(e.payload_json,'$.notice')='task_brief'
+                                AND json_extract(e.payload_json,'$.notice_task')=?1
+                           )",
+                        params![id, now],
+                    )?;
+                }
                 // The status trigger creates a generic reminder; a known reset is a better deadline.
                 if let Some(BlockedReason::Limit { resets_at: Some(reset) }) = &task.blocked_reason {
                     tx.execute(
@@ -996,10 +1070,11 @@ impl Store {
                         now
                     ],
                 )?;
+                attempt = tx.last_insert_rowid();
             }
             tx.commit()?;
-            Ok(task)
-        })
+            Ok(Ok((task, attempt)))
+        })?
     }
 
     /// Atomically claim a `Todo` task for dispatch: flips it to `InProgress`
@@ -1010,11 +1085,85 @@ impl Store {
     /// the task unchanged when it is already claimed lets the loser exit without
     /// delivering a second envelope.
     pub fn claim_task_for_dispatch(&self, id: &str, now: &str) -> Result<Task, StoreError> {
-        let mv = TaskMove::new(&[TaskStatus::Todo], TaskStatus::InProgress, "dispatch");
-        self.transition_task(id, now, mv, |task| {
-            task.reporting_session = Some(task.session_id.clone());
+        self.claim_task_for_dispatch_with_attempt(id, now)
+            .map(|(task, _)| task)
+    }
+
+    pub(crate) fn claim_task_for_dispatch_with_attempt(
+        &self,
+        id: &str,
+        now: &str,
+    ) -> Result<(Task, Option<i64>), StoreError> {
+        let mut claimed = false;
+        let (task, attempt) = self.update_task_by_with_attempt(id, now, "dispatch", |task| {
+            if task.status == TaskStatus::Todo {
+                claimed = true;
+                task.status = TaskStatus::InProgress;
+                task.reporting_session = Some(task.session_id.clone());
+            }
+        })?;
+        Ok((task, claimed.then_some(attempt)))
+    }
+
+    /// Check both the attempt and the particular durable delivery, if any.
+    /// Old untagged notices may still run provided they were never cancelled.
+    pub(crate) fn task_delivery_owner(
+        &self,
+        task_id: &str,
+        attempt: Option<i64>,
+        brief: Option<(&str, &str)>,
+    ) -> Result<Option<String>, StoreError> {
+        self.with_read_connection(|conn| {
+            Self::task_delivery_owner_on(conn, task_id, attempt, brief)
         })
-        .map(|(task, _, _)| task)
+    }
+
+    /// Serialize the last check + mailbox send with cancellation on another
+    /// Store handle. `admit` is only a synchronous in-memory send, never I/O.
+    pub(crate) fn admit_task_delivery<T>(
+        &self,
+        task_id: &str,
+        attempt: Option<i64>,
+        brief: Option<(&str, &str)>,
+        session: &str,
+        admit: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.with_connection(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let owner = Self::task_delivery_owner_on(&tx, task_id, attempt, brief)?;
+            let admitted = owner
+                .is_some_and(|bound| {
+                    crate::conversations::canonical_session_id(&bound)
+                        == crate::conversations::canonical_session_id(session)
+                })
+                .then(admit);
+            tx.commit()?;
+            Ok(admitted)
+        })
+    }
+
+    fn task_delivery_owner_on(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        attempt: Option<i64>,
+        brief: Option<(&str, &str)>,
+    ) -> rusqlite::Result<Option<String>> {
+        let (event, recipient) = brief.unzip();
+        conn.query_row(
+                "SELECT reporting_session FROM tasks
+                 WHERE id=?1 AND status='in_progress' AND reporting_session IS NOT NULL
+                   AND ((?2 IS NOT NULL AND ?2=(
+                        SELECT COALESCE(MAX(rowid),0) FROM task_transitions WHERE task_id=?1))
+                     OR (?2 IS NULL AND NOT EXISTS(
+                        SELECT 1 FROM task_transitions WHERE task_id=?1 AND to_status='cancelled')))
+                   AND (?3 IS NULL OR NOT EXISTS(
+                        SELECT 1 FROM message_deliveries WHERE event_id=?3 AND recipient_kind='session'
+                           AND recipient_id=?4 AND (skipped_at IS NOT NULL OR delivered_at IS NOT NULL)))",
+                params![task_id, attempt, event, recipient], |r| r.get(0),
+        ).optional()
     }
 
     /// Move a task to a terminal status with its result.
@@ -1132,7 +1281,7 @@ impl Store {
             TaskStatus::Todo,
             if reopen { "move" } else { "retry" },
         );
-        let (task, was, moved) = self.transition_task(id, now, mv, |task| {
+        let (task, was, moved) = self.transition_task_inner(id, now, mv, reopen, |task| {
             task.dispatch_failures = 0;
             task.reporting_session = None;
             task.completed_at = None;
@@ -2478,6 +2627,53 @@ mod tests {
             db.retry_task("t1", "2026-01-01T00:00:06Z"),
             Err(StoreError::NotRetryable { .. })
         ));
+    }
+
+    #[test]
+    fn cancelled_tombstone_blocks_stale_dispatch_and_report_until_manual_reopen() {
+        let db = db();
+        let now = "2026-01-01T00:00:01Z";
+        db.create_task(&task("dropped")).unwrap();
+        db.create_task(&task("untouched")).unwrap();
+        db.claim_task_for_dispatch("dropped", now).unwrap();
+        for id in ["dropped", "untouched"] {
+            db.send_task_notice(("agent", "desk"), "worker", id, "task_brief", "work", now)
+                .unwrap();
+        }
+        db.move_task("dropped", TaskStatus::Cancelled, "scope changed", now)
+            .unwrap();
+        for (actor, state) in [
+            ("dispatch", TaskStatus::Todo),
+            ("report", TaskStatus::Blocked),
+            ("claim", TaskStatus::InProgress),
+        ] {
+            assert!(matches!(
+                db.update_task_by("dropped", now, actor, |t| t.status = state),
+                Err(StoreError::AlreadyTerminal { .. })
+            ));
+        }
+        let dropped = db.get_task("dropped").unwrap().unwrap();
+        assert_eq!(dropped.status, TaskStatus::Cancelled);
+        assert!(dropped.reporting_session.is_none());
+        assert_eq!(dropped.result.unwrap().summary, "scope changed");
+        assert_eq!(
+            db.get_task("untouched").unwrap().unwrap().status,
+            TaskStatus::Todo
+        );
+        assert_eq!(
+            db.move_task("dropped", TaskStatus::Todo, "explicitly reopened", now)
+                .unwrap()
+                .status,
+            TaskStatus::Todo
+        );
+        let briefs: Vec<_> = db
+            .list_pending_direct_deliveries(10, now)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.recipient_kind == "session")
+            .map(|p| p.event.payload["notice_task"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(briefs, ["untouched"]);
     }
 
     fn blocks(db: &Store, from: &str, to: &str) {

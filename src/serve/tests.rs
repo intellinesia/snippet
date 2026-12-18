@@ -1,6 +1,6 @@
 use super::*;
 
-fn test_daemon() -> Daemon {
+pub(super) fn test_daemon() -> Daemon {
     Daemon {
         config: std::sync::Mutex::new(SnippetConfig::default()),
         config_path: PathBuf::new(),
@@ -20,6 +20,45 @@ fn test_daemon() -> Daemon {
             tempfile::tempdir().expect("temporary directory").keep(),
         )),
     }
+}
+
+#[tokio::test]
+async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
+    let daemon = test_daemon();
+    let input = || LoopInput::UserMessage("test brief".into());
+    assert_eq!(
+        daemon
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
+            .await
+            .unwrap(),
+        DeliveryOutcome::Stale,
+    );
+    daemon
+        .store
+        .with_connection(|c| c.execute_batch("ALTER TABLE tasks RENAME TO unavailable_tasks"))
+        .unwrap();
+    assert!(
+        daemon
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[test]

@@ -546,16 +546,41 @@ fn commit_post(
     Ok(outcome)
 }
 
-fn load_candidates(store: &Store, now_s: &str) -> Result<Vec<OpenThread>, StoreError> {
+fn load_candidates(
+    store: &Store,
+    now_s: &str,
+    local_day: &str,
+    allowed: &[String],
+    skipped: &std::collections::HashSet<String>,
+) -> Result<Vec<OpenThread>, StoreError> {
+    // Apply eligibility before the bounded read. Otherwise the same 100
+    // disabled or already-served items can keep another owner out indefinitely.
+    let allowed = json!(allowed).to_string();
+    let skipped = json!(skipped).to_string();
     store.with_connection(|conn| {
         let mut q = conn.prepare(&format!(
             "{SELECT} WHERE kind='thread'
                AND ((state='open' AND phase IN ('queued','unroutable'))
                     OR (state='asked' AND phase='reminder_queued'))
                AND (next_attempt_at IS NULL OR next_attempt_at<=?1)
+               AND EXISTS (SELECT 1 FROM json_each(?2)
+                           WHERE value='*' OR value=open_threads.owner)
+               AND NOT EXISTS (SELECT 1 FROM attention_posts p
+                               WHERE p.local_day=?3 AND p.owner=open_threads.owner)
+               AND NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE value=open_threads.id)
+               AND chases < 2
+               AND NOT EXISTS (
+                   SELECT 1 FROM attention_items i
+                   WHERE i.kind='open_thread' AND i.item_id=open_threads.id
+                     AND i.cycle=open_threads.cycle AND i.rung='reminder')
+               AND (state='open' OR EXISTS (
+                   SELECT 1 FROM attention_items i
+                   WHERE i.kind='open_thread' AND i.item_id=open_threads.id
+                     AND i.cycle=open_threads.cycle AND i.rung='first'))
              ORDER BY COALESCE(queued_at,next_attempt_at,next_check_at),id LIMIT 100"
         ))?;
-        q.query_map([now_s], row)?.collect()
+        q.query_map(params![now_s, allowed, local_day, skipped], row)?
+            .collect()
     })
 }
 
@@ -666,21 +691,21 @@ impl Store {
                 |r| r.get(0),
             )
         })?;
-        let mut budget = (MAX_POSTS_PER_DAY - existing_posts).max(0) as usize;
+        let budget = (MAX_POSTS_PER_DAY - existing_posts).max(0) as usize;
         if budget == 0 {
             return Ok(Vec::new());
         }
 
         let mut posts = Vec::new();
-        let mut posted_owners = std::collections::HashSet::new();
         let mut skipped_seeds = std::collections::HashSet::new();
         while posts.len() < budget {
-            let candidates = load_candidates(self, &now_s)?
-                .into_iter()
-                .filter(|item| owner_allowed(settings, &item.owner))
-                .filter(|item| !posted_owners.contains(&item.owner))
-                .filter(|item| !skipped_seeds.contains(&item.id))
-                .collect::<Vec<_>>();
+            let candidates = load_candidates(
+                self,
+                &now_s,
+                &day,
+                &settings.open_thread_post_agents,
+                &skipped_seeds,
+            )?;
             let Some(seed) = candidates.first().cloned() else {
                 break;
             };
@@ -691,15 +716,11 @@ impl Store {
                 .cloned()
                 .collect::<Vec<_>>();
             match commit_post(self, &seed, &batch, settings, &day, now)? {
-                CommitOutcome::Posted(post) => {
-                    posted_owners.insert(seed.owner.clone());
-                    posts.push(*post);
-                }
+                CommitOutcome::Posted(post) => posts.push(*post),
                 CommitOutcome::Skipped => {
                     skipped_seeds.insert(seed.id.clone());
                 }
             }
-            budget = budget.min(MAX_POSTS_PER_DAY as usize);
         }
         Ok(posts)
     }
@@ -1404,6 +1425,7 @@ mod tests {
             );
         }
         let mut quiet = settings(&["*"]);
+        quiet.utc_offset_minutes = Some(0);
         quiet.quiet_start = Some("22:00".into());
         quiet.quiet_end = Some("08:00".into());
         assert_eq!(
@@ -1819,6 +1841,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(bound_for_single, 1);
+    }
+
+    #[test]
+    fn eligibility_before_limit_leaves_room_for_a_later_allowed_owner() {
+        let store = Store::open_in_memory().unwrap();
+        let before = "2026-12-15T09:00:00Z";
+        let now = "2026-12-15T12:00:00Z";
+        let prefs = settings(&["served", "eligible"]);
+        // An earlier sweep (possibly in another process) filled one owner slot.
+        queued_dm_item(&store, "served", "first", "first", before, before);
+        let first = store
+            .dispatch_open_thread_attention(at(now), &prefs, false)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].owner, "served");
+
+        // Either set alone fills the entire former 100-row window.
+        for (owner, n) in [("disabled", 100), ("served", 100)] {
+            for i in 0..n {
+                let key = format!("old-{owner}-{i}");
+                queued_dm_item(&store, owner, &key, &key, before, before);
+            }
+        }
+        let expected = queued_dm_item(&store, "eligible", "next", "next", before, now);
+        let posts = store
+            .dispatch_open_thread_attention(at(now), &prefs, false)
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].owner, "eligible");
+        assert_eq!(refresh(&store, &expected.id).state, "asked");
+    }
+
+    #[test]
+    fn already_exhausted_candidates_dont_hide_a_new_thread_past_the_window() {
+        let store = Store::open_in_memory().unwrap();
+        let before = "2026-12-15T09:00:00Z";
+        let now = "2026-12-15T12:00:00Z";
+        for i in 0..100 {
+            let key = format!("already-chased-{i}");
+            let thread = queued_dm_item(&store, "owner", &key, &key, before, before);
+            store
+                .with_connection(|c| {
+                    c.execute("UPDATE open_threads SET chases=2 WHERE id=?1", [thread.id])
+                })
+                .unwrap();
+        }
+        let expected = queued_dm_item(&store, "owner", "fresh", "fresh", before, now);
+        let posts = store
+            .dispatch_open_thread_attention(at(now), &settings(&["*"]), false)
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(refresh(&store, &expected.id).state, "asked");
     }
 
     #[test]

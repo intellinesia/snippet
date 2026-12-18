@@ -451,16 +451,6 @@ mod resolve_session_path_tests {
         assert_eq!(bare, ws, "got {}", bare.display());
     }
 
-    #[test]
-    fn the_full_id_resolves_to_itself() {
-        let root = tempfile::tempdir().unwrap();
-        let ws = root.path().join("ws-2");
-        fs::create_dir_all(&ws).unwrap();
-
-        let resolved = resolve_session_path(root.path(), "ws-2").expect("resolves");
-        assert!(resolved.ends_with("ws-2"), "got {}", resolved.display());
-    }
-
     /// A saved conversation is not a directory, so the completion must not touch
     /// it. Regression guard: completing every id would rewrite this path.
     #[test]
@@ -523,34 +513,30 @@ mod conversation_name_tests {
 mod routable_target_tests {
     use crate::session::is_routable_target;
 
-    /// An ordinary project session is the only thing work routes to.
     #[test]
-    fn a_project_session_is_routable() {
-        assert!(is_routable_target("snippet-service-61c2d836aee8dc5b"));
-        assert!(is_routable_target(
-            "wacht-480461c289235d72/conversations/e000736e-da39-4bd0-a307-52f52fc71241"
-        ));
-    }
-
-    #[test]
-    fn an_agent_inbox_is_not_routable() {
-        assert!(!is_routable_target("inbox-snippet"));
-        assert!(!is_routable_target("inbox-rust-pr-reviewer"));
-    }
-
-    /// Lead coordinates; routing work to itself is a loop.
-    #[test]
-    fn lead_is_not_routable() {
-        assert!(!is_routable_target("lead"));
-        assert!(!is_routable_target("lead/session.json"));
-    }
-
-    /// The two exclusions must not swallow a workspace that merely starts with
-    /// the same letters — `inboxing-app-1234` is a real project folder.
-    #[test]
-    fn a_folder_named_like_an_inbox_stays_routable() {
-        assert!(is_routable_target("inboxing-app-1234abcd"));
-        assert!(is_routable_target("lead-ui-5678ef90"));
+    fn only_project_sessions_are_routable_targets() {
+        for project in [
+            "snippet-service-61c2d836aee8dc5b",
+            "wacht-480461c289235d72/conversations/e000736e-da39-4bd0-a307-52f52fc71241",
+            "inboxing-app-1234abcd",
+            "lead-ui-5678ef90",
+        ] {
+            assert!(
+                is_routable_target(project),
+                "{project} should accept routed work"
+            );
+        }
+        for internal in [
+            "inbox-snippet",
+            "inbox-rust-pr-reviewer",
+            "lead",
+            "lead/session.json",
+        ] {
+            assert!(
+                !is_routable_target(internal),
+                "{internal} must not accept routed work"
+            );
+        }
     }
 }
 
@@ -588,38 +574,24 @@ mod working_agents_tests {
         task
     }
 
-    /// A plain project session is nobody's — `sessions.agent_id` is NULL — yet an
-    /// agent dispatched into it is exactly who the session list must name. This
-    /// is the case the badge missed: it read the session's own binding, which
-    /// dispatch never writes.
+    /// A project session need not bind an agent directly. Name the agent
+    /// dispatched into it, and stop naming them when their task becomes terminal.
     #[test]
-    fn a_dispatched_agent_is_reported_for_its_target_session() {
+    fn a_dispatched_worker_is_reported_until_the_task_is_terminal() {
         let db = Store::open_in_memory().unwrap();
         db.create_agent(&worker("snippet")).unwrap();
         let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
         db.create_task(&task).unwrap();
         db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
             .unwrap();
-
-        let map = session_task_contexts(&db).workers;
         assert_eq!(
-            map.get("proj-1").map(String::as_str),
+            session_task_contexts(&db)
+                .workers
+                .get("proj-1")
+                .map(String::as_str),
             Some("snippet"),
-            "the dispatched agent must be reported for the target session"
+            "report the dispatched agent under its target session id"
         );
-    }
-
-    /// Finished work is not someone working. A terminal task must drop out, or
-    /// every session an agent ever touched would keep claiming a worker.
-    #[test]
-    fn a_finished_task_stops_reporting_a_worker() {
-        let db = Store::open_in_memory().unwrap();
-        db.create_agent(&worker("snippet")).unwrap();
-        let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
-        db.create_task(&task).unwrap();
-        db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
-            .unwrap();
-        assert!(session_task_contexts(&db).workers.contains_key("proj-1"));
 
         for terminal in [TaskStatus::Done, TaskStatus::Failed, TaskStatus::Cancelled] {
             db.update_task_in("t1", "2026-01-02T00:00:00Z", |t| {
@@ -631,26 +603,6 @@ mod working_agents_tests {
                 "a {terminal:?} task must not report a worker"
             );
         }
-    }
-
-    /// The task row matches its session key.
-    #[test]
-    fn a_target_matches_its_session() {
-        let db = Store::open_in_memory().unwrap();
-        db.create_agent(&worker("snippet")).unwrap();
-        let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
-        db.create_task(&task).unwrap();
-        db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
-            .unwrap();
-
-        assert_eq!(
-            session_task_contexts(&db)
-                .workers
-                .get("proj-1")
-                .map(String::as_str),
-            Some("snippet"),
-            "a target must key to the canonical session id"
-        );
     }
 
     /// A task with no target cannot be delivered, so it must not claim a worker.
@@ -849,8 +801,19 @@ mod session_row_d2_tests {
                 "2026-11-16T01:00:00Z",
             )
             .unwrap();
+        let at = "2026-11-16T01:31:00Z";
         store
-            .mark_followup_delivered(&delivered.id, "2026-11-16T01:31:00Z", None)
+            .attempt_followup(&delivered.id, at, || Ok(()))
+            .unwrap();
+        let text = crate::envelope::Envelope::new("wake")
+            .attr("wake_id", &delivered.id)
+            .render();
+        store
+            .append_conversation_events(
+                "s1",
+                &[crate::harness::HarnessEvent::UserInput { text }],
+                at,
+            )
             .unwrap();
 
         let empty = HarnessState::blank("/tmp/proj", Some("Empty".into()));

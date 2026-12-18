@@ -132,32 +132,15 @@ fn push_candidate(best: &mut Option<Candidate>, cand: Candidate) {
     }
 }
 
-/// The desk's own question to the user still waiting on them: its latest post in
-/// their direct thread is a `question` and the user has not written since.
+/// The latest question the desk is still waiting for the user to answer.
 pub fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value> {
-    let thread = crate::coordination::direct_thread_id(
-        ("agent", agent_id),
-        ("human", crate::coordination::LOCAL_HUMAN_ID),
-    );
-    let events = store.recent_direct_thread_events(&thread, 30).ok()?;
-    let last = events
-        .iter()
-        .rev()
-        .filter(|e| {
-            e.payload.get("attention_post").is_none() && e.payload.get("open_threads").is_none()
-        })
-        .find(|e| e.actor_kind == "human" || (e.actor_kind == "agent" && e.actor_id == agent_id))?;
-    let asked = last.actor_kind == "agent"
-        && last.payload.get("kind").and_then(|k| k.as_str()) == Some("question")
-        && last.payload.get("auto").is_none();
-    asked.then(|| {
-        serde_json::json!({
-            "event_id": last.event_id,
-            "thread_id": thread,
-            "text": last.payload.get("body").cloned().unwrap_or_default(),
-            "at": last.created_at,
-        })
-    })
+    let question = store.latest_open_desk_question(agent_id).ok().flatten()?;
+    Some(serde_json::json!({
+        "event_id": question.event_id,
+        "thread_id": question.thread_id,
+        "text": question.payload.get("body").cloned().unwrap_or_default(),
+        "at": question.created_at,
+    }))
 }
 
 /// The question or approval a waiting session shows the user, if it has one.
@@ -722,13 +705,18 @@ mod tests {
     use crate::llm::HarnessMessage;
 
     #[test]
-    fn a_desk_question_needs_the_user_until_they_write() {
+    fn a_desk_question_needs_the_user_until_they_answer_it() {
         let store = Store::open_in_memory().unwrap();
-        let say = |from: (&str, &str), to: (&str, &str), key: &str, kind: Option<&str>| {
+        let say = |from: (&str, &str),
+                   to: (&str, &str),
+                   key: &str,
+                   kind: Option<&str>,
+                   target: Option<&str>| {
             let mut extra = serde_json::Map::new();
             if let Some(kind) = kind {
                 extra.insert("kind".into(), kind.into());
             }
+            crate::coordination::typed::apply_reply_and_reaction(&mut extra, target, None);
             store
                 .send_direct_message_typed(
                     from,
@@ -741,15 +729,27 @@ mod tests {
                     None,
                     extra,
                 )
-                .unwrap();
+                .unwrap()
         };
         let desk = ("agent", "scout");
         let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
-        say(desk, human, "a", Some("result"));
+        say(desk, human, "a", Some("result"), None);
         assert!(open_desk_ask(&store, "scout").is_none());
-        say(desk, human, "b", Some("question"));
-        assert!(open_desk_ask(&store, "scout").is_some());
-        say(human, desk, "c", None);
+        let q1 = say(desk, human, "b", Some("question"), None);
+        let q2 = say(desk, human, "c", Some("question"), None);
+        say(human, desk, "d", None, None);
+        say(desk, human, "e", Some("status"), None);
+        say(human, desk, "f", Some("status"), Some(&q2.event_id));
+        assert_eq!(
+            open_desk_ask(&store, "scout").unwrap()["event_id"],
+            q2.event_id
+        );
+        say(human, desk, "g", None, Some(&q2.event_id));
+        assert_eq!(
+            open_desk_ask(&store, "scout").unwrap()["event_id"],
+            q1.event_id
+        );
+        say(human, desk, "h", None, Some(&q1.event_id));
         assert!(open_desk_ask(&store, "scout").is_none());
     }
 
