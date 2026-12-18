@@ -3500,21 +3500,23 @@ mod tests {
         working_task(store, "finding-task", task_session);
         let message = human_says(store, "Follow up on the build", "finding-origin");
         let stamp = "2026-01-01T00:00:00Z";
+        super::enqueue_direct_for_desk(store, "a", &message).unwrap();
         let intake = store
-            .enqueue_desk_event(
-                &NewDeskEvent {
-                    agent_id: "a".into(),
-                    kind: "dm".into(),
-                    thread_id: Some(message.thread_id.clone()),
-                    reply_thread: Some(message.thread_id.clone()),
-                    summary: "Follow up on the build".into(),
-                    ..Default::default()
-                },
-                stamp,
-            )
-            .unwrap();
+            .list_open_desk_events("a", 10)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.source_ref.as_deref() == Some(message.event_id.as_str()))
+            .expect("the actual DM intake created a desk event");
+        assert_eq!(intake.reply_thread.as_deref(), Some("human"));
+        assert_eq!(intake.thread_id.as_deref(), Some(message.thread_id.as_str()));
         store
-            .ack_desk_events_via("a", &[intake.id], "task.start", Some("finding-task"), stamp)
+            .ack_desk_events_via(
+                "a",
+                &[intake.id],
+                "task.start",
+                Some("finding-task"),
+                &chrono::Utc::now().to_rfc3339(),
+            )
             .unwrap();
         let mut busy = blank.clone();
         busy.status = HarnessStatus::Running;

@@ -185,7 +185,8 @@ fn board_changed(agent: &str, task: Option<&str>) {
 }
 
 /// Only recover the chat from a genuine desk event acknowledged by task.start.
-/// If a batch represented several chats, do not guess which one owns the result.
+/// Prefer the recorded chat: a DM has a reply alias like `human`, not another
+/// thread id. If the desk started from several chats, do not guess which one.
 fn plan_finding_origin(
     conn: &rusqlite::Connection,
     desk: &str,
@@ -194,7 +195,8 @@ fn plan_finding_origin(
     let Some(task) = task else { return Ok(None) };
     let mut query = conn.prepare(
         "SELECT DISTINCT b.id FROM desk_inbox d
-         JOIN board_threads b ON b.id=COALESCE(d.reply_thread,d.thread_id)
+         LEFT JOIN board_threads canonical ON canonical.id=d.thread_id
+         JOIN board_threads b ON b.id=COALESCE(canonical.id,d.reply_thread)
          JOIN board_participants p ON p.thread_id=b.id AND p.actor_kind='agent' AND p.actor_id=d.agent_id
          WHERE d.agent_id=?1 AND d.settled_via='task.start' AND d.settled_link=?2
            AND b.scope IN ('direct','group') LIMIT 2",
