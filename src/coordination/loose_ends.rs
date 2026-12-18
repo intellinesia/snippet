@@ -300,13 +300,14 @@ fn linked_task_outcome(
 fn insert_open_thread_note_tx(
     tx: &rusqlite::Transaction<'_>,
     item: &OpenThread,
+    cycle: i64,
     source_suffix: &str,
     summary: String,
     now: &str,
 ) -> rusqlite::Result<()> {
     let inbox_id = format!("de-{}", Uuid::new_v4());
     let source = format!("loose-note:{}:{source_suffix}", item.id);
-    let payload = serde_json::json!({"open_thread_id": item.id, "cycle": item.cycle});
+    let payload = serde_json::json!({"open_thread_id": item.id, "cycle": cycle});
     tx.execute(
         "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'loose_end_note',?3,?3,?4,0,0,?5,?6,NULL,0,?7,?7,0)",
         params![inbox_id, item.owner, item.thread_id, source, summary, payload.to_string(), now],
@@ -1500,8 +1501,7 @@ impl Store {
             let mut q = c.prepare(
                 "SELECT ot.id,ot.task_id FROM open_threads ot
                    LEFT JOIN tasks t ON t.id=ot.task_id
-                 WHERE ot.kind='thread' AND ot.task_id IS NOT NULL
-                   AND ot.state NOT IN ('done','dropped','dormant')
+                 WHERE ot.kind='thread' AND ot.task_id IS NOT NULL AND ot.state='tasked'
                    AND (t.id IS NULL OR t.status IN ('done','failed','cancelled'))
                  ORDER BY ot.id LIMIT ?1",
             )?;
@@ -1516,7 +1516,7 @@ impl Store {
                 let tx = c.unchecked_transaction()?;
                 let Some(item) = tx
                     .query_row(
-                        &format!("{SELECT} WHERE id=?1 AND task_id=?2 AND state NOT IN ('done','dropped','dormant') AND kind='thread'"),
+                        &format!("{SELECT} WHERE id=?1 AND task_id=?2 AND state='tasked' AND kind='thread'"),
                         params![id, task_id],
                         row,
                     )
@@ -1555,9 +1555,9 @@ impl Store {
                 let rows = tx.execute(
                     "UPDATE open_threads SET state=?4,phase=?5,task_id=CASE WHEN ?6 THEN NULL ELSE task_id END,
                        task_fulfills=CASE WHEN ?6 THEN 0 ELSE task_fulfills END,completion_note=COALESCE(?7,completion_note),next_check_at=?8,cycle=?9,
-                       checks=CASE WHEN ?6 THEN 0 ELSE checks END,snoozes=CASE WHEN ?6 THEN 0 ELSE snoozes END,
+                       checks=CASE WHEN ?6 THEN 0 ELSE checks END,
                        check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?10
-                     WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state NOT IN ('done','dropped','dormant') AND kind='thread'",
+                     WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state='tasked' AND kind='thread'",
                     params![
                         item.id,
                         item.owner,
@@ -1591,6 +1591,7 @@ impl Store {
                 insert_open_thread_note_tx(
                     &tx,
                     &item,
+                    new_cycle,
                     &format!("task:{task_id}:{}", item.version + 1),
                     note,
                     &now,
@@ -1647,25 +1648,25 @@ impl Store {
                 Some((status.as_str(), result_json.as_deref())),
                 &task_title,
             );
-            let (state, linked_task, linked_fulfills, phase, next, cycle, checks, snoozes, completion, note) =
+            let (state, linked_task, linked_fulfills, phase, next, cycle, completion, note, action) =
                 match outcome {
                     LinkedTaskOutcome::Pending => (
                         "tasked", Some(task_id), fulfills, "off", old.next_check_at.clone(),
-                        old.cycle, old.checks, old.snoozes, None, None,
+                        old.cycle, None, None, "task_link",
                     ),
                     LinkedTaskOutcome::Close { completion, note } => (
                         "done", Some(task_id), fulfills, "off", old.next_check_at.clone(),
-                        old.cycle, old.checks, old.snoozes, completion, Some(note),
+                        old.cycle, completion, Some(note), "task_reconciled",
                     ),
-                    LinkedTaskOutcome::Return { note, .. } => (
+                    LinkedTaskOutcome::Return { note, action } => (
                         "open", None, false, "scheduled", now.clone(),
-                        old.cycle + 1, 0, 0, None, Some(note),
+                        old.cycle + 1, None, Some(note), action,
                     ),
                 };
             let changed = tx.execute(
-                "UPDATE open_threads SET state=?4,phase=?5,task_id=?6,task_fulfills=?13,next_check_at=?7,cycle=?8,checks=?9,snoozes=?10,
-                   completion_note=COALESCE(?11,completion_note),check_event=NULL,check_inbox_id=NULL,check_version=NULL,
-                   version=version+1,updated_at=?12
+                "UPDATE open_threads SET state=?4,phase=?5,task_id=?6,task_fulfills=?7,next_check_at=?8,cycle=?9,
+                   completion_note=COALESCE(?10,completion_note),check_event=NULL,check_inbox_id=NULL,check_version=NULL,
+                   version=version+1,updated_at=?11
                  WHERE id=?1 AND owner=?2 AND version=?3 AND state IN ('open','asked','tasked') AND kind='thread'",
                 params![
                     id,
@@ -1674,13 +1675,11 @@ impl Store {
                     state,
                     phase,
                     linked_task,
+                    linked_fulfills,
                     next,
                     cycle,
-                    checks,
-                    snoozes,
                     completion,
-                    now,
-                    linked_fulfills
+                    now
                 ],
             )?;
             if changed != 1 {
@@ -1688,12 +1687,13 @@ impl Store {
             }
             retire_open_thread_check_tx(&tx, &old, &now)?;
             tx.execute(
-                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'task_link',?5,?6)",
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     id,
                     version + 1,
                     cycle,
                     owner,
+                    action,
                     now,
                     format!("task-link:{id}:{task_id}:{version}")
                 ],
@@ -1702,6 +1702,7 @@ impl Store {
                 insert_open_thread_note_tx(
                     &tx,
                     &old,
+                    cycle,
                     &format!("link:{task_id}:{}", version + 1),
                     note,
                     &now,
@@ -2041,6 +2042,8 @@ impl Store {
                    park_reason=NULL,
                    completion_note=CASE WHEN ?3='dropped' THEN ?14 ELSE completion_note END,
                    title=COALESCE(?15,title),detail=COALESCE(?16,detail),
+                   task_id=CASE WHEN ?19 THEN NULL ELSE task_id END,
+                   task_fulfills=CASE WHEN ?19 THEN 0 ELSE task_fulfills END,
                    check_event=NULL,check_inbox_id=NULL,check_version=NULL,
                    version=?17,updated_at=?18
                  WHERE id=?1 AND version=?2 AND kind='thread'",
@@ -2048,7 +2051,8 @@ impl Store {
                     d.id, old.version, edit_state, edit_phase, edit_cycle, edit_next,
                     action_requested, checks, snoozes, chases, clear_ask,
                     edit_phase, now, d.reason.map(str::trim),
-                    d.title.map(str::trim), d.detail, new_version, now
+                    d.title.map(str::trim), d.detail, new_version, now,
+                    d.action == "revive"
                 ],
             )?;
             if n != 1 {
@@ -2066,7 +2070,7 @@ impl Store {
                     old.id,
                     d.reason.unwrap_or("").trim()
                 );
-                insert_open_thread_note_tx(&tx, &old, &format!("drop:{}", new_version), summary, &now)?;
+                insert_open_thread_note_tx(&tx, &old, old.cycle, &format!("drop:{}", new_version), summary, &now)?;
             }
             let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [d.id], row)?;
             tx.commit()?;
@@ -2175,7 +2179,7 @@ impl Store {
             );
             let mut note_item = old.clone();
             note_item.owner = dest.to_string();
-            insert_open_thread_note_tx(&tx, &note_item, &format!("pass:{}", new_version), summary, &now)?;
+            insert_open_thread_note_tx(&tx, &note_item, new_cycle, &format!("pass:{}", new_version), summary, &now)?;
             let item = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(item))
@@ -2677,16 +2681,47 @@ mod tests {
             .unwrap();
     }
 
-    fn finish_task(store: &Store, id: &str, summary: &str) {
+    fn finish_task(store: &Store, id: &str, status: TaskStatus, summary: &str) {
+        store
+            .move_task(id, status, summary, "2026-12-18T09:00:00Z")
+            .unwrap();
+    }
+
+    fn last_action(store: &Store, item_id: &str) -> String {
         store
             .with_connection(|c| {
-                c.execute(
-                    "UPDATE tasks SET status='done',result_json=?2 WHERE id=?1",
-                    params![id, serde_json::json!({"summary": summary}).to_string()],
-                )?;
-                Ok(())
+                c.query_row(
+                    "SELECT action FROM loose_changes WHERE item_id=?1 ORDER BY rowid DESC LIMIT 1",
+                    [item_id],
+                    |r| r.get(0),
+                )
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    fn human_decision<'a>(
+        item: &'a OpenThread,
+        action: &'a str,
+        reason: Option<&'a str>,
+        key: &'a str,
+        now: &'a str,
+    ) -> OpenThreadDecision<'a> {
+        OpenThreadDecision {
+            id: &item.id,
+            action,
+            version: item.version,
+            cycle: item.cycle,
+            asked_message: None,
+            thread_id: None,
+            posted_version: None,
+            card: false,
+            until: None,
+            title: None,
+            detail: None,
+            reason,
+            request_key: key,
+            now,
+        }
     }
 
     fn notes(store: &Store, item_id: &str) -> Vec<String> {
@@ -2717,13 +2752,22 @@ mod tests {
                 "deploy",
             )
             .unwrap();
+        let item = store
+            .snooze_open_thread(&item.id, "a", item.version, "2026-12-18T22:00:00Z", now)
+            .unwrap()
+            .unwrap();
         let linked = store
             .link_open_thread_task(&item.id, "a", item.version, "deploy-start", false, now)
             .unwrap()
             .unwrap();
         assert_eq!(linked.state, "tasked");
         assert!(!linked.task_fulfills);
-        finish_task(&store, "deploy-start", "Redeploy started; not verified");
+        finish_task(
+            &store,
+            "deploy-start",
+            TaskStatus::Done,
+            "Redeploy started; not verified",
+        );
         assert_eq!(store.reconcile_open_thread_tasks(later, 100).unwrap(), 1);
         let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
         assert_eq!(after.state, "open");
@@ -2731,6 +2775,7 @@ mod tests {
         assert!(after.task_id.is_none());
         assert!(after.completion_note.is_none());
         assert_eq!(after.cycle, item.cycle + 1);
+        assert_eq!(after.snoozes, 1);
         assert_eq!(after.next_check_at, later);
         assert!(
             store
@@ -2743,16 +2788,7 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("Redeploy started; not verified"));
         assert!(notes[0].contains("stays open"));
-        let action: String = store
-            .with_connection(|c| {
-                c.query_row(
-                    "SELECT action FROM loose_changes WHERE item_id=?1 ORDER BY rowid DESC LIMIT 1",
-                    [&item.id],
-                    |r| r.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!(action, "task_returned");
+        assert_eq!(last_action(&store, &item.id), "task_returned");
     }
 
     #[test]
@@ -2763,6 +2799,7 @@ mod tests {
         finish_task(
             &store,
             "verify",
+            TaskStatus::Done,
             "Verified redeploy and replaced the tunnel",
         );
         let item = store
@@ -2814,15 +2851,178 @@ mod tests {
         assert_eq!(linked.state, "tasked");
         assert_eq!(linked.task_id.as_deref(), Some("fulfil"));
         assert!(linked.task_fulfills);
-        finish_task(&store, "observe", "observed");
+        finish_task(&store, "observe", TaskStatus::Done, "observed");
         assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 0);
-        finish_task(&store, "fulfil", "Fix shipped");
+        finish_task(&store, "fulfil", TaskStatus::Done, "Fix shipped");
         assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
         let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
         assert_eq!(after.state, "done");
         assert_eq!(after.task_id.as_deref(), Some("fulfil"));
         assert_eq!(after.completion_note.as_deref(), Some("Fix shipped"));
         assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 0);
+    }
+
+    #[test]
+    fn revived_thread_ignores_the_task_it_was_dropped_from() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "old-work", now);
+        let item = store
+            .track_open_thread(
+                "a",
+                "Revive me",
+                None,
+                None,
+                Some("direct:agent:a|human:local"),
+                now,
+                "revive",
+            )
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "old-work", true, now)
+            .unwrap()
+            .unwrap();
+        let DecideOutcome::Applied(dropped) = store
+            .decide_open_thread(&human_decision(
+                &linked,
+                "drop",
+                Some("not now"),
+                "drop",
+                now,
+            ))
+            .unwrap()
+        else {
+            panic!("drop not applied");
+        };
+        assert_eq!(dropped.state, "dropped");
+        let DecideOutcome::Applied(revived) = store
+            .decide_open_thread(&human_decision(
+                &dropped,
+                "revive",
+                None,
+                "revive-decision",
+                now,
+            ))
+            .unwrap()
+        else {
+            panic!("revive not applied");
+        };
+        assert_eq!(revived.state, "open");
+        assert!(revived.task_id.is_none());
+        assert!(!revived.task_fulfills);
+        finish_task(&store, "old-work", TaskStatus::Done, "old work finished");
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 0);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert_eq!(after.version, revived.version);
+    }
+
+    #[test]
+    fn linking_a_finished_task_keeps_snooze_budget_and_check_count() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "already-done", now);
+        finish_task(&store, "already-done", TaskStatus::Done, "finished earlier");
+        let mut item = store
+            .track_open_thread("a", "Snoozed twice", None, None, None, now, "snoozed")
+            .unwrap();
+        for until in ["2026-12-18T11:00:00Z", "2026-12-18T12:00:00Z"] {
+            item = store
+                .snooze_open_thread(&item.id, "a", item.version, until, now)
+                .unwrap()
+                .unwrap();
+        }
+        store
+            .with_connection(|c| {
+                c.execute("UPDATE open_threads SET checks=2 WHERE id=?1", [&item.id])?;
+                Ok(())
+            })
+            .unwrap();
+        let returned = store
+            .link_open_thread_task(&item.id, "a", item.version, "already-done", false, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.state, "open");
+        assert_eq!(returned.snoozes, 2);
+        assert_eq!(returned.checks, 2);
+        assert_eq!(returned.cycle, item.cycle + 1);
+        assert_eq!(last_action(&store, &item.id), "task_returned");
+        let cycle: i64 = store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT json_extract(payload_json,'$.cycle') FROM desk_inbox WHERE kind='loose_end_note' AND json_extract(payload_json,'$.open_thread_id')=?1",
+                    [&item.id],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(cycle, returned.cycle);
+        assert!(
+            store
+                .snooze_open_thread(&item.id, "a", returned.version, "2026-12-19T10:00:00Z", now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fulfilment_link_returns_failed_or_cancelled_work() {
+        for status in [TaskStatus::Failed, TaskStatus::Cancelled] {
+            let store = Store::open_in_memory().unwrap();
+            let now = "2026-12-18T10:00:00Z";
+            linked_task(&store, "doomed", now);
+            let item = store
+                .track_open_thread("a", "Needs real work", None, None, None, now, "doomed")
+                .unwrap();
+            store
+                .link_open_thread_task(&item.id, "a", item.version, "doomed", true, now)
+                .unwrap()
+                .unwrap();
+            finish_task(&store, "doomed", status, "gave up");
+            assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+            let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+            assert_eq!(after.state, "open");
+            assert!(after.task_id.is_none());
+            assert!(!after.task_fulfills);
+            assert!(after.completion_note.is_none());
+            assert_eq!(last_action(&store, &item.id), "task_reconciled");
+            assert!(
+                store
+                    .due_open_threads(now, 10)
+                    .unwrap()
+                    .iter()
+                    .any(|due| due.id == item.id)
+            );
+        }
+    }
+
+    #[test]
+    fn fulfilment_link_keeps_artifact_request_open_until_delivery() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "build", now);
+        let item = store
+            .track_open_thread("a", "Send the APK", None, None, None, now, "apk")
+            .unwrap();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET require_artifact_delivery=1 WHERE id=?1",
+                    [&item.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .link_open_thread_task(&item.id, "a", item.version, "build", true, now)
+            .unwrap()
+            .unwrap();
+        finish_task(&store, "build", TaskStatus::Done, "APK built");
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert_eq!(last_action(&store, &item.id), "artifact_delivery_pending");
+        assert!(notes(&store, &item.id)[0].contains("present.share"));
     }
 
     #[test]
@@ -2842,7 +3042,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        finish_task(&store, "legacy", "something related finished");
+        finish_task(
+            &store,
+            "legacy",
+            TaskStatus::Done,
+            "something related finished",
+        );
         assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
         let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
         assert_eq!(after.state, "open");
