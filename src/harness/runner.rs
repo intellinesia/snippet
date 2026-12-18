@@ -202,6 +202,11 @@ impl CodingHarness {
                 let mut woke = false;
                 for input in std::mem::take(&mut pending_inputs) {
                     let (inner, source) = input.unwrap_source();
+                    let Some(inner) =
+                        self.checklist_input(&state, inner, was_running && !lane_prompt_shown)
+                    else {
+                        continue;
+                    };
                     match inner {
                         // Buffered /compact must actually run — `apply_input`
                         // treated it as a no-op, silently swallowing the request.

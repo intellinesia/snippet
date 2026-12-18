@@ -1845,6 +1845,12 @@ async fn deliver_direct(
         // resolution is a pure lookup, so retrying every 500ms would only storm
         // the log. Report it once and let the delivery row be marked done.
         let Some(session_id) = canonical_session_id(pending.recipient_id.as_str()) else {
+            if event.payload["notice"].as_str() == Some(crate::coordination::checklist_notice::TAG)
+            {
+                return Err(
+                    "cannot resolve the assigned work session for its checklist change".into(),
+                );
+            }
             eprintln!(
                 "[coordination] direct message {event_id} addressed to unknown session `{session}`",
                 event_id = event.event_id,
@@ -1858,6 +1864,48 @@ async fn deliver_direct(
             .and_then(|value| value.as_str())
             .unwrap_or_default();
         match event.payload.get("notice").and_then(|v| v.as_str()) {
+            Some(crate::coordination::checklist_notice::TAG) => {
+                let p = &event.payload;
+                let task = p["notice_task"]
+                    .as_str()
+                    .ok_or("missing task for checklist change")?;
+                let rev = p["notice_revision"]
+                    .as_u64()
+                    .ok_or("missing checklist revision")?;
+                if !d
+                    .store
+                    .stage_checklist_notice(&session_id, &event.event_id, chrono::Utc::now())
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(());
+                }
+                let current = d.store.task_checklist(task).map_err(|e| e.to_string())?;
+                let text = crate::coordination::checklist_notice::envelope(
+                    task,
+                    &event.event_id,
+                    rev,
+                    body,
+                    &current.brief(),
+                    p["checklist_stall_stamp"].is_string(),
+                );
+                let input = LoopInput::Queue(crate::harness::QueuedInput {
+                    id: format!("checklist:{}", event.event_id),
+                    text,
+                });
+                d.deliver_guarded(
+                    &session_id,
+                    input,
+                    Some(super::TaskDeliveryGuard {
+                        task_id: task,
+                        attempt: p["notice_attempt"].as_i64(),
+                        brief: Some((&event.event_id, &pending.recipient_id)),
+                    }),
+                )
+                .await?;
+                // Persisted UserInput/Steer writes the receipt. If this process
+                // dies before the recipient saves it, retry_at releases the row.
+                return Ok(());
+            }
             Some("task_brief") => {
                 let Some(task_id) = event.payload.get("notice_task").and_then(|v| v.as_str())
                 else {
@@ -2437,6 +2485,13 @@ pub(super) async fn direct_dispatch_loop(d: Shared) {
                 for message in pending {
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_direct(&d, &message).await {
+                        Ok(())
+                            if message.recipient_kind == "session"
+                                && message.event.payload["notice"].as_str()
+                                    == Some(crate::coordination::checklist_notice::TAG) =>
+                        {
+                            ()
+                        }
                         Ok(()) => {
                             if d.store
                                 .mark_direct_delivered(
@@ -3726,6 +3781,62 @@ mod tests {
         };
         d.sessions.lock().await.insert(id.to_string(), live);
         rx
+    }
+
+    #[tokio::test]
+    async fn desk_edit_enters_only_its_workers_guarded_mailbox() {
+        use crate::coordination::{
+            HandoffMode, Task,
+            checklist::{Actor, Change},
+        };
+        let d = test_daemon();
+        let (worker, other) = ("worker-checklist", "worker-not-in-this-task");
+        let mut input = fake_session(&d, worker).await;
+        let mut unrelated = fake_session(&d, other).await;
+        let now = "2026-01-01T00:00:00Z";
+        let task = Task::dispatched_to(
+            "checklist-flow".into(),
+            worker.into(),
+            "A task".into(),
+            "work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "desk",
+            now.into(),
+        );
+        d.store.create_task(&task).unwrap();
+        d.store.claim_task_for_dispatch(&task.id, now).unwrap();
+        let (list, _) = d
+            .store
+            .checklist_call(
+                &task.id,
+                Actor::Desk("desk"),
+                Some(0),
+                Some(Change::Add("Check the actual preview".into())),
+                now,
+            )
+            .unwrap();
+        let msg = d
+            .store
+            .list_pending_direct_deliveries(10, "9999")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.event.payload["notice"] == crate::coordination::checklist_notice::TAG)
+            .unwrap();
+        super::deliver_direct(&d, &msg).await.unwrap();
+        let LoopInput::Queue(item) = input.try_recv().unwrap() else {
+            panic!("must not supply a human answer")
+        };
+        assert!(
+            item.text.contains(&list.items[0].id) && item.text.contains("Check the actual preview")
+        );
+        assert_eq!(
+            crate::coordination::checklist_notice::id(&item.text).as_deref(),
+            Some(msg.event.event_id.as_str())
+        );
+        super::deliver_direct(&d, &msg).await.unwrap();
+        assert!(input.try_recv().is_err() && unrelated.try_recv().is_err());
     }
 
     #[tokio::test]

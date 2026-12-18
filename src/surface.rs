@@ -289,6 +289,7 @@ const TASK: Surface = Surface {
     name: "task",
     intro: "Inspect and manage tasks.",
     acts: &[
+        op("checklist", "task_checklist", "read or update agreed outcomes at the current revision."),
         act(
             "report",
             "report_mission_task",

@@ -100,6 +100,23 @@ pub(crate) fn human_review_prompt(store: &Store, task: &Task, report: &str) -> S
     )
 }
 
+/// The verifier may be a read-only lane without checklist tool access.
+pub(crate) fn review_checklist(
+    checklist: &crate::coordination::checklist::TaskChecklist,
+) -> String {
+    if checklist.untouched() {
+        return String::new();
+    }
+    let mut out = format!(
+        "\n\nRequired outcomes (checklist_revision={}):",
+        checklist.revision
+    );
+    for item in checklist.items.iter().filter(|i| !i.removed) {
+        out.push_str(&format!("\n- {}", item.text));
+    }
+    out
+}
+
 /// Hold a finished report for its verifier: the task moves to `in_review`.
 pub fn submit_for_review(
     ctx: &ToolContext,
@@ -109,41 +126,40 @@ pub fn submit_for_review(
     summary: &str,
     artifacts: &[String],
     now: &str,
+    checklist_revision: Option<u64>,
 ) -> Result<Task, ToolError> {
     let by_mc = matches!(mode, VerifyMode::Lead | VerifyMode::User);
-    store
-        .modify_task_state(&task.id, now, |s| {
-            s.pending_report = Some(PendingReport {
-                summary: summary.to_string(),
+    let instructions = if mode == VerifyMode::User {
+        Some(human_review_prompt(store, task, summary))
+    } else if by_mc {
+        let list = store
+            .task_checklist(&task.id)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        Some(format!(
+            "{summary}{}\nCheck the result against these outcomes and the scope, then give your verdict.",
+            review_checklist(&list)
+        ))
+    } else {
+        None
+    };
+    let (updated, _) = store
+        .hold_task_report(
+            &task.id,
+            now,
+            crate::mission_tools::checklist_reporter(ctx),
+            checklist_revision,
+            &PendingReport {
+                summary: summary.into(),
                 artifacts: artifacts.to_vec(),
-            });
-            // Lead and user reviews have no reviewer lane to start
-            // the clock, so it starts here; the reviewer path stamps it when
-            // the reviewer actually starts.
-            s.review_started_at = if by_mc {
-                now.to_string()
-            } else {
-                String::new()
-            };
-            s.review_escalated = false;
-            s.review_nudges = 0;
-            s.review_findings.clear();
-        })
-        .map_err(|e| ToolError::msg(format!("record report: {e}")))?;
-    let instructions = by_mc.then(|| {
-        if mode == VerifyMode::User {
-            human_review_prompt(store, task, summary)
-        } else {
-            format!("{summary}\nCheck the result against the scope, then give your verdict.")
-        }
-    });
-    let updated = store
-        .update_task_by(&task.id, now, "review", |t| {
-            t.status = TaskStatus::InReview;
-            if let Some(instructions) = &instructions {
-                t.notify_once("in_review", instructions);
-            }
-        })
+            },
+            false,
+            by_mc,
+            |t| {
+                if let Some(instructions) = &instructions {
+                    t.notify_once("in_review", instructions);
+                }
+            },
+        )
         .map_err(|e| ToolError::msg(format!("update task: {e}")))?;
     post_room(
         ctx,
@@ -214,33 +230,36 @@ pub fn supersede_report(
     summary: &str,
     artifacts: &[String],
     now: &str,
+    checklist_revision: Option<u64>,
 ) -> Result<Task, ToolError> {
-    let rounds = store
-        .modify_task_state(&task.id, now, |s| {
-            s.pending_report = Some(PendingReport {
-                summary: summary.to_string(),
+    let (updated, changed) = store
+        .hold_task_report(
+            &task.id,
+            now,
+            crate::mission_tools::checklist_reporter(ctx),
+            checklist_revision,
+            &PendingReport {
+                summary: summary.into(),
                 artifacts: artifacts.to_vec(),
-            });
-            s.review_rounds += 1;
-            s.review_started_at = now.to_string();
-            s.review_escalated = false;
-            s.review_nudges = 0;
-            s.review_findings.clear();
-        })
-        .map_err(|e| ToolError::msg(format!("record report: {e}")))?
-        .review_rounds;
-    let _ = store.update_task_in(&task.id, now, |t| {
-        t.notify_once(
-            "report_superseded",
-            &format!(
-                "{summary}\nThe worker re-reported while the task was in review (round {rounds})."
-            ),
-        );
-    });
-    let updated = store
-        .get_task(&task.id)
+            },
+            true,
+            true,
+            |t| {
+                t.notify_once(
+                    "report_superseded",
+                    &format!("{summary}\nThe worker re-reported while the task was in review."),
+                );
+            },
+        )
+        .map_err(|e| ToolError::msg(format!("supersede report: {e}")))?;
+    if !changed {
+        return Ok(updated);
+    }
+    let rounds = store
+        .task_state(&task.id)
         .map_err(|e| ToolError::msg(e.to_string()))?
-        .ok_or_else(|| ToolError::msg("task vanished"))?;
+        .unwrap_or_default()
+        .review_rounds;
     post_room(
         ctx,
         store,
@@ -307,15 +326,15 @@ pub(crate) fn approve_pending(
         artifacts: pending.artifacts.iter().map(Into::into).collect(),
         authoritative: true,
     };
-    let done = match authority {
-        VerdictBy::Human => store.complete_human_review(&task.id, result, &now),
-        VerdictBy::Agent(_) => store.complete_task(&task.id, TaskStatus::Done, result, &now),
-    }
-    .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
-    let _ = store.modify_task_state(&task.id, &now, |s| {
-        s.pending_report = None;
-        s.review_findings.clear();
-    });
+    let done = store
+        .complete_reviewed_task(
+            &task.id,
+            result,
+            &now,
+            matches!(authority, VerdictBy::Human),
+            state.held_checklist_revision,
+        )
+        .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
     let patch = crate::coordination::StatePatch {
         add_decisions: vec![decision.to_string()],
         ..Default::default()
@@ -416,6 +435,7 @@ pub fn revise_task(
             s.review_started_at.clear();
             s.review_escalated = false;
             s.pending_report = None;
+            s.held_checklist_revision = None;
         })
         .map_err(|e| ToolError::msg(e.to_string()))?;
     let patch = crate::coordination::StatePatch {
@@ -454,6 +474,8 @@ fn reopened_holder(store: &Store, task_id: &str) -> Option<String> {
 #[derive(Deserialize)]
 struct SubmitReviewArgs {
     #[serde(default)]
+    checklist_revision: Option<u64>,
+    #[serde(default)]
     task_id: Option<String>,
     verdict: String,
     #[serde(default)]
@@ -470,6 +492,7 @@ impl Tool for SubmitReview {
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in review in the session you review for."},
                 "verdict":{"type":"string","enum":["approve","changes"]},
+                "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, the revision you reviewed."},
                 "findings":{"type":"array","items":{"type":"string"},"description":"For changes: each problem with file:line and what to do. For approve: optional notes."}
             },"required":["verdict"]}),
         }
@@ -561,6 +584,9 @@ impl Tool for SubmitReview {
                 crate::store::StoreError::HumanReviewRequired(task.id.clone()).to_string(),
             ));
         }
+        state
+            .check_reviewed_revision(args.checklist_revision)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
         let desk_holds = ctx.lane_origin().is_none()
             && ctx
                 .durable_session_id()
@@ -689,6 +715,16 @@ pub(crate) fn apply_verdict(
     } else {
         None
     };
+    let reopened = if approve {
+        None
+    } else {
+        let worker = crate::members::working_session(store, task);
+        Some(
+            store
+                .return_review_to_worker(&task.id, &now, worker, human, state, findings)
+                .map_err(|e| ToolError::msg(format!("return review: {e}")))?,
+        )
+    };
     if reviewer != crate::lead::SESSION_ID {
         let verdict = if approve { "approved" } else { "sent back" };
         let summary = format!(
@@ -738,21 +774,10 @@ pub(crate) fn apply_verdict(
     };
     let _ = store.patch_task_state(&task.id, &patch, None, reviewer, &now);
     let state = store
-        .modify_task_state(&task.id, &now, |s| {
-            s.review_rounds = rounds;
-            s.review_findings = findings.to_vec();
-            s.pending_report = None;
-            s.review_started_at.clear();
-            s.review_nudges = 0;
-        })
-        .map_err(|e| ToolError::msg(e.to_string()))?;
-    let back = crate::members::working_session(store, task);
-    let reopened = store
-        .update_task_by(&task.id, &now, "review", |t| {
-            t.status = TaskStatus::InProgress;
-            t.reporting_session = Some(back);
-        })
-        .map_err(|e| ToolError::msg(e.to_string()))?;
+        .task_state(&task.id)
+        .map_err(|e| ToolError::msg(e.to_string()))?
+        .unwrap_or_default();
+    let reopened = reopened.ok_or_else(|| ToolError::msg("missing changes verdict"))?;
     post_room(
         ctx,
         store,
@@ -832,6 +857,212 @@ mod tests {
             .patch_task_state("rv1", &patch, None, "lead", "2026-01-01T00:00:01Z")
             .unwrap();
         (store, task)
+    }
+
+    #[tokio::test]
+    async fn checklist_report_requires_current_scope_and_only_then_enters_review() {
+        use crate::coordination::checklist::{Actor, Change, ChecklistStatus, TaskChecklist};
+        use crate::mission_tools::ReportMissionTask;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = seed(dir.path(), "s1");
+        let worker = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("s1")
+            .with_store_path(dir.path().join("snippet.db"));
+        let lead = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id(crate::lead::SESSION_ID)
+            .with_agent_id(crate::lead::SESSION_ID)
+            .with_store_path(dir.path().join("snippet.db"));
+        let lane = worker.clone().with_lane_origin("s1", "lane");
+        let list = TaskChecklist::new(&["Confirm the receipt".into()], "t").unwrap();
+        let item_id = list.items[0].id.clone();
+        store
+            .modify_task_state("rv1", "t", |s| s.checklist = list)
+            .unwrap();
+        let report = |rev| json!({"task_id":"rv1","status":"done","summary":"Receipt verified","checklist_revision":rev});
+        let negative_report =
+            |status| json!({"task_id":"rv1","status":status,"summary":"Service unreachable"});
+
+        for status in ["blocked", "failed"] {
+            let err = ReportMissionTask
+                .execute(&lane, negative_report(status))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("lane cannot report"), "{err}");
+            assert!(
+                ReportMissionTask
+                    .execute(&lead, negative_report(status))
+                    .await
+                    .is_err()
+            );
+        }
+
+        let err = ReportMissionTask
+            .execute(&worker, report(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Confirm the receipt"), "{err}");
+        let first = store.task_state("rv1").unwrap().unwrap();
+        assert!(first.pending_report.is_none());
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::InProgress
+        );
+        let (list, _) = store
+            .checklist_call(
+                "rv1",
+                Actor::Session("s1"),
+                Some(1),
+                Some(Change::Progress {
+                    id: item_id,
+                    status: ChecklistStatus::Done,
+                    note: None,
+                }),
+                "t2",
+            )
+            .unwrap();
+        let rev = list.revision;
+        assert!(ReportMissionTask.execute(&worker, report(1)).await.is_err());
+        assert!(ReportMissionTask.execute(&lead, report(rev)).await.is_err());
+        let err = ReportMissionTask
+            .execute(&lane, report(rev))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lane cannot report"), "{err}");
+        assert!(
+            store
+                .move_task("rv1", TaskStatus::Done, "Can't skip reporting", "t2")
+                .is_err()
+        );
+
+        let held = ReportMissionTask
+            .execute(&worker, report(rev))
+            .await
+            .unwrap();
+        assert_eq!(held.value["data"]["in_review"], "reviewer");
+        assert_eq!(
+            store
+                .task_state("rv1")
+                .unwrap()
+                .unwrap()
+                .held_checklist_revision,
+            Some(rev)
+        );
+        assert!(ReportMissionTask.execute(&worker, report(1)).await.is_err());
+        for status in ["blocked", "failed"] {
+            let err = ReportMissionTask
+                .execute(&worker, negative_report(status))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("already with its verifier"), "{err}");
+        }
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+        assert_eq!(
+            store
+                .task_state("rv1")
+                .unwrap()
+                .unwrap()
+                .pending_report
+                .unwrap()
+                .summary,
+            "Receipt verified"
+        );
+
+        let retry = ReportMissionTask
+            .execute(&worker, report(rev))
+            .await
+            .unwrap();
+        assert_eq!(retry.value["data"]["in_review"], "reviewer");
+        let mut replacement = report(rev);
+        replacement["summary"] = json!("Different evidence");
+        assert!(
+            ReportMissionTask
+                .execute(&worker, replacement)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.task_state("rv1").unwrap().unwrap().review_rounds, 0);
+        assert!(
+            !store
+                .events_for_thread(&Task::thread_for("rv1"), 0, 100)
+                .unwrap()
+                .iter()
+                .any(|e| e.event_type == "task.report_superseded")
+        );
+        // A newer checklist can have another report with exactly the same words.
+        // A verifier holding the old snapshot must not approve or reject the replacement.
+        let task = store.get_task("rv1").unwrap().unwrap();
+        let old = store.task_state("rv1").unwrap().unwrap();
+        apply_verdict(
+            &worker,
+            &store,
+            &task,
+            &old,
+            false,
+            &["Clarify evidence".into()],
+            VerdictBy::Human,
+            "t3".into(),
+        )
+        .unwrap();
+        let again = store.task_state("rv1").unwrap().unwrap().checklist.revision;
+        assert_ne!(again, rev);
+        ReportMissionTask
+            .execute(&worker, report(again))
+            .await
+            .unwrap();
+        let verdict_count = || {
+            store
+                .events_for_thread(&task.thread_id, 0, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == "task.verdict")
+                .count()
+        };
+        let before_verdicts = verdict_count();
+        for approve in [true, false] {
+            assert!(
+                apply_verdict(
+                    &worker,
+                    &store,
+                    &task,
+                    &old,
+                    approve,
+                    &["On the old version".into()],
+                    VerdictBy::Human,
+                    "t4".into()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+        assert_eq!(verdict_count(), before_verdicts);
+        let current = store.task_state("rv1").unwrap().unwrap();
+        assert_eq!(
+            apply_verdict(
+                &worker,
+                &store,
+                &task,
+                &current,
+                true,
+                &[],
+                VerdictBy::Human,
+                "t5".into()
+            )
+            .unwrap()
+            .status,
+            TaskStatus::Done
+        );
     }
 
     #[test]
@@ -1050,10 +1281,11 @@ How: re-ran everything"
             "First build",
             &[],
             "t",
+            None,
         )
         .unwrap();
         let stale = store.task_state("rv1").unwrap().unwrap();
-        supersede_report(&ctx, &store, &held, "Second build", &[], "t2").unwrap();
+        supersede_report(&ctx, &store, &held, "Second build", &[], "t2", None).unwrap();
         assert!(
             apply_verdict(
                 &ctx,
@@ -1096,6 +1328,7 @@ How: re-ran everything"
             "Ready",
             &[],
             "t",
+            None,
         )
         .unwrap();
         let args = json!({"task_id":"rv1","verdict":"approve"});
@@ -1199,6 +1432,7 @@ How: re-ran everything"
             "did it",
             &[],
             "2026-01-02T00:00:00Z",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1252,6 +1486,7 @@ How: re-ran everything"
             "fixed",
             &[],
             "2026-01-03T00:00:00Z",
+            None,
         )
         .unwrap();
         assert!(

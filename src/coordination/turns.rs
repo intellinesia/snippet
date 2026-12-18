@@ -113,12 +113,17 @@ impl Store {
         session_id: &str,
     ) -> Result<(), StoreError> {
         self.with_connection(|c| {
-            c.execute(
+            let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(conflict) = super::tasks::session_conflict_on(&tx, task_id, session_id, true)? {
+                return Ok(Err(conflict));
+            }
+            tx.execute(
                 "UPDATE task_agents SET work_session_id = ?3 WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL",
                 params![task_id, agent_id, session_id],
-            )
-        })?;
-        Ok(())
+            )?;
+            tx.commit()?;
+            Ok(Ok(()))
+        })?
     }
 
     /// The seat a conversation holds on an open task, if it holds one.

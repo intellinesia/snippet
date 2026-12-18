@@ -1734,6 +1734,7 @@ fn insert_event(
     )?;
     if let HarnessEvent::UserInput { text } | HarnessEvent::Steer { text } = event {
         crate::coordination::followups::receipt_tx(conn, session_id, text, now)?;
+        crate::coordination::checklist_notice::receipt_tx(conn, session_id, text, now)?;
     }
     Ok(())
 }

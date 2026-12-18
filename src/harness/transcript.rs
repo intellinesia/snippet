@@ -121,7 +121,9 @@ pub(super) fn take_queued(state: &mut HarnessState, id: &str) -> Option<String> 
 /// including if an attached client tries to steer a queued copy explicitly.
 pub(super) fn take_steerable_queued(state: &mut HarnessState, id: &str) -> Option<String> {
     let i = state.queued_inputs.iter().position(|item| item.id == id)?;
-    if crate::coordination::followups::wake_id(&state.queued_inputs[i].text).is_some() {
+    if crate::coordination::followups::wake_id(&state.queued_inputs[i].text).is_some()
+        || checklist_id(&state.queued_inputs[i]).is_some()
+    {
         return None;
     }
     Some(state.queued_inputs.remove(i).text)
@@ -132,14 +134,59 @@ impl HarnessState {
     /// Call on a presentation copy only: the persisted entries arrange delivery.
     pub(crate) fn hide_scheduled_wake_queue_entries(&mut self) {
         self.queued_inputs.retain(|item| {
-            !item.id.strip_prefix("wake:").is_some_and(|id| {
-                crate::coordination::followups::wake_id(&item.text).as_deref() == Some(id)
-            })
+            checklist_id(item).is_none()
+                && !item.id.strip_prefix("wake:").is_some_and(|id| {
+                    crate::coordination::followups::wake_id(&item.text).as_deref() == Some(id)
+                })
         });
     }
 }
 
+fn checklist_id(item: &QueuedInput) -> Option<String> {
+    let id = item.id.strip_prefix("checklist:")?;
+    (crate::coordination::checklist_notice::id(&item.text).as_deref() == Some(id))
+        .then(|| id.to_owned())
+}
+
 impl CodingHarness {
+    fn checklist_pending(&self, id: &str) -> bool {
+        self.store()
+            .zip(self.session_id())
+            .is_some_and(|(store, session)| {
+                store
+                    .checklist_notice_current(&session, id)
+                    .unwrap_or(false)
+            })
+    }
+    /// A live work session can use a changed contract at its next safe step.
+    /// A held question or approval instead leaves it in the ordinary durable queue.
+    pub(super) fn checklist_input(
+        &self,
+        state: &HarnessState,
+        input: LoopInput,
+        safe_to_steer: bool,
+    ) -> Option<LoopInput> {
+        let LoopInput::Queue(item) = &input else {
+            return Some(input);
+        };
+        let Some(id) = checklist_id(item) else {
+            return Some(input);
+        };
+        if !self.checklist_pending(&id) {
+            return None;
+        }
+        if safe_to_steer
+            && state.status == HarnessStatus::Running
+            && state.pending_question.is_none()
+        {
+            if state.events.iter().rev().take(128).any(|event| matches!(event,HarnessEvent::Steer{text}|HarnessEvent::UserInput{text} if crate::coordination::checklist_notice::id(text).as_ref()==Some(&id))) {
+                return None;
+            }
+            return Some(LoopInput::UserMessage(item.text.clone()));
+        }
+        Some(input)
+    }
+
     /// Recheck the wake at the receiving turn, not when the transport enqueues
     /// it. Approval waits, restart, cancellation and a stale retry can all
     /// intervene. Normal queued text and pre-receipt legacy wakes are unchanged.
@@ -150,6 +197,9 @@ impl CodingHarness {
         std::mem::take(&mut state.queued_inputs)
             .into_iter()
             .filter(|item| {
+                if let Some(id) = checklist_id(item) {
+                    return seen.insert(format!("checklist:{id}")) && self.checklist_pending(&id);
+                }
                 let Some(id) = wake_id(&item.text) else {
                     return true;
                 };

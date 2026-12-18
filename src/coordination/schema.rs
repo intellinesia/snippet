@@ -169,6 +169,10 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS tasks_status_priority
              ON tasks(status, priority DESC, created_at);
+         CREATE INDEX IF NOT EXISTS tasks_open_target
+             ON tasks(session_id) WHERE status IN ('todo','in_progress','blocked','in_review');
+         CREATE INDEX IF NOT EXISTS tasks_open_reporter
+             ON tasks(reporting_session) WHERE status IN ('todo','in_progress','blocked','in_review');
          CREATE INDEX IF NOT EXISTS tasks_thread
              ON tasks(thread_id);
 

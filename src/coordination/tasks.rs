@@ -155,10 +155,233 @@ pub enum BlockedReason {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum TransitionGrant {
+enum TransitionGrant<'a> {
     Normal,
     ReopenCancelled,
-    HumanVerdict,
+    Report {
+        session: Option<&'a str>,
+        revision: Option<u64>,
+        done: bool,
+    },
+    Hold {
+        session: Option<&'a str>,
+        revision: Option<u64>,
+        report: &'a super::PendingReport,
+        supersede: bool,
+        start_clock: bool,
+    },
+    Verdict {
+        human: bool,
+        revision: Option<u64>,
+    },
+    Changes {
+        human: bool,
+        inspected: &'a super::TaskState,
+        findings: &'a [String],
+    },
+}
+
+impl TransitionGrant<'_> {
+    fn prepare_report(
+        self,
+        tx: &rusqlite::Connection,
+        task: &Task,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let id = task.id.as_str();
+        let from = &task.status;
+        // The session may have lost its assignment or its desk may have
+        // edited the scope since tool invocation. Check both under the
+        // same writer transaction as the report (also when re-reporting).
+        if let TransitionGrant::Report {
+            session, revision, ..
+        }
+        | TransitionGrant::Hold {
+            session, revision, ..
+        } = self
+        {
+            let mut state = super::task_state::read_state(tx, id)?
+                .unwrap_or_else(|| super::TaskState::seeded(task));
+            if state.checklist.revision != 0 {
+                let Some(session) = session else {
+                    return Err(StoreError::InvalidInput(
+                        "A lane cannot report its parent session's checklist.".into(),
+                    ));
+                };
+                if !super::checklist::responsible_session_on(tx, id)?.is_some_and(|assigned| {
+                    assigned == crate::conversations::canonical_session_id(session)
+                }) {
+                    return Err(StoreError::InvalidInput(
+                        "Only the currently assigned work session can report this checklist."
+                            .into(),
+                    ));
+                }
+                if matches!(self, TransitionGrant::Report { .. }) && from == &TaskStatus::InReview {
+                    return Err(StoreError::ChecklistConflict(
+                        "This checklist report is already with its verifier. Ask the verifier to send it back before changing the outcome.".into(),
+                    ));
+                }
+                if matches!(
+                    self,
+                    TransitionGrant::Report { done: true, .. } | TransitionGrant::Hold { .. }
+                ) {
+                    state.checklist.check_completion(revision)?;
+                }
+            }
+            if let TransitionGrant::Hold {
+                report,
+                supersede,
+                start_clock,
+                ..
+            } = self
+            {
+                if from.is_terminal() || (from == &TaskStatus::InReview) != supersede {
+                    return Err(StoreError::InvalidInput(
+                        "Task changed before review; reread the task and report again.".into(),
+                    ));
+                }
+                if supersede && !state.checklist.untouched() {
+                    if state.pending_report.as_ref() == Some(report)
+                        && state.held_checklist_revision == revision
+                    {
+                        return Ok(false); // Idempotent retry: don't change the review clock or notify twice.
+                    }
+                    return Err(StoreError::ChecklistConflict(
+                        "This checklist report is already with its verifier. Ask the verifier to send it back before replacing evidence.".into(),
+                    ));
+                }
+                state.pending_report = Some(report.clone());
+                state.held_checklist_revision =
+                    (state.checklist.revision != 0).then_some(state.checklist.revision);
+                if supersede {
+                    state.review_rounds += 1;
+                }
+                state.review_started_at = if start_clock {
+                    now.to_owned()
+                } else {
+                    String::new()
+                };
+                state.review_escalated = false;
+                state.review_nudges = 0;
+                state.review_findings.clear();
+                state.updated_at = now.to_owned();
+                super::task_state::write_state(tx, &state)?;
+            }
+        }
+        if let TransitionGrant::Changes {
+            human,
+            inspected,
+            findings,
+        } = self
+        {
+            let mut state = super::task_state::read_state(tx, id)?
+                .unwrap_or_else(|| super::TaskState::seeded(task));
+            if !human && state.requires_human_verdict() {
+                return Err(StoreError::HumanReviewRequired(id.to_owned()));
+            }
+            if state.checklist.revision != 0 {
+                if from != &TaskStatus::InReview
+                    || state.pending_report.is_none()
+                    || state.pending_report != inspected.pending_report
+                    || state.held_checklist_revision != inspected.held_checklist_revision
+                {
+                    return Err(StoreError::InvalidInput(
+                        "The report changed. Read the current report before reviewing.".into(),
+                    ));
+                }
+                state
+                    .checklist
+                    .check_completion(inspected.held_checklist_revision)?;
+            }
+            state.review_rounds += 1;
+            state.review_findings = findings.to_vec();
+            state.pending_report = None;
+            state.held_checklist_revision = None;
+            state.review_started_at.clear();
+            state.review_nudges = 0;
+            state.updated_at = now.to_owned();
+            super::task_state::write_state(tx, &state)?;
+        }
+        Ok(true)
+    }
+
+    fn guard_status(
+        self,
+        tx: &rusqlite::Connection,
+        from: TaskStatus,
+        task: &Task,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let id = task.id.as_str();
+        if from != TaskStatus::InReview
+            && task.status == TaskStatus::InReview
+            && !matches!(self, TransitionGrant::Hold { .. })
+            && super::task_state::read_state(tx, id)?.is_some_and(|s| s.checklist.revision != 0)
+        {
+            return Err(StoreError::InvalidInput(
+                "Submit the assigned session’s checklist report before review.".into(),
+            ));
+        }
+        // An old review card must never approve a replacement after changes
+        // are requested or completed work reopens, even if item text is unchanged.
+        if (from == TaskStatus::InReview && task.status != from && task.status != TaskStatus::Done
+            || from == TaskStatus::Done && !task.status.is_terminal())
+            && let Some(mut state) = super::task_state::read_state(tx, id)?
+            && !state.checklist.untouched()
+        {
+            state.checklist.revision += 1;
+            state.pending_report = None;
+            state.held_checklist_revision = None;
+            state.updated_at = now.to_owned();
+            super::task_state::write_state(tx, &state)?;
+        }
+        // Check the persisted gate in the same transaction as the status write:
+        // neither a stale report nor an alternative board/status tool can complete it.
+        if from != TaskStatus::Done && task.status == TaskStatus::Done {
+            let state = super::task_state::read_state(tx, id)?;
+            if let Some(mut state) = state {
+                let human = matches!(self, TransitionGrant::Verdict { human: true, .. });
+                if !human && state.requires_human_verdict() {
+                    return Err(StoreError::HumanReviewRequired(id.to_owned()));
+                }
+                if let TransitionGrant::Verdict { revision, .. } = self {
+                    let same_report = state
+                        .pending_report
+                        .as_ref()
+                        .zip(task.result.as_ref())
+                        .is_some_and(|(pending, result)| {
+                            pending.summary == result.summary
+                                && pending
+                                    .artifacts
+                                    .iter()
+                                    .map(std::path::Path::new)
+                                    .eq(result.artifacts.iter().map(|p| p.as_path()))
+                        });
+                    if !same_report
+                        || state.held_checklist_revision != revision
+                        || state.checklist.revision != 0 && from != TaskStatus::InReview
+                    {
+                        return Err(StoreError::InvalidInput(
+                            "The report changed. Read the current report before reviewing.".into(),
+                        ));
+                    }
+                    state.checklist.check_completion(revision)?;
+                    state.pending_report = None;
+                    state.held_checklist_revision = None;
+                    state.review_findings.clear();
+                    state.updated_at = now.to_owned();
+                    super::task_state::write_state(tx, &state)?;
+                } else if !matches!(self, TransitionGrant::Report { done: true, .. }) {
+                    state.checklist.check_completion(None)?;
+                }
+            } else if matches!(self, TransitionGrant::Verdict { .. }) {
+                return Err(StoreError::InvalidInput(
+                    "There is no current report to review.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One allowed status move: from any of `from`, to `to`, by `actor`.
@@ -767,6 +990,95 @@ fn blocked_reason_text(task: &Task) -> Option<String> {
         .and_then(|r| serde_json::to_string(r).ok())
 }
 
+/// Return the conflicting work, not just a busy bit: the desk may append a
+/// related request to its existing task instead. At dispatch, rows left in an
+/// older database's queue must be allowed to drain. A dependency-blocked task
+/// that has never run is in that queue, not the incumbent worker.
+pub(super) fn session_conflict_on(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    session: &str,
+    include_queue: bool,
+) -> rusqlite::Result<Option<StoreError>> {
+    session_conflict_except_on(conn, task_id, session, include_queue, None)
+}
+
+// A never-started, still-unassigned dependency follower reserves its future
+// slot against unrelated tasks, not against the one task it must wait for.
+fn session_conflict_except_on(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    session: &str,
+    include_queue: bool,
+    predecessor: Option<&str>,
+) -> rusqlite::Result<Option<StoreError>> {
+    if session.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT id, status FROM tasks t
+         WHERE id <> ?1 AND (?4 IS NULL OR id <> ?4)
+           AND (session_id=?2 OR reporting_session=?2 OR id IN (
+             SELECT task_id FROM task_agents WHERE work_session_id=?2 AND removed_at IS NULL
+                 AND status IN ('active','waiting','pending','offered')))
+           AND status IN ('todo','in_progress','blocked','in_review')
+           AND NOT (status='blocked' AND reporting_session IS NULL
+                AND coalesce(json_extract(blocked_reason,'$.kind'),'')='dependency'
+                AND EXISTS (SELECT 1 FROM task_links l WHERE l.from_task_id=?1
+                    AND l.to_task_id=t.id AND l.kind='blocks')
+                AND NOT EXISTS (SELECT 1 FROM task_agents a WHERE a.task_id=t.id
+                    AND a.removed_at IS NULL AND (a.status='active' OR a.work_session_id IS NOT NULL))
+                AND NOT EXISTS (SELECT 1 FROM task_transitions tt WHERE tt.task_id=t.id
+                    AND tt.to_status='in_progress'))
+           AND (?3 OR status IN ('in_progress','in_review')
+                OR (status='blocked' AND EXISTS (
+                    SELECT 1 FROM task_transitions tt WHERE tt.task_id=t.id AND tt.to_status='in_progress')))
+         ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'in_review' THEN 1
+                       WHEN 'blocked' THEN 2 ELSE 3 END, created_at, id LIMIT 1",
+        params![task_id, session, include_queue, predecessor],
+        |r| Ok(StoreError::SessionAssigned {
+            session: session.to_owned(), task_id: r.get(0)?, status: r.get(1)?,
+        }),
+    ).optional()
+}
+
+/// The transaction belongs to the caller so turn accounting and the reporter
+/// can move in the same commit as the fenced roster lease.
+pub(super) fn transfer_lease_on(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    from_agent_id: &str,
+    to_agent_id: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE task_agents SET status = 'waiting'
+         WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL",
+        params![task_id, from_agent_id],
+    )?;
+    conn.execute(
+        "UPDATE task_agents SET status = 'waiting'
+         WHERE task_id = ?1 AND agent_id <> ?2 AND status = 'offered' AND removed_at IS NULL",
+        params![task_id, to_agent_id],
+    )?;
+    let updated = conn.execute(
+        &format!(
+            "UPDATE task_agents SET
+                 lease_token = CASE WHEN status = 'active' AND lease_token IS NOT NULL
+                               THEN lease_token ELSE {MINT_LEASE_TOKEN} END,
+                 lease_at = CASE WHEN status = 'active' AND lease_token IS NOT NULL
+                            THEN lease_at ELSE ?3 END,
+                 status = 'active'
+             WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL"
+        ),
+        params![task_id, to_agent_id, now],
+    )?;
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
 impl Store {
     /// Create a task AND its message room in one transaction.
     ///
@@ -783,8 +1095,68 @@ impl Store {
         task: &Task,
         agents: &[TaskAgent],
     ) -> Result<(), StoreError> {
+        self.create_task_with_contract(task, agents, &Default::default())
+    }
+
+    pub(crate) fn create_task_with_contract(
+        &self,
+        task: &Task,
+        agents: &[TaskAgent],
+        checklist: &super::checklist::TaskChecklist,
+    ) -> Result<(), StoreError> {
+        self.create_task_inner(task, agents, checklist, None)
+    }
+
+    /// A worker may leave one dependency-blocked follow-up for the same
+    /// session. It has no reporting binding or active seat until the previous
+    /// work finishes and this ticket goes through the normal claim flow.
+    pub(crate) fn create_deferred_task_follow_up(
+        &self,
+        task: &Task,
+        agents: &[TaskAgent],
+        checklist: &super::checklist::TaskChecklist,
+        predecessor: &str,
+    ) -> Result<(), StoreError> {
+        self.create_task_inner(task, agents, checklist, Some(predecessor))
+    }
+
+    fn create_task_inner(
+        &self,
+        task: &Task,
+        agents: &[TaskAgent],
+        checklist: &super::checklist::TaskChecklist,
+        predecessor: Option<&str>,
+    ) -> Result<(), StoreError> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(prior) = predecessor {
+                let released = tx.query_row(
+                    "SELECT status IN ('done','cancelled') FROM tasks WHERE id=?1", [prior],
+                    |r| r.get::<_, bool>(0),
+                ).optional()?.unwrap_or(false);
+                let same_worker = super::checklist::responsible_session_on(&tx, prior)?
+                    .is_some_and(|id| id == crate::conversations::canonical_session_id(&task.session_id));
+                if prior == task.id || task.status != TaskStatus::Blocked
+                    || task.blocked_reason != Some(BlockedReason::Dependency)
+                    || task.reporting_session.is_some()
+                    || agents.iter().any(|a| a.status == "active" || a.work_session_id.is_some())
+                    || !(released || same_worker) {
+                    return Ok(Err(StoreError::InvalidInput(
+                        "The session no longer holds that predecessor. Check its current task before filing the follow-up.".into(),
+                    )));
+                }
+            }
+            if !task.status.is_terminal() {
+                for session in std::iter::once(task.session_id.as_str()).chain(
+                    task.reporting_session.as_deref().filter(|s| *s != task.session_id),
+                ).chain(agents.iter().filter(|a| a.removed_at.is_none() &&
+                    matches!(a.status.as_str(), "active" | "waiting" | "pending" | "offered"))
+                    .filter_map(|a| a.work_session_id.as_deref())) {
+                    if let Some(conflict) = session_conflict_except_on(&tx, &task.id, session, true, predecessor)? {
+                        return Ok(Err(conflict));
+                    }
+                }
+            }
             tx.execute(
                 "INSERT INTO tasks (id, title, description, status, priority,
                     created_by_kind, created_by_id, created_at, updated_at,
@@ -863,9 +1235,17 @@ impl Store {
                     params![task.thread_id, agent.agent_id],
                 )?;
             }
+            super::checklist::seed(&tx, task, checklist)?;
+            if let Some(prior) = predecessor {
+                tx.execute(
+                    "INSERT INTO task_links (from_task_id,to_task_id,kind,created_at)
+                     VALUES (?1,?2,'blocks',?3)",
+                    params![prior,task.id,task.created_at],
+                )?;
+            }
             tx.commit()?;
-            Ok(())
-        })
+            Ok(Ok(()))
+        })?
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>, StoreError> {
@@ -947,7 +1327,7 @@ impl Store {
         id: &str,
         now: &str,
         mv: TaskMove<'_>,
-        grant: TransitionGrant,
+        grant: TransitionGrant<'_>,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, TaskStatus, bool), StoreError> {
         let mut was = None;
@@ -1007,12 +1387,12 @@ impl Store {
         id: &str,
         now: &str,
         actor: &str,
-        grant: TransitionGrant,
+        grant: TransitionGrant<'_>,
         expected_attempt: Option<i64>,
         f: impl FnOnce(&mut Task),
     ) -> Result<(Task, i64), StoreError> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
             let mut task: Task = tx
                 .query_row(
                     &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
@@ -1028,25 +1408,16 @@ impl Store {
             if let Some(expected) = expected_attempt && (attempt != expected || task.status != TaskStatus::InProgress) {
                 return Ok(Ok((task, attempt)));
             }
+            let previous_target = task.session_id.clone();
+            let previous_worker = task.reporting_session.clone();
             let from = task.status.clone();
-            f(&mut task);
-            // Check the persisted gate in the same transaction as the status write:
-            // neither a stale report nor an alternative board/status tool can complete it.
-            if from != TaskStatus::Done && task.status == TaskStatus::Done {
-                let state = super::task_state::read_state(&tx, id)?;
-                if grant == TransitionGrant::HumanVerdict {
-                    let same_report = state.and_then(|s| s.pending_report)
-                        .zip(task.result.as_ref())
-                        .is_some_and(|(pending, result)| pending.summary == result.summary
-                            && pending.artifacts.iter().map(std::path::Path::new)
-                                .eq(result.artifacts.iter().map(|p| p.as_path())));
-                    if !same_report {
-                        return Ok(Err(StoreError::InvalidInput("The report changed. Reopen the task before reviewing.".into())));
-                    }
-                } else if state.is_some_and(|s| s.requires_human_verdict()) {
-                    return Ok(Err(StoreError::HumanReviewRequired(id.to_owned())));
-                }
+            match grant.prepare_report(&tx, &task, now) {
+                Err(e) => return Ok(Err(e)),
+                Ok(false) => return Ok(Ok((task, attempt))),
+                Ok(true) => {}
             }
+            f(&mut task);
+            if let Err(e) = grant.guard_status(&tx, from.clone(), &task, now) { return Ok(Err(e)); }
             if from == TaskStatus::Cancelled && task.status != from && grant != TransitionGrant::ReopenCancelled {
                 return Ok(Err(StoreError::AlreadyTerminal { id: id.to_owned(), status: from.to_string() }));
             }
@@ -1055,6 +1426,22 @@ impl Store {
             }
             if task.status != TaskStatus::Blocked {
                 task.blocked_reason = None;
+            }
+            if !task.status.is_terminal() {
+                let rebinding = from.is_terminal() || previous_target != task.session_id;
+                let acquiring = task.status == TaskStatus::InProgress
+                    && (from != TaskStatus::InProgress || previous_worker != task.reporting_session);
+                let new_reporter = previous_worker != task.reporting_session && task.reporting_session.is_some();
+                if rebinding || acquiring || new_reporter {
+                    for session in std::iter::once(task.session_id.as_str()).chain(
+                        task.reporting_session.as_deref().filter(|s| *s != task.session_id),
+                    ) {
+                        if let Some(conflict) = session_conflict_on(&tx, id, session, rebinding ||
+                            (new_reporter && session != task.session_id))? {
+                            return Ok(Err(conflict));
+                        }
+                    }
+                }
             }
             task.updated_at = now.to_string();
             write_task(&tx, &task)?;
@@ -1094,6 +1481,9 @@ impl Store {
                     ],
                 )?;
                 attempt = tx.last_insert_rowid();
+                if from == TaskStatus::Blocked && task.status == TaskStatus::InProgress {
+                    super::checklist_notice::enqueue_resumed(&tx, &task, now)?;
+                }
             }
             tx.commit()?;
             Ok(Ok((task, attempt)))
@@ -1118,14 +1508,22 @@ impl Store {
         now: &str,
     ) -> Result<(Task, Option<i64>), StoreError> {
         let mut claimed = false;
-        let (task, attempt) = self.update_task_by_with_attempt(id, now, "dispatch", |task| {
+        let result = self.update_task_by_with_attempt(id, now, "dispatch", |task| {
             if task.status == TaskStatus::Todo {
                 claimed = true;
                 task.status = TaskStatus::InProgress;
                 task.reporting_session = Some(task.session_id.clone());
             }
-        })?;
-        Ok((task, claimed.then_some(attempt)))
+        });
+        match result {
+            // Existing queues drain one at a time; this isn't a failed attempt
+            // and must not notify anybody or consume the task's retry budget.
+            Err(StoreError::SessionAssigned { .. }) => self
+                .get_task(id)?
+                .map(|task| (task, None))
+                .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into()),
+            other => other.map(|(task, attempt)| (task, claimed.then_some(attempt))),
+        }
     }
 
     /// Check both the attempt and the particular durable delivery, if any.
@@ -1174,6 +1572,16 @@ impl Store {
         attempt: Option<i64>,
         brief: Option<(&str, &str)>,
     ) -> rusqlite::Result<Option<String>> {
+        if let Some((event, session)) = brief {
+            let checklist: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM board_events WHERE event_id=?1 AND json_extract(payload_json,'$.notice')=?2)",
+                params![event, super::checklist_notice::TAG], |r| r.get(0),
+            )?;
+            if checklist {
+                return Ok(super::checklist_notice::is_current(conn, session, event)?
+                    .then(|| session.to_owned()));
+            }
+        }
         let (event, recipient) = brief.unzip();
         conn.query_row(
                 "SELECT reporting_session FROM tasks
@@ -1204,19 +1612,133 @@ impl Store {
         self.complete_with_grant(id, status, result, now, TransitionGrant::Normal)
     }
 
-    /// Called only for an explicit verdict from the authenticated human review route.
-    pub(crate) fn complete_human_review(
+    /// Hold (or replace) the report and move its task together; a rejected
+    /// stale report must never overwrite the current verifier's evidence.
+    pub(crate) fn hold_task_report(
+        &self,
+        id: &str,
+        now: &str,
+        session: Option<&str>,
+        revision: Option<u64>,
+        report: &super::PendingReport,
+        supersede: bool,
+        start_clock: bool,
+        mark: impl FnOnce(&mut Task),
+    ) -> Result<(Task, bool), StoreError> {
+        let grant = TransitionGrant::Hold {
+            session,
+            revision,
+            report,
+            supersede,
+            start_clock,
+        };
+        let mut changed = false;
+        self.update_task_by_inner(id, now, "review", grant, None, |task| {
+            changed = true;
+            task.status = TaskStatus::InReview;
+            mark(task);
+        })
+        .map(|(task, _)| (task, changed))
+    }
+
+    pub(crate) fn return_review_to_worker(
+        &self,
+        id: &str,
+        now: &str,
+        worker: String,
+        human: bool,
+        inspected: &super::TaskState,
+        findings: &[String],
+    ) -> Result<Task, StoreError> {
+        self.update_task_by_inner(
+            id,
+            now,
+            "review",
+            TransitionGrant::Changes {
+                human,
+                inspected,
+                findings,
+            },
+            None,
+            |task| {
+                task.status = TaskStatus::InProgress;
+                task.reporting_session = Some(worker);
+            },
+        )
+        .map(|(task, _)| task)
+    }
+
+    pub(crate) fn complete_reported_task(
+        &self,
+        id: &str,
+        status: TaskStatus,
+        result: TaskResult,
+        now: &str,
+        session: Option<&str>,
+        revision: Option<u64>,
+    ) -> Result<Task, StoreError> {
+        let done = status == TaskStatus::Done;
+        self.complete_with_grant(
+            id,
+            status,
+            result,
+            now,
+            TransitionGrant::Report {
+                session,
+                revision,
+                done,
+            },
+        )
+    }
+
+    pub(crate) fn block_reported_task(
+        &self,
+        id: &str,
+        now: &str,
+        session: Option<&str>,
+        summary: String,
+    ) -> Result<Task, StoreError> {
+        self.update_task_by_inner(
+            id,
+            now,
+            "report",
+            TransitionGrant::Report {
+                session,
+                revision: None,
+                done: false,
+            },
+            None,
+            |task| {
+                task.status = TaskStatus::Blocked;
+                task.blocked_reason = Some(BlockedReason::WorkerReport);
+                task.notifications.push(NotificationMarker {
+                    target: task.notification_target(),
+                    kind: "blocked".into(),
+                    message: summary,
+                    delivered: false,
+                    origin_reported: false,
+                });
+            },
+        )
+        .map(|(task, _)| task)
+    }
+
+    /// Explicit verdict on the very report the verifier inspected. Human
+    /// authority is supplied only by the existing authenticated verdict route.
+    pub(crate) fn complete_reviewed_task(
         &self,
         id: &str,
         result: TaskResult,
         now: &str,
+        human: bool,
+        revision: Option<u64>,
     ) -> Result<Task, StoreError> {
         self.complete_with_grant(
             id,
             TaskStatus::Done,
             result,
             now,
-            TransitionGrant::HumanVerdict,
+            TransitionGrant::Verdict { human, revision },
         )
     }
 
@@ -1226,7 +1748,7 @@ impl Store {
         status: TaskStatus,
         result: TaskResult,
         now: &str,
-        grant: TransitionGrant,
+        grant: TransitionGrant<'_>,
     ) -> Result<Task, StoreError> {
         if !status.is_terminal() {
             return Err(StoreError::NotTerminal(format!("{status:?}")));
@@ -1237,7 +1759,7 @@ impl Store {
             TaskStatus::Cancelled => "cancelled",
             _ => "info",
         };
-        let from = if grant == TransitionGrant::HumanVerdict {
+        let from = if matches!(grant, TransitionGrant::Verdict { human: true, .. }) {
             &[TaskStatus::InReview][..]
         } else {
             OPEN_STATUSES
@@ -1897,7 +2419,7 @@ impl Store {
         now: &str,
     ) -> Result<(), StoreError> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
             let thread: Option<String> = tx
                 .query_row(
                     "SELECT thread_id FROM tasks WHERE id = ?1",
@@ -1908,6 +2430,18 @@ impl Store {
             let Some(thread_id) = thread else {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             };
+            if matches!(status, "active" | "waiting" | "pending" | "offered") {
+                // An upsert without an explicit session retains the old seat, including
+                // when reviving a released member after that session was reused.
+                let retained: Option<String> = if work_session_id.is_none() {
+                    tx.query_row("SELECT work_session_id FROM task_agents WHERE task_id=?1 AND agent_id=?2",
+                        params![task_id, agent_id], |r| r.get(0)).optional()?.flatten()
+                } else { None };
+                if let Some(session) = work_session_id.or(retained.as_deref())
+                    && let Some(conflict) = session_conflict_on(&tx, task_id, session, true)? {
+                    return Ok(Err(conflict));
+                }
+            }
             // One agent holds the lease: seating an active member demotes the
             // current one in the same transaction.
             if status == "active" {
@@ -1945,9 +2479,8 @@ impl Store {
                 params![thread_id, agent_id],
             )?;
             tx.commit()?;
-            Ok(())
-        })?;
-        Ok(())
+            Ok(Ok(()))
+        })?
     }
 
     /// Transfer the active work session lease on a task from one agent to another.
@@ -1959,36 +2492,24 @@ impl Store {
         to_agent_id: &str,
     ) -> Result<(), StoreError> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE task_agents SET status = 'waiting'
-                 WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL",
-                params![task_id, from_agent_id],
-            )?;
-            tx.execute(
-                "UPDATE task_agents SET status = 'waiting'
-                 WHERE task_id = ?1 AND agent_id <> ?2 AND status = 'offered' AND removed_at IS NULL",
-                params![task_id, to_agent_id],
-            )?;
-            let updated = tx.execute(
-                &format!(
-                    "UPDATE task_agents SET
-                         lease_token = CASE WHEN status = 'active' AND lease_token IS NOT NULL
-                                       THEN lease_token ELSE {MINT_LEASE_TOKEN} END,
-                         lease_at = CASE WHEN status = 'active' AND lease_token IS NOT NULL
-                                    THEN lease_at ELSE ?3 END,
-                         status = 'active'
-                     WHERE task_id = ?1 AND agent_id = ?2 AND removed_at IS NULL"
-                ),
-                params![task_id, to_agent_id, chrono::Utc::now().to_rfc3339()],
-            )?;
-            if updated == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let target: Option<String> = tx.query_row(
+                "SELECT work_session_id FROM task_agents WHERE task_id=?1 AND agent_id=?2 AND removed_at IS NULL",
+                params![task_id,to_agent_id], |r| r.get(0),
+            ).optional()?.flatten();
+            if let Some(session) = target.as_deref() &&
+                let Some(conflict) = session_conflict_on(&tx,task_id,session,true)? {
+                return Ok(Err(conflict));
+            }
+            let now=chrono::Utc::now().to_rfc3339();
+            transfer_lease_on(&tx,task_id,from_agent_id,to_agent_id,&now)?;
+            if let Some(session) = target {
+                tx.execute("UPDATE tasks SET reporting_session=?2,updated_at=?3 WHERE id=?1 AND status='in_progress'",
+                    params![task_id,session,now])?;
             }
             tx.commit()?;
-            Ok(())
-        })?;
-        Ok(())
+            Ok(Ok(()))
+        })?
     }
 
     /// Open (non-terminal) tasks an agent is on, most recently updated first.
@@ -2016,7 +2537,8 @@ impl Store {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {TASK_COLUMNS} FROM tasks
                  WHERE session_id = ?1 AND status IN ('todo', 'in_progress', 'blocked', 'in_review')
-                 ORDER BY updated_at DESC, id DESC LIMIT 1"
+                 ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'in_review' THEN 1
+                          WHEN 'blocked' THEN 2 ELSE 3 END, updated_at DESC, id DESC LIMIT 1"
             ))?;
             stmt.query_row(params![session_id], task_from_row)
                 .optional()
@@ -2359,7 +2881,7 @@ mod tests {
             id.into(),
             format!("Task {id}"),
             "do the thing".into(),
-            "s1".into(),
+            format!("s-{id}"),
             0,
             "2026-01-01T00:00:00Z".into(),
         )
@@ -2376,6 +2898,361 @@ mod tests {
     /// of them round-trips as `None`, which would silently drop the model the
     /// dispatcher chose — the task would run on the session's existing model with
     /// nothing reported.
+    // Two independently opened handles model two desks on one SQLite file.
+    #[test]
+    fn session_assignment_is_exclusive_until_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check.db");
+        let one = Store::open(&path).unwrap();
+        let two = Store::open(&path).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let make = |id: &str| {
+            let mut t = task(id);
+            t.session_id = "worker".into();
+            t
+        };
+        let (a, b) = std::thread::scope(|threads| {
+            let a = threads.spawn(|| {
+                gate.wait();
+                one.create_task(&make("a"))
+            });
+            let b = threads.spawn(|| {
+                gate.wait();
+                two.create_task(&make("b"))
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (id, later, refused) = match (a, b) {
+            (Ok(()), Err(err)) => ("a", "b", err),
+            (Err(err), Ok(())) => ("b", "a", err),
+            other => panic!("expected exactly one reservation: {other:?}"),
+        };
+        assert!(
+            matches!(refused, StoreError::SessionAssigned { ref task_id, .. } if task_id == id)
+        );
+        assert!(one.get_task(later).unwrap().is_none());
+        let now = "2026-01-02T00:00:00Z";
+        one.claim_task_for_dispatch(id, now).unwrap();
+        one.move_task(id, TaskStatus::Blocked, "needs input", now)
+            .unwrap();
+        assert!(
+            two.create_task(&make(later)).is_err(),
+            "blocked is not finished"
+        );
+        one.move_task(id, TaskStatus::Done, "verified", now)
+            .unwrap();
+        two.create_task(&make(later)).unwrap();
+        assert!(
+            one.reopen_for_revision(id, now).is_err(),
+            "an old ticket cannot steal the session from its successor"
+        );
+        assert_eq!(one.get_task(id).unwrap().unwrap().status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn a_live_collaborator_session_is_not_a_free_target_for_another_task() {
+        let db = db();
+        db.create_task(&task("first")).unwrap();
+        db.create_task(&task("later")).unwrap();
+        let now = "2026-01-02T00:00:00Z";
+        agent(&db, "worker");
+        db.add_task_agent_full(
+            "first",
+            "worker",
+            "collaborator",
+            Some("seat"),
+            "",
+            "waiting",
+            now,
+        )
+        .unwrap();
+        db.add_task_agent("later", "worker", "implementer", now)
+            .unwrap();
+        assert!(matches!(db.set_member_session("later", "worker", "seat"),
+                    Err(StoreError::SessionAssigned { ref task_id, .. }) if task_id=="first"));
+        assert!(matches!(
+            db.update_task_in("later", now, |t| t.session_id = "seat".into()),
+            Err(StoreError::SessionAssigned { .. })
+        ));
+        assert_eq!(db.get_task("later").unwrap().unwrap().session_id, "s-later");
+        db.move_task("first", TaskStatus::Cancelled, "stop", now)
+            .unwrap();
+        db.set_member_session("later", "worker", "seat").unwrap();
+    }
+
+    #[test]
+    fn a_rejected_live_turn_pass_preserves_holder_reporter_and_turn() {
+        let db = db();
+        let now = "2026-01-02T00:00:00Z";
+        for id in ["one", "two"] {
+            db.create_task(&task(id)).unwrap();
+        }
+        let t = db.claim_task_for_dispatch("one", now).unwrap();
+        for id in ["a", "b"] {
+            agent(&db, id);
+        }
+        db.add_task_agent_full(
+            "one",
+            "a",
+            "implementer",
+            Some(&t.session_id),
+            "",
+            "active",
+            now,
+        )
+        .unwrap();
+        db.add_task_agent_full(
+            "one",
+            "b",
+            "collaborator",
+            Some("seat-b"),
+            "",
+            "waiting",
+            now,
+        )
+        .unwrap();
+        let old_turn = db.open_turn("one", "a", &t.session_id, "", now).unwrap();
+        let lease = db.current_lease("one").unwrap().unwrap();
+        // A pre-upgrade task already targeted the other member's conversation.
+        db.with_connection(|c| {
+            c.execute("UPDATE tasks SET session_id='seat-b' WHERE id='two'", [])
+        })
+        .unwrap();
+        let h = super::super::handoffs::Handover {
+            id: "h".into(),
+            task_id: "one".into(),
+            from_agent: "a".into(),
+            to_agent: "b".into(),
+            done: "ready".into(),
+            next: "review".into(),
+            risks: String::new(),
+            files: vec![],
+            created_at: now.into(),
+            acked_at: None,
+        };
+        assert!(
+            crate::members::pass_turn(&db, &t, "b", &h, now)
+                .err()
+                .unwrap()
+                .contains("two")
+        );
+        assert_eq!(db.current_lease("one").unwrap().unwrap(), lease);
+        assert_eq!(db.open_turn_of("one").unwrap().unwrap().id, old_turn);
+        assert!(db.latest_handoff("one").unwrap().is_none());
+        assert_eq!(
+            db.get_task("one").unwrap().unwrap().reporting_session,
+            t.reporting_session
+        );
+        db.move_task("two", TaskStatus::Cancelled, "release", now)
+            .unwrap();
+        let passed = crate::members::pass_turn(&db, &t, "b", &h, now).unwrap();
+        assert_eq!(passed.session, "seat-b");
+        assert_eq!(db.current_lease("one").unwrap().unwrap().agent_id, "b");
+        assert_eq!(
+            db.open_turn_of("one").unwrap().unwrap().session_id,
+            "seat-b"
+        );
+        assert_eq!(
+            db.get_task("one")
+                .unwrap()
+                .unwrap()
+                .reporting_session
+                .as_deref(),
+            Some("seat-b")
+        );
+        assert!(
+            db.latest_handoff("one")
+                .unwrap()
+                .unwrap()
+                .acked_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn checklist_blocker_and_failure_can_only_be_reported_by_the_new_turn_holder() {
+        let db = db();
+        let now = "2026-01-02T00:00:00Z";
+        let task = task("tracked");
+        db.create_task(&task).unwrap();
+        let task = db.claim_task_for_dispatch(&task.id, now).unwrap();
+        db.modify_task_state(&task.id, now, |state| {
+            state.checklist =
+                super::super::checklist::TaskChecklist::new(&["Ship the fix".into()], now).unwrap();
+        })
+        .unwrap();
+        for agent_id in ["a", "b"] {
+            agent(&db, agent_id);
+        }
+        db.add_task_agent_full(
+            &task.id,
+            "a",
+            "implementer",
+            Some(&task.session_id),
+            "",
+            "active",
+            now,
+        )
+        .unwrap();
+        db.add_task_agent_full(
+            &task.id,
+            "b",
+            "collaborator",
+            Some("seat-b"),
+            "",
+            "waiting",
+            now,
+        )
+        .unwrap();
+        db.open_turn(&task.id, "a", &task.session_id, "", now)
+            .unwrap();
+        let handover = super::super::handoffs::Handover {
+            id: "report-handoff".into(),
+            task_id: task.id.clone(),
+            from_agent: "a".into(),
+            to_agent: "b".into(),
+            done: "Found the cause".into(),
+            next: "Apply the fix".into(),
+            risks: String::new(),
+            files: vec![],
+            created_at: now.into(),
+            acked_at: None,
+        };
+        let passed = crate::members::pass_turn(&db, &task, "b", &handover, now).unwrap();
+        let successor_task = db.get_task(&task.id).unwrap().unwrap();
+        let successor_lease = db.current_lease(&task.id).unwrap().unwrap();
+
+        let block =
+            |session| db.block_reported_task(&task.id, now, Some(session), "No test device".into());
+        let fail = |session| {
+            db.complete_reported_task(
+                &task.id,
+                TaskStatus::Failed,
+                TaskResult::default(),
+                now,
+                Some(session),
+                None,
+            )
+        };
+        // These calls start at the transactional write, modelling a worker that
+        // already passed its old preflight just before the handoff committed.
+        for late in [block(&task.session_id), fail(&task.session_id)] {
+            assert!(
+                matches!(late, Err(StoreError::InvalidInput(ref s)) if s.contains("currently assigned work session"))
+            );
+        }
+        assert_eq!(db.get_task(&task.id).unwrap().unwrap(), successor_task);
+        assert_eq!(
+            db.current_lease(&task.id).unwrap().unwrap(),
+            successor_lease
+        );
+
+        let blocked = block(&passed.session).unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert_eq!(blocked.blocked_reason, Some(BlockedReason::WorkerReport));
+        assert_eq!(fail(&passed.session).unwrap().status, TaskStatus::Failed);
+        let checklist = db.task_state(&task.id).unwrap().unwrap().checklist;
+        assert_eq!(
+            checklist.items[0].status,
+            super::super::checklist::ChecklistStatus::Pending
+        );
+    }
+
+    #[test]
+    fn deferred_follow_up_reserves_the_slot_without_locking_out_a_returning_handoff() {
+        let db = db();
+        let now = "2026-01-02T00:00:00Z";
+        let first = task("first");
+        db.create_task(&first).unwrap();
+        let first = db.claim_task_for_dispatch(&first.id, now).unwrap();
+        for id in ["a", "b"] {
+            agent(&db, id);
+        }
+        db.add_task_agent_full("first", "a", "implementer", Some(&first.session_id), "", "active", now).unwrap();
+        db.add_task_agent_full("first", "b", "collaborator", Some("seat-b"), "", "waiting", now).unwrap();
+        db.open_turn("first", "a", &first.session_id, "", now).unwrap();
+
+        let mut next = task("next");
+        next.session_id = first.session_id.clone();
+        next.status = TaskStatus::Blocked;
+        next.blocked_reason = Some(BlockedReason::Dependency);
+        db.create_deferred_task_follow_up(&next, &[], &Default::default(), "first").unwrap();
+        let pass = |from: &str, to: &str| crate::members::pass_turn(
+            &db,
+            &db.get_task("first").unwrap().unwrap(),
+            to,
+            &super::super::handoffs::Handover {
+                id: format!("handoff-{from}"),
+                task_id: "first".into(),
+                from_agent: from.into(),
+                to_agent: to.into(),
+                done: "checks".into(),
+                next: "continue".into(),
+                risks: String::new(),
+                files: vec![],
+                created_at: now.into(),
+                acked_at: None,
+            },
+            now,
+        );
+
+        assert_eq!(pass("a", "b").unwrap().session, "seat-b");
+        assert_eq!(db.claim_task_for_dispatch("next", now).unwrap().status, TaskStatus::Blocked);
+        let mut unrelated = task("unrelated");
+        unrelated.session_id = first.session_id.clone();
+        assert!(matches!(db.create_task(&unrelated), Err(StoreError::SessionAssigned { .. })));
+        assert_eq!(pass("b", "a").unwrap().session, first.session_id);
+        assert_eq!(db.get_task("first").unwrap().unwrap().reporting_session.as_deref(),
+                   Some(first.session_id.as_str()));
+        assert_eq!(db.current_lease("first").unwrap().unwrap().agent_id, "a");
+        assert_eq!(db.open_turn_of("first").unwrap().unwrap().session_id, first.session_id);
+
+        db.complete_task("first", TaskStatus::Done, TaskResult::default(), now).unwrap();
+        assert_eq!(db.unblock_ready_tasks(now).unwrap(), vec!["next"]);
+        assert!(matches!(db.create_task(&unrelated),
+                    Err(StoreError::SessionAssigned { ref task_id, .. }) if task_id == "next"));
+        assert_eq!(db.claim_task_for_dispatch("next", now).unwrap().reporting_session,
+                   Some(first.session_id));
+    }
+
+    #[test]
+    fn legacy_queued_tasks_wait_for_the_current_sessions_verdict() {
+        let db = db();
+        let now = "2026-01-02T00:00:00Z";
+        db.create_task(&task("first")).unwrap();
+        db.create_task(&task("later")).unwrap();
+        // Simulate pre-upgrade rows. Never delete or move such work silently.
+        db.with_connection(|c| {
+            c.execute("UPDATE tasks SET session_id='s-first' WHERE id='later'", [])
+        })
+        .unwrap();
+        assert!(
+            db.claim_task_for_dispatch_with_attempt("first", now)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        db.update_task_in("first", now, |t| t.status = TaskStatus::InReview)
+            .unwrap();
+        let (t, attempt) = db
+            .claim_task_for_dispatch_with_attempt("later", now)
+            .unwrap();
+        assert_eq!(t.status, TaskStatus::Todo);
+        assert!(attempt.is_none());
+        assert_eq!(
+            db.open_task_of_session("s-first").unwrap().unwrap().id,
+            "first"
+        );
+        db.move_task("first", TaskStatus::Done, "accepted", now)
+            .unwrap();
+        assert!(
+            db.claim_task_for_dispatch_with_attempt("later", now)
+                .unwrap()
+                .1
+                .is_some()
+        );
+    }
+
     #[test]
     fn a_tasks_profile_survives_create_and_update() {
         let db = db();
@@ -2583,7 +3460,7 @@ mod tests {
         .unwrap();
         let after_plan = get().last_progress_at.unwrap();
         assert_ne!(after_plan, "2026-01-01T00:00:01Z");
-        db.touch_session_progress("s1", "2030-01-01T00:00:00Z")
+        db.touch_session_progress("s-t1", "2030-01-01T00:00:00Z")
             .unwrap();
         assert_eq!(
             get().last_progress_at.as_deref(),
@@ -3350,7 +4227,7 @@ mod tests {
                 id.into(),
                 id.into(),
                 "d".into(),
-                "s".into(),
+                format!("s-{id}"),
                 0,
                 "2026-01-01T00:00:00Z".into(),
             );
@@ -3431,7 +4308,7 @@ mod tests {
                 id.into(),
                 format!("Task {id}"),
                 "desc".into(),
-                "s1".into(),
+                format!("s-{id}"),
                 0,
                 "2026-01-01T00:00:00Z".into(),
             );
@@ -3441,7 +4318,7 @@ mod tests {
                 id,
                 "a1",
                 "implementer",
-                Some("sess-1"),
+                Some(&format!("seat-{id}")),
                 "",
                 seat_status,
                 "2026-01-01T00:00:00Z",

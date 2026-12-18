@@ -9,7 +9,9 @@
 mod agents;
 pub mod attention;
 pub mod board;
+pub mod checklist;
 mod consumed;
+pub(crate) mod checklist_notice;
 pub mod direct;
 mod events;
 pub mod groups;

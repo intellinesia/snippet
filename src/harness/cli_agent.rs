@@ -3256,6 +3256,7 @@ impl CodingHarness {
                     let Some(input) = input else { break };
                     save_at = None;
                     let (input, source) = input.unwrap_source();
+                    let Some(input)=self.checklist_input(&state,input, pending_approval.is_none() && !lane_prompt_shown && process.is_some()) else {continue};
                     match input {
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             let text = text.trim().to_string();
