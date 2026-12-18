@@ -580,17 +580,19 @@ pub(crate) async fn set_agent_color(
     }
 }
 
+const MAX_EXPLICIT_CHARACTER: u8 = 46;
+
 pub(crate) fn normalize_agent_character(raw: Option<&str>) -> Result<Option<String>, &'static str> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let valid = trimmed.len() == 2
         && trimmed.bytes().all(|b| b.is_ascii_digit())
-        && matches!(trimmed.parse::<u8>(), Ok(1..=36));
+        && matches!(trimmed.parse::<u8>(), Ok(1..=MAX_EXPLICIT_CHARACTER));
     if valid {
         Ok(Some(trimmed.to_string()))
     } else {
-        Err("character must be 01..36")
+        Err("character must be 01..46")
     }
 }
 
