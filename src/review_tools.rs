@@ -146,7 +146,7 @@ pub fn submit_for_review(
         .hold_task_report(
             &task.id,
             now,
-            ctx.durable_session_id().unwrap_or_default(),
+            crate::mission_tools::checklist_reporter(ctx),
             checklist_revision,
             &PendingReport {
                 summary: summary.into(),
@@ -236,7 +236,7 @@ pub fn supersede_report(
         .hold_task_report(
             &task.id,
             now,
-            ctx.durable_session_id().unwrap_or_default(),
+            crate::mission_tools::checklist_reporter(ctx),
             checklist_revision,
             &PendingReport {
                 summary: summary.into(),
@@ -874,12 +874,30 @@ mod tests {
             .with_durable_session_id(crate::lead::SESSION_ID)
             .with_agent_id(crate::lead::SESSION_ID)
             .with_store_path(dir.path().join("snippet.db"));
+        let lane = worker.clone().with_lane_origin("s1", "lane");
         let list = TaskChecklist::new(&["Confirm the receipt".into()], "t").unwrap();
         let item_id = list.items[0].id.clone();
         store
             .modify_task_state("rv1", "t", |s| s.checklist = list)
             .unwrap();
         let report = |rev| json!({"task_id":"rv1","status":"done","summary":"Receipt verified","checklist_revision":rev});
+        let negative_report =
+            |status| json!({"task_id":"rv1","status":status,"summary":"Service unreachable"});
+
+        for status in ["blocked", "failed"] {
+            let err = ReportMissionTask
+                .execute(&lane, negative_report(status))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("lane cannot report"), "{err}");
+            assert!(
+                ReportMissionTask
+                    .execute(&lead, negative_report(status))
+                    .await
+                    .is_err()
+            );
+        }
 
         let err = ReportMissionTask
             .execute(&worker, report(1))
@@ -909,6 +927,12 @@ mod tests {
         let rev = list.revision;
         assert!(ReportMissionTask.execute(&worker, report(1)).await.is_err());
         assert!(ReportMissionTask.execute(&lead, report(rev)).await.is_err());
+        let err = ReportMissionTask
+            .execute(&lane, report(rev))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lane cannot report"), "{err}");
         assert!(
             store
                 .move_task("rv1", TaskStatus::Done, "Can't skip reporting", "t2")
@@ -929,6 +953,18 @@ mod tests {
             Some(rev)
         );
         assert!(ReportMissionTask.execute(&worker, report(1)).await.is_err());
+        for status in ["blocked", "failed"] {
+            let err = ReportMissionTask
+                .execute(&worker, negative_report(status))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("already with its verifier"), "{err}");
+        }
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
         assert_eq!(
             store
                 .task_state("rv1")

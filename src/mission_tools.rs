@@ -4,9 +4,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::coordination::{
-    HandoffMode, NotificationMarker, Task, TaskResult, TaskStatus, types::CoordinationEvent,
-};
+use crate::coordination::{HandoffMode, Task, TaskResult, TaskStatus, types::CoordinationEvent};
 use crate::lead;
 use crate::llm::NativeToolDefinition;
 use crate::session::{
@@ -5069,6 +5067,14 @@ fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<St
         .join("\n"))
 }
 pub struct ReportMissionTask;
+
+/// A delegated lane may share its parent session's durable ID, but its
+/// authority cannot be used to report the parent’s checklist.
+pub(crate) fn checklist_reporter(ctx: &ToolContext) -> Option<&str> {
+    ctx.durable_session_id()
+        .filter(|_| ctx.lane_origin().is_none())
+}
+
 #[async_trait]
 impl Tool for ReportMissionTask {
     fn definition(&self) -> NativeToolDefinition {
@@ -5127,13 +5133,6 @@ impl Tool for ReportMissionTask {
             let state = store
                 .task_state(&current.id)
                 .map_err(|e| ToolError::msg(e.to_string()))?;
-            if ctx.lane_origin().is_some()
-                && state.as_ref().is_some_and(|s| !s.checklist.untouched())
-            {
-                return Err(ToolError::msg(
-                    "A lane cannot report its parent session's checklist.",
-                ));
-            }
             let requires_gate =
                 state.is_some_and(|s| s.requires_human_verdict() || !s.checklist.untouched());
             if !is_mc || requires_gate {
@@ -5185,18 +5184,16 @@ impl Tool for ReportMissionTask {
                 artifacts: args.artifacts.into_iter().map(PathBuf::from).collect(),
                 authoritative: true,
             };
-            let saved = if status == TaskStatus::Done {
-                store.complete_reported_task(
+            let saved = store
+                .complete_reported_task(
                     &args.task_id,
+                    status,
                     result,
                     &now,
-                    caller,
+                    checklist_reporter(ctx),
                     args.checklist_revision,
                 )
-            } else {
-                store.complete_task(&args.task_id, status, result, &now)
-            }
-            .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
+                .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
             // Do not close the worker's turn when its report was refused.
             if let Some(workspace) = crate::members::task_workspace(&store, &saved) {
                 crate::members::close_turn(&store, &saved, &workspace, &now);
@@ -5204,18 +5201,7 @@ impl Tool for ReportMissionTask {
             saved
         } else {
             store
-                .update_task_by(&args.task_id, &now, "report", |task| {
-                    task.status = status;
-                    task.blocked_reason = Some(crate::coordination::BlockedReason::WorkerReport);
-                    let target = task.notification_target();
-                    task.notifications.push(NotificationMarker {
-                        target,
-                        kind: "blocked".into(),
-                        message: summary,
-                        delivered: false,
-                        origin_reported: false,
-                    });
-                })
+                .block_reported_task(&args.task_id, &now, checklist_reporter(ctx), summary)
                 .map_err(|e| ToolError::msg(format!("update task: {e}")))?
         };
         announce_report(
