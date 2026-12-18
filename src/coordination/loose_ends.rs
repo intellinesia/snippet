@@ -299,6 +299,17 @@ fn linked_task_outcome(
     }
 }
 
+/// A returned thread starts a new cycle, and attention skips any thread with two chases.
+fn reset_open_thread_ask_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE open_threads SET chases=0,asked_message=NULL,asked_at=NULL,chase_due_at=NULL,reply_message=NULL,
+           queued_at=NULL,next_attempt_at=NULL,park_reason=NULL
+         WHERE id=?1 AND kind='thread'",
+        [id],
+    )?;
+    Ok(())
+}
+
 fn insert_open_thread_note_tx(
     tx: &rusqlite::Transaction<'_>,
     item: &OpenThread,
@@ -1558,7 +1569,6 @@ impl Store {
                 let rows = tx.execute(
                     "UPDATE open_threads SET state=?4,phase=?5,task_id=CASE WHEN ?6 THEN NULL ELSE task_id END,
                        task_fulfills=CASE WHEN ?6 THEN 0 ELSE task_fulfills END,completion_note=COALESCE(?7,completion_note),next_check_at=?8,cycle=?9,
-                       checks=CASE WHEN ?6 THEN 0 ELSE checks END,
                        check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=version+1,updated_at=?10
                      WHERE id=?1 AND owner=?2 AND version=?3 AND task_id=?11 AND state='tasked' AND kind='thread'",
                     params![
@@ -1578,6 +1588,9 @@ impl Store {
                 if rows != 1 {
                     tx.commit()?;
                     return Ok(false);
+                }
+                if detach {
+                    reset_open_thread_ask_tx(&tx, &item.id)?;
                 }
                 retire_open_thread_check_tx(&tx, &item, &now)?;
                 tx.execute(
@@ -1687,6 +1700,9 @@ impl Store {
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            if state == "open" {
+                reset_open_thread_ask_tx(&tx, id)?;
             }
             retire_open_thread_check_tx(&tx, &old, &now)?;
             tx.execute(
