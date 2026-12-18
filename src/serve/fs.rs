@@ -656,7 +656,7 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
         );
     }
     // Targeted upload into a directory under the original filename, or (default)
-    // a temp dir with a generated name (for chat attachments).
+    // daemon scratch storage with a generated name (for chat attachments).
     let path = if let Some(dir) = req.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let name = req
             .name
@@ -678,8 +678,17 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
             )
                 .into_response();
         }
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let stored =
+            std::fs::create_dir_all(dir).and_then(|_| crate::scratch::write_new(&p, &bytes));
+        if let Err(e) = stored {
+            let status = if crate::scratch::is_no_space(&e) {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return api_error(status, format!("upload to {} failed: {e}", p.display()));
         }
         p
     } else {
@@ -688,17 +697,22 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
             .as_deref()
             .and_then(|n| std::path::Path::new(n).extension())
             .and_then(|e| e.to_str())
-            .filter(|e| e.len() <= 5)
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
             .unwrap_or("png");
-        let dir = std::env::temp_dir().join("snippet-uploads");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        match crate::scratch::store_upload(&bytes, ext) {
+            Ok(path) => path,
+            Err(e) => {
+                let status = if e.no_space {
+                    StatusCode::INSUFFICIENT_STORAGE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return api_error(status, e.message);
+            }
         }
-        dir.join(format!("{}.{ext}", uuid::Uuid::new_v4().simple()))
     };
-    if let Err(e) = std::fs::write(&path, &bytes) {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
     Json(serde_json::json!({"path": path.display().to_string(), "size": bytes.len()}))
         .into_response()
 }

@@ -27,6 +27,9 @@ pub(crate) async fn due_loop(d: Shared) {
         {
             alert_lead(&d, &body).await;
         }
+        if sweeps % 600 == 0 {
+            tokio::task::spawn_blocking(crate::scratch::sweep_all);
+        }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
         }
