@@ -227,6 +227,13 @@ fn machine_hostname() -> String {
 
 type Shared = Arc<Daemon>;
 
+// A stale task brief is acknowledged; a delivery failure must stay retryable.
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryOutcome {
+    Delivered,
+    Stale,
+}
+
 static LIVE_DAEMON: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
 
 pub(crate) fn live_daemon() -> Option<&'static Shared> {
@@ -1050,7 +1057,7 @@ impl Daemon {
     }
 
     pub(crate) async fn deliver(&self, id: &str, input: LoopInput) {
-        self.deliver_guarded(id, input, None).await;
+        let _ = self.deliver_guarded(id, input, None).await;
     }
 
     fn task_delivery_current(
@@ -1067,9 +1074,18 @@ impl Daemon {
         }))
     }
 
-    async fn deliver_guarded(&self, id: &str, input: LoopInput, task_id: Option<&str>) {
-        if task_id.is_some_and(|task| !self.task_delivery_current(task, id).unwrap_or(false)) {
-            return;
+    async fn deliver_guarded(
+        &self,
+        id: &str,
+        input: LoopInput,
+        task_id: Option<&str>,
+    ) -> Result<DeliveryOutcome, String> {
+        if let Some(task) = task_id
+            && !self
+                .task_delivery_current(task, id)
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(DeliveryOutcome::Stale);
         }
         match input.inner() {
             LoopInput::Unqueue(queue_id) | LoopInput::SteerQueued(queue_id) => {
@@ -1096,14 +1112,20 @@ impl Daemon {
             None => inner,
         };
         let mut sessions = self.sessions.lock().await;
-        if task_id.is_some_and(|task| !self.task_delivery_current(task, id).unwrap_or(false)) {
-            return;
+        if let Some(task) = task_id
+            && !self
+                .task_delivery_current(task, id)
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(DeliveryOutcome::Stale);
         }
         if let Some(s) = sessions.get(id)
             && !s.join.is_finished()
         {
-            let _ = s.input_tx.send(input);
-            return;
+            s.input_tx
+                .send(input)
+                .map_err(|_| format!("session `{id}` closed before input delivery"))?;
+            return Ok(DeliveryOutcome::Delivered);
         }
         // The resident loop isn't alive — e.g. after a daemon restart, before this
         // session has been activated this run. Revive it, then deliver the input.
@@ -1119,11 +1141,11 @@ impl Daemon {
                     let p = self.resume_profile(id, &sp);
                     (sp, p)
                 }
-                None => return,
+                None => return Err(format!("cannot locate session `{id}`")),
             },
         };
         let Some(state) = read_session_meta(&sp) else {
-            return;
+            return Err(format!("cannot read session `{id}` metadata"));
         };
         let initial =
             if state.pending_question.is_some() || matches!(input.inner(), LoopInput::Answer(_)) {
@@ -1136,7 +1158,7 @@ impl Daemon {
             };
         let folder = PathBuf::from(&state.workspace);
         if state.workspace.is_empty() || !folder.is_dir() {
-            return;
+            return Err(format!("session `{id}` workspace is unavailable"));
         }
         let cfg = {
             let c = self.config.lock().unwrap();
@@ -1154,9 +1176,13 @@ impl Daemon {
         // Control inputs weren't consumed as the first turn — hand them to the
         // freshly-parked loop so it acts on them (idle-arm compaction, goal, etc.).
         if forward {
-            let _ = handle.input_tx.send(input);
+            handle
+                .input_tx
+                .send(input)
+                .map_err(|_| format!("revived session `{id}` closed before input delivery"))?;
         }
         sessions.insert(id.to_string(), live_from_handle(handle, profile));
+        Ok(DeliveryOutcome::Delivered)
     }
 }
 

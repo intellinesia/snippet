@@ -192,6 +192,12 @@ struct OpenThreadUpdateArgs {
     detail: Option<String>,
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default)]
+    select_artifact: Option<String>,
+    #[serde(default)]
+    artifact_version: Option<u32>,
+    #[serde(default)]
+    artifact_session: Option<String>,
 }
 pub struct OpenThreadUpdate;
 #[async_trait]
@@ -199,9 +205,9 @@ impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_update".into(),
-            description: "Update an Open Thread using its current version: mark done, snooze the next check, link a task, edit title/detail, or pass it to another agent desk with owner=.".into(),
+            description: "Update an Open Thread using its current version: mark done, snooze the next check, link a task, select the exact deliverable with select_artifact + artifact_version before sharing, edit title/detail, or pass it to another agent desk with owner=.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
                 &["id", "version"],
             ),
         }
@@ -253,6 +259,7 @@ impl Tool for OpenThreadUpdate {
             a.task_id.is_some(),
             a.title.is_some() || a.detail.is_some(),
             a.owner.is_some(),
+            a.select_artifact.is_some(),
         ]
         .into_iter()
         .filter(|v| *v)
@@ -264,7 +271,46 @@ impl Tool for OpenThreadUpdate {
                 "loose.update requires exactly one operation; done requires reason, Drop is user-only",
             ));
         }
+        if a.select_artifact.is_none()
+            && (a.artifact_version.is_some() || a.artifact_session.is_some())
+        {
+            return Ok(ToolResult::error(
+                "artifact_version and artifact_session require select_artifact",
+            ));
+        }
+        let output = if let Some(id) = a.select_artifact.as_deref() {
+            desk_agent(ctx)?;
+            let own = ctx
+                .durable_session_id()
+                .ok_or_else(|| ToolError::msg("a desk session is required"))?;
+            let session = artifact_source(ctx, own, a.artifact_session.as_deref())?;
+            let version = a.artifact_version.filter(|n| *n > 0).ok_or_else(|| {
+                ToolError::msg("select_artifact requires its positive artifact_version")
+            })?;
+            if !crate::artifacts::get(&session, id)
+                .is_some_and(|a| a.versions.iter().any(|v| v.n == version))
+            {
+                return Err(ToolError::msg(
+                    "selected artifact version not found in this session",
+                ));
+            }
+            Some(json!({"session":session, "id":id, "version":version}))
+        } else {
+            None
+        };
         match ctx.store().and_then(|s| {
+            if let Some(selected) = &output {
+                return s.edit_open_thread_with_output(
+                    &a.id,
+                    owner,
+                    a.version,
+                    None,
+                    None,
+                    Some(selected),
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
+            }
             if let Some(dest) = a.owner.as_deref() {
                 return s
                     .pass_open_thread_owner(
@@ -3214,7 +3260,7 @@ impl Tool for ShareArtifactTool {
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
                     "note": {"type": "string"},
                     "session": {"type": "string"},
-                    "request_id": {"type":"string","description":"Open Thread from loose.track; records delivery and closes it atomically in its original chat"},
+                    "request_id": {"type":"string","description":"Open Thread from loose.track; select the intended output with loose.update before sharing; records delivery and closes it atomically in its original chat"},
                     "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
                 }),
                 &["to"],
@@ -5945,6 +5991,42 @@ mod tests {
             crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
         let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
             "request_id":request, "note":"The APK is ready."});
+        // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let selection = OpenThreadUpdate.execute(&ctx, json!({
+            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_version":built.version
+        })).await.unwrap();
+        assert_eq!(selection.value["status"], "success", "{}", selection.value);
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, "a real but different deliverable").unwrap();
+        let other = crate::artifacts::present(&session, &other, Some("Notes"), None, None).unwrap();
+        let mut wrong_file = send.clone();
+        wrong_file["artifact_id"] = json!(other.artifact.id);
+        wrong_file["version"] = json!(other.version);
+        assert!(ShareArtifactTool.execute(&ctx, wrong_file).await.is_err());
+        std::fs::write(&apk, "another real APK version").unwrap();
+        let later = crate::artifacts::present(
+            &session,
+            &apk,
+            Some("Android APK"),
+            Some(&built.artifact.id),
+            None,
+        )
+        .unwrap();
+        assert_ne!(built.version, later.version);
+        let mut wrong_existing_version = send.clone();
+        wrong_existing_version["version"] = json!(later.version);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_existing_version)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
         let mut wrong_chat = send.clone();
         wrong_chat["to"] = json!("human");
         assert!(ShareArtifactTool.execute(&ctx, wrong_chat).await.is_err());

@@ -42,6 +42,8 @@ pub struct OpenThread {
     pub next_attempt_at: Option<String>,
     #[serde(default)]
     pub require_artifact_delivery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_artifact: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,9 +90,12 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
         park_reason: r.get(26)?,
         next_attempt_at: r.get(27)?,
         require_artifact_delivery: r.get(28)?,
+        selected_artifact: r
+            .get::<_, Option<String>>(29)?
+            .and_then(|v| serde_json::from_str(&v).ok()),
     })
 }
-pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at,require_artifact_delivery FROM open_threads";
+pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at,require_artifact_delivery,CASE WHEN json_extract(selected_artifact_json,'$.cycle')=cycle AND json_extract(selected_artifact_json,'$.owner')=owner THEN json_extract(selected_artifact_json,'$.output') END FROM open_threads";
 
 fn retire_open_thread_check_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -497,6 +502,12 @@ impl Store {
             if !replay && !matches!(item.state.as_str(), "open" | "asked" | "tasked") {
                 return Err(invalid());
             }
+            let identity = serde_json::json!({"session":artifact["session"], "id":artifact["id"], "version":artifact["version"]});
+            if !replay && item.selected_artifact.as_ref() != Some(&identity) {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "This request is bound to a different output, or no output has been selected. Select the intended version with loose.update before sharing.".into(),
+                ));
+            }
             let proposed = super::types::CoordinationEvent {
                 event_id: Uuid::new_v4().to_string(),
                 thread_id: thread_id.to_owned(),
@@ -520,12 +531,15 @@ impl Store {
                 created_at: now.clone(),
             };
             let saved = super::events::append_event_tx(&tx, &proposed)?;
+            let prior = &saved.payload["artifact"];
+            if super::unsend::is_unsent(&saved.payload)
+                || saved.event_type != event_type || saved.causation_id.as_deref() != Some(origin)
+                || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
+            {
+                return Err(invalid());
+            }
             if replay {
-                let prior = &saved.payload["artifact"];
-                if item.settled_link.as_deref() != Some(&saved.event_id)
-                    || super::unsend::is_unsent(&saved.payload)
-                    || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
-                {
+                if item.settled_link.as_deref() != Some(&saved.event_id) {
                     return Err(invalid());
                 }
                 tx.commit()?;
@@ -869,6 +883,20 @@ impl Store {
         key: &str,
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
+        self.edit_open_thread_with_output(id, owner, version, title, detail, None, key, now)
+    }
+
+    pub(crate) fn edit_open_thread_with_output(
+        &self,
+        id: &str,
+        owner: &str,
+        version: i64,
+        title: Option<&str>,
+        detail: Option<&str>,
+        output: Option<&serde_json::Value>,
+        key: &str,
+        now: &str,
+    ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
         if title.is_some_and(|t| t.trim().is_empty()) {
             return Err(StoreError::InvalidInput("title must not be empty".into()));
@@ -877,8 +905,8 @@ impl Store {
             let tx = c.unchecked_transaction()?;
             let old: Option<OpenThread> = tx
                 .query_row(
-                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND kind='thread'"),
-                    params![id, owner, version],
+                    &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND (state='open' OR (?4 AND require_artifact_delivery=1 AND state IN ('asked','tasked'))) AND kind='thread'"),
+                    params![id, owner, version, output.is_some()],
                     row,
                 )
                 .optional()?;
@@ -886,9 +914,13 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             };
+            if output.is_some() && !old.require_artifact_delivery {
+                return Err(rusqlite::Error::InvalidParameterName("not an artifact request".into()));
+            }
+            let binding = output.map(|o| serde_json::json!({"owner":owner, "cycle":old.cycle, "output":o}).to_string());
             let n = tx.execute(
-                "UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),version=version+1,updated_at=?6 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
-                params![id, owner, version, title.map(str::trim), detail, now],
+                "UPDATE open_threads SET title=COALESCE(?4,title),detail=COALESCE(?5,detail),selected_artifact_json=COALESCE(?7,selected_artifact_json),version=version+1,updated_at=?6 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
+                params![id, owner, version, title.map(str::trim), detail, now, binding],
             )?;
             if n != 1 {
                 tx.commit()?;
@@ -928,8 +960,8 @@ impl Store {
                 }
             }
             tx.execute(
-                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'edit',?5,?6)",
-                params![id, version + 1, old.cycle, owner, now, key],
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,?7,?5,?6)",
+                params![id, version + 1, old.cycle, owner, now, key, if output.is_some() { "select_artifact" } else { "edit" }],
             )?;
             let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;

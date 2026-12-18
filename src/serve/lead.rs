@@ -521,8 +521,13 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         release_failed_claim(d, &task, &error)?;
         return Err(error);
     }
-    d.deliver_guarded(&session_id, LoopInput::UserMessage(text), Some(task_id))
-        .await;
+    if let Err(error) = d
+        .deliver_guarded(&session_id, LoopInput::UserMessage(text), Some(task_id))
+        .await
+    {
+        release_failed_claim(d, &task, &error)?;
+        return Err(error);
+    }
     if !d
         .task_delivery_current(task_id, &session_id)
         .map_err(|err| err.to_string())?
@@ -909,6 +914,9 @@ fn release_failed_claim(d: &Daemon, task: &Task, error: &str) -> Result<(), Stri
     let now = chrono::Utc::now().to_rfc3339();
     d.store
         .update_task_by(&task.id, &now, "dispatch", |t| {
+            if t.status != TaskStatus::InProgress || t.reporting_session != task.reporting_session {
+                return;
+            }
             t.dispatch_failures += 1;
             t.reporting_session = None;
             if t.dispatch_failures >= MAX_DISPATCH_FAILURES {

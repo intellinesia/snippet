@@ -22,6 +22,29 @@ fn test_daemon() -> Daemon {
     }
 }
 
+#[tokio::test]
+async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
+    let daemon = test_daemon();
+    let input = || LoopInput::UserMessage("test brief".into());
+    assert_eq!(
+        daemon
+            .deliver_guarded("not-a-session", input(), Some("no-longer-active"))
+            .await
+            .unwrap(),
+        DeliveryOutcome::Stale,
+    );
+    daemon
+        .store
+        .with_connection(|c| c.execute_batch("ALTER TABLE tasks RENAME TO unavailable_tasks"))
+        .unwrap();
+    assert!(
+        daemon
+            .deliver_guarded("not-a-session", input(), Some("no-longer-active"))
+            .await
+            .is_err()
+    );
+}
+
 #[test]
 fn session_event_page_returns_bounded_backward_cursor() {
     let events = vec![

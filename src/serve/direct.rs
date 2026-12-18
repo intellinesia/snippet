@@ -1809,16 +1809,14 @@ async fn deliver_direct(
                 else {
                     return Ok(());
                 };
-                if d.task_delivery_current(task_id, &session_id)
-                    .map_err(|err| err.to_string())?
-                {
-                    d.deliver_guarded(
-                        &session_id,
-                        LoopInput::UserMessage(body.to_string()),
-                        Some(task_id),
-                    )
-                    .await;
-                }
+                // An obsolete brief may be acknowledged, but a transient failure must
+                // reach record_direct_delivery_failure rather than mark_direct_delivered.
+                d.deliver_guarded(
+                    &session_id,
+                    LoopInput::UserMessage(body.to_string()),
+                    Some(task_id),
+                )
+                .await?;
                 return Ok(());
             }
             Some(_) => {
