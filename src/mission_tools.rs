@@ -4842,7 +4842,7 @@ impl Tool for RegisterAgent {
                     "identity": {"type": "string", "description": "identity.md in markdown: who the agent is, its mandate, how it works, what it checks, how it reports"},
                     "profile": {"type": "string", "description": "optional; the inference profile this agent always works on, exactly as snippet tool list_profiles names it: cheaper for routine work, stronger for hard reasoning. Omit to keep the current one."},
                     "nickname": {"type": "string", "description": "optional; a short name shown instead of the display name, if the user asked for one."},
-                    "character": {"type": "string", "description": "optional; avatar id 01..36, if the user picked one."}
+                    "character": {"type": "string", "description": "optional; avatar id 01..46, if the user picked one."}
                 }),
                 &["id", "display_name", "identity"],
             ),
