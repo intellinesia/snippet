@@ -4,8 +4,9 @@
 //! Board rows are NARRATIVE; durable work lives in `tasks`, which owns dispatch
 //! and the task board. The board is how an agent recalls its own history.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{Store, StoreError};
 
@@ -155,6 +156,55 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> Result<BoardEntry, rusqlite::Error
     })
 }
 
+fn insert_board_entry(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    kind: BoardEntryKind,
+    entry: &NewBoardEntry<'_>,
+    folder: Option<&str>,
+    source: Option<&str>,
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO agent_board
+         (agent_id, kind, session_id, workspace, summary, correlation_id, created_at, folder, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            agent_id, kind.as_str(), entry.session_id, entry.workspace, entry.summary,
+            entry.correlation_id, entry.created_at, folder, source,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn board_changed(agent: &str, task: Option<&str>) {
+    crate::session::emit_device_event(serde_json::json!({
+        "kind": "agent_board",
+        "agent": agent,
+        "correlation_id": task,
+    }));
+}
+
+/// Only recover the chat from a genuine desk event acknowledged by task.start.
+/// If a batch represented several chats, do not guess which one owns the result.
+fn plan_finding_origin(
+    conn: &rusqlite::Connection,
+    desk: &str,
+    task: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let Some(task) = task else { return Ok(None) };
+    let mut query = conn.prepare(
+        "SELECT DISTINCT b.id FROM desk_inbox d
+         JOIN board_threads b ON b.id=COALESCE(d.reply_thread,d.thread_id)
+         JOIN board_participants p ON p.thread_id=b.id AND p.actor_kind='agent' AND p.actor_id=d.agent_id
+         WHERE d.agent_id=?1 AND d.settled_via='task.start' AND d.settled_link=?2
+           AND b.scope IN ('direct','group') LIMIT 2",
+    )?;
+    let matches: Vec<String> = query
+        .query_map(params![desk, task], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((matches.len() == 1).then(|| matches[0].clone()))
+}
+
 impl Store {
     /// Append one row to an agent's board.
     ///
@@ -170,31 +220,122 @@ impl Store {
             .workspace
             .filter(|w| !w.trim().is_empty())
             .map(project_of);
+        let source = crate::review_limits::source();
         let id = self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO agent_board
-                 (agent_id, kind, session_id, workspace, summary, correlation_id, created_at, folder, source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    agent_id,
-                    kind.as_str(),
-                    entry.session_id,
-                    entry.workspace,
-                    entry.summary,
-                    entry.correlation_id,
-                    entry.created_at,
-                    folder,
-                    crate::review_limits::source(),
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
+            insert_board_entry(conn, agent_id, kind, entry, folder.as_deref(), source)
         })?;
-        crate::session::emit_device_event(serde_json::json!({
-            "kind": "agent_board",
-            "agent": agent_id,
-            "correlation_id": entry.correlation_id,
-        }));
+        board_changed(agent_id, entry.correlation_id);
         Ok(id)
+    }
+
+    /// A plan-changing observation is preserved on the owning desk's board and
+    /// wakes that desk, not the requester. Receipt and wake commit together.
+    pub(crate) fn record_plan_finding(
+        &self,
+        session: &str,
+        workspace: &str,
+        finding: &str,
+        now: &str,
+    ) -> Result<(i64, String), StoreError> {
+        let session = crate::conversations::canonical_session_id(session);
+        if crate::lead::is_session_id(&session)
+            || crate::session::is_inbox_session_id(&session)
+            || crate::session::is_lane_session_id(&session)
+        {
+            return Err(StoreError::InvalidInput(
+                "a plan finding needs a desk-owned work session".into(),
+            ));
+        }
+        let now = super::loose_ends::norm(now)?;
+        let folder = (!workspace.trim().is_empty()).then(|| project_of(workspace));
+        let receipt = self.with_connection(|conn| {
+            // A second tool retry/daemon process must see both halves or neither.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT s.agent_id FROM sessions s JOIN agents a ON a.id=s.agent_id
+                 WHERE s.id=?1 AND s.managed_by='agent' AND s.role='standard'
+                   AND s.settled_at IS NULL AND a.kind='worker' AND a.status='active'
+                   AND a.id <> ?2",
+                    params![session, crate::lead::SESSION_ID],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(owner) = owner else { return Ok(None) };
+            let task: Option<String> = tx
+                .query_row(
+                    "SELECT t.id FROM tasks t
+                 WHERE t.status IN ('in_progress','blocked','in_review')
+                   AND (t.reporting_session=?1 OR EXISTS(
+                       SELECT 1 FROM task_agents ta
+                       WHERE ta.task_id=t.id AND ta.agent_id=?2 AND ta.work_session_id=?1
+                         AND ta.removed_at IS NULL AND ta.status IN ('active','parked')))
+                 ORDER BY t.created_at DESC, t.id LIMIT 1",
+                    params![session, owner],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let hash =
+                |v: serde_json::Value| format!("{:x}", Sha256::digest(v.to_string().as_bytes()));
+            // Stable even when the pending event was coalesced or acknowledged.
+            let source = format!(
+                "plan-finding:{}",
+                hash(serde_json::json!([session, task, finding]))
+            );
+            let prior: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM agent_board WHERE agent_id=?1 AND source=?2",
+                    params![owner, source],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = prior {
+                tx.commit()?;
+                return Ok(Some((id, owner, task, false)));
+            }
+
+            let id = insert_board_entry(
+                &tx,
+                &owner,
+                BoardEntryKind::Progress,
+                &NewBoardEntry {
+                    session_id: Some(&session),
+                    workspace: Some(workspace),
+                    summary: finding,
+                    correlation_id: task.as_deref(),
+                    created_at: &now,
+                },
+                folder.as_deref(),
+                Some(&source),
+            )?;
+            let origin = plan_finding_origin(&tx, &owner, task.as_deref())?;
+            super::desk_inbox::enqueue_plan_finding_tx(
+                &tx,
+                &owner,
+                &session,
+                &format!("plan-finding:{}", hash(serde_json::json!([session, task]))),
+                origin.as_deref(),
+                task.as_deref(),
+                id,
+                finding,
+                &now,
+            )?;
+            super::slots::mark_session_progress_reported_tx(&tx, &session, &now)?;
+            tx.commit()?;
+            Ok(Some((id, owner, task, true)))
+        })?;
+        let Some((id, owner, task, created)) = receipt else {
+            return Err(StoreError::InvalidInput(
+                "a plan finding needs an active owning desk on this work session".into(),
+            ));
+        };
+        if created {
+            board_changed(&owner, task.as_deref());
+        }
+        Ok((id, owner))
     }
 
     /// An agent's board, newest first, with optional workspace / text / kind

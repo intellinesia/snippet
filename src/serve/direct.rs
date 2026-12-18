@@ -886,6 +886,9 @@ pub(crate) fn desk_events_envelope(
             attrs.push(("overflow", route));
         }
         let mut body = e.summary.clone();
+        if e.kind == crate::coordination::desk_inbox::PLAN_FINDING {
+            body.push_str("\nDecide if the plan should change. This is not a completion report. Only tell the requester in the original chat if it affects them or needs a decision.");
+        }
         if e.kind == "loose_end_review" {
             let candidates = e
                 .payload
@@ -962,11 +965,27 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
             return;
         }
     };
-    for batch in due {
+    for mut batch in due {
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
             continue;
         }
         let mid_turn = desk_mid_turn(d, &crate::session::inbox_session_id(&batch.agent_id));
+        let mut held_findings = Vec::new();
+        if mid_turn {
+            // A plan finding is not a steer or an urgent ask. Hold it even if
+            // other events in this batch must go now or hit the normal hold cap.
+            batch.events.retain(|e| {
+                if e.kind == crate::coordination::desk_inbox::PLAN_FINDING {
+                    held_findings.push(e.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !batch.events.iter().any(|e| e.wake) {
+                continue;
+            }
+        }
         if hold_for_turn_end(mid_turn, &batch.events, now) {
             continue;
         }
@@ -991,7 +1010,12 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 &batch.agent_id,
                 desk_events_envelope(&batch.events, &rosters),
             );
-            let batch_ids: Vec<&str> = batch.events.iter().map(|e| e.id.as_str()).collect();
+            let batch_ids: Vec<&str> = batch
+                .events
+                .iter()
+                .map(|e| e.id.as_str())
+                .chain(held_findings.iter().map(String::as_str))
+                .collect();
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
             if !now_state.is_empty() {
@@ -3448,6 +3472,170 @@ mod tests {
                 "2026-01-01T00:00:00Z",
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_finding_waits_for_owning_desk_and_never_posts_to_the_chat() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        use crate::harness::{HarnessState, HarnessStatus};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join("snippet.db");
+        let mut d = test_daemon();
+        std::sync::Arc::get_mut(&mut d).unwrap().store =
+            crate::store::Store::open_cached(&path).unwrap();
+        let store = &d.store;
+        store.create_agent(&agent("a")).unwrap();
+
+        let task_session = "finding-worker";
+        let desk_session = "inbox-a";
+        let blank = HarnessState::blank("/tmp", None);
+        store
+            .import_session(task_session, "wk", &blank, &Default::default())
+            .unwrap();
+        store
+            .set_session_role(task_session, "standard", Some("a"))
+            .unwrap();
+        store.set_session_managed_by(task_session, "agent").unwrap();
+        working_task(store, "finding-task", task_session);
+        let message = human_says(store, "Follow up on the build", "finding-origin");
+        let stamp = "2026-01-01T00:00:00Z";
+        let intake = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "dm".into(),
+                    thread_id: Some(message.thread_id.clone()),
+                    reply_thread: Some(message.thread_id.clone()),
+                    summary: "Follow up on the build".into(),
+                    ..Default::default()
+                },
+                stamp,
+            )
+            .unwrap();
+        store
+            .ack_desk_events_via("a", &[intake.id], "task.start", Some("finding-task"), stamp)
+            .unwrap();
+        let mut busy = blank.clone();
+        busy.status = HarnessStatus::Running;
+        store
+            .import_session(desk_session, "wk", &busy, &Default::default())
+            .unwrap();
+        let mut desk_rx = fake_session(&d, desk_session).await;
+        let mut lead_rx = fake_session(&d, crate::lead::SESSION_ID).await;
+        let submit = |change: &str| {
+            let req = serde_json::from_value(json!({
+                "session_id":task_session, "tool":"progress.report",
+                "arguments":{
+                    "summary":change,
+                    "finding":{"proof":"verified","evidence":"Restart smoke test failed","open":"Choose the release gate"}
+                }
+            })).unwrap();
+            let d = d.clone();
+            async move {
+                let res = crate::serve::tool_routes::run_tool(State(d), Json(req)).await;
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let first = submit("Retry loses the upload").await;
+        let repeat = submit("  Retry loses the upload  ").await;
+        assert_eq!(first, repeat);
+        submit("Fix belongs in the daemon").await;
+        let open = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].payload["count"], 2);
+        assert_eq!(
+            open[0].reply_thread.as_deref(),
+            Some(message.thread_id.as_str())
+        );
+
+        let later = (chrono::Utc::now() + chrono::Duration::minutes(2)).to_rfc3339();
+        super::present_desk_batches(&d, &later).await;
+        assert!(
+            desk_rx.try_recv().is_err(),
+            "do not steer a desk mid-turn even past normal hold"
+        );
+        // Holding the finding must not swallow a separate ask that needs the desk.
+        let ask = store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "question".into(),
+                    wake: true,
+                    summary: "Decide the build target".into(),
+                    payload: Some(json!({"awaits_reply":true})),
+                    ..Default::default()
+                },
+                stamp,
+            )
+            .unwrap();
+        super::present_desk_batches(&d, &later).await;
+        let LoopInput::UserMessage(other) = desk_rx.try_recv().expect("separate ask is not held")
+        else {
+            panic!("normal ask used an unexpected input type");
+        };
+        assert!(other.contains("Decide the build target"), "{other}");
+        assert!(!other.contains("kind=\"plan_finding\""), "{other}");
+        assert!(
+            !other.contains("plan_finding"),
+            "a held finding must not leak through now-state: {other}"
+        );
+        store.ack_desk_events("a", &[ask.id], &later).unwrap();
+
+        store
+            .import_session(desk_session, "wk", &blank, &Default::default())
+            .unwrap();
+        super::present_desk_batches(&d, &later).await;
+        let LoopInput::UserMessage(text) = desk_rx.try_recv().expect("owning desk got normal wake")
+        else {
+            panic!("plan findings never send an interrupt");
+        };
+        assert!(text.contains("kind=\"plan_finding\""), "{text}");
+        assert!(text.contains("2 plan-changing findings"), "{text}");
+        assert!(text.contains("Fix belongs in the daemon"), "{text}");
+        assert!(
+            text.contains("Evidence (verified): Restart smoke test failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Still open: Choose the release gate"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("reply_thread=\"{}\"", message.thread_id)),
+            "{text}"
+        );
+        assert!(desk_rx.try_recv().is_err());
+        assert!(lead_rx.try_recv().is_err());
+        assert_eq!(
+            store
+                .recent_direct_thread_events(&message.thread_id, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_task("finding-task").unwrap().unwrap().status,
+            crate::coordination::TaskStatus::InProgress
+        );
+        let board = store.read_board("a", &Default::default(), 10).unwrap();
+        assert_eq!(board.iter().filter(|row| row.kind == "progress").count(), 2);
+
+        // Restart recovery re-presents one unresolved inbox row, not two
+        // findings and not another board write.
+        assert_eq!(store.requeue_inflight_desk_events().unwrap(), 1);
+        super::present_desk_batches(&d, &later).await;
+        assert!(matches!(desk_rx.try_recv(), Ok(LoopInput::UserMessage(_))));
+        store
+            .ack_desk_events("a", &[open[0].id.clone()], &later)
+            .unwrap();
+        super::present_desk_batches(&d, &later).await;
+        assert!(desk_rx.try_recv().is_err());
     }
 
     #[tokio::test]

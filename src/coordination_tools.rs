@@ -4694,6 +4694,46 @@ impl Tool for DeskGuideTool {
 #[derive(Deserialize)]
 struct ProgressReportArgs {
     summary: String,
+    finding: Option<PlanFinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanFinding {
+    proof: FindingProof,
+    evidence: String,
+    open: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FindingProof {
+    Verified,
+    Unverified,
+}
+
+impl PlanFinding {
+    fn render(&self, summary: &str) -> Result<String, ToolError> {
+        let (summary, evidence, open) = (summary.trim(), self.evidence.trim(), self.open.trim());
+        for (name, text, max) in [
+            ("summary", summary, 200),
+            ("evidence", evidence, 200),
+            ("open", open, 150),
+        ] {
+            if text.is_empty() || text.chars().count() > max {
+                return Err(ToolError::msg(format!(
+                    "a plan finding needs {name} with 1 to {max} characters"
+                )));
+            }
+        }
+        let proof = match self.proof {
+            FindingProof::Verified => "verified",
+            FindingProof::Unverified => "unverified",
+        };
+        Ok(format!(
+            "{summary}\nEvidence ({proof}): {evidence}\nStill open: {open}"
+        ))
+    }
 }
 
 pub struct ProgressReportTool;
@@ -4702,8 +4742,20 @@ impl Tool for ProgressReportTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "progress_report".into(),
-            description: "Note on your board what changed since your last update: a short delta (done, found, next), never a recap. It never wakes your desk; when the desk must act, message.send it a question or blocker.".into(),
-            input_schema: schema(json!({"summary": {"type": "string"}}), &["summary"]),
+            description: "Short delta to your own desk's board. Only a finding that changes the plan wakes the owning desk; include proof, evidence and what's open. Never posts or completes work. Lanes use ordinary progress only.".into(),
+            input_schema: schema(json!({
+                "summary": {"type": "string", "description":"What changed; no recap."},
+                "finding": {
+                    "type":"object",
+                    "properties":{
+                        "proof":{"type":"string","enum":["verified","unverified"]},
+                        "evidence":{"type":"string","description":"What you checked or observed."},
+                        "open":{"type":"string","description":"What still needs deciding or checking."}
+                    },
+                    "required":["proof","evidence","open"],
+                    "additionalProperties":false
+                }
+            }), &["summary"]),
         }
     }
 
@@ -4726,6 +4778,21 @@ impl Tool for ProgressReportTool {
             ));
         }
         let db = db(ctx)?;
+        if let Some(finding) = args.finding {
+            if lane.is_some() {
+                return Err(ToolError::msg(
+                    "lanes report findings to their parent, not a desk",
+                ));
+            }
+            let body = finding.render(&args.summary)?;
+            let workspace = ctx.workspace_root().display().to_string();
+            let (entry, desk) = db
+                .record_plan_finding(&session, &workspace, &body, &now_rfc3339())
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            return Ok(ToolResult::success(
+                json!({"board_entry": entry, "agent": desk}),
+            ));
+        }
         let desk = crate::coordination::origin::managing_desk(&db, &session)
             .ok_or_else(|| ToolError::msg("no desk manages this session; nothing to report to"))?;
         let summary = match lane.as_deref() {
@@ -7196,5 +7263,89 @@ mod group_round_tool_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn plan_finding_is_owned_and_receipt_rolls_back_on_enqueue_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        db.import_session(
+            "finding",
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        let context = |session: &str| {
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_durable_session_id(session)
+                .with_store_path(dir.path().join("snippet.db"))
+        };
+        let ctx = context("finding");
+        let args = json!({
+            "summary": "The retry loses data",
+            "finding": {"proof":"unverified","evidence":"One restart trace","open":"Reproduce before choosing a fix"},
+            "to": "lead",
+        });
+        let report = ProgressReportTool;
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "human-owned session"
+        );
+        db.set_session_managed_by("finding", "agent").unwrap();
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "legacy implicit owner"
+        );
+        db.set_session_role("finding", "standard", Some("a"))
+            .unwrap();
+        assert!(
+            report
+                .execute(
+                    &context("finding/lanes/l1").with_lane_origin("finding", "l1"),
+                    args.clone()
+                )
+                .await
+                .is_err(),
+            "a lane cannot use its parent's owning desk"
+        );
+        let mut invalid = args.clone();
+        invalid["finding"]["open"] = json!("");
+        assert!(
+            report.execute(&ctx, invalid).await.is_err(),
+            "say what remains open"
+        );
+        db.with_connection(|c| {
+            c.execute_batch(
+            "CREATE TRIGGER fail_finding BEFORE INSERT ON desk_inbox WHEN NEW.kind='plan_finding'
+             BEGIN SELECT RAISE(ABORT,'injected wake write failure'); END;"
+        )
+        })
+        .unwrap();
+        assert!(report.execute(&ctx, args.clone()).await.is_err());
+        assert!(
+            db.read_board("a", &Default::default(), 5)
+                .unwrap()
+                .is_empty()
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_finding"))
+            .unwrap();
+        let first = report.execute(&ctx, args.clone()).await.unwrap();
+        let now = now_rfc3339();
+        assert_eq!(first.value["data"]["agent"], "a");
+        let pending = db.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].reply_thread.is_none(), "do not invent an origin");
+        assert!(
+            db.list_open_desk_events(crate::lead::SESSION_ID, 10)
+                .unwrap()
+                .is_empty()
+        );
+        db.ack_desk_events("a", &[pending[0].id.clone()], &now)
+            .unwrap();
+        assert_eq!(report.execute(&ctx, args).await.unwrap().value, first.value);
+        assert!(db.list_open_desk_events("a", 10).unwrap().is_empty());
+        assert_eq!(db.read_board("a", &Default::default(), 5).unwrap().len(), 1);
     }
 }

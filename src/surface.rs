@@ -540,7 +540,7 @@ const PROGRESS: Surface = Surface {
     acts: &[act(
         "report",
         "progress_report",
-        "what changed since your last update (summary); never wakes the desk.",
+        "quiet delta (summary), or finding when it changes your desk's plan.",
     )],
 };
 
@@ -680,7 +680,7 @@ fn surfaces_for(role: SeatRole) -> &'static [&'static Surface] {
     match role {
         SeatRole::Work => &[
             &PROCESS, &WEB, &PRESENT, &CANVAS, &DELEGATE, &MESSAGE, &READ, &SKILL, &TASK, &WAKE,
-            &CODE, &CALLS, &LOOSE,
+            &CODE, &CALLS, &LOOSE, &PROGRESS,
         ],
         SeatRole::Desk => &[],
         SeatRole::Lane => &[&PROCESS, &WEB, &CANVAS, &SKILL],
