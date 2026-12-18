@@ -253,7 +253,24 @@ fn last_result_ok(state: &HarnessState) -> bool {
     matches!(state.messages.last(), Some(HarnessMessage::ToolResult { content, .. }) if !is_error_result(content))
 }
 
+pub(super) const POLICY_REJECTED: &str = "policy_rejected";
+
 fn execution_error(error: ToolError) -> Value {
+    if let ToolError::PolicyRejected {
+        message,
+        user_message,
+    } = error
+    {
+        return json!({
+            "schema_version": 1,
+            "status": "error",
+            "error": {
+                "code": POLICY_REJECTED,
+                "message": message,
+                "user_message": user_message,
+            }
+        });
+    }
     json!({
         "schema_version": 1,
         "status": "error",
@@ -272,6 +289,9 @@ pub(super) fn enrich_error_result(
     internal_schema: Option<&Value>,
     force_arg_error: bool,
 ) -> Value {
+    if result.pointer("/error/code").and_then(Value::as_str) == Some(POLICY_REJECTED) {
+        return result;
+    }
     let Some(msg) = result
         .pointer("/error/message")
         .and_then(Value::as_str)
@@ -295,13 +315,29 @@ pub(super) fn enrich_error_result(
     result
 }
 
+// Steering stays with the model; clients get the neutral copy in its place.
+fn client_view(result: &Value) -> Value {
+    let mut shown = result.clone();
+    if let Some(error) = shown.get_mut("error").and_then(Value::as_object_mut)
+        && error.get("code").and_then(Value::as_str) == Some(POLICY_REJECTED)
+        && let Some(user) = error.remove("user_message")
+    {
+        error.insert("message".into(), user);
+    }
+    shown
+}
+
 /// Answer a call in both logs: the event the clients render and the message the
 /// model sees. Every call must be answered — an unanswered tool_call_id makes
 /// strict providers reject the whole history.
-fn answer_call(state: &mut HarnessState, tool_name: &str, call_id: &str, result: Value) {
+fn answer_call(state: &mut HarnessState, tool_name: &str, call_id: &str, mut result: Value) {
+    let shown = client_view(&result);
+    if let Some(error) = result.get_mut("error").and_then(Value::as_object_mut) {
+        error.remove("user_message");
+    }
     state.events.push(HarnessEvent::ToolResult {
         tool_name: tool_name.to_string(),
-        result: result.clone(),
+        result: shown,
     });
     state.messages.push(HarnessMessage::ToolResult {
         tool_call_id: call_id.to_string(),
@@ -1160,5 +1196,68 @@ impl CodingHarness {
             Some(Err(error)) => error,
             None => runner::execute(tool, args, &session, &all, &mut exec).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Tool;
+
+    fn answered(error: ToolError) -> (Value, Value) {
+        let mut state = HarnessState::default();
+        let result =
+            enrich_error_result(execution_error(error), "bash", "bash", false, None, false);
+        answer_call(&mut state, "bash", "c1", result);
+        let Some(HarnessEvent::ToolResult { result: shown, .. }) = state.events.pop() else {
+            panic!("no event");
+        };
+        let Some(HarnessMessage::ToolResult { content, .. }) = state.messages.pop() else {
+            panic!("no message");
+        };
+        (shown, content)
+    }
+
+    #[tokio::test]
+    async fn desk_shell_rejection_steers_the_model_and_shows_clients_neutral_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("inbox-acra");
+        let error = crate::builtins::shell_search::BashTool
+            .execute(&ctx, json!({"command": "cargo build"}))
+            .await
+            .unwrap_err();
+        let (shown, model) = answered(error);
+        assert_eq!(model["status"], "error");
+        assert_eq!(model["error"]["code"], POLICY_REJECTED);
+        assert!(
+            model["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("session.create")
+        );
+        assert!(model["error"].get("user_message").is_none());
+        assert_eq!(shown["status"], "error");
+        assert_eq!(shown["error"]["code"], POLICY_REJECTED);
+        assert!(
+            !shown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("session.create")
+        );
+        assert!(shown["error"].get("user_message").is_none());
+    }
+
+    #[test]
+    fn ordinary_execution_errors_reach_both_logs_unchanged() {
+        let (shown, model) = answered(ToolError::msg("disk full"));
+        let expected = json!({
+            "schema_version": 1,
+            "status": "error",
+            "error": {"code": "tool_execution_error", "message": "disk full"},
+        });
+        assert_eq!(shown, expected);
+        assert_eq!(model, expected);
     }
 }

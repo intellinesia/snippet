@@ -1264,17 +1264,18 @@ impl Store {
         })
     }
 
-    /// Return every `Blocked` task whose dependencies are all done or cancelled
-    /// back to `Todo`, so the dispatch loop can pick them up. Returns the ids
-    /// re-queued. A failed dependency still holds its dependants until retried.
+    /// Return every task blocked on its dependencies whose dependencies are all
+    /// done or cancelled back to `Todo`, so the dispatch loop can pick them up.
+    /// Returns the ids re-queued. A failed dependency still holds its dependants
+    /// until retried.
     ///
-    /// Tasks parked by the dispatch retry ceiling are excluded: they are blocked
-    /// with no dependencies, and re-queuing them would spin the loop forever.
+    /// Any other block (limit, failed session, dispatch ceiling, manual, worker
+    /// report) waits for its own exit; releasing it here would spin the loop.
     pub fn unblock_ready_tasks(&self, now: &str) -> Result<Vec<String>, StoreError> {
         let blocked = self.list_tasks(None, Some(&TaskStatus::Blocked))?;
         let mut unblocked = Vec::new();
         for task in blocked {
-            if task.dispatch_failures > 0 {
+            if task.blocked_reason != Some(BlockedReason::Dependency) {
                 continue;
             }
             let blockers = self.blockers_of(&task.id)?;
@@ -2508,6 +2509,7 @@ mod tests {
             let mut t = task(id);
             if id.starts_with("after") {
                 t.status = TaskStatus::Blocked;
+                t.blocked_reason = Some(BlockedReason::Dependency);
             }
             db.create_task(&t).unwrap();
         }
@@ -2536,6 +2538,38 @@ mod tests {
             db.get_task("after-fail").unwrap().unwrap().status,
             TaskStatus::Blocked
         );
+    }
+
+    #[test]
+    fn only_dependency_blocks_release_when_dependencies_finish() {
+        let db = db();
+        db.create_task(&task("dep")).unwrap();
+        let reasons = [
+            ("waits", BlockedReason::Dependency),
+            ("limited", BlockedReason::Limit { resets_at: Some(1) }),
+            ("crashed", BlockedReason::SessionFailed { class: None }),
+            ("parked", BlockedReason::DispatchFailed),
+            ("held", BlockedReason::Manual),
+        ];
+        for (id, reason) in &reasons {
+            let mut t = task(id);
+            t.status = TaskStatus::Blocked;
+            t.blocked_reason = Some(reason.clone());
+            db.create_task(&t).unwrap();
+            blocks(&db, "dep", id);
+        }
+        db.move_task("dep", TaskStatus::Done, "shipped", "2026-01-01T00:00:01Z")
+            .unwrap();
+
+        assert_eq!(
+            db.unblock_ready_tasks("2026-01-01T00:00:02Z").unwrap(),
+            vec!["waits".to_string()]
+        );
+        for (id, reason) in &reasons[1..] {
+            let t = db.get_task(id).unwrap().unwrap();
+            assert_eq!(t.status, TaskStatus::Blocked, "{id}");
+            assert_eq!(t.blocked_reason.as_ref(), Some(reason), "{id}");
+        }
     }
 
     #[test]
