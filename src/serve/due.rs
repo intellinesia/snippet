@@ -18,14 +18,6 @@ pub(crate) async fn due_loop(d: Shared) {
         if sweeps % DESK_FALLBACK_TICKS == 0 {
             direct::run_desk_fallbacks(&d.store, &now, direct::fallback_still_pending);
         }
-        if sweeps % 2 == 0
-            && !d
-                .store
-                .load_control_settings()
-                .is_ok_and(|s| s.obligation_chase)
-        {
-            stall::sweep(&d.store, at, stall::probe_session);
-        }
         if sweeps % 600 == 0 {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
@@ -44,13 +36,30 @@ pub(crate) async fn due_loop(d: Shared) {
             stall::invisible_ask_sweep(&d.store, at);
         }
         if sweeps % 2 == 0 {
-            for (session, notice) in stall::owed_sweep(&d.store, at) {
+            for (session, notice) in legacy_chases(&d.store, at, stall::probe_session) {
                 d.deliver(&session, crate::harness::LoopInput::UserMessage(notice))
                     .await;
             }
         }
         sweeps += 1;
     }
+}
+
+/// The optional obligation ladder owns both task and owed-reply chases when
+/// enabled. The legacy clock must not spend another wake for the same debt.
+fn legacy_chases(
+    store: &crate::store::Store,
+    at: chrono::DateTime<chrono::Utc>,
+    probe: impl Fn(&str) -> Option<stall::SessionProbe>,
+) -> Vec<(String, String)> {
+    if store
+        .load_control_settings()
+        .is_ok_and(|s| s.obligation_chase)
+    {
+        return Vec::new();
+    }
+    stall::sweep(store, at, probe);
+    stall::owed_sweep(store, at)
 }
 
 async fn alert_lead(d: &Shared, body: &str) {
@@ -64,5 +73,75 @@ async fn alert_lead(d: &Shared, body: &str) {
             crate::harness::LoopInput::UserMessage(text),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn owed_reply_has_one_waking_path_in_either_mode() {
+        for obligation_chase in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .save_control_settings(&crate::lead::ControlSettings {
+                    obligation_chase,
+                    ..Default::default()
+                })
+                .unwrap();
+            let asked = "2026-12-15T10:00:00Z";
+            let at = "2026-12-15T10:21:00Z";
+            let mut extra = serde_json::Map::new();
+            extra.insert("kind".into(), "question".into());
+            let question = store
+                .send_direct_message_typed(
+                    ("agent", "asker"),
+                    ("agent", "answerer"),
+                    "Did the artifact arrive?",
+                    "ask",
+                    asked,
+                    None,
+                    None,
+                    None,
+                    extra,
+                )
+                .unwrap();
+            let notices = legacy_chases(&store, at.parse().unwrap(), |_| None);
+            assert_eq!(notices.len(), if obligation_chase { 0 } else { 1 });
+            // The production Lead loop always projects but only advances the
+            // obligation ladder in chase mode.
+            store.project_obligations(at).unwrap();
+            if obligation_chase {
+                assert_eq!(store.obligation_sweep(at, 100).unwrap().sent, 1);
+                assert_eq!(store.obligation_sweep(at, 100).unwrap().sent, 0);
+                let batches = store.due_desk_batches(at).unwrap();
+                let notices: Vec<_> = batches
+                    .iter()
+                    .flat_map(|b| &b.events)
+                    .filter(|e| e.kind == "obligation")
+                    .collect();
+                assert_eq!(notices.len(), 1);
+                let wake = notices[0];
+                assert!(wake.wake);
+                assert_eq!(wake.agent_id, "answerer");
+                assert_eq!(
+                    wake.reply_thread.as_deref(),
+                    Some(question.thread_id.as_str())
+                );
+            } else {
+                assert!(legacy_chases(&store, at.parse().unwrap(), |_| None).is_empty());
+            }
+            let desk_wakes: i64 = store
+                .with_connection(|c| {
+                    c.query_row(
+                "SELECT COUNT(*) FROM desk_inbox WHERE kind='obligation' AND agent_id='answerer'",
+                [], |r| r.get(0),
+            )
+                })
+                .unwrap();
+            assert_eq!(desk_wakes, if obligation_chase { 1 } else { 0 });
+        }
     }
 }

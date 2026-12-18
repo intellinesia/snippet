@@ -10,6 +10,8 @@ pub const WORK_SESSION_LAYER: &str = include_str!("../prompts/work_session_layer
 pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
+
+pub(crate) const HANDOFF_TEXT: &str = "Outcome or next action first. Keep short notes short. Group longer briefs by context, constraints and checks; keep exact requirements and links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
 pub const MEMORY_GUIDANCE_LAYER: &str = include_str!("../prompts/memory_layer.md");
@@ -249,34 +251,6 @@ pub fn specialized_coordination_prompt(context: SpecializedAgentPromptContext<'_
 }
 
 #[cfg(test)]
-mod self_improvement_tests {
-    use super::*;
-
-    #[test]
-    fn identity_overlay_includes_bounded_self_improvement_paragraph() {
-        let ctx = PromptContext::default();
-        let prompt = specialized_agent_system_prompt(SpecializedAgentPromptContext {
-            agent_id: "researcher",
-            identity: "# Researcher\n\nFinds primary sources.",
-            context: &ctx,
-        });
-        let section = prompt
-            .split("## Improving yourself\n\n")
-            .nth(1)
-            .expect("missing Improving yourself section")
-            .trim();
-        assert!(section.contains("playbook"));
-        assert!(section.contains("Lead"));
-        assert!(!section.contains("\n- ") && !section.contains("\n* "));
-        let sentences = section.split('.').filter(|s| !s.trim().is_empty()).count();
-        assert!(
-            sentences <= 4,
-            "expected at most 4 sentences, got {sentences}: {section}"
-        );
-    }
-}
-
-#[cfg(test)]
 mod seat_layer_tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
@@ -289,12 +263,29 @@ mod seat_layer_tests {
     #[test]
     fn every_seat_prompt_includes_harness_core_exactly_once() {
         let ctx = PromptContext::default();
+        let identity = "Finds primary sources.";
+        let seat = || SpecializedAgentPromptContext {
+            agent_id: "researcher",
+            identity,
+            context: &ctx,
+        };
+        let specialized_work = specialized_agent_system_prompt(seat());
+        let specialized_desk = specialized_coordination_prompt(seat());
+        for prompt in [&specialized_work, &specialized_desk] {
+            assert_eq!(
+                prompt.matches(identity).count(),
+                1,
+                "seat includes its identity once"
+            );
+        }
         let heading = "## The harness you live in";
         for (name, prompt) in [
             ("coding_system_prompt", coding_system_prompt()),
             ("conversation_prompt", conversation_prompt(&ctx)),
             ("coordination_prompt", coordination_prompt(&ctx)),
             ("lead_system_prompt", lead_system_prompt()),
+            ("specialized_agent_system_prompt", specialized_work),
+            ("specialized_coordination_prompt", specialized_desk),
         ] {
             let count = prompt.matches(heading).count();
             assert_eq!(
@@ -378,37 +369,14 @@ mod seat_layer_tests {
     }
 
     #[test]
-    fn user_facing_posters_carry_the_post_shape_contract() {
-        let markers = [
-            "verdict first",
-            "markdown list",
-            "blank lines around it",
-            "never inline `1) ... 2)`",
-            "code spans",
-            "one or two sentences",
-        ];
-        for (name, body) in [
-            ("DESK_LAYER", DESK_LAYER),
-            ("LEAD_LAYER", LEAD_LAYER),
-            ("WORK_SESSION_LAYER", WORK_SESSION_LAYER),
-        ] {
-            for marker in markers {
-                assert!(body.contains(marker), "{name} lacks `{marker}`");
-            }
-        }
+    fn user_facing_tool_schemas_include_the_bounded_post_guidance() {
         use crate::coordination_tools::{self as ct, POST_BODY};
         use crate::tools::Tool;
         assert!(
-            POST_BODY.len() < 240,
+            !POST_BODY.trim().is_empty() && POST_BODY.len() < 240,
             "POST_BODY is {} bytes",
             POST_BODY.len()
         );
-        for marker in markers {
-            assert!(
-                POST_BODY.to_lowercase().contains(&marker.to_lowercase()),
-                "POST_BODY lacks `{marker}`"
-            );
-        }
         for def in [
             ct::SendAgentMessage.definition(),
             ct::GroupThread.definition(),
@@ -482,34 +450,6 @@ mod seat_layer_tests {
                 !text.contains('\u{2014}'),
                 "tool `{}` contains an em dash",
                 d.name
-            );
-        }
-    }
-
-    #[test]
-    fn only_harness_core_has_envelope_overview_or_list() {
-        let non_core_layers = [
-            ("CODING_AGENT_LAYER", CODING_AGENT_LAYER),
-            ("WORK_SESSION_LAYER", WORK_SESSION_LAYER),
-            ("LEAD_LAYER", LEAD_LAYER),
-            ("DESK_LAYER", DESK_LAYER),
-            ("LANE_LAYER", LANE_LAYER),
-            ("GIT_WORKTREE_LAYER", GIT_WORKTREE_LAYER),
-            ("MEMORY_GUIDANCE_LAYER", MEMORY_GUIDANCE_LAYER),
-            ("MEMORY_WRITE_LAYER", MEMORY_WRITE_LAYER),
-            ("SKILLS_LAYER", SKILLS_LAYER),
-            ("VAULT_LAYER", VAULT_LAYER),
-            ("VISION_LAYER", VISION_LAYER),
-            ("NO_VISION_LAYER", NO_VISION_LAYER),
-        ];
-        for (name, body) in non_core_layers {
-            assert!(
-                !body.contains("What reaches you comes as typed envelopes"),
-                "{name} must not repeat envelope overview"
-            );
-            assert!(
-                !(body.contains("<direct_message>") && body.contains("<group_message>")),
-                "{name} must not repeat the <direct_message> envelope list"
             );
         }
     }

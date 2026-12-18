@@ -308,6 +308,7 @@ async fn handle_ws(
                     load_initial(&state_path).await
                 };
                 if let Some((mut state, continuous, base_offset)) = loaded {
+                    state.hide_scheduled_wake_queue_entries();
                     let hidden = {
                         let mut overlays = daemon.queue_hidden.lock().unwrap();
                         let entries = overlays.entry(session.clone()).or_default();
@@ -1205,6 +1206,41 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_state_hides_only_internal_scheduled_wake_entries() {
+        use crate::harness::{HarnessState, QueuedInput};
+        let text = crate::envelope::Envelope::new("wake")
+            .attr("wake_id", "test")
+            .child("wake_note", "check once")
+            .render();
+        let mut saved = HarnessState::blank("/tmp", None);
+        saved.queued_inputs = vec![
+            QueuedInput {
+                id: "wake:test".into(),
+                text: text.clone(),
+            },
+            QueuedInput {
+                id: "typed".into(),
+                text,
+            },
+            QueuedInput {
+                id: "normal".into(),
+                text: "reply".into(),
+            },
+        ];
+        let mut outgoing = saved.clone();
+        outgoing.hide_scheduled_wake_queue_entries();
+        let wire = serde_json::to_value(outgoing).unwrap();
+        let ids: Vec<_> = wire["queued_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["typed", "normal"]);
+        assert_eq!(saved.queued_inputs.len(), 3);
+    }
 
     fn signals_for(
         stream: &crate::llm::StreamHandle,

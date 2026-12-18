@@ -1404,6 +1404,19 @@ mod tests {
         let text = out.content_text.unwrap();
         assert!(text.contains("done"));
         assert!(text.contains("https://x.com/status/1"));
+
+        // A server-only response still returns its answer, but no local call.
+        let value = json!({
+            "status": "completed",
+            "output": [
+                {"type": "x_search_call", "id": "xs_1", "status": "completed"},
+                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
+            ]
+        });
+        let out = parse_responses_value(&value, None).expect("parse");
+        assert!(out.calls.is_empty());
+        assert!(out.used_server_tools);
+        assert_eq!(out.content_text.as_deref(), Some("answer"));
     }
 
     const X_SEARCH_ALIASES: [&str; 4] = [
@@ -1475,21 +1488,6 @@ mod tests {
         let out = parse_responses_value(&value, None).expect("parse");
         assert!(out.calls.is_empty());
         assert!(out.used_server_tools);
-    }
-
-    #[test]
-    fn parser_sets_used_server_tools_for_x_search_call() {
-        let value = json!({
-            "status": "completed",
-            "output": [
-                {"type": "x_search_call", "id": "xs_1", "status": "completed"},
-                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
-            ]
-        });
-        let out = parse_responses_value(&value, None).expect("parse");
-        assert!(out.calls.is_empty());
-        assert!(out.used_server_tools);
-        assert_eq!(out.content_text.as_deref(), Some("answer"));
     }
 
     #[test]

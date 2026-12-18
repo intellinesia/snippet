@@ -1039,11 +1039,12 @@ impl App {
         // Change is detected from the state itself, not the file's mtime: a
         // database-backed session has no file to stat, so mtime would never move
         // and the view would freeze on its first paint.
-        let Some(state) = crate::session::read_session_state(&self.active_state_path) else {
+        let Some(mut state) = crate::session::read_session_state(&self.active_state_path) else {
             self.state = None;
             self.last_state_stamp = None;
             return;
         };
+        state.hide_scheduled_wake_queue_entries();
         let stamp = (
             state.updated_at.clone(),
             state.events.len() + state.messages.len(),

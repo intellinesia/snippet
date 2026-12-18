@@ -223,6 +223,65 @@ impl Store {
         })
     }
 
+    /// Compare and settle only the still-running attempt owned by this session.
+    pub(crate) fn settle_recurring_attempt(
+        &self,
+        run_id: i64,
+        session_id: &str,
+        status: &str,
+        summary: Option<&str>,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE recurring_runs SET status = ?3, summary = ?4, finished_at = ?5
+                 WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
+                params![run_id, session_id, status, summary, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn recurring_attempt_outcome(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT status, summary FROM recurring_runs WHERE id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn note_recurring_attempt_reported(
+        &self,
+        run_id: i64,
+        reported_to: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE recurring_runs SET reported_to = ?2 WHERE id = ?1 AND status != 'running'",
+                params![run_id, reported_to],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn running_recurring_attempts(
+        &self,
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, job_id, session_id FROM recurring_runs WHERE status = 'running'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
     /// Runs left `running` by a daemon that stopped mid-run.
     pub fn interrupt_running_recurring_runs(&self, now: i64) -> Result<usize, StoreError> {
         self.with_connection(|conn| {

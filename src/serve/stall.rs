@@ -636,24 +636,30 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_on_the_thread_settles_what_is_owed() {
+    fn only_a_targeted_answer_settles_what_is_owed() {
         let store = Store::open_in_memory().unwrap();
-        let q = ask(
-            &store,
-            "w",
-            "mc",
-            "question",
-            "k1",
-            "2026-01-01T00:00:00+00:00",
-        );
-        let _ = ask(
-            &store,
-            "mc",
-            "w",
-            "answer",
-            "k2",
-            "2026-01-01T00:01:00+00:00",
-        );
+        let asked_at = "2026-01-01T00:00:00+00:00";
+        let q = ask(&store, "w", "mc", "question", "k1", asked_at);
+        let reply = |key, target| {
+            let mut fields = serde_json::Map::new();
+            crate::coordination::typed::apply_reply_and_reaction(&mut fields, target, None);
+            store
+                .send_direct_message_typed(
+                    ("agent", "mc"),
+                    ("agent", "w"),
+                    "Here is the answer.",
+                    key,
+                    "2026-01-01T00:01:00+00:00",
+                    None,
+                    None,
+                    None,
+                    fields,
+                )
+                .unwrap()
+        };
+        reply("unquoted", None);
+        assert_eq!(awaiting(&store, &q).as_deref(), Some(asked_at));
+        reply("quoted", Some(&q));
         assert_eq!(awaiting(&store, &q), None);
         assert!(owed_sweep(&store, Utc::now()).is_empty());
     }

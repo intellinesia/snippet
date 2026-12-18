@@ -2,12 +2,6 @@ use super::*;
 
 pub(super) const MODEL_ACTIVITY_TEXT: &str = "Thinking";
 
-#[cfg(test)]
-#[test]
-fn model_activity_is_human_readable() {
-    assert_eq!(MODEL_ACTIVITY_TEXT, "Thinking");
-}
-
 /// What the model's output resolved to once inline markup was salvaged and
 /// phantom calls dropped.
 struct ParsedTurn {

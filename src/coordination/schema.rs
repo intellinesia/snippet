@@ -399,6 +399,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              next_attempt_at TEXT,
              detail TEXT,
              completion_note TEXT,
+             require_artifact_delivery INTEGER NOT NULL DEFAULT 0,
+             selected_artifact_json TEXT,
              kind TEXT NOT NULL DEFAULT 'thread',
              ref TEXT,
              rung INTEGER NOT NULL DEFAULT 0,

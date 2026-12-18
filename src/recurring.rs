@@ -16,7 +16,77 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{HarnessEvent, HarnessState, HarnessStatus, StatusWhy};
 use crate::store::Store;
+
+/// A run is the turn that accepted this daemon envelope, not an arbitrary
+/// transcript message written since the scheduler woke up.
+pub(crate) fn active_attempt(events: &[HarnessEvent]) -> Option<(i64, usize)> {
+    for (i, event) in events.iter().enumerate().rev() {
+        let HarnessEvent::UserInput { text } = event else {
+            continue;
+        };
+        // Answering ask_user appends a decision followed by a UserInput.
+        // This resumes the same request rather than starting a new one.
+        if i > 0
+            && matches!(&events[i - 1],
+                HarnessEvent::Decision { request, outcome, .. }
+                    if request == "question" && outcome != "outdated")
+        {
+            continue;
+        }
+        if crate::envelope::is(text, "daemon_restart") {
+            continue;
+        }
+        if !crate::envelope::is(text, "scheduled_run") {
+            return None;
+        }
+        let id = crate::envelope::attr(text, "id")?.parse().ok()?;
+        return Some((id, i + 1));
+    }
+    None
+}
+
+pub(crate) fn settled_attempt(state: &HarnessState) -> Option<(i64, &'static str, String)> {
+    // A title change, notice, approval prompt or tool update cannot settle a run.
+    if !state.transitions.iter().any(|change| {
+        matches!(
+            change.from,
+            HarnessStatus::Running | HarnessStatus::WaitingForInput
+        ) && change.to.is_parked()
+    }) {
+        return None;
+    }
+    let (id, start) = active_attempt(&state.events)?;
+    let status = match (state.status, state.why.as_ref()) {
+        (HarnessStatus::Failed, _) => "failed",
+        (HarnessStatus::Idle, Some(StatusWhy::Reported | StatusWhy::TurnEnd)) => "completed",
+        (HarnessStatus::Idle, Some(StatusWhy::WaitingOn { .. } | StatusWhy::Limit { .. })) => {
+            "blocked"
+        }
+        (
+            HarnessStatus::Idle,
+            Some(StatusWhy::Interrupted | StatusWhy::Restarted | StatusWhy::Stale),
+        ) => "interrupted",
+        _ => return None,
+    };
+    let summary = state.events[start..]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            HarnessEvent::ToolResult { tool_name, result } if tool_name == "terminate_loop" => {
+                result.get("summary").and_then(serde_json::Value::as_str)
+            }
+            HarnessEvent::AssistantText { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some((id, status, summary))
+}
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
@@ -1144,6 +1214,124 @@ mod tests {
         assert_eq!(
             sat.next_after_in(from + 5400, ist),
             from + 5400 + 7 * 86_400
+        );
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    fn input(text: &str) -> HarnessEvent {
+        HarnessEvent::UserInput { text: text.into() }
+    }
+
+    fn attempt() -> HarnessState {
+        let prompt = crate::envelope::Envelope::new("scheduled_run")
+            .attr("id", "42")
+            .child("body", "Run the scheduled check.")
+            .render();
+        let mut state = HarnessState {
+            events: vec![input("earlier manual task"), input(&prompt)],
+            ..Default::default()
+        };
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        state
+    }
+
+    #[test]
+    fn approval_does_not_settle_the_attempt_but_the_resumed_turn_does() {
+        let mut state = attempt();
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::WaitingForInput,
+            Some(StatusWhy::Approval),
+        );
+        assert!(settled_attempt(&state).is_none());
+        assert_eq!(active_attempt(&state.events).map(|(id, _)| id), Some(42));
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        state.events.push(HarnessEvent::AssistantText {
+            text: "The check passed.".into(),
+            quiet: false,
+        });
+        crate::harness::transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        assert_eq!(
+            settled_attempt(&state),
+            Some((42, "completed", "The check passed.".into()))
+        );
+    }
+
+    #[test]
+    fn unrelated_request_cannot_settle_an_earlier_attempt() {
+        let mut state = attempt();
+        state.events.push(input("new manual task"));
+        crate::harness::transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        assert!(settled_attempt(&state).is_none());
+    }
+
+    #[test]
+    fn outcome_cannot_be_claimed_by_the_wrong_session_or_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store_at(root.path()).unwrap();
+        let id = store
+            .insert_recurring_run("job", None, "scheduled", 100)
+            .unwrap();
+        let other = store
+            .insert_recurring_run("job", None, "scheduled", 101)
+            .unwrap();
+        store
+            .settle_recurring_attempt(id, "unrelated", "completed", Some("wrong"), 110)
+            .unwrap();
+        assert_eq!(
+            store.recurring_attempt_outcome(id).unwrap(),
+            Some(("running".into(), None))
+        );
+        store
+            .settle_recurring_attempt(id, "scheduled", "completed", Some("right"), 120)
+            .unwrap();
+        store
+            .settle_recurring_attempt(id, "scheduled", "failed", Some("later turn"), 130)
+            .unwrap();
+        assert_eq!(
+            store.recurring_attempt_outcome(id).unwrap(),
+            Some(("completed".into(), Some("right".into())))
+        );
+        assert_eq!(
+            store.recurring_attempt_outcome(other).unwrap(),
+            Some(("running".into(), None))
+        );
+    }
+
+    #[test]
+    fn question_answer_keeps_the_same_attempt_and_an_interrupt_is_not_success() {
+        let mut state = attempt();
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::WaitingForInput,
+            Some(StatusWhy::Question),
+        );
+        state.events.push(HarnessEvent::Decision {
+            request: "question".into(),
+            request_id: "q".into(),
+            outcome: "answered".into(),
+            answer: Some("yes".into()),
+            tool_name: None,
+            summary: None,
+            by: "human".into(),
+            via: "app".into(),
+            at: 123,
+            rule: None,
+        });
+        state.events.push(input("yes"));
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::Idle,
+            Some(StatusWhy::Interrupted),
+        );
+        assert_eq!(
+            settled_attempt(&state),
+            Some((42, "interrupted", String::new()))
         );
     }
 }

@@ -915,26 +915,24 @@ mod tests {
     }
 
     #[test]
-    fn forkpty_shell_echoes() {
+    fn forkpty_executes_a_shell_command() {
         let term = SessionTerm::new(std::env::temp_dir());
         term.ensure(40, 12).expect("spawn");
-        // Force bash so this is not fish-config dependent.
-        // The spawned SHELL may still be fish; send a command that any POSIX
-        // shell prints.
         std::thread::sleep(std::time::Duration::from_millis(80));
-        term.write(b"printf SNIPPET_PTY_OK\\n\n");
+        // The input does not contain the expected output contiguously. Seeing
+        // the terminal echo the command is not proof the shell executed it.
+        term.write(b"printf '%s%s\n' SNIPPET_PTY_ OK\r");
         let mut got = String::new();
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            let chunk = term.poll_out();
-            got.push_str(&String::from_utf8_lossy(&chunk));
+            got.push_str(&String::from_utf8_lossy(&term.poll_out()));
             if got.contains("SNIPPET_PTY_OK") {
                 term.kill();
                 return;
             }
         }
         term.kill();
-        panic!("no echo from PTY, got: {got:?}");
+        panic!("shell did not produce the expected output: {got:?}");
     }
 
     fn screen_text(s: &VtScreen) -> String {
@@ -950,8 +948,8 @@ mod tests {
         out
     }
 
-    fn pump(term: &SessionTerm, vt: &mut VtScreen, ms: u64) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    fn paint_until(term: &SessionTerm, vt: &mut VtScreen, ready: impl Fn(&str) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let chunk = term.poll_out();
             if !chunk.is_empty() {
@@ -960,72 +958,79 @@ mod tests {
                 if !replies.is_empty() {
                     term.write(&replies);
                 }
+                if ready(&screen_text(vt)) {
+                    return true;
+                }
             }
             if std::time::Instant::now() >= deadline {
-                break;
+                return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
-    fn shell_ls_paints(shell: &str) {
-        if !std::path::Path::new(shell).exists() {
-            return;
-        }
+    #[test]
+    #[ignore = "run by shell_listings_paint_in_each_installed_shell in isolated processes"]
+    fn shell_listing_fixture() {
         let dir = tempfile::tempdir().expect("tmpdir");
         std::fs::write(dir.path().join("AAA.txt"), b"x").unwrap();
         std::fs::write(dir.path().join("BBB.txt"), b"y").unwrap();
-        // SAFETY: test-only, sequential --test-threads=1.
-        unsafe {
-            std::env::set_var("SHELL", shell);
-        }
         let term = SessionTerm::new(dir.path().to_path_buf());
         term.ensure(80, 24).expect("spawn");
         let mut vt = VtScreen::new(80, 24);
-        pump(&term, &mut vt, 800);
         term.write(b"ls\r");
-        pump(&term, &mut vt, 800);
-        term.write(b"ls\r");
-        pump(&term, &mut vt, 800);
-        unsafe {
-            std::env::remove_var("SHELL");
-        }
+        let first = paint_until(&term, &mut vt, |text| {
+            text.contains("AAA.txt") && text.contains("BBB.txt")
+        });
+        let second = if first {
+            term.write(b"ls\r");
+            paint_until(&term, &mut vt, |text| {
+                text.matches("AAA.txt").count() >= 2 && text.matches("BBB.txt").count() >= 2
+            })
+        } else {
+            false
+        };
         let painted = screen_text(&vt);
         term.kill();
+        assert!(first && second, "expected both listings, got:\n{painted}");
         assert!(
             painted.matches("ls").count() >= 2,
-            "{shell}: expected two visible ls commands, got:\n{painted}"
-        );
-        assert!(
-            painted.contains("AAA.txt") && painted.contains("BBB.txt"),
-            "{shell}: expected listing, got:\n{painted}"
+            "missing commands:\n{painted}"
         );
         let glued = painted
             .lines()
             .any(|l| l.contains("ls") && l.contains("AAA.txt") && !l.contains("> ls"));
-        assert!(
-            !glued,
-            "{shell}: ls listing glued onto the command line:\n{painted}"
-        );
+        assert!(!glued, "ls listing glued onto the command line:\n{painted}");
     }
 
     #[test]
-    fn fish_ls_paints_command_and_listing() {
-        shell_ls_paints("/usr/bin/fish");
-    }
-
-    #[test]
-    fn bash_ls_paints_command_and_listing() {
-        shell_ls_paints("/bin/bash");
-    }
-
-    #[test]
-    fn zsh_ls_paints_command_and_listing() {
-        let zsh = ["/usr/bin/zsh", "/bin/zsh"]
+    fn shell_listings_paint_in_each_installed_shell() {
+        let installed = |shell: &&str| std::path::Path::new(shell).is_file();
+        let zsh = ["/usr/bin/zsh", "/bin/zsh"].into_iter().find(installed);
+        // A fresh HOME can otherwise trigger Zsh's new-user wizard, which
+        // consumes the first command. Do not use the developer's shell config.
+        let zdotdir = tempfile::tempdir().expect("isolated Zsh configuration");
+        std::fs::write(zdotdir.path().join(".zshrc"), "").expect("write empty .zshrc");
+        for shell in [Some("/bin/bash"), Some("/usr/bin/fish"), zsh]
             .into_iter()
-            .find(|p| std::path::Path::new(p).exists());
-        if let Some(zsh) = zsh {
-            shell_ls_paints(zsh);
+            .flatten()
+            .filter(installed)
+        {
+            // Scope SHELL to this subprocess; the suite also starts PTYs in
+            // other tests, which must not race with environment mutation.
+            let fixture = "term::tests::shell_listing_fixture";
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", fixture, "--ignored", "--nocapture"])
+                .env("SHELL", shell)
+                .env("ZDOTDIR", zdotdir.path())
+                .output()
+                .expect("run shell fixture");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(&format!("test {fixture} ... ok")),
+                "{shell} fixture did not pass:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 

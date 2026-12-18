@@ -480,37 +480,36 @@ fn close_open_turn_for(store: &Store, task: &Task, agent: Option<&str>, now: &st
 /// reader can tell what the member said from what actually moved.
 pub fn handover_body(handover: &Handover, passed: &Passed) -> String {
     let mut body = format!(
-        "{} passed the turn to {}.\nDone: {}{}\nRisks: {}",
-        handover.from_agent,
-        handover.to_agent,
-        handover.done,
-        if handover.next.is_empty() {
-            String::new()
-        } else {
-            format!("\nNext: {}", handover.next)
-        },
-        if handover.risks.is_empty() {
-            "none stated"
-        } else {
-            &handover.risks
-        },
+        "{} passed the turn to {}.",
+        handover.from_agent, handover.to_agent
     );
-    if !handover.files.is_empty() {
-        body.push_str(&format!("\nLook at: {}", handover.files.join(", ")));
-    }
-    body.push_str(&format!(
-        "\nChanged in that turn (measured): {}",
-        if passed.files.is_empty() {
+
+    // Use the fields the author supplied, without reflowing their Markdown.
+    let mut section = |label: &str, text: &str| {
+        if text.trim().is_empty() {
+            return;
+        }
+        if text.contains('\n') {
+            body.push_str(&format!("\n\n**{label}**\n\n{text}"));
+        } else {
+            body.push_str(&format!("\n\n**{label}:** {text}"));
+        }
+    };
+    section("Next", &handover.next);
+    section("Done", &handover.done);
+    section("Risks", &handover.risks);
+    section("Look at", &handover.files.join(", "));
+    section(
+        "Changed in that turn (measured)",
+        &if passed.files.is_empty() {
             "nothing".to_string()
         } else {
             passed.files.join(", ")
-        }
-    ));
-    if !passed.commits.is_empty() {
-        body.push_str(&format!("\nCommits: {}", passed.commits.join("; ")));
-    }
+        },
+    );
+    section("Commits", &passed.commits.join("; "));
     body.push_str(&format!(
-        "\nIt is {}'s turn. When your part is done, task.pass to whoever goes next, or task.report if the work is finished.",
+        "\n\nIt is {}'s turn. When your part is done, task.pass to whoever goes next, or task.report if the work is finished.",
         handover.to_agent
     ));
     body
