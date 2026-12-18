@@ -1050,6 +1050,27 @@ impl Daemon {
     }
 
     pub(crate) async fn deliver(&self, id: &str, input: LoopInput) {
+        self.deliver_guarded(id, input, None).await;
+    }
+
+    fn task_delivery_current(
+        &self,
+        task_id: &str,
+        session: &str,
+    ) -> Result<bool, crate::store::StoreError> {
+        let canonical = crate::conversations::canonical_session_id(session);
+        Ok(self.store.get_task(task_id)?.is_some_and(|task| {
+            task.status == crate::coordination::TaskStatus::InProgress
+                && task.reporting_session.as_deref().is_some_and(|bound| {
+                    crate::conversations::canonical_session_id(bound) == canonical
+                })
+        }))
+    }
+
+    async fn deliver_guarded(&self, id: &str, input: LoopInput, task_id: Option<&str>) {
+        if task_id.is_some_and(|task| !self.task_delivery_current(task, id).unwrap_or(false)) {
+            return;
+        }
         match input.inner() {
             LoopInput::Unqueue(queue_id) | LoopInput::SteerQueued(queue_id) => {
                 self.hide_queued(id, queue_id).await
@@ -1075,6 +1096,9 @@ impl Daemon {
             None => inner,
         };
         let mut sessions = self.sessions.lock().await;
+        if task_id.is_some_and(|task| !self.task_delivery_current(task, id).unwrap_or(false)) {
+            return;
+        }
         if let Some(s) = sessions.get(id)
             && !s.join.is_finished()
         {

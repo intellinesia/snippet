@@ -40,6 +40,8 @@ pub struct OpenThread {
     pub reply_message: Option<String>,
     pub park_reason: Option<String>,
     pub next_attempt_at: Option<String>,
+    #[serde(default)]
+    pub require_artifact_delivery: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,9 +87,10 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
         reply_message: r.get(25)?,
         park_reason: r.get(26)?,
         next_attempt_at: r.get(27)?,
+        require_artifact_delivery: r.get(28)?,
     })
 }
-pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at FROM open_threads";
+pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at,require_artifact_delivery FROM open_threads";
 
 fn retire_open_thread_check_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -419,6 +422,158 @@ fn review_candidate_eligible_tx(
     )
 }
 
+/// Resolve only human-authored, visible chat requests. A DM relayed from a
+/// session is not a request in the DM; don't silently send to the wrong chat.
+fn artifact_destination_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &OpenThread,
+) -> rusqlite::Result<Option<(String, &'static str, &'static str)>> {
+    let (Some(thread), Some(origin)) = (item.thread_id.as_deref(), item.origin_message.as_deref())
+    else {
+        return Ok(None);
+    };
+    let scope: Option<String> = tx.query_row(
+        "SELECT t.scope FROM board_threads t JOIN board_events e ON e.thread_id=t.id
+         WHERE t.id=?1 AND e.event_id=?2 AND e.actor_kind='human'
+           AND COALESCE(json_extract(e.payload_json,'$.unsent'),0)=0
+           AND json_extract(e.payload_json,'$.reaction') IS NULL
+           AND EXISTS(SELECT 1 FROM board_participants WHERE thread_id=t.id AND actor_kind='agent' AND actor_id=?3)
+           AND EXISTS(SELECT 1 FROM board_participants WHERE thread_id=t.id AND actor_kind='human')
+           AND NOT EXISTS(SELECT 1 FROM group_meta WHERE thread_id=t.id AND archived_at IS NOT NULL)
+           AND (t.scope='group' OR json_extract(e.payload_json,'$.origin_session') IS NULL)",
+        params![thread, origin, item.owner],
+        |r| r.get(0),
+    ).optional()?;
+    Ok(match scope.as_deref() {
+        Some("group") => Some((thread.to_owned(), "group_message", "human")),
+        Some("direct")
+            if thread
+                == super::direct::direct_thread_id(
+                    ("agent", &item.owner),
+                    ("human", super::LOCAL_HUMAN_ID),
+                ) =>
+        {
+            Some(("human".into(), "direct_message.sent", super::LOCAL_HUMAN_ID))
+        }
+        _ => None,
+    })
+}
+
+impl Store {
+    /// Atomically record the user-visible artifact and finish its Open Thread.
+    /// Use the regular chat event and receipt tables, not a second outbox. A
+    /// commit is the delivery receipt (the record is visible on chat reload),
+    /// not a claim that the recipient opened the file.
+    pub(crate) fn deliver_open_thread_artifact(
+        &self,
+        id: &str,
+        owner: &str,
+        to: &str,
+        body: &str,
+        artifact: &serde_json::Value,
+        now: &str,
+    ) -> Result<(super::types::CoordinationEvent, bool), StoreError> {
+        let now = norm(now)?;
+        self.with_connection(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let item: OpenThread = tx.query_row(
+                &format!("{SELECT} WHERE id=?1 AND owner=?2 AND kind='thread' AND require_artifact_delivery=1"),
+                params![id, owner],
+                row,
+            )?;
+            let invalid = || rusqlite::Error::InvalidParameterName(
+                "Use the request's original chat and the exact requested artifact".into(),
+            );
+            let Some((target, event_type, human)) = artifact_destination_tx(&tx, &item)? else {
+                return Err(invalid());
+            };
+            if target != to {
+                return Err(invalid());
+            }
+            let thread_id = item.thread_id.as_deref().ok_or_else(invalid)?;
+            let origin = item.origin_message.as_deref().ok_or_else(invalid)?;
+            let key = format!("artifact-delivery:{id}:{}", item.cycle);
+            let replay = item.state == "done" && item.settled_via.as_deref() == Some("artifact_delivery");
+            if !replay && !matches!(item.state.as_str(), "open" | "asked" | "tasked") {
+                return Err(invalid());
+            }
+            let proposed = super::types::CoordinationEvent {
+                event_id: Uuid::new_v4().to_string(),
+                thread_id: thread_id.to_owned(),
+                partition_key: format!("thread:{thread_id}"),
+                sequence: 0,
+                event_type: event_type.to_owned(),
+                actor_kind: "agent".into(),
+                actor_id: owner.into(),
+                payload_version: 1,
+                payload: if event_type == "group_message" {
+                    serde_json::json!({"body": body, "artifact": artifact, "from_kind":"agent",
+                        "from_id": owner, "mentions": [], "in_reply_to": origin})
+                } else {
+                    serde_json::json!({"body": body, "artifact": artifact,
+                        "recipient": super::direct::actor_ref("human", human), "kind":"result",
+                        "channel": "chat", "reply_to": origin})
+                },
+                causation_id: Some(origin.into()),
+                correlation_id: None,
+                idempotency_key: key.clone(),
+                created_at: now.clone(),
+            };
+            let saved = super::events::append_event_tx(&tx, &proposed)?;
+            if replay {
+                let prior = &saved.payload["artifact"];
+                if item.settled_link.as_deref() != Some(&saved.event_id)
+                    || super::unsend::is_unsent(&saved.payload)
+                    || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
+                {
+                    return Err(invalid());
+                }
+                tx.commit()?;
+                return Ok((saved, true));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO message_deliveries
+                 (event_id,recipient_kind,recipient_id,recipient,queued_at,delivered_at)
+                 VALUES (?1,'human',?2,?3,?4,?4)",
+                params![saved.event_id, human, super::direct::actor_ref("human", human), now],
+            )?;
+            let author_ref = super::direct::actor_ref("agent", owner);
+            tx.execute(
+                "INSERT OR IGNORE INTO message_deliveries
+                 (event_id,recipient_kind,recipient_id,recipient,queued_at,delivered_at,read_at)
+                 VALUES (?1,'agent',?2,?3,?4,?4,?4)",
+                params![saved.event_id, owner, author_ref, now],
+            )?;
+            tx.execute(
+                "UPDATE message_deliveries SET awaiting_reply=NULL
+                 WHERE event_id=?1 AND recipient=?2",
+                params![origin, author_ref],
+            )?;
+            if event_type == "group_message" && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_rounds WHERE thread_id=?1
+                 AND status='open' AND latest_event_id=?2)",
+                params![thread_id, origin], |r| r.get::<_, bool>(0),
+            )? {
+                super::groups::answer_group_round_on(&tx, thread_id, owner, &now)?;
+            }
+            retire_open_thread_check_tx(&tx, &item, &now)?;
+            tx.execute(
+                "UPDATE open_threads SET state='done',phase='off',settled_via='artifact_delivery',
+                 settled_link=?2,completion_note='Artifact posted in the original chat',version=version+1,
+                 check_event=NULL,check_inbox_id=NULL,check_version=NULL,updated_at=?3 WHERE id=?1",
+                params![id, saved.event_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
+                 VALUES(?1,?2,?3,?4,'artifact_delivery',?5,?6)",
+                params![id, item.version + 1, item.cycle, owner, now, key],
+            )?;
+            tx.commit()?;
+            Ok((saved, false))
+        })
+    }
+}
+
 impl Store {
     pub fn track_open_thread(
         &self,
@@ -646,6 +801,11 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             };
+            if state == Some("done") && old.require_artifact_delivery {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "This request stays open until present.share records the artifact delivery".into(),
+                ));
+            }
             if state == Some("done") && !matches!(old.state.as_str(), "open" | "asked" | "tasked") {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -786,6 +946,30 @@ impl Store {
         now: &str,
         check_in: Option<&str>,
     ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_origin_with_delivery(
+            owner,
+            title,
+            detail,
+            message_id,
+            request_key,
+            now,
+            check_in,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_open_thread_origin_with_delivery(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        message_id: &str,
+        request_key: &str,
+        now: &str,
+        check_in: Option<&str>,
+        require_artifact_delivery: bool,
+    ) -> Result<OpenThread, StoreError> {
         let now = norm(now)?;
         let check_in = check_in.map(norm).transpose()?;
         if title.trim().is_empty() || owner.trim().is_empty() || request_key.trim().is_empty() {
@@ -805,6 +989,22 @@ impl Store {
                 &now,
                 check_in.as_deref(),
             )?;
+            let item = if require_artifact_delivery && !item.require_artifact_delivery {
+                if !matches!(item.state.as_str(), "open" | "asked" | "tasked")
+                    || artifact_destination_tx(&tx, &item)?.is_none()
+                {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "Artifact delivery requires an open request from a human group chat or direct chat".into(),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE open_threads SET require_artifact_delivery=1 WHERE id=?1",
+                    [&item.id],
+                )?;
+                tx.query_row(&format!("{SELECT} WHERE id=?1"), [&item.id], row)?
+            } else {
+                item
+            };
             tx.commit()?;
             Ok(item)
         })
@@ -1220,6 +1420,16 @@ impl Store {
                     })
                 });
                 let (state, detach, completion, note, action) = match task_row.as_ref().map(|(status, _)| status.as_str()) {
+                    Some("done") if item.require_artifact_delivery => (
+                        "open",
+                        true,
+                        None,
+                        Some(format!(
+                            "The linked work finished. Request {} still needs the artifact in the original chat; use present.share with request_id.",
+                            item.id
+                        )),
+                        "artifact_delivery_pending",
+                    ),
                     Some("done") => (
                         "done",
                         false,
@@ -1356,6 +1566,13 @@ impl Store {
             });
             let (state, linked_task, phase, next, cycle, checks, snoozes, completion, note) =
                 match status.as_str() {
+                    "done" if old.require_artifact_delivery => (
+                        "open", None, "scheduled", now.clone(), old.cycle + 1, 0, 0, None,
+                        Some(format!(
+                            "The linked work finished. Request {} still needs the artifact in the original chat; use present.share with request_id.",
+                            old.id
+                        )),
+                    ),
                     "done" => (
                         "done",
                         Some(task_id),

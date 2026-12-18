@@ -717,7 +717,9 @@ fn tell_desk_of_question(
     );
 }
 
-pub(super) fn fallback_still_pending(f: &crate::coordination::desk_fallbacks::DeskFallback) -> bool {
+pub(super) fn fallback_still_pending(
+    f: &crate::coordination::desk_fallbacks::DeskFallback,
+) -> bool {
     let Some(state) = crate::session::state_path_for_id(&f.session_id)
         .and_then(|path| crate::session::read_session_meta(&path))
     else {
@@ -1803,8 +1805,20 @@ async fn deliver_direct(
             .unwrap_or_default();
         match event.payload.get("notice").and_then(|v| v.as_str()) {
             Some("task_brief") => {
-                d.deliver(&session_id, LoopInput::UserMessage(body.to_string()))
+                let Some(task_id) = event.payload.get("notice_task").and_then(|v| v.as_str())
+                else {
+                    return Ok(());
+                };
+                if d.task_delivery_current(task_id, &session_id)
+                    .map_err(|err| err.to_string())?
+                {
+                    d.deliver_guarded(
+                        &session_id,
+                        LoopInput::UserMessage(body.to_string()),
+                        Some(task_id),
+                    )
                     .await;
+                }
                 return Ok(());
             }
             Some(_) => {

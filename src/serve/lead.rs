@@ -499,6 +499,16 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         }
         None => None,
     };
+    if !d
+        .task_delivery_current(task_id, &session_id)
+        .map_err(|err| err.to_string())?
+    {
+        return d
+            .store
+            .get_task(task_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("unknown task {task_id}"));
+    }
     let keep = d.config.lock().map(|c| c.keep_task_profile).unwrap_or(true);
     if let Some(profile) = task_profile.as_deref().filter(|_| keep)
         && let Some(sp) = crate::session::state_path_for_id(&session_id)
@@ -511,7 +521,18 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         release_failed_claim(d, &task, &error)?;
         return Err(error);
     }
-    d.deliver(&session_id, LoopInput::UserMessage(text)).await;
+    d.deliver_guarded(&session_id, LoopInput::UserMessage(text), Some(task_id))
+        .await;
+    if !d
+        .task_delivery_current(task_id, &session_id)
+        .map_err(|err| err.to_string())?
+    {
+        return d
+            .store
+            .get_task(task_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("unknown task {task_id}"));
+    }
     record_dispatch_notice(d, &task).await;
     let task = d
         .store

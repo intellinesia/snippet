@@ -752,7 +752,7 @@ impl Store {
                   AND d.recipient_kind = p.actor_kind
                   AND d.recipient_id = p.actor_id
                  WHERE (d.event_id IS NULL
-                        OR (d.delivered_at IS NULL
+                        OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
                             AND d.attempts < ?2
                             AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
                    AND NOT EXISTS (

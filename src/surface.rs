@@ -363,7 +363,13 @@ const TASK: Surface = Surface {
         act(
             "settle",
             "settle_blocked_task",
-            "retry or cancel a blocked task you own.",
+            "retry blocked work or cancel an open task you own.",
+        ),
+        fixed(
+            "cancel",
+            "settle_blocked_task",
+            "cancel",
+            "cancel an open task you own (task_id, reason).",
         ),
     ],
 };

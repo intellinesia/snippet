@@ -24,6 +24,8 @@ struct OpenThreadTrackArgs {
     #[serde(default)]
     review_id: Option<String>,
     #[serde(default)]
+    require_artifact_delivery: bool,
+    #[serde(default)]
     ids: Vec<String>,
 }
 pub struct OpenThreadTrack;
@@ -34,7 +36,7 @@ impl Tool for OpenThreadTrack {
             name: "loose_track".into(),
             description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Keep a human file request open until present.share posts the exact version in this chat"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
                 &[],
             ),
         }
@@ -55,6 +57,7 @@ impl Tool for OpenThreadTrack {
                 || a.check_in.is_some()
                 || a.message_id.is_some()
                 || a.request_key.is_some()
+                || a.require_artifact_delivery
             {
                 return Ok(ToolResult::error(
                     "review acceptance is exclusive: pass only review_id and ids",
@@ -79,6 +82,14 @@ impl Tool for OpenThreadTrack {
         let Some(title) = a.title.as_deref().filter(|title| !title.trim().is_empty()) else {
             return Ok(ToolResult::error("title is required"));
         };
+        if a.require_artifact_delivery {
+            desk_agent(ctx)?;
+            if a.message_id.is_none() {
+                return Ok(ToolResult::error(
+                    "artifact delivery tracking requires the original human message_id",
+                ));
+            }
+        }
         if a.message_id.is_none() && a.request_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
             return Ok(ToolResult::error(
                 "originless Open Threads require a stable request_key",
@@ -88,7 +99,7 @@ impl Tool for OpenThreadTrack {
         let now = chrono::Utc::now().to_rfc3339();
         match ctx.store().and_then(|s| {
             if let Some(message_id) = a.message_id.as_deref() {
-                s.track_open_thread_origin_with_check(
+                s.track_open_thread_origin_with_delivery(
                     owner,
                     title,
                     a.detail.as_deref(),
@@ -96,6 +107,7 @@ impl Tool for OpenThreadTrack {
                     &key,
                     &now,
                     a.check_in.as_deref(),
+                    a.require_artifact_delivery,
                 )
             } else {
                 s.track_open_thread_with_check(
@@ -2972,6 +2984,10 @@ struct ShareArtifactArgs {
     note: Option<String>,
     #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 /// A `canvas:<id>` (optionally `/<frame>[/<el>][@rev]`) reference: its canvas id
@@ -3197,7 +3213,9 @@ impl Tool for ShareArtifactTool {
                     "title": {"type": "string"},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
                     "note": {"type": "string"},
-                    "session": {"type": "string"}
+                    "session": {"type": "string"},
+                    "request_id": {"type":"string","description":"Open Thread from loose.track; records delivery and closes it atomically in its original chat"},
+                    "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
                 }),
                 &["to"],
             ),
@@ -3230,6 +3248,19 @@ impl Tool for ShareArtifactTool {
             .durable_session_id()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::msg("present.share requires a durable session"))?;
+        if args.request_id.is_some() {
+            desk_agent(ctx)?;
+            if artifact_id.is_none_or(|id| id.starts_with("canvas:"))
+                || path.is_some()
+                || args.version.is_none_or(|v| v == 0)
+            {
+                return Err(ToolError::msg(
+                    "request_id requires an existing artifact_id and its exact version",
+                ));
+            }
+        } else if args.version.is_some() {
+            return Err(ToolError::msg("version is used with request_id"));
+        }
         if let Some(raw) = path.or(artifact_id).filter(|r| r.starts_with("canvas:")) {
             if artifact_id.is_some() && path.is_some() {
                 return Err(ToolError::msg(
@@ -3281,6 +3312,10 @@ impl Tool for ShareArtifactTool {
                     .artifact
             }
         };
+        let mut artifact = artifact;
+        if let Some(version) = args.version {
+            artifact.versions.retain(|v| v.n == version);
+        }
         let artifact_payload =
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
@@ -3295,6 +3330,68 @@ impl Tool for ShareArtifactTool {
 
         let db = db(ctx)?;
         let (sender_kind, sender_id) = actor(ctx)?;
+        if let Some(request) = args.request_id.as_deref() {
+            let url = artifact_payload["url"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("/a/"))
+                .ok_or_else(|| ToolError::msg("artifact has no download link"))?;
+            let mut parts = url.splitn(3, '/');
+            let expiry = parts
+                .next()
+                .and_then(|p| p.parse::<i64>().ok())
+                .unwrap_or(0);
+            let sig = parts.next().unwrap_or_default();
+            let rest = urlencoding::decode(parts.next().unwrap_or_default())
+                .map_err(|_| ToolError::msg("artifact download link is invalid"))?;
+            let readable =
+                crate::artifacts::resolve_signed(&artifact_signing_secret(), expiry, sig, &rest)
+                    .is_some_and(|p| p.is_file() && std::fs::File::open(p).is_ok());
+            if !readable {
+                return Err(ToolError::msg(
+                    "the exact artifact version is not readable; the request stays open",
+                ));
+            }
+            let now = now_rfc3339();
+            let mut attempt = 0;
+            let (event, replay) = loop {
+                match db.deliver_open_thread_artifact(
+                    request,
+                    &sender_id,
+                    target,
+                    &body,
+                    &artifact_payload,
+                    &now,
+                ) {
+                    Ok(receipt) => break receipt,
+                    Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) && attempt < 2 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                    }
+                    Err(err) => {
+                        return Err(ToolError::msg(format!(
+                            "artifact delivery not confirmed; the request stays open unless already delivered: {err}"
+                        )));
+                    }
+                }
+            };
+            if !replay {
+                if event.event_type == "direct_message.sent" {
+                    let _ = db.note_agent_last_message(&sender_id, &body, &now, "agent");
+                }
+                crate::session::emit_device_event(
+                    json!({"kind": "coordination_event", "event": event}),
+                );
+            }
+            return Ok(ToolResult::success(json!({
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
+                "request_id":request, "request_closed":true, "replayed":replay,
+            })));
+        }
         let to_user = target == "human" || matches!(target, "channel:chat" | "channel:push");
         if to_user && crate::coordination::origin::managing_desk(&db, session).is_some() {
             mirror_artifact_to_desk(&db, session, &artifact);
@@ -5756,6 +5853,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apk_request_survives_worker_done_and_failed_send_then_delivers_once_to_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let owner = format!("desk-{}", Uuid::new_v4());
+        db.create_agent(&Agent {
+            id: owner.clone(),
+            display_name: owner.clone(),
+            handle: owner.clone(),
+            kind: AgentKind::Worker,
+            status: AgentStatus::Active,
+            capabilities: vec![],
+        })
+        .unwrap();
+        let session = format!("inbox-{owner}");
+        let ctx = context(dir.path(), &session).with_agent_id(&owner);
+        let now = "2026-12-18T00:00:00Z";
+        let group = db
+            .create_group(
+                "Release chat",
+                ("human", "human"),
+                &[owner.clone()],
+                None,
+                now,
+            )
+            .unwrap();
+        let origin = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Send the Android APK",
+                &[],
+                None,
+                "human-request",
+                now,
+            )
+            .unwrap();
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                VALUES('inbox-event',?1,?2,?3,1)",
+                rusqlite::params![origin.event_id, owner, group.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let tracked = OpenThreadTrack.execute(&ctx, json!({
+            "title":"Send the Android APK", "message_id":origin.event_id, "require_artifact_delivery":true,
+        })).await.unwrap();
+        assert_eq!(tracked.value["status"], "success", "{:?}", tracked.value);
+        let request = tracked.value["data"]["id"].as_str().unwrap();
+        let task = crate::coordination::Task::dispatched_to(
+            "release".into(),
+            "worker".into(),
+            "Build the APK".into(),
+            "Android only".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            &owner,
+            now.into(),
+        );
+        db.create_task(&task).unwrap();
+        db.link_open_thread_task(request, &owner, 1, &task.id, now)
+            .unwrap()
+            .unwrap();
+        db.move_task(&task.id, TaskStatus::Done, "Build succeeded", now)
+            .unwrap();
+        assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
+        let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
+        assert_eq!(open.state, "open");
+        assert!(
+            db.update_open_thread(
+                request,
+                &owner,
+                open.version,
+                Some("done"),
+                None,
+                None,
+                Some("worker done"),
+                &owner,
+                "incorrect-close",
+                now
+            )
+            .is_err()
+        );
+
+        let apk = dir.path().join("test.apk");
+        std::fs::write(&apk, "test fixture, not an actual build").unwrap();
+        let built =
+            crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
+        let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
+            "request_id":request, "note":"The APK is ready."});
+        let mut wrong_chat = send.clone();
+        wrong_chat["to"] = json!("human");
+        assert!(ShareArtifactTool.execute(&ctx, wrong_chat).await.is_err());
+        let mut wrong_version = send.clone();
+        wrong_version["version"] = json!(999);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_version)
+                .await
+                .is_err()
+        );
+
+        // Inject a failure after the chat event has been appended inside the transaction.
+        db.with_connection(|c| c.execute_batch(
+            "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads WHEN NEW.settled_via='artifact_delivery'
+             BEGIN SELECT RAISE(ABORT,'test delivery transaction failure'); END;"
+        )).unwrap();
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_delivery"))
+            .unwrap();
+
+        let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        let replay = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(first.value["data"]["request_closed"], true);
+        assert_eq!(replay.value["data"]["replayed"], true);
+        assert_eq!(
+            first.value["data"]["event_id"],
+            replay.value["data"]["event_id"]
+        );
+        let events = db.events_for_thread(&group.id, 0, 20).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["artifact"]["version"], built.version);
+        assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
+        let done = db
+            .list_open_threads(Some(&owner), Some("done"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            done.settled_link.as_deref(),
+            first.value["data"]["event_id"].as_str()
+        );
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
     async fn share_artifact_to_group_posts_the_artifact_card() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
@@ -6313,7 +6552,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("real line breaks"));
-        for body in ["word ".repeat(200), format!("Intro\n{}", "word ".repeat(40))] {
+        for body in [
+            "word ".repeat(200),
+            format!("Intro\n{}", "word ".repeat(40)),
+        ] {
             GroupThread
                 .execute(
                     &ctx,

@@ -2272,14 +2272,14 @@ struct SettleTaskArgs {
     reason: String,
 }
 
-/// A desk settles a blocked task it owns: run it again or close it.
+/// A desk retries blocked work or cancels a task it owns.
 pub struct SettleBlockedTask;
 #[async_trait]
 impl Tool for SettleBlockedTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "settle_blocked_task".into(),
-            description: "Settle a blocked task you own: action=retry re-queues it for dispatch; action=cancel closes it (reason required).".into(),
+            description: "Retry a blocked task you own, or cancel your open task with a reason. Cancelled work does not retry.".into(),
             input_schema: schema(json!({
                 "task_id": {"type": "string"},
                 "action": {"type": "string", "enum": ["retry", "cancel"]},
@@ -2296,7 +2296,7 @@ impl Tool for SettleBlockedTask {
             .get_task(id)
             .map_err(|e| ToolError::msg(e.to_string()))?
             .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-        if task.status != TaskStatus::Blocked {
+        if args.action == "retry" && task.status != TaskStatus::Blocked {
             return Err(ToolError::msg(format!(
                 "task `{id}` is {:?}, not blocked",
                 task.status
@@ -4131,7 +4131,21 @@ impl Tool for CancelMissionTask {
             store
                 .send_task_notice(sender, session, task_id, "task_cancelled", &body, &now)
                 .map_err(|e| ToolError::msg(format!("notify worker: {e}")))?;
-            if session_is_running(&store, session) {
+            // Sessions may be reused. Cancelling one task is not permission to
+            // stop a different task that now owns the running session.
+            let other_work = store
+                .list_tasks(None, Some(&TaskStatus::InProgress))
+                .map(|tasks| {
+                    tasks.iter().any(|task| {
+                        task.id != task_id
+                            && crate::conversations::canonical_session_id(
+                                task.reporting_session
+                                    .as_deref()
+                                    .unwrap_or(&task.session_id),
+                            ) == crate::conversations::canonical_session_id(session)
+                    })
+                });
+            if session_is_running(&store, session) && matches!(&other_work, Ok(false)) {
                 stopped = match interrupt_session(
                     session,
                     &format!("task {task_id} cancelled: {reason}"),
@@ -4142,6 +4156,12 @@ impl Tool for CancelMissionTask {
                     Ok(_) => json!(session),
                     Err(e) => json!({"session": session, "error": e.to_string()}),
                 };
+            } else if session_is_running(&store, session) {
+                stopped = json!({"session":session, "error":if other_work.is_ok() {
+                    "The session was left running for another active task."
+                } else {
+                    "Could not verify that stopping the session would leave other tasks alone."
+                }});
             }
         }
         let released: Vec<String> = store
@@ -5681,6 +5701,66 @@ mod tests {
         // Verify thread event was emitted
         let events = db.events_for_thread(&task.thread_id, 0, 10).unwrap();
         assert!(events.iter().any(|e| e.event_type == "task.reported"));
+    }
+
+    #[tokio::test]
+    async fn desk_can_cancel_its_queued_work_without_touching_another_desks_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let db = Store::open(&path).unwrap();
+        for (id, owner) in [("mac", "design"), ("android", "mobile")] {
+            db.create_task(&Task::dispatched_to(
+                id.into(),
+                "worker".into(),
+                id.into(),
+                "work".into(),
+                vec![],
+                HandoffMode::Resume,
+                "agent",
+                owner,
+                "2026-01-01T00:00:00Z".into(),
+            ))
+            .unwrap();
+        }
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("inbox-design")
+            .with_agent_id("design")
+            .with_store_path(path);
+        assert!(
+            SettleBlockedTask
+                .execute(
+                    &ctx,
+                    json!({"task_id":"android","action":"cancel","reason":"Mac only"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            SettleBlockedTask
+                .execute(&ctx, json!({"task_id":"mac","action":"retry"}),)
+                .await
+                .is_err()
+        );
+        // The hard-cap wrap-up alias must lower to an owned cancellation,
+        // even if a caller tries to supply a different action.
+        let (tool, args) = crate::surface::lower_dotted(
+            "task.cancel",
+            &json!({"task_id":"mac","action":"retry","reason":"Mobile only now"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tool, "settle_blocked_task");
+        assert_eq!(args["action"], "cancel");
+        SettleBlockedTask.execute(&ctx, args).await.unwrap();
+        assert_eq!(
+            db.get_task("mac").unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
+        assert_eq!(
+            db.get_task("android").unwrap().unwrap().status,
+            TaskStatus::Todo
+        );
     }
 
     #[tokio::test]
