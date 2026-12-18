@@ -464,11 +464,26 @@ pub(super) fn owed_sweep(store: &Store, now: DateTime<Utc>) -> Vec<(String, Stri
         {
             continue;
         }
+        // Reply to the original sender in this DM. An origin session on an
+        // agent's message is context, not the actor on the owed thread.
+        let to = match row.sender_kind.as_str() {
+            "agent" => row.sender.clone(),
+            "human" => "human".to_string(),
+            "session" => format!("session:{}", row.sender),
+            _ => continue,
+        };
+        let body: String = row.body.chars().take(400).collect();
         let notice = crate::envelope::Envelope::new("owed_reply")
             .attr("from", &row.sender)
             .attr("thread_id", &row.thread_id)
+            .attr("event_id", &row.event_id)
+            .attr("to", &to)
             .attr("waiting_minutes", waiting.to_string())
-            .child("note", "a question or blocker sent to you has had no reply. message.send to the thread replies.")
+            .child(
+                "note",
+                "This question or blocker is still waiting. Answer with message.send: use the to address shown here and set reply_to to this event_id.",
+            )
+            .child("body", body)
             .render();
         notices.push((super::direct::recipient_session_id(&row.recipient), notice));
     }

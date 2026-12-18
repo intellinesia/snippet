@@ -1168,12 +1168,41 @@ impl Tool for SendAgentMessage {
                 "note": "your desk decides what reaches the user",
             })));
         }
-        let redirect = if requested_kind == "human" {
-            ctx.agent_id()
-                .and_then(|agent_id| reply_session_for_agent(&db, agent_id, requested_id))
-        } else {
-            None
+        let (sender_kind, sender_id) = actor(ctx)?;
+        let quoted = reply_to
+            .as_deref()
+            .filter(|_| reaction.is_none())
+            .and_then(|id| db.event_by_id(id).ok().flatten());
+        let valid_quote = |recipient: (&str, &str)| {
+            quoted.as_ref().filter(|e| {
+                e.actor_kind == recipient.0
+                    && e.actor_id == recipient.1
+                    && e.thread_id
+                        == crate::coordination::direct_thread_id(
+                            (sender_kind, &sender_id),
+                            recipient,
+                        )
+                    && !crate::coordination::unsend::is_unsent(&e.payload)
+            })
         };
+        let sender_is_desk = ctx
+            .durable_session_id()
+            .is_some_and(crate::session::is_inbox_session_id);
+        let accepts_quote = |recipient: (&str, &str)| {
+            valid_quote(recipient).is_some_and(|e| {
+                (recipient.0 == "human" && sender_is_desk)
+                    || matches!(e.payload["kind"].as_str(), Some("question" | "blocker"))
+            })
+        };
+        // A valid exact quote keeps an answer or desk acknowledgment in its
+        // original DM, even after a newer message from another session.
+        let redirect =
+            if requested_kind == "human" && !accepts_quote((requested_kind, requested_id)) {
+                ctx.agent_id()
+                    .and_then(|agent_id| reply_session_for_agent(&db, agent_id, requested_id))
+            } else {
+                None
+            };
         let (to_kind, to_id): (&str, &str) = match redirect.as_deref() {
             Some(session) => ("session", session),
             None => (requested_kind, requested_id),
@@ -1241,7 +1270,6 @@ impl Tool for SendAgentMessage {
                 }
             }
         }
-        let (sender_kind, sender_id) = actor(ctx)?;
         let (kind, urgency) = if reaction.is_some() {
             (
                 Some("reaction"),
@@ -1257,25 +1285,8 @@ impl Tool for SendAgentMessage {
             extra.insert("source".into(), json!("self_review"));
             extra.insert("review_id".into(), json!(id));
         }
-        let desk_to_user = to_kind == "human"
-            && ctx
-                .durable_session_id()
-                .is_some_and(crate::session::is_inbox_session_id);
-        let reply_to = reply_to.filter(|id| {
-            reaction.is_some()
-                || db.event_by_id(id).ok().flatten().is_some_and(|e| {
-                    e.actor_kind == to_kind
-                        && e.actor_id == to_id
-                        && e.thread_id
-                            == crate::coordination::direct_thread_id(
-                                (sender_kind, &sender_id),
-                                (to_kind, to_id),
-                            )
-                        && !crate::coordination::unsend::is_unsent(&e.payload)
-                        && (desk_to_user
-                            || matches!(e.payload["kind"].as_str(), Some("question" | "blocker")))
-                })
-        });
+        let desk_to_user = to_kind == "human" && sender_is_desk;
+        let reply_to = reply_to.filter(|_| reaction.is_some() || accepts_quote((to_kind, to_id)));
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,
             reply_to.as_deref(),

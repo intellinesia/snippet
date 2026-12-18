@@ -1100,9 +1100,7 @@ mod tests {
         d.store
             .append_conversation_messages(
                 "technoxi-xdr-bridge",
-                &[HarnessMessage::User {
-                    content: "user took session back".into(),
-                }],
+                &[HarnessMessage::user("user took session back".into())],
                 "2026-11-12T19:17:00Z",
             )
             .unwrap();

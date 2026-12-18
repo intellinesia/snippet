@@ -46,12 +46,18 @@ pub fn seated_reviewer(store: &Store, task: &Task) -> Option<crate::coordination
 }
 
 /// Who verifies this task's next report. A seated reviewer outranks the ledger's
-/// mode, because only its approval may end the work.
+/// agent mode. Human review always takes precedence.
 pub fn review_route(
     store: &Store,
     task: &Task,
     state: &crate::coordination::TaskState,
 ) -> VerifyMode {
+    if state.verify_mode == Some(VerifyMode::User) {
+        return state.effective_mode();
+    }
+    if state.review_escalated && task.status == TaskStatus::InReview {
+        return VerifyMode::Lead;
+    }
     if seated_reviewer(store, task).is_none() {
         let reviewer_reports = store
             .list_task_agents(&task.id)
@@ -81,6 +87,17 @@ pub fn gate_done(store: &Store, task: &Task, now: &str) -> Result<Option<VerifyM
     crate::task_state_tools::sync_changed_files(store, task, now);
     let mode = review_route(store, task, &state);
     Ok((mode != VerifyMode::SelfCheck).then_some(mode))
+}
+
+/// The desk carries the question back; it never substitutes its own verdict.
+pub(crate) fn human_review_prompt(store: &Store, task: &Task, report: &str) -> String {
+    let route = store.task_review_origin(&task.notification_target(), &task.id).ok().flatten()
+        .map(|thread| format!("In the original conversation ({thread}), show the result and an accessible evidence link or the task link. Ask the requester to approve or request changes in the task, then wait; don't repeat an unanswered ask."))
+        .unwrap_or_else(|| "No original human chat was verified. Leave the task pending for the requester’s review; don’t send the report to a guessed destination.".to_owned());
+    format!(
+        "Human review: [open task](task:{}). {route}\nWorker’s report: {report}",
+        task.id
+    )
 }
 
 /// Hold a finished report for its verifier: the task moves to `in_review`.
@@ -113,22 +130,18 @@ pub fn submit_for_review(
             s.review_findings.clear();
         })
         .map_err(|e| ToolError::msg(format!("record report: {e}")))?;
+    let instructions = by_mc.then(|| {
+        if mode == VerifyMode::User {
+            human_review_prompt(store, task, summary)
+        } else {
+            format!("{summary}\nCheck the result against the scope, then give your verdict.")
+        }
+    });
     let updated = store
         .update_task_by(&task.id, now, "review", |t| {
             t.status = TaskStatus::InReview;
-            if by_mc {
-                let ask = if mode == VerifyMode::User {
-                    "show it to the user and ask whether to accept"
-                } else {
-                    "check the work against the scope"
-                };
-                t.notify_once(
-                    "in_review",
-                    &format!(
-                        "{summary}\nVerification is yours ({}): {ask}, then tasks.review.",
-                        mode.as_str()
-                    ),
-                );
+            if let Some(instructions) = &instructions {
+                t.notify_once("in_review", instructions);
             }
         })
         .map_err(|e| ToolError::msg(format!("update task: {e}")))?;
@@ -260,32 +273,45 @@ pub fn escalate(store: &Store, task_id: &str, reason: &str, now: &str) {
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VerdictBy<'a> {
+    Human,
+    Agent(&'a str),
+}
+impl<'a> VerdictBy<'a> {
+    fn label(self) -> &'a str {
+        match self {
+            Self::Human => "user",
+            Self::Agent(id) => id,
+        }
+    }
+}
+
 /// Complete a task from the report it held for review.
-pub fn approve_pending(
+pub(crate) fn approve_pending(
     ctx: &ToolContext,
     store: &Store,
     task: &Task,
     state: &crate::coordination::TaskState,
-    by: &str,
+    authority: VerdictBy<'_>,
     decision: &str,
     now: String,
 ) -> Result<Task, ToolError> {
+    let by = authority.label();
     let pending = state
         .pending_report
         .clone()
         .ok_or_else(|| ToolError::msg("no report is waiting for review"))?;
-    let done = store
-        .complete_task(
-            &task.id,
-            TaskStatus::Done,
-            TaskResult {
-                summary: pending.summary.clone(),
-                artifacts: pending.artifacts.iter().map(Into::into).collect(),
-                authoritative: true,
-            },
-            &now,
-        )
-        .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
+    let result = TaskResult {
+        summary: pending.summary.clone(),
+        artifacts: pending.artifacts.iter().map(Into::into).collect(),
+        authoritative: true,
+    };
+    let done = match authority {
+        VerdictBy::Human => store.complete_human_review(&task.id, result, &now),
+        VerdictBy::Agent(_) => store.complete_task(&task.id, TaskStatus::Done, result, &now),
+    }
+    .map_err(|e| ToolError::msg(format!("complete task: {e}")))?;
     let _ = store.modify_task_state(&task.id, &now, |s| {
         s.pending_report = None;
         s.review_findings.clear();
@@ -440,7 +466,7 @@ impl Tool for SubmitReview {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "submit_review".into(),
-            description: "Give the verdict on a task in review. approve completes it; changes sends it back to its worker with your findings.".into(),
+            description: "Give a verdict only when you hold review. Approve or request changes with findings; human review stays with the requester.".into(),
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in review in the session you review for."},
                 "verdict":{"type":"string","enum":["approve","changes"]},
@@ -480,10 +506,11 @@ impl Tool for SubmitReview {
             .store()
             .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
         let canonical = |id: &str| crate::conversations::canonical_session_id(id);
-        let is_mc = ctx.agent_id() == Some(crate::lead::SESSION_ID)
-            || ctx
-                .durable_session_id()
-                .is_some_and(|s| canonical(s) == crate::lead::SESSION_ID);
+        let is_mc = ctx.lane_origin().is_none()
+            && (ctx.agent_id() == Some(crate::lead::SESSION_ID)
+                || ctx
+                    .durable_session_id()
+                    .is_some_and(|s| canonical(s) == crate::lead::SESSION_ID));
         let seat = ctx
             .durable_session_id()
             .filter(|_| ctx.lane_origin().is_none())
@@ -528,8 +555,20 @@ impl Tool for SubmitReview {
             .task_state(&task.id)
             .map_err(|e| ToolError::msg(e.to_string()))?
             .unwrap_or_default();
+        let mode = review_route(&store, &task, &state);
+        if mode == VerifyMode::User {
+            return Err(ToolError::msg(
+                crate::store::StoreError::HumanReviewRequired(task.id.clone()).to_string(),
+            ));
+        }
+        let desk_holds = ctx.lane_origin().is_none()
+            && ctx
+                .durable_session_id()
+                .and_then(|s| s.strip_prefix("inbox-"))
+                .is_some_and(|desk| desk == task.notification_target());
+        let holds_lead_review = (is_mc || desk_holds) && mode == VerifyMode::Lead;
         if task.status != TaskStatus::InReview {
-            if is_mc && approve {
+            if holds_lead_review && approve {
                 let now = chrono::Utc::now().to_rfc3339();
                 let note = if findings.is_empty() {
                     String::new()
@@ -541,8 +580,12 @@ impl Tool for SubmitReview {
                     &store,
                     &task,
                     &state,
-                    crate::lead::SESSION_ID,
-                    &format!("approved by Lead.{note}"),
+                    VerdictBy::Agent(if desk_holds {
+                        task.created_by_id.as_str()
+                    } else {
+                        crate::lead::SESSION_ID
+                    }),
+                    &format!("approved by the review owner.{note}"),
                     now,
                 )?;
                 return Ok(ToolResult::success(
@@ -557,8 +600,12 @@ impl Tool for SubmitReview {
         let seated_here = seat
             .as_ref()
             .filter(|m| m.task_id == task.id && m.status != "active");
-        let reviewer = if is_mc {
-            crate::lead::SESSION_ID.to_string()
+        let reviewer = if holds_lead_review {
+            if desk_holds {
+                task.created_by_id.clone()
+            } else {
+                crate::lead::SESSION_ID.to_string()
+            }
         } else if let Some(member) = seated_here {
             if review_route(&store, &task, &state) != VerifyMode::Reviewer {
                 return Err(ToolError::msg(
@@ -570,7 +617,10 @@ impl Tool for SubmitReview {
             let lane_of_worker = ctx
                 .lane_origin()
                 .is_some_and(|(s, _)| canonical(s) == canonical(&task.session_id));
-            if !lane_of_worker || review_route(&store, &task, &state) != VerifyMode::Reviewer {
+            if !lane_of_worker
+                || mode != VerifyMode::Reviewer
+                || seated_reviewer(&store, &task).is_some()
+            {
                 return Err(ToolError::msg(
                     "only the reviewer of this task, or Lead when it holds the verification, may give a verdict",
                 ));
@@ -579,7 +629,14 @@ impl Tool for SubmitReview {
         };
         let now = chrono::Utc::now().to_rfc3339();
         let verdict = apply_verdict(
-            ctx, &store, &task, &state, approve, &findings, &reviewer, now,
+            ctx,
+            &store,
+            &task,
+            &state,
+            approve,
+            &findings,
+            VerdictBy::Agent(&reviewer),
+            now,
         )?;
         if approve {
             return Ok(ToolResult::success(
@@ -597,16 +654,41 @@ impl Tool for SubmitReview {
 /// Apply a verdict on a task in review, recorded against `reviewer`: approve
 /// completes it from the pending report; changes sends it back to the worker
 /// with the findings. Shared by `submit_review` and the human verdict route.
-pub fn apply_verdict(
+pub(crate) fn apply_verdict(
     ctx: &ToolContext,
     store: &Store,
     task: &Task,
     state: &crate::coordination::TaskState,
     approve: bool,
     findings: &[String],
-    reviewer: &str,
+    authority: VerdictBy<'_>,
     now: String,
 ) -> Result<Task, ToolError> {
+    let reviewer = authority.label();
+    let human = matches!(authority, VerdictBy::Human);
+    if !human && state.requires_human_verdict() {
+        return Err(ToolError::msg(
+            crate::store::StoreError::HumanReviewRequired(task.id.clone()).to_string(),
+        ));
+    }
+    let approved = if approve {
+        let note = if findings.is_empty() {
+            String::new()
+        } else {
+            format!(" Notes: {}", findings.join("; "))
+        };
+        Some(approve_pending(
+            ctx,
+            store,
+            task,
+            state,
+            authority,
+            &format!("review approved.{note}"),
+            now.clone(),
+        )?)
+    } else {
+        None
+    };
     if reviewer != crate::lead::SESSION_ID {
         let verdict = if approve { "approved" } else { "sent back" };
         let summary = format!(
@@ -627,11 +709,7 @@ pub fn apply_verdict(
             },
         );
     }
-    let by = if reviewer == "user" {
-        "human"
-    } else {
-        reviewer
-    };
+    let by = if human { "human" } else { reviewer };
     let at = chrono::DateTime::parse_from_rfc3339(&now)
         .map(|at| at.timestamp())
         .unwrap_or(0);
@@ -639,7 +717,7 @@ pub fn apply_verdict(
         store,
         task,
         "task.verdict",
-        if reviewer == "user" { "human" } else { "agent" },
+        if human { "human" } else { "agent" },
         by,
         json!({
             "verdict": if approve { "approved" } else { "sent_back" },
@@ -650,21 +728,8 @@ pub fn apply_verdict(
         }),
         &now,
     );
-    if approve {
-        let note = if findings.is_empty() {
-            String::new()
-        } else {
-            format!(" Notes: {}", findings.join("; "))
-        };
-        return approve_pending(
-            ctx,
-            store,
-            task,
-            state,
-            reviewer,
-            &format!("review approved.{note}"),
-            now,
-        );
+    if let Some(done) = approved {
+        return Ok(done);
     }
     let rounds = state.review_rounds + 1;
     let patch = crate::coordination::StatePatch {
@@ -848,6 +913,198 @@ How: re-ran everything"
                 .iter()
                 .any(|e| e.event_type == "task.report_superseded"),
             "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_review_survives_reports_reminders_and_board_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task) = seed(dir.path(), "s1");
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id(crate::lead::SESSION_ID)
+            .with_agent_id(crate::lead::SESSION_ID)
+            .with_store_path(dir.path().join("snippet.db"));
+        store
+            .modify_task_state("rv1", "t", |s| {
+                s.verify_mode = Some(VerifyMode::User);
+                s.waiver = "legacy agent note".into();
+            })
+            .unwrap();
+        use crate::coordination::types::{Agent, AgentKind, AgentStatus};
+        store
+            .create_agent(&Agent {
+                id: "reviewer-a".into(),
+                display_name: "Reviewer".into(),
+                handle: "reviewer-a".into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        store
+            .add_task_agent_full(
+                "rv1",
+                "reviewer-a",
+                "reviewer",
+                Some("s2"),
+                "",
+                "waiting",
+                "t",
+            )
+            .unwrap();
+        let report = crate::mission_tools::ReportMissionTask
+            .execute(
+                &ctx,
+                json!({"task_id":"rv1","status":"done","summary":"Ready to inspect"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.value["data"]["in_review"], "user");
+        store
+            .modify_task_state("rv1", "t", |s| {
+                s.review_nudges = 3;
+                s.review_escalated = true;
+                s.review_rounds = 8;
+            })
+            .unwrap();
+        assert_eq!(
+            gate_done(&store, &task, "t").unwrap(),
+            Some(VerifyMode::User)
+        );
+        for verdict in ["approve", "changes"] {
+            assert!(
+                SubmitReview
+                    .execute(
+                        &ctx,
+                        json!({"task_id":"rv1","verdict":verdict,"findings":["Check result"]})
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        for fields in [
+            json!({"status":"done"}),
+            json!({"waive_verification":"skip it"}),
+        ] {
+            let mut request = fields;
+            request["task_id"] = json!("rv1");
+            assert!(
+                crate::mission_tools::UpdateMissionTask
+                    .execute(&ctx, request)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .patch_task_state(
+                    "rv1",
+                    &StatePatch {
+                        verify_mode: Some(VerifyMode::SelfCheck),
+                        ..Default::default()
+                    },
+                    None,
+                    "lead",
+                    "t"
+                )
+                .is_err()
+        );
+        let saved = store.get_task("rv1").unwrap().unwrap();
+        assert_eq!(saved.status, TaskStatus::InReview);
+        assert!(saved.result.is_none());
+        assert_eq!(
+            store
+                .task_state("rv1")
+                .unwrap()
+                .unwrap()
+                .pending_report
+                .unwrap()
+                .summary,
+            "Ready to inspect"
+        );
+        assert!(
+            !store
+                .events_for_thread(&task.thread_id, 0, 100)
+                .unwrap()
+                .iter()
+                .any(|e| e.event_type == "task.verdict")
+        );
+    }
+
+    #[test]
+    fn a_changed_report_needs_fresh_acceptance_and_emits_no_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task) = seed(dir.path(), "s1");
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        store
+            .modify_task_state("rv1", "t", |s| s.verify_mode = Some(VerifyMode::User))
+            .unwrap();
+        let held = submit_for_review(
+            &ctx,
+            &store,
+            &task,
+            VerifyMode::User,
+            "First build",
+            &[],
+            "t",
+        )
+        .unwrap();
+        let stale = store.task_state("rv1").unwrap().unwrap();
+        supersede_report(&ctx, &store, &held, "Second build", &[], "t2").unwrap();
+        assert!(
+            apply_verdict(
+                &ctx,
+                &store,
+                &held,
+                &stale,
+                true,
+                &[],
+                VerdictBy::Human,
+                "t3".into()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+        assert!(
+            !store
+                .events_for_thread(&held.thread_id, 0, 100)
+                .unwrap()
+                .iter()
+                .any(|e| e.event_type == "task.verdict")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_timeout_hands_an_actual_reviewer_verdict_to_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task) = seed(dir.path(), "s1");
+        let lead = ToolContext::new(dir.path())
+            .unwrap()
+            .with_agent_id(crate::lead::SESSION_ID)
+            .with_store_path(dir.path().join("snippet.db"));
+        submit_for_review(
+            &lead,
+            &store,
+            &task,
+            VerifyMode::Reviewer,
+            "Ready",
+            &[],
+            "t",
+        )
+        .unwrap();
+        let args = json!({"task_id":"rv1","verdict":"approve"});
+        assert!(SubmitReview.execute(&lead, args.clone()).await.is_err());
+        escalate(&store, "rv1", "Reviewer unavailable", "t");
+        SubmitReview.execute(&lead, args).await.unwrap();
+        assert_eq!(
+            store.get_task("rv1").unwrap().unwrap().status,
+            TaskStatus::Done
         );
     }
 
@@ -1036,7 +1293,7 @@ How: re-ran everything"
             &state,
             false,
             &["src/a.rs:3 unchecked unwrap".to_string()],
-            "reviewer-1",
+            VerdictBy::Agent("reviewer-1"),
             "2026-01-04T00:00:00Z".to_string(),
         )
         .unwrap();

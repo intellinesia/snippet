@@ -950,7 +950,7 @@ async fn open(State(d): State<Shared>, Json(req): Json<MissionOpenReq>) -> Respo
     }
 }
 
-pub(super) const WORKFLOW_REPORT: &str = "Task report from a worker. tasks.update (revise) sends a task back; for in_review or review_escalated, tasks.review gives the verdict.";
+pub(super) const WORKFLOW_REPORT: &str = "Use tasks.update (revise) for finished work. Give a verdict only if review is yours; for human review, share the task and evidence with its requester, then wait.";
 
 pub(super) async fn open_lead(
     d: &Shared,

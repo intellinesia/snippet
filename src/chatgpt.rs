@@ -473,7 +473,7 @@ fn build_responses_request(
                     message_item("user", text)
                 });
             }
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 input.push(message_item("user", content));
             }
             HarnessMessage::Assistant {
@@ -531,7 +531,7 @@ fn build_responses_request(
                     }
                 }
             }
-            HarnessMessage::Summary { kind, content } => {
+            HarnessMessage::Summary { kind, content, .. } => {
                 input.push(message_item(
                     "user",
                     &crate::harness::summary_envelope(kind, content),

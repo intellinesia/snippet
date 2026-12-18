@@ -631,6 +631,57 @@ fn member_label(id: &str, nickname: Option<&str>) -> String {
     }
 }
 
+fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+    if event.actor_kind != "human"
+        || event.actor_id != "human"
+        || event.event_type != "group_message"
+        || !event.thread_id.starts_with("group:")
+        || crate::coordination::unsend::is_unsent(&event.payload)
+        || event
+            .payload
+            .get("reaction")
+            .is_some_and(|reaction| !reaction.is_null())
+        || event
+            .payload
+            .get("system")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        return None;
+    }
+    let body = event.payload.get("body")?.as_str()?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "In {} (message {}):\n{body}",
+        event.thread_id, event.event_id
+    ))
+}
+
+pub(super) fn desk_batch_human_direction(
+    store: &crate::coordination::Store,
+    events: &[crate::coordination::desk_inbox::DeskEvent],
+) -> Option<String> {
+    // Only one side reference travels with a mixed batch; all of the original
+    // messages stay on the board and the batch's actual delivery is unchanged.
+    events
+        .iter()
+        .filter(|e| e.kind == "group" && e.wake && e.resolved_at.is_none())
+        .filter_map(|e| {
+            store
+                .group_desk_human_origin(&e.id, &e.agent_id, e.thread_id.as_deref()?)
+                .ok()
+                .flatten()
+        })
+        .filter_map(|event| {
+            let direction = group_human_direction(&event)?;
+            Some((event.created_at, event.sequence, direction))
+        })
+        .max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))
+        .map(|(_, _, direction)| direction)
+}
+
 /// Hand one scheduled group wake to its agent's session. A deferred wake
 /// whose post already has a reply is skipped — that is the claim window.
 async fn deliver_group(
@@ -871,12 +922,16 @@ async fn deliver_group(
     if wake == GroupWakeKind::Peer {
         super::direct::deliver_steer(d, &session_id, envelope).await;
     } else {
-        super::direct::deliver_by_urgency(
+        let direction = (wake == GroupWakeKind::Asked)
+            .then(|| group_human_direction(event))
+            .flatten();
+        super::direct::deliver_by_urgency_with_direction(
             d,
             &session_id,
             envelope,
             &event.payload,
             event.actor_kind == "human",
+            direction,
         )
         .await;
     }
@@ -1285,6 +1340,83 @@ mod tests {
             )
             .unwrap();
         (db, group.id)
+    }
+
+    #[test]
+    fn desk_direction_uses_saved_requested_group_origin_not_coalesced_text() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        let (db, thread) = group();
+        let post = db
+            .post_group_message(
+                &thread,
+                ("human", "human"),
+                "@a Stop the test on task:abc-42",
+                &["a".into()],
+                None,
+                "asked-a",
+                T0,
+            )
+            .unwrap();
+        let other = db
+            .post_group_message(
+                &thread,
+                ("human", "human"),
+                "@b Other room direction",
+                &["b".into()],
+                None,
+                "asked-b",
+                T1,
+            )
+            .unwrap();
+        let peer = db
+            .post_group_message(
+                &thread,
+                ("agent", "b"),
+                "@a Peer context",
+                &["a".into()],
+                None,
+                "peer",
+                T2,
+            )
+            .unwrap();
+        let enqueue = |event: &crate::coordination::types::CoordinationEvent, eligible, at| {
+            db.enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "group".into(),
+                    thread_id: Some(thread.clone()),
+                    reply_thread: Some(thread.clone()),
+                    source_ref: Some(event.event_id.clone()),
+                    summary: format!("Newest displayed text: {}", event.payload["body"]),
+                    payload: Some(serde_json::json!({
+                        "origin_message_id": event.event_id,
+                        "open_thread_eligible": eligible,
+                    })),
+                    wake: true,
+                    ..Default::default()
+                },
+                at,
+            )
+            .unwrap()
+        };
+        let first = enqueue(&post, true, T0);
+        // Even incorrectly retained eligibility cannot substitute for a saved
+        // immediate delivery to this agent or the actual actor on the post.
+        let second = enqueue(&other, true, T1);
+        let mixed = enqueue(&peer, true, T2);
+        assert_eq!(first.id, second.id);
+        assert_eq!(mixed.id, first.id);
+        assert!(mixed.summary.contains("Peer context"));
+        assert_eq!(
+            super::desk_batch_human_direction(&db, std::slice::from_ref(&mixed)),
+            Some(format!(
+                "In {thread} (message {}):\n@a Stop the test on task:abc-42",
+                post.event_id
+            ))
+        );
+        db.unsend_message(&post.event_id, Some(&thread), ("human", "human"), T2)
+            .unwrap();
+        assert!(super::desk_batch_human_direction(&db, &[mixed]).is_none());
     }
 
     /// The spec's scripted three-agent test with a fake deliverer: pending

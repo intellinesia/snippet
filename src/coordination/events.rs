@@ -84,6 +84,29 @@ pub(crate) fn append_event_tx(
 }
 
 impl Store {
+    /// A wake may finish long after it was configured. Recheck its task room
+    /// inside the append transaction so removal or reassignment takes effect.
+    pub(crate) fn append_wake_task_report(
+        &self, task_id: &str, owner: &str, kind: crate::agent_wakes::OwnerKind, body: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let Some(thread) = crate::agent_wakes::permitted_task_room(&tx, owner, kind, task_id)? else { return Ok(None); };
+            let event = CoordinationEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                partition_key: format!("thread:{thread}"), thread_id: thread,
+                sequence: 0, event_type: "message.posted".into(), actor_kind: kind.board_actor().into(),
+                actor_id: owner.into(), payload_version: 1,
+                payload: serde_json::json!({"body": body, "task_id": task_id, "origin_session": crate::agent_wakes::session_for(owner, kind)}),
+                causation_id: None, correlation_id: Some(task_id.into()),
+                idempotency_key: uuid::Uuid::new_v4().to_string(), created_at: chrono::Utc::now().to_rfc3339(),
+            };
+            let saved = append_event_tx(&tx, &event)?;
+            tx.commit()?;
+            Ok(Some(saved))
+        })
+    }
+
     /// Append an event atomically. Repeating an idempotency
     /// key returns the original event without creating a duplicate sequence.
     pub fn append_event(&self, event: &CoordinationEvent) -> Result<CoordinationEvent, StoreError> {

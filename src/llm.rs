@@ -708,6 +708,9 @@ impl<T: ?Sized + AgentModel + Send> AgentModel for Box<T> {
 pub enum HarnessMessage {
     User {
         content: String,
+        /// Request text copied at an authenticated human ingress, not inferred from the model role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_direction: Option<String>,
     },
     Assistant {
         #[serde(default)]
@@ -728,8 +731,35 @@ pub enum HarnessMessage {
     Summary {
         kind: String,
         content: String,
+        /// Bounded attributed text carried forward by the harness, not authored by the summarizer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        human_directions: Vec<String>,
     },
     System {
         content: String,
     },
+}
+
+impl HarnessMessage {
+    pub(crate) fn user(content: String) -> Self {
+        Self::User {
+            content,
+            human_direction: None,
+        }
+    }
+
+    pub(crate) fn directed_user(content: String, human_direction: Option<String>) -> Self {
+        Self::User {
+            content,
+            human_direction,
+        }
+    }
+
+    pub(crate) fn summary(kind: String, content: String) -> Self {
+        Self::Summary {
+            kind,
+            content,
+            human_directions: Vec::new(),
+        }
+    }
 }

@@ -882,7 +882,7 @@ fn chat_messages_from_harness(index: usize, message: &HarnessMessage) -> Vec<Cha
                 &crate::llm::system_reminder(content),
             )]
         }
-        HarnessMessage::User { content } => vec![ChatMessage::text("user", content)],
+        HarnessMessage::User { content, .. } => vec![ChatMessage::text("user", content)],
         HarnessMessage::Assistant {
             content,
             tool_calls,
@@ -920,7 +920,7 @@ fn chat_messages_from_harness(index: usize, message: &HarnessMessage) -> Vec<Cha
             }
             out
         }
-        HarnessMessage::Summary { kind, content } => vec![ChatMessage::text(
+        HarnessMessage::Summary { kind, content, .. } => vec![ChatMessage::text(
             "user",
             &crate::harness::summary_envelope(kind, content),
         )],

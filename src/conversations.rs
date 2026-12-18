@@ -1831,9 +1831,7 @@ mod tests {
     }
 
     fn user(text: &str) -> HarnessMessage {
-        HarnessMessage::User {
-            content: text.into(),
-        }
+        HarnessMessage::user(text.into())
     }
 
     #[test]
@@ -1902,10 +1900,7 @@ mod tests {
         db.replace_conversation_tail(
             "s1",
             3,
-            &[HarnessMessage::Summary {
-                kind: "compact".into(),
-                content: "folded".into(),
-            }],
+            &[HarnessMessage::summary("compact".into(), "folded".into())],
             "2026-01-01T00:00:03Z",
         )
         .unwrap();

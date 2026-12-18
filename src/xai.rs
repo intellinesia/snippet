@@ -455,7 +455,7 @@ fn build_responses_request(
                     message_item("user", text)
                 });
             }
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 input.push(message_item("user", content));
             }
             HarnessMessage::Assistant {
@@ -522,7 +522,7 @@ fn build_responses_request(
                     }
                 }
             }
-            HarnessMessage::Summary { kind, content } => {
+            HarnessMessage::Summary { kind, content, .. } => {
                 input.push(message_item(
                     "user",
                     &crate::harness::summary_envelope(kind, content),
@@ -1349,9 +1349,7 @@ mod tests {
     fn request_includes_x_search_and_function_tools() {
         let body = build_responses_request(
             &cfg(true),
-            &[HarnessMessage::User {
-                content: "what's on X?".into(),
-            }],
+            &[HarnessMessage::user("what's on X?".into())],
             &sample_tools(),
             false,
         );
@@ -1366,9 +1364,7 @@ mod tests {
     fn request_omits_x_search_when_disabled() {
         let body = build_responses_request(
             &cfg(false),
-            &[HarnessMessage::User {
-                content: "hi".into(),
-            }],
+            &[HarnessMessage::user("hi".into())],
             &sample_tools(),
             false,
         );
@@ -1554,9 +1550,7 @@ mod tests {
     fn request_omits_tool_choice_when_tools_empty() {
         let body = build_responses_request(
             &cfg(false),
-            &[HarnessMessage::User {
-                content: "hi".into(),
-            }],
+            &[HarnessMessage::user("hi".into())],
             &[],
             false,
         );

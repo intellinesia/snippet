@@ -264,9 +264,15 @@ impl TaskState {
         changes
     }
 
-    /// The mode in force: the one set, else a reviewer when there is something
-    /// to check against, else the worker's own word. A waiver always wins.
+    pub fn requires_human_verdict(&self) -> bool {
+        // Unknown/legacy agent waiver strings never confer human authority.
+        self.verify_mode == Some(VerifyMode::User)
+    }
+
     pub fn effective_mode(&self) -> VerifyMode {
+        if self.requires_human_verdict() {
+            return VerifyMode::User;
+        }
         if !self.waiver.is_empty() {
             return VerifyMode::SelfCheck;
         }
@@ -364,7 +370,7 @@ fn decode(row: (String, i64, String, String)) -> Result<TaskState, rusqlite::Err
     Ok(state)
 }
 
-fn read_state(
+pub(super) fn read_state(
     conn: &rusqlite::Connection,
     task_id: &str,
 ) -> Result<Option<TaskState>, rusqlite::Error> {
@@ -459,7 +465,18 @@ impl Store {
             let mut state =
                 read_state(&tx, task_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             if let Some(expected) = expected_version.filter(|v| *v != state.version) {
-                return Ok(Err((expected, state.version)));
+                return Ok(Err(StoreError::StaleTaskState {
+                    task_id: task_id.to_owned(),
+                    expected,
+                    actual: state.version,
+                }));
+            }
+            if state.verify_mode == Some(VerifyMode::User)
+                && patch
+                    .verify_mode
+                    .is_some_and(|mode| mode != VerifyMode::User)
+            {
+                return Ok(Err(StoreError::HumanReviewRequired(task_id.to_owned())));
             }
             let changes = state.apply(patch, author, now);
             if !changes.is_empty() {
@@ -470,11 +487,7 @@ impl Store {
             tx.commit()?;
             Ok(Ok((state, changes)))
         })?;
-        outcome.map_err(|(expected, actual)| StoreError::StaleTaskState {
-            task_id: task_id.to_string(),
-            expected,
-            actual,
-        })
+        outcome
     }
 }
 

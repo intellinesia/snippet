@@ -24,9 +24,10 @@ pub(super) fn handover(
     let requests: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
-            HarnessMessage::User { content } if !is_daemon_envelope(content) => {
-                Some(format!("- {}", clip(content, 400)))
-            }
+            HarnessMessage::User {
+                content,
+                human_direction: None,
+            } if !is_daemon_envelope(content) => Some(format!("- {}", clip(content, 400))),
             _ => None,
         })
         .collect();
@@ -62,7 +63,7 @@ pub(super) fn handover(
                 crate::history_archive::HISTORY_NOTE
             ),
         )
-        .child_with("requests", &[("order", "oldest first")], requests)
+        .child_with("unattributed_context", &[("order", "oldest first")], requests)
 
         .child("lanes_running", running.join(", "))
         .child("active_watches", watches.join(", "))
@@ -104,7 +105,7 @@ impl CodingHarness {
                 return None;
             }
         };
-        let pointers = crate::history_archive::render_micro_pointers("", &turns);
+        let pointers = bounded_history_links(&turns);
         let older: Vec<HarnessMessage> = state.messages.drain(keep..).collect();
         state.history_rewritten = true;
         Some((older, pointers))
@@ -126,10 +127,10 @@ impl CodingHarness {
             )
             .child("pointers", pointers.trim())
             .render();
-        state.messages.push(HarnessMessage::Summary {
-            kind: "cli_compaction".into(),
-            content,
-        });
+        let directions = collect_human_directions(older.iter());
+        state
+            .messages
+            .push(compacted_message("cli_compaction", content, directions));
     }
 
     /// Archive everything after the system prompt and continue from a handover.
@@ -150,10 +151,13 @@ impl CodingHarness {
         let (older, pointers) = self.archive_history(state)?;
         let branch = crate::session_stats::git_branch(&self.context.current_dir());
         let text = handover(&older, state, branch.as_deref(), &pointers);
-        state.messages.push(HarnessMessage::Summary {
-            kind: "lean_handover".into(),
-            content: text.clone(),
-        });
+        let directions = collect_human_directions(older.iter());
+        let summary = compacted_message("lean_handover", text, directions);
+        let HarnessMessage::Summary { content, .. } = &summary else {
+            unreachable!()
+        };
+        let text = content.clone();
+        state.messages.push(summary);
         state.last_prompt_tokens = 0;
         state.events.push(HarnessEvent::SystemDecision {
             step: "continued_lean".into(),
@@ -178,12 +182,8 @@ mod tests {
             status: PlanStatus::InProgress,
         }];
         let messages = vec![
-            HarnessMessage::User {
-                content: "fix the header".into(),
-            },
-            HarnessMessage::User {
-                content: "<file_watch subject=\"noise\"/>".into(),
-            },
+            HarnessMessage::user("fix the header".into()),
+            HarnessMessage::user("<file_watch subject=\"noise\"/>".into()),
             HarnessMessage::Assistant {
                 content: "Header fixed.".into(),
                 tool_calls: vec![],

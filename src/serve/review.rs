@@ -134,8 +134,8 @@ pub(super) async fn drive_reviews(d: &Shared) {
                     continue;
                 }
             }
-            VerifyMode::Lead | VerifyMode::User => {
-                review_due(d, &task, &state, now).await;
+            mode @ (VerifyMode::Lead | VerifyMode::User) => {
+                review_due(d, &task, &state, mode, now).await;
                 continue;
             }
             VerifyMode::SelfCheck => continue,
@@ -169,6 +169,7 @@ async fn review_due(
     d: &Shared,
     task: &Task,
     state: &crate::coordination::TaskState,
+    mode: VerifyMode,
     now: chrono::DateTime<chrono::Utc>,
 ) {
     let Some(action) = review_due_action(state, now) else {
@@ -185,6 +186,44 @@ async fn review_due(
         .unwrap_or(0);
     let owner = task.notification_target();
     let desk_owned = owner != crate::lead::SESSION_ID;
+    if mode == VerifyMode::User {
+        // Same bounded clock. The timeout changes only reminder state, never the verifier.
+        let last = action == ReviewDue::Escalate;
+        let n = state.review_nudges + 1;
+        let envelope = crate::envelope::Envelope::new("review_due")
+            .attr("task_id", &task.id)
+            .attr("verifier", "user")
+            .child(
+                "note",
+                crate::review_tools::human_review_prompt(&d.store, task, report),
+            )
+            .render();
+        if desk_owned {
+            if !tell_review_owner(
+                d,
+                task,
+                &owner,
+                &envelope,
+                &format!("user-review:{}:{}:{n}", task.id, state.review_started_at),
+            ) {
+                return;
+            }
+        } else {
+            super::autonomy::deliver_to_lead(d, envelope).await;
+        }
+        let _ = d.store.modify_task_state(&task.id, &stamp, |s| {
+            if s.review_started_at == state.review_started_at
+                && s.review_nudges == state.review_nudges
+            {
+                if last {
+                    s.review_escalated = true;
+                } else {
+                    s.review_nudges = n;
+                }
+            }
+        });
+        return;
+    }
     match action {
         ReviewDue::Nudge => {
             let nudges = state.review_nudges + 1;
@@ -258,7 +297,7 @@ async fn review_due(
 }
 
 /// A desk-owned task's review clock reaches its desk, never the user directly.
-fn tell_review_owner(d: &Shared, task: &Task, desk: &str, body: &str, key: &str) {
+fn tell_review_owner(d: &Shared, task: &Task, desk: &str, body: &str, key: &str) -> bool {
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), serde_json::json!("status"));
     extra.insert("auto".into(), serde_json::json!("review_due"));
@@ -279,7 +318,9 @@ fn tell_review_owner(d: &Shared, task: &Task, desk: &str, body: &str, key: &str)
         extra,
     ) {
         eprintln!("[review] review_due for {} to {desk}: {error}", task.id);
+        return false;
     }
+    true
 }
 
 async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
@@ -426,6 +467,122 @@ mod tests {
         assert_eq!(review_due_action(&state, now), Some(ReviewDue::Escalate));
         state.review_escalated = true;
         assert_eq!(review_due_action(&state, now), None);
+    }
+
+    #[tokio::test]
+    async fn human_review_clock_reminds_the_desk_of_the_exact_ask_without_deciding() {
+        use crate::coordination::{LOCAL_HUMAN_ID, desk_inbox::NewDeskEvent};
+        let d = std::sync::Arc::new(super::super::tests::test_daemon());
+        let now = chrono::Utc::now();
+        let start = (now - chrono::Duration::hours(4)).to_rfc3339();
+        let mut task = Task::filed_by_human(
+            "needs-review".into(),
+            "Inspect the build".into(),
+            "Check the result".into(),
+            "build-session".into(),
+            0,
+            start.clone(),
+        );
+        task.created_by_kind = "agent".into();
+        task.created_by_id = "builder".into();
+        task.status = TaskStatus::InReview;
+        d.store.create_task(&task).unwrap();
+        let origin = d
+            .store
+            .send_direct_message(
+                ("human", LOCAL_HUMAN_ID),
+                ("agent", "builder"),
+                "Can I check the build myself?",
+                "request",
+                &start,
+            )
+            .unwrap();
+        let event = d
+            .store
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "builder".into(),
+                    kind: "dm".into(),
+                    thread_id: Some(origin.thread_id.clone()),
+                    reply_thread: Some("human".into()),
+                    source_ref: Some(origin.event_id.clone()),
+                    summary: "Can I check the build myself?".into(),
+                    ..Default::default()
+                },
+                &start,
+            )
+            .unwrap();
+        d.store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE desk_inbox SET settled_via='task.start', settled_link=?1 WHERE id=?2",
+                    rusqlite::params![task.id, event.id],
+                )
+            })
+            .unwrap();
+        let state = d
+            .store
+            .modify_task_state(&task.id, &start, |s| {
+                s.verify_mode = Some(VerifyMode::User);
+                s.review_started_at = start.clone();
+                s.review_nudges = MAX_REVIEW_NUDGES;
+                s.pending_report = Some(PendingReport {
+                    summary: "Build ready for inspection".into(),
+                    artifacts: vec![],
+                });
+            })
+            .unwrap();
+        assert_eq!(
+            Some(origin.thread_id.clone()),
+            d.store.task_review_origin("builder", &task.id).unwrap()
+        );
+        review_due(&d, &task, &state, VerifyMode::User, now).await;
+        let after = d.store.task_state(&task.id).unwrap().unwrap();
+        assert_eq!(
+            crate::review_tools::review_route(&d.store, &task, &after),
+            VerifyMode::User
+        );
+        assert!(review_due_action(&after, now).is_none());
+        assert_eq!(
+            d.store.get_task(&task.id).unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+        // No automatic post in the user's chat. Its owning desk alone gets one reminder with proof and the original destination.
+        assert_eq!(
+            d.store
+                .events_for_thread(&origin.thread_id, 0, 20)
+                .unwrap()
+                .len(),
+            1
+        );
+        let desk_thread = crate::coordination::direct_thread_id(
+            ("session", &task.session_id),
+            ("agent", "builder"),
+        );
+        let reminders = d.store.events_for_thread(&desk_thread, 0, 20).unwrap();
+        assert_eq!(reminders.len(), 1);
+        let body = reminders[0].payload["body"].as_str().unwrap();
+        assert!(
+            body.contains(&origin.thread_id)
+                && body.contains("task:needs-review")
+                && body.contains("Build ready for inspection")
+        );
+        // Without the original message the desk may not substitute an address provided by an agent.
+        d.store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE desk_inbox SET source_ref=NULL WHERE id=?1",
+                    [&event.id],
+                )
+            })
+            .unwrap();
+        d.store.set_task_requester(&task.id, "human").unwrap();
+        assert!(
+            d.store
+                .task_review_origin("builder", &task.id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

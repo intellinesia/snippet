@@ -342,7 +342,7 @@ pub(crate) async fn record_notice(d: &Daemon, session_id: &str, event: HarnessEv
     if let Some(text) = crate::harness::notice_text(&event) {
         let _ = d.store.append_conversation_messages(
             session_id,
-            &[crate::llm::HarnessMessage::User { content: text }],
+            &[crate::llm::HarnessMessage::user(text)],
             &now,
         );
     }
