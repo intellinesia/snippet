@@ -526,7 +526,7 @@ pub fn goal_addendum(
             "group {} (posted for you, so don't post it there yourself)",
             policy.report.group.as_deref().unwrap_or("?")
         ),
-        ReportTo::None => "the run log only".to_string(),
+        ReportTo::None => "the run log".to_string(),
     };
     let mut out =
         format!("\n\n---\n\nThis is your scheduled wake. Your final reply summary goes to {dest}");
