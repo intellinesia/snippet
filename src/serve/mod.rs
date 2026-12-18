@@ -234,10 +234,21 @@ enum DeliveryOutcome {
     Stale,
 }
 
+#[derive(Clone, Copy)]
+struct TaskDeliveryGuard<'a> {
+    task_id: &'a str,
+    attempt: Option<i64>,
+    brief: Option<(&'a str, &'a str)>,
+}
+
 static LIVE_DAEMON: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
 
 pub(crate) fn live_daemon() -> Option<&'static Shared> {
     LIVE_DAEMON.get()
+}
+
+pub(crate) fn live_artifact_signing_token() -> Option<String> {
+    live_daemon().map(|daemon| daemon.token.clone())
 }
 
 /// Working directory for daemon-wide shells.
@@ -1062,25 +1073,54 @@ impl Daemon {
 
     fn task_delivery_current(
         &self,
-        task_id: &str,
+        guard: TaskDeliveryGuard<'_>,
         session: &str,
     ) -> Result<bool, crate::store::StoreError> {
         let canonical = crate::conversations::canonical_session_id(session);
-        Ok(self.store.get_task(task_id)?.is_some_and(|task| {
-            task.status == crate::coordination::TaskStatus::InProgress
-                && task.reporting_session.as_deref().is_some_and(|bound| {
-                    crate::conversations::canonical_session_id(bound) == canonical
-                })
-        }))
+        Ok(self
+            .store
+            .task_delivery_owner(guard.task_id, guard.attempt, guard.brief)?
+            .is_some_and(|bound| crate::conversations::canonical_session_id(&bound) == canonical))
+    }
+
+    fn send_delivery_input(
+        &self,
+        id: &str,
+        channel: &tokio::sync::mpsc::UnboundedSender<LoopInput>,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+        wake: bool,
+    ) -> Result<DeliveryOutcome, String> {
+        let send = || {
+            channel
+                .send(input)
+                .map_err(|_| format!("session `{id}` closed before input delivery"))
+        };
+        if let Some(task) = guard {
+            let Some(sent) = self
+                .store
+                .admit_task_delivery(task.task_id, task.attempt, task.brief, id, send)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(DeliveryOutcome::Stale);
+            };
+            sent?;
+            if wake {
+                crate::session::wake_settled(id);
+            }
+        } else {
+            send()?;
+        }
+        Ok(DeliveryOutcome::Delivered)
     }
 
     async fn deliver_guarded(
         &self,
         id: &str,
         input: LoopInput,
-        task_id: Option<&str>,
+        guard: Option<TaskDeliveryGuard<'_>>,
     ) -> Result<DeliveryOutcome, String> {
-        if let Some(task) = task_id
+        if let Some(task) = guard
             && !self
                 .task_delivery_current(task, id)
                 .map_err(|e| e.to_string())?
@@ -1093,7 +1133,8 @@ impl Daemon {
             }
             _ => {}
         }
-        if wakes_settled(&input) {
+        let wake = wakes_settled(&input);
+        if guard.is_none() && wake {
             crate::session::wake_settled(id);
         }
         let (inner, source) = input.unwrap_source();
@@ -1112,7 +1153,7 @@ impl Daemon {
             None => inner,
         };
         let mut sessions = self.sessions.lock().await;
-        if let Some(task) = task_id
+        if let Some(task) = guard
             && !self
                 .task_delivery_current(task, id)
                 .map_err(|e| e.to_string())?
@@ -1122,10 +1163,7 @@ impl Daemon {
         if let Some(s) = sessions.get(id)
             && !s.join.is_finished()
         {
-            s.input_tx
-                .send(input)
-                .map_err(|_| format!("session `{id}` closed before input delivery"))?;
-            return Ok(DeliveryOutcome::Delivered);
+            return self.send_delivery_input(id, &s.input_tx, input, guard, wake);
         }
         // The resident loop isn't alive — e.g. after a daemon restart, before this
         // session has been activated this run. Revive it, then deliver the input.
@@ -1147,15 +1185,17 @@ impl Daemon {
         let Some(state) = read_session_meta(&sp) else {
             return Err(format!("cannot read session `{id}` metadata"));
         };
-        let initial =
-            if state.pending_question.is_some() || matches!(input.inner(), LoopInput::Answer(_)) {
-                None
-            } else {
-                match input.inner() {
-                    LoopInput::UserMessage(t) => Some(t.clone()),
-                    _ => None,
-                }
-            };
+        let initial = if guard.is_some()
+            || state.pending_question.is_some()
+            || matches!(input.inner(), LoopInput::Answer(_))
+        {
+            None
+        } else {
+            match input.inner() {
+                LoopInput::UserMessage(t) => Some(t.clone()),
+                _ => None,
+            }
+        };
         let folder = PathBuf::from(&state.workspace);
         if state.workspace.is_empty() || !folder.is_dir() {
             return Err(format!("session `{id}` workspace is unavailable"));
@@ -1175,13 +1215,11 @@ impl Daemon {
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         // Control inputs weren't consumed as the first turn — hand them to the
         // freshly-parked loop so it acts on them (idle-arm compaction, goal, etc.).
-        if forward {
-            handle
-                .input_tx
-                .send(input)
-                .map_err(|_| format!("revived session `{id}` closed before input delivery"))?;
-        }
+        let delivery = handle.input_tx.clone();
         sessions.insert(id.to_string(), live_from_handle(handle, profile));
+        if forward {
+            return self.send_delivery_input(id, &delivery, input, guard, wake);
+        }
         Ok(DeliveryOutcome::Delivered)
     }
 }

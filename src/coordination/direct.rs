@@ -354,10 +354,48 @@ impl Store {
         body: &str,
         created_at: &str,
     ) -> Result<CoordinationEvent, StoreError> {
+        self.send_task_notice_inner(sender, session_id, task_id, notice, body, created_at, None)
+    }
+
+    pub(crate) fn send_task_brief(
+        &self,
+        sender: (&str, &str),
+        session_id: &str,
+        task_id: &str,
+        attempt: i64,
+        body: &str,
+        created_at: &str,
+    ) -> Result<CoordinationEvent, StoreError> {
+        self.send_task_notice_inner(
+            sender,
+            session_id,
+            task_id,
+            "task_brief",
+            body,
+            created_at,
+            Some(attempt),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_task_notice_inner(
+        &self,
+        sender: (&str, &str),
+        session_id: &str,
+        task_id: &str,
+        notice: &str,
+        body: &str,
+        created_at: &str,
+        attempt: Option<i64>,
+    ) -> Result<CoordinationEvent, StoreError> {
         let mut extra = serde_json::Map::new();
         extra.insert("notice".into(), serde_json::json!(notice));
         extra.insert("notice_task".into(), serde_json::json!(task_id));
-        let key = format!("{notice}:{task_id}:{session_id}:{created_at}");
+        let mut key = format!("{notice}:{task_id}:{session_id}:{created_at}");
+        if let Some(attempt) = attempt {
+            extra.insert("notice_attempt".into(), serde_json::json!(attempt));
+            key = format!("{key}:{attempt}");
+        }
         self.send_direct_with_payload(
             sender,
             ("session", session_id),

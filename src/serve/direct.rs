@@ -1814,7 +1814,11 @@ async fn deliver_direct(
                 d.deliver_guarded(
                     &session_id,
                     LoopInput::UserMessage(body.to_string()),
-                    Some(task_id),
+                    Some(super::TaskDeliveryGuard {
+                        task_id,
+                        attempt: event.payload["notice_attempt"].as_i64(),
+                        brief: Some((&event.event_id, &pending.recipient_id)),
+                    }),
                 )
                 .await?;
                 return Ok(());
@@ -3384,6 +3388,135 @@ mod tests {
         };
         d.sessions.lock().await.insert(id.to_string(), live);
         rx
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_reopened_task_never_admits_its_selected_old_brief() {
+        use crate::coordination::{HandoffMode, PendingDirectMessage, Task, TaskStatus};
+        let d = test_daemon();
+        let session = "worker-attempt";
+        let mut input = fake_session(&d, session).await;
+        let now = "2026-01-01T00:00:00Z";
+        let mut task = Task::dispatched_to(
+            "retry-brief".into(),
+            session.into(),
+            "A task".into(),
+            "work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "a",
+            now.into(),
+        );
+        task.owned_paths = vec![std::path::PathBuf::from("/tmp/conflicting-review-path")];
+        d.store.create_task(&task).unwrap();
+        let (_, attempt) = d
+            .store
+            .claim_task_for_dispatch_with_attempt(&task.id, now)
+            .unwrap();
+        let attempt = attempt.unwrap();
+        assert!(
+            d.store
+                .claim_task_for_dispatch_with_attempt(&task.id, now)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let event = d
+            .store
+            .send_task_brief(("agent", "a"), session, &task.id, attempt, "old brief", now)
+            .unwrap();
+        let old = PendingDirectMessage {
+            event,
+            recipient_kind: "session".into(),
+            recipient_id: session.into(),
+        };
+        assert_eq!(
+            super::canonical_session_id(session).as_deref(),
+            Some(session)
+        );
+
+        // The daemon selected the old durable delivery and started processing
+        // it; pause at its live session lock until a new claim owns the session.
+        let lock = d.sessions.lock().await;
+        let mut admission = std::pin::pin!(super::deliver_direct(&d, &old));
+        assert!(futures_util::poll!(admission.as_mut()).is_pending());
+        d.store
+            .move_task(&task.id, TaskStatus::Cancelled, "cancel first claim", now)
+            .unwrap();
+        d.store
+            .move_task(&task.id, TaskStatus::Todo, "explicitly start again", now)
+            .unwrap();
+        let (_, next) = d
+            .store
+            .claim_task_for_dispatch_with_attempt(&task.id, now)
+            .unwrap();
+        let next = next.unwrap();
+        assert_ne!(attempt, next, "equal wall-clock stamps don't reuse a claim");
+        drop(lock);
+        admission.await.unwrap();
+        assert!(
+            input.try_recv().is_err(),
+            "old brief never reached the worker"
+        );
+
+        let stale_lead_dispatch = d
+            .deliver_guarded(
+                session,
+                LoopInput::UserMessage("old inline dispatch".into()),
+                Some(super::super::TaskDeliveryGuard {
+                    task_id: &task.id,
+                    attempt: Some(attempt),
+                    brief: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_lead_dispatch, super::super::DeliveryOutcome::Stale);
+        let still_claimed = d
+            .store
+            .update_task_for_attempt(&task.id, attempt, now, "old failed dispatch", |t| {
+                t.status = TaskStatus::Todo;
+            })
+            .unwrap();
+        assert_eq!(still_claimed.status, TaskStatus::InProgress);
+
+        // A delayed workspace conflict check is also a release of the old
+        // claim, not permission to requeue the replacement attempt.
+        let mut owner = Task::dispatched_to(
+            "other-owner".into(),
+            "other-worker".into(),
+            "Different work".into(),
+            "work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "b",
+            now.into(),
+        );
+        owner.owned_paths = task.owned_paths.clone();
+        d.store.create_task(&owner).unwrap();
+        d.store.claim_task_for_dispatch(&owner.id, now).unwrap();
+        let observed = super::super::lead::wait_for_path_owners(&d, &task.id, now, Some(attempt))
+            .unwrap()
+            .expect("another task owns the path");
+        assert_eq!(observed.status, TaskStatus::InProgress);
+        assert_eq!(observed.reporting_session.as_deref(), Some(session));
+
+        let event = d
+            .store
+            .send_task_brief(("agent", "a"), session, &task.id, next, "new brief", now)
+            .unwrap();
+        assert_ne!(event.event_id, old.event.event_id);
+        let fresh = PendingDirectMessage {
+            event,
+            recipient_kind: "session".into(),
+            recipient_id: session.into(),
+        };
+        super::deliver_direct(&d, &fresh).await.unwrap();
+        assert!(
+            matches!(input.try_recv(), Ok(LoopInput::UserMessage(body)) if body == "new brief")
+        );
     }
 
     fn agent(id: &str) -> crate::coordination::types::Agent {

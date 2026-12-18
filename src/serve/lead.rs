@@ -310,7 +310,7 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
     if let Some(offered) = await_claim(d, task_id, &now)? {
         return Ok(offered);
     }
-    if let Some(waiting) = wait_for_path_owners(d, task_id, &now, false)? {
+    if let Some(waiting) = wait_for_path_owners(d, task_id, &now, None)? {
         return Ok(waiting);
     }
     if let Some(waiting) = wait_for_worker(d, task_id, &now)? {
@@ -319,15 +319,20 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
     if let Some(waiting) = wait_for_idle_switch(d, task_id).await? {
         return Ok(waiting);
     }
-    let task = d
+    let (task, attempt) = d
         .store
-        .claim_task_for_dispatch(task_id, &now)
+        .claim_task_for_dispatch_with_attempt(task_id, &now)
         .map_err(|error| error.to_string())?;
-    if task.status != TaskStatus::InProgress || task.reporting_session.is_none() {
+    let Some(attempt) = attempt else {
         return Ok(task);
-    }
+    };
+    let guard = super::TaskDeliveryGuard {
+        task_id,
+        attempt: Some(attempt),
+        brief: None,
+    };
     if task.session_id.trim().is_empty() {
-        release_failed_claim(d, &task, "task has no target session")?;
+        release_failed_claim(d, &task, attempt, "task has no target session")?;
         return Err("task has no target session".to_string());
     }
     for blocker_id in d
@@ -339,12 +344,12 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
             Ok(Some(other)) => other,
             Ok(None) => {
                 let error = format!("dependency {blocker_id} no longer exists");
-                release_failed_claim(d, &task, &error)?;
+                release_failed_claim(d, &task, attempt, &error)?;
                 return Err(error);
             }
             Err(error) => {
                 let message = error.to_string();
-                release_failed_claim(d, &task, &message)?;
+                release_failed_claim(d, &task, attempt, &message)?;
                 return Err(message);
             }
         };
@@ -359,7 +364,7 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
             };
             let blocked = d
                 .store
-                .update_task_by(task_id, &now, "dispatch", |task| {
+                .update_task_for_attempt(task_id, attempt, &now, "dispatch", |task| {
                     task.status = TaskStatus::Blocked;
                     task.blocked_reason = Some(crate::coordination::BlockedReason::Dependency);
                     task.reporting_session = None;
@@ -374,21 +379,21 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
     let (session_id, workspace) = if lead::is_session_id(&task.session_id) {
         if !d.store.has_conversation(lead::SESSION_ID).unwrap_or(false) {
             let error = "Lead has not been opened yet".to_string();
-            release_failed_claim(d, &task, &error)?;
+            release_failed_claim(d, &task, attempt, &error)?;
             return Err(error);
         }
         (lead::SESSION_ID.to_string(), lead::workspace_path())
     } else {
         let Some(target) = d.store.get_session_row(&task.session_id).ok().flatten() else {
             let error = format!("no session `{}`", task.session_id);
-            release_failed_claim(d, &task, &error)?;
+            release_failed_claim(d, &task, attempt, &error)?;
             return Err(error);
         };
         (target.id, PathBuf::from(target.workspace))
     };
     // A concurrent dispatch may have taken the paths between the check above
     // and the claim; hand the claim back rather than deliver into them.
-    if let Some(waiting) = wait_for_path_owners(d, task_id, &now, true)? {
+    if let Some(waiting) = wait_for_path_owners(d, task_id, &now, Some(attempt))? {
         return Ok(waiting);
     }
     let handoff = task
@@ -500,7 +505,7 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         None => None,
     };
     if !d
-        .task_delivery_current(task_id, &session_id)
+        .task_delivery_current(guard, &session_id)
         .map_err(|err| err.to_string())?
     {
         return d
@@ -518,18 +523,18 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
     if let Some(profile) = switch_to
         && let Err(error) = d.run_session_on_profile(&session_id, profile, keep).await
     {
-        release_failed_claim(d, &task, &error)?;
+        release_failed_claim(d, &task, attempt, &error)?;
         return Err(error);
     }
     if let Err(error) = d
-        .deliver_guarded(&session_id, LoopInput::UserMessage(text), Some(task_id))
+        .deliver_guarded(&session_id, LoopInput::UserMessage(text), Some(guard))
         .await
     {
-        release_failed_claim(d, &task, &error)?;
+        release_failed_claim(d, &task, attempt, &error)?;
         return Err(error);
     }
     if !d
-        .task_delivery_current(task_id, &session_id)
+        .task_delivery_current(guard, &session_id)
         .map_err(|err| err.to_string())?
     {
         return d
@@ -541,7 +546,9 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
     record_dispatch_notice(d, &task).await;
     let task = d
         .store
-        .update_task_in(task_id, &now, |t| t.dispatch_failures = 0)
+        .update_task_for_attempt(task_id, attempt, &now, "dispatch", |t| {
+            t.dispatch_failures = 0
+        })
         .map_err(|error| error.to_string())?;
     Ok(task)
 }
@@ -570,15 +577,15 @@ pub(super) fn input_line(blocker: &Task) -> String {
 }
 
 /// If other in-progress tasks own any of this task's paths, leave it queued
-/// behind them and tell Lead once. `claimed` hands a claim back.
+/// behind them. Only the matching attempt may hand an existing claim back.
 ///
 /// The wait is not written as a `blocks` link: that edge would outlive the
 /// conflict, and a failed owner would then hold this task forever.
-fn wait_for_path_owners(
+pub(super) fn wait_for_path_owners(
     d: &Daemon,
     task_id: &str,
     now: &str,
-    claimed: bool,
+    attempt: Option<i64>,
 ) -> Result<Option<Task>, String> {
     let Some(task) = d
         .store
@@ -587,7 +594,7 @@ fn wait_for_path_owners(
     else {
         return Err(format!("unknown task {task_id}"));
     };
-    let expected = if claimed {
+    let expected = if attempt.is_some() {
         TaskStatus::InProgress
     } else {
         TaskStatus::Todo
@@ -602,24 +609,16 @@ fn wait_for_path_owners(
     if conflicts.is_empty() {
         return Ok(None);
     }
-    let mut owners: Vec<String> = conflicts.into_iter().map(|(owner, _)| owner).collect();
-    owners.sort();
-    owners.dedup();
-    let reason = format!("waiting on workspace owner(s): {}", owners.join(", "));
-    if !claimed && task.notifications.iter().any(|n| n.message == reason) {
+    let Some(attempt) = attempt else {
         return Ok(Some(task));
-    }
-    let _ = reason;
-    let task = d
-        .store
-        .update_task_by(task_id, now, "dispatch", |task| {
-            if claimed {
-                task.status = TaskStatus::Todo;
-                task.reporting_session = None;
-            }
+    };
+    d.store
+        .update_task_for_attempt(task_id, attempt, now, "dispatch", |task| {
+            task.status = TaskStatus::Todo;
+            task.reporting_session = None;
         })
-        .map_err(|error| error.to_string())?;
-    Ok(Some(task))
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// If the agent holding the task's lease is paused, draining or disabled, leave
@@ -909,11 +908,11 @@ async fn wait_for_idle_switch(d: &Daemon, task_id: &str) -> Result<Option<Task>,
     Ok(busy.then_some(task))
 }
 
-fn release_failed_claim(d: &Daemon, task: &Task, error: &str) -> Result<(), String> {
+fn release_failed_claim(d: &Daemon, task: &Task, attempt: i64, error: &str) -> Result<(), String> {
     const MAX_DISPATCH_FAILURES: u32 = 5;
     let now = chrono::Utc::now().to_rfc3339();
     d.store
-        .update_task_by(&task.id, &now, "dispatch", |t| {
+        .update_task_for_attempt(&task.id, attempt, &now, "dispatch", |t| {
             if t.status != TaskStatus::InProgress || t.reporting_session != task.reporting_session {
                 return;
             }

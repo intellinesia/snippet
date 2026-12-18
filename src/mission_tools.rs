@@ -3092,7 +3092,7 @@ impl Tool for DeliverToSession {
             require_working_agent(&store, id)?;
         }
         let now = now_rfc3339();
-        let task = bind_direct_delivery(
+        let (task, attempt) = bind_direct_delivery(
             &store,
             args.task_id
                 .as_deref()
@@ -3135,11 +3135,11 @@ impl Tool for DeliverToSession {
         );
         let envelope = direct_brief_envelope(&task, brief, &state.workspace, &ledger);
         store
-            .send_task_notice(
+            .send_task_brief(
                 ("agent", lead::SESSION_ID),
                 &session_id,
                 &task.id,
-                "task_brief",
+                attempt,
                 &envelope,
                 &now,
             )
@@ -3163,8 +3163,8 @@ fn bind_direct_delivery(
     title: Option<&str>,
     brief: &str,
     now: &str,
-) -> Result<Task, ToolError> {
-    let task = match task_id {
+) -> Result<(Task, i64), ToolError> {
+    let (task, attempt) = match task_id {
         Some(id) => {
             let current = store
                 .get_task(id)
@@ -3203,7 +3203,7 @@ fn bind_direct_delivery(
                 )));
             }
             store
-                .update_task_by(id, now, "claim", |t| {
+                .update_task_by_with_attempt(id, now, "claim", |t| {
                     t.session_id = session_id.to_string();
                     t.reporting_session = Some(session_id.to_string());
                     t.status = TaskStatus::InProgress;
@@ -3247,7 +3247,7 @@ fn bind_direct_delivery(
             store
                 .create_task(&task)
                 .map_err(|e| ToolError::msg(format!("create task: {e}")))?;
-            task
+            (task, 0)
         }
     };
     let roster = store.list_task_agents(&task.id).unwrap_or_default();
@@ -3273,7 +3273,7 @@ fn bind_direct_delivery(
             now,
         )
         .map_err(|e| ToolError::msg(format!("seat worker: {e}")))?;
-    Ok(task)
+    Ok((task, attempt))
 }
 
 fn direct_brief_envelope(task: &Task, brief: &str, workspace: &str, ledger: &str) -> String {
@@ -5881,7 +5881,7 @@ mod tests {
         })
         .unwrap();
 
-        let bound = bind_direct_delivery(
+        let (bound, _) = bind_direct_delivery(
             &db,
             Some("t-q"),
             "s-new",
@@ -5904,7 +5904,7 @@ mod tests {
         assert_eq!(roster[0].status, "active");
         assert_eq!(roster[0].work_session_id.as_deref(), Some("s-new"));
 
-        let filed = bind_direct_delivery(
+        let (filed, _) = bind_direct_delivery(
             &db,
             None,
             "s-new",

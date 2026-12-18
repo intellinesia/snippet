@@ -2999,7 +2999,27 @@ pub(crate) fn artifact_payload(
     }))
 }
 
+fn artifact_download_readable(secret: &str, link: &Value) -> bool {
+    let Some(url) = link.as_str().and_then(|url| url.strip_prefix("/a/")) else {
+        return false;
+    };
+    let mut parts = url.splitn(3, '/');
+    let expiry = parts
+        .next()
+        .and_then(|p| p.parse::<i64>().ok())
+        .unwrap_or(0);
+    let sig = parts.next().unwrap_or_default();
+    let Ok(rest) = urlencoding::decode(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    crate::artifacts::resolve_signed(secret, expiry, sig, &rest)
+        .is_some_and(|p| p.is_file() && std::fs::File::open(p).is_ok())
+}
+
 fn artifact_signing_secret() -> String {
+    if let Some(token) = crate::serve::live_artifact_signing_token() {
+        return token;
+    }
     let home = crate::config::snippet_home();
     if let Ok(bytes) = std::fs::read(home.join("serve.json"))
         && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -3377,29 +3397,16 @@ impl Tool for ShareArtifactTool {
         let db = db(ctx)?;
         let (sender_kind, sender_id) = actor(ctx)?;
         if let Some(request) = args.request_id.as_deref() {
-            let url = artifact_payload["url"]
-                .as_str()
-                .and_then(|u| u.strip_prefix("/a/"))
-                .ok_or_else(|| ToolError::msg("artifact has no download link"))?;
-            let mut parts = url.splitn(3, '/');
-            let expiry = parts
-                .next()
-                .and_then(|p| p.parse::<i64>().ok())
-                .unwrap_or(0);
-            let sig = parts.next().unwrap_or_default();
-            let rest = urlencoding::decode(parts.next().unwrap_or_default())
-                .map_err(|_| ToolError::msg("artifact download link is invalid"))?;
-            let readable =
-                crate::artifacts::resolve_signed(&artifact_signing_secret(), expiry, sig, &rest)
-                    .is_some_and(|p| p.is_file() && std::fs::File::open(p).is_ok());
-            if !readable {
+            let secret = artifact_signing_secret();
+            let readable = |link: &Value| artifact_download_readable(&secret, link);
+            if !readable(&artifact_payload["url"]) {
                 return Err(ToolError::msg(
-                    "the exact artifact version is not readable; the request stays open",
+                    "the exact artifact version is not readable; no new delivery was recorded",
                 ));
             }
             let now = now_rfc3339();
             let mut attempt = 0;
-            let (event, replay) = loop {
+            let (event, replay, refreshed) = loop {
                 match db.deliver_open_thread_artifact(
                     request,
                     &sender_id,
@@ -3407,6 +3414,7 @@ impl Tool for ShareArtifactTool {
                     &body,
                     &artifact_payload,
                     &now,
+                    readable,
                 ) {
                     Ok(receipt) => break receipt,
                     Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
@@ -3425,8 +3433,8 @@ impl Tool for ShareArtifactTool {
                     }
                 }
             };
-            if !replay {
-                if event.event_type == "direct_message.sent" {
+            if !replay || refreshed {
+                if !replay && event.event_type == "direct_message.sent" {
                     let _ = db.note_agent_last_message(&sender_id, &body, &now, "agent");
                 }
                 crate::session::emit_device_event(
@@ -3435,7 +3443,7 @@ impl Tool for ShareArtifactTool {
             }
             return Ok(ToolResult::success(json!({
                 "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
-                "request_id":request, "request_closed":true, "replayed":replay,
+                "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
             })));
         }
         let to_user = target == "human" || matches!(target, "channel:chat" | "channel:push");
@@ -6054,15 +6062,35 @@ mod tests {
             .unwrap();
 
         let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
-        let replay = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        let replay = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        assert_eq!(replay.value["data"]["link_refreshed"], false);
         assert_eq!(first.value["data"]["request_closed"], true);
         assert_eq!(replay.value["data"]["replayed"], true);
         assert_eq!(
             first.value["data"]["event_id"],
             replay.value["data"]["event_id"]
         );
+        // Synthetic expiry: the original card no longer resolves, but the
+        // exact selected file is still present. A retry repairs the same card.
+        let event_id = first.value["data"]["event_id"].as_str().unwrap();
+        db.with_connection(|c| c.execute(
+            "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+            [event_id],
+        )).unwrap();
+        let repaired = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(repaired.value["data"]["replayed"], true);
+        assert_eq!(repaired.value["data"]["link_refreshed"], true);
+        assert_eq!(repaired.value["data"]["event_id"], event_id);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &repaired.value["data"]["artifact"]["url"]
+        ));
         let events = db.events_for_thread(&group.id, 0, 20).unwrap();
         assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].payload["artifact"]["url"],
+            repaired.value["data"]["artifact"]["url"]
+        );
         assert_eq!(events[1].payload["artifact"]["version"], built.version);
         assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
         let done = db

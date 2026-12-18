@@ -477,7 +477,8 @@ impl Store {
         body: &str,
         artifact: &serde_json::Value,
         now: &str,
-    ) -> Result<(super::types::CoordinationEvent, bool), StoreError> {
+        readable: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<(super::types::CoordinationEvent, bool, bool), StoreError> {
         let now = norm(now)?;
         self.with_connection(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -530,7 +531,7 @@ impl Store {
                 idempotency_key: key.clone(),
                 created_at: now.clone(),
             };
-            let saved = super::events::append_event_tx(&tx, &proposed)?;
+            let mut saved = super::events::append_event_tx(&tx, &proposed)?;
             let prior = &saved.payload["artifact"];
             if super::unsend::is_unsent(&saved.payload)
                 || saved.event_type != event_type || saved.causation_id.as_deref() != Some(origin)
@@ -542,8 +543,21 @@ impl Store {
                 if item.settled_link.as_deref() != Some(&saved.event_id) {
                     return Err(invalid());
                 }
+                let refreshed = !readable(&prior["url"]);
+                if refreshed {
+                    if !readable(&artifact["url"]) {
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "Original file link has expired and could not be refreshed".into(),
+                        ));
+                    }
+                    saved.payload["artifact"]["url"] = artifact["url"].clone();
+                    tx.execute(
+                        "UPDATE board_events SET payload_json=?2 WHERE event_id=?1",
+                        params![saved.event_id, saved.payload.to_string()],
+                    )?;
+                }
                 tx.commit()?;
-                return Ok((saved, true));
+                return Ok((saved, true, refreshed));
             }
             tx.execute(
                 "INSERT OR IGNORE INTO message_deliveries
@@ -583,7 +597,7 @@ impl Store {
                 params![id, item.version + 1, item.cycle, owner, now, key],
             )?;
             tx.commit()?;
-            Ok((saved, false))
+            Ok((saved, false, false))
         })
     }
 }

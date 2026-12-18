@@ -28,7 +28,15 @@ async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
     let input = || LoopInput::UserMessage("test brief".into());
     assert_eq!(
         daemon
-            .deliver_guarded("not-a-session", input(), Some("no-longer-active"))
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
             .await
             .unwrap(),
         DeliveryOutcome::Stale,
@@ -39,7 +47,15 @@ async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
         .unwrap();
     assert!(
         daemon
-            .deliver_guarded("not-a-session", input(), Some("no-longer-active"))
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
             .await
             .is_err()
     );
