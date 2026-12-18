@@ -405,6 +405,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              completion_note TEXT,
              require_artifact_delivery INTEGER NOT NULL DEFAULT 0,
              selected_artifact_json TEXT,
+             task_fulfills INTEGER NOT NULL DEFAULT 0,
              kind TEXT NOT NULL DEFAULT 'thread',
              ref TEXT,
              rung INTEGER NOT NULL DEFAULT 0,

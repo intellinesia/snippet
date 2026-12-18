@@ -185,6 +185,8 @@ struct OpenThreadUpdateArgs {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    fulfills: Option<bool>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -207,7 +209,7 @@ impl Tool for OpenThreadUpdate {
             name: "loose_update".into(),
             description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"with task_id: true only if that task finishing done itself completes this thread; otherwise the link tracks it and you get a check when it finishes"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
                 &["id", "version"],
             ),
         }
@@ -270,6 +272,9 @@ impl Tool for OpenThreadUpdate {
             return Ok(ToolResult::error(
                 "loose.update requires exactly one operation; done requires reason, Drop is user-only",
             ));
+        }
+        if a.fulfills.is_some() && a.task_id.is_none() {
+            return Ok(ToolResult::error("fulfills requires task_id"));
         }
         if a.select_artifact.is_none()
             && (a.artifact_version.is_some() || a.artifact_session.is_some())
@@ -341,6 +346,7 @@ impl Tool for OpenThreadUpdate {
                         owner,
                         a.version,
                         task,
+                        a.fulfills.unwrap_or(false),
                         &chrono::Utc::now().to_rfc3339(),
                     )
                     .map_err(|e| e);
@@ -6045,7 +6051,7 @@ mod tests {
             now.into(),
         );
         db.create_task(&task).unwrap();
-        db.link_open_thread_task(request, &owner, 1, &task.id, now)
+        db.link_open_thread_task(request, &owner, 1, &task.id, true, now)
             .unwrap()
             .unwrap();
         db.move_task(&task.id, TaskStatus::Done, "Build succeeded", now)
