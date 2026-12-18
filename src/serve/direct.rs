@@ -3573,12 +3573,13 @@ mod tests {
                 })
                 .unwrap()
         };
-        let answer = |to: &str, reply_to: Option<&str>| {
+        let send = |to: &str, reply_to: Option<&str>, kind: Option<&str>| {
             let d = d.clone();
             let req = serde_json::from_value(json!({
                 "session_id": "inbox-answerer",
                 "tool": "message.send",
-                "arguments": {"to": to, "body": "Yes, it passed.", "reply_to": reply_to}
+                "arguments": {"to": to, "body": if kind.is_some() {"On it."} else {"Yes, it passed."},
+                              "reply_to": reply_to, "kind": kind}
             }))
             .unwrap();
             async move {
@@ -3627,7 +3628,16 @@ mod tests {
                 "2026-01-01T00:24:00+00:00",
                 origin,
             );
-            if from.0 == "human" {
+            let ordinary_request = if from.0 == "human" {
+                let request = store
+                    .send_direct_message(
+                        from,
+                        ("agent", "answerer"),
+                        "Can you check the report?",
+                        "ordinary-request",
+                        "2026-01-01T00:23:00+00:00",
+                    )
+                    .unwrap();
                 store
                     .send_direct_message_from(
                         from,
@@ -3638,7 +3648,10 @@ mod tests {
                         Some("newer-session"),
                     )
                     .unwrap();
-            }
+                Some(request)
+            } else {
+                None
+            };
 
             let notices = super::super::stall::owed_sweep(store, now);
             assert_eq!(notices.len(), 1);
@@ -3657,8 +3670,8 @@ mod tests {
             assert!(reminder.contains("set reply_to to this event_id"));
             assert!(super::super::stall::owed_sweep(store, now).is_empty());
 
-            let blank_quote = answer(&to, None).await;
-            let wrong = answer(&to, Some(&wrong_quote.event_id)).await;
+            let blank_quote = send(&to, None, None).await;
+            let wrong = send(&to, Some(&wrong_quote.event_id), None).await;
             for id in [blank_quote, wrong] {
                 let event = store.event_by_id(&id).unwrap().unwrap();
                 assert!(event.payload.get("reply_to").is_none(), "{event:?}");
@@ -3666,13 +3679,28 @@ mod tests {
                     assert_eq!(event.payload["recipient"], "session:newer-session");
                 }
             }
-            let wrong_destination = answer("other", Some(&reply_to)).await;
+            if let Some(request) = ordinary_request {
+                // A written ack to an ordinary request stays in the user's
+                // original DM. A status acknowledging the typed question
+                // also stays in the DM, but neither constitutes an answer.
+                for target in [&request, &original] {
+                    let ack = send("human", Some(&target.event_id), Some("status")).await;
+                    let ack = store.event_by_id(&ack).unwrap().unwrap();
+                    assert_eq!(ack.thread_id, target.thread_id);
+                    assert_eq!(ack.payload["recipient"], "human:local");
+                    assert_eq!(ack.payload["reply_to"], target.event_id);
+                    assert_eq!(ack.payload["kind"], "status");
+                    assert!(awaiting(&original.event_id));
+                    assert!(awaiting(&other.event_id));
+                }
+            }
+            let wrong_destination = send("other", Some(&reply_to), None).await;
             let unexpected = store.event_by_id(&wrong_destination).unwrap().unwrap();
             assert!(unexpected.payload.get("reply_to").is_none());
             assert!(awaiting(&original.event_id));
             assert!(awaiting(&other.event_id));
 
-            let actual = answer(&to, Some(&reply_to)).await;
+            let actual = send(&to, Some(&reply_to), None).await;
             let saved = store.event_by_id(&actual).unwrap().unwrap();
             assert_eq!(saved.payload["reply_to"], reply_to);
             assert_eq!(saved.thread_id, original.thread_id);
@@ -4657,7 +4685,17 @@ mod tests {
         let human_ev = event(1, "local", "use sqlite instead", "agent:a");
         let human_env = direct_message_envelope(&human_ev, &[]);
         super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await;
-        match rx.try_recv().expect("human normal message delivered") {
+        let (input, source) = rx
+            .try_recv()
+            .expect("human normal message delivered")
+            .unwrap_source();
+        let source = source.expect("human steer carries compaction provenance");
+        assert_eq!(
+            source.human_direction.as_deref(),
+            Some("use sqlite instead")
+        );
+        assert!(source.by.is_empty() && source.via.is_empty());
+        match input {
             LoopInput::UserMessage(text) => {
                 assert!(
                     text.contains("<note>steer: the user wrote while you were working; let it shape your very next step and acknowledge it in one line."),
@@ -4691,7 +4729,12 @@ mod tests {
             rx.try_recv().expect("interrupt first"),
             LoopInput::Interrupt
         ));
-        match rx.try_recv().expect("stop message second") {
+        let (input, source) = rx.try_recv().expect("stop message second").unwrap_source();
+        assert_eq!(
+            source.and_then(|s| s.human_direction).as_deref(),
+            Some("stop now")
+        );
+        match input {
             LoopInput::UserMessage(text) => {
                 assert!(
                     text.contains("<note>stop: the user asked you to stop; report where you stopped and what is left, then wait."),

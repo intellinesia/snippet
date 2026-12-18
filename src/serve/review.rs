@@ -506,6 +506,7 @@ mod tests {
                     thread_id: Some(origin.thread_id.clone()),
                     reply_thread: Some("human".into()),
                     source_ref: Some(origin.event_id.clone()),
+                    summary: "Can I check the build myself?".into(),
                     ..Default::default()
                 },
                 &start,
