@@ -11,7 +11,9 @@ pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
-pub(crate) const HANDOFF_TEXT: &str = "Outcome or next action first. Keep short notes short. Group longer briefs by context, constraints and checks; keep exact requirements and links.";
+pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";
+pub(crate) const TICKET_TEXT: &str = "Issue, not a chat reply: outcome, why, scope and how to verify. Keep exact requirements and links; use sections only when useful.";
+pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
 pub const MEMORY_GUIDANCE_LAYER: &str = include_str!("../prompts/memory_layer.md");

@@ -433,7 +433,7 @@ impl Tool for UpdateTaskState {
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in progress in this session."},
                 "expected_version":{"type":"integer"},
-                "patch":{"type":"object","description":"Any of: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
+                "patch":{"type":"object","description":"Ticket record, not chat. Update only what changed: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
             },"required":["patch","expected_version"]}),
         }
     }

@@ -1029,7 +1029,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer or verdict first. Let the app wrap prose. Progress: one or two sentences. If a markdown list helps the reader, leave blank lines around it; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
 pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
@@ -1867,7 +1867,7 @@ impl Tool for PostTaskCoordination {
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID on the task board"},
-                    "body": {"type": "string", "description": format!("The coordination message or update. {POST_BODY}")},
+                    "body": {"type": "string", "description": format!("Task-room chat: name the next action or decision and link evidence when useful. {POST_BODY}")},
                     "to": {"type": "array", "items": {"type": "string"}, "description": "The agents this needs an answer or action from; only they are woken. Everyone on the task can still read it. Omit it to reach whoever holds the turn."},
                     "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"], "description": "optional"},
                     "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"}
@@ -4898,12 +4898,12 @@ impl Tool for ProgressReportTool {
             name: "progress_report".into(),
             description: "Quiet board update. Only a plan-changing finding wakes the owning desk; include proof, evidence and what's open. Never posts or completes work. Lanes report quietly.".into(),
             input_schema: schema(json!({
-                "summary": {"type": "string", "description":"What changed; no recap."},
+                "summary": {"type": "string", "description":"Board delta: what changed and what remains; no recap."},
                 "finding": {
                     "type":"object",
                     "properties":{
                         "proof":{"type":"string","enum":["verified","unverified"]},
-                        "evidence":{"type":"string","description":"What you checked or observed."},
+                        "evidence":{"type":"string","description":"What you checked or observed; link the result if useful."},
                         "open":{"type":"string","description":"What still needs deciding or checking."}
                     },
                     "required":["proof","evidence","open"],

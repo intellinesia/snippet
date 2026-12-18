@@ -498,11 +498,8 @@ impl RecurringJob {
         Ok(body)
     }
 
-    /// Goal text for this fire: a formatted scheduled-run header (job,
-    /// schedule, fire time), the instruction, and a closing directive telling
-    /// the agent to report what happened via `complete_goal` — so the chat
-    /// shows what was scheduled, what was asked, and how the run went, not a
-    /// bare prompt dump.
+    /// The scheduled brief and its closing guidance. The final reply is
+    /// recorded as the outcome and may be routed to a configured audience.
     pub fn render_goal(&self, workspace: Option<&Path>) -> Result<String, String> {
         let body = self.render_body(workspace)?;
         let job_label = if self.title.trim().is_empty() {
@@ -525,7 +522,21 @@ impl RecurringJob {
         }
         let playbook = self.playbook_topic();
         out.push_str(&format!("\n\n---\n\nThis job runs again, and each run should go better than the last. Before you start, read its playbook in project memory (`playbooks/{playbook}`) if it exists, and follow it. Before you finish, update that playbook: what worked and should stay the approach, what went wrong and what to do instead next time (situation → approach → why), and any entry this run proved wrong. Keep it short: a proven rule replaces the run notes that led to it."));
-        out.push_str("\n\nWhen the work is done, or genuinely blocked after you tried it (a failed tool call alone is not a blocker), reply with a short summary saying **what this run was**, **what you did**, **how it went**, and **what the next run will do better**; that summary is recorded as the run's outcome.");
+        out.push_str("\n\nWhen done, or genuinely blocked after trying (one failed call isn't a blocker), give the outcome, how it went, and anything important still open. Keep next-run lessons in the playbook, not the outcome. The daemon records and routes this reply; don't post the same summary again.");
+        if self.report_group.is_some() {
+            out.push_str(" The recorded outcome also goes to the configured group.");
+        }
+        use crate::agent_wakes::ReportTo;
+        match (
+            self.wake.as_ref().map(|wake| wake.report.to),
+            self.report_group.is_some(),
+        ) {
+            (Some(ReportTo::User), true) => out.push_str(" The summary is used in both a phone notification and group chat: one or two lines on what changed and any action needed; leave out private details."),
+            (Some(ReportTo::User), false) => out.push_str(" Write a phone notification preview: one or two lines on what changed and any action needed; leave out private details."),
+            (Some(ReportTo::Group), _) | (_, true) => out.push_str(" Write this for the group chat: what the room needs to know or do, not a run log."),
+            (Some(ReportTo::TaskRoom), false) => out.push_str(" Write a task-room update: what changed, supporting evidence and the next action if needed."),
+            _ => {}
+        }
         Ok(out)
     }
 
