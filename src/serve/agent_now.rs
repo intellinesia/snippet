@@ -133,7 +133,8 @@ fn push_candidate(best: &mut Option<Candidate>, cand: Candidate) {
 }
 
 /// The latest question the desk is still waiting for the user to answer.
-pub fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value> {
+#[cfg(test)]
+pub(crate) fn open_desk_ask(store: &Store, agent_id: &str) -> Option<serde_json::Value> {
     let question = store.latest_open_desk_question(agent_id).ok().flatten()?;
     Some(serde_json::json!({
         "event_id": question.event_id,
@@ -206,20 +207,76 @@ pub(super) fn due_invisible_asks(store: &Store, now: &str) -> Vec<InvisibleAsk> 
         .collect()
 }
 
-/// Compute `(presence, needs_you)` for `agent_id`. `needs_you` counts only asks
-/// the user can open: a session's current question or approval, a review
-/// routed to the user, and the desk's own open question.
-///
-/// A waiting session with no visible ask is left out; the stall sweep tells its
-/// desk instead.
+/// One currently actionable item, with the exact source the user can open.
+/// A native request uses its session attention ID; a chat ask uses its event ID.
+#[derive(Debug, Serialize)]
+pub(super) struct NeedsYouItem {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) thread_id: Option<String>,
+    #[serde(skip_serializing)]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loose_end_id: Option<String>,
+}
+
+impl NeedsYouItem {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            event_id: None,
+            thread_id: None,
+            text: None,
+            at: None,
+            session_id: None,
+            task_id: None,
+            loose_end_id: None,
+        }
+    }
+
+    pub(super) fn legacy_desk_ask(&self) -> Option<Value> {
+        (self.kind == "desk_question").then(|| {
+            json!({
+                "event_id": self.event_id, "thread_id": self.thread_id,
+                "text": self.text, "at": self.at,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
 pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentPresence>, u64) {
+    let (presence, items) = agent_presence_and_items(store, agent_id);
+    (presence, items.len() as u64)
+}
+
+pub(super) fn agent_presence_and_items(
+    store: &Store,
+    agent_id: &str,
+) -> (Option<AgentPresence>, Vec<NeedsYouItem>) {
+    let live = crate::harness::presence::snapshot_presence();
+    agent_presence_and_items_from(store, agent_id, &live)
+}
+
+fn agent_presence_and_items_from(
+    store: &Store,
+    agent_id: &str,
+    live: &std::collections::HashMap<String, crate::harness::presence::SessionPresence>,
+) -> (Option<AgentPresence>, Vec<NeedsYouItem>) {
     let mut best: Option<Candidate> = None;
-    let mut question_sessions = std::collections::HashSet::<String>::new();
+    let mut items = Vec::new();
     let mut review_tasks = std::collections::HashSet::<String>::new();
 
     // 1. Live in-memory presence events for this agent's sessions.
-    let live = crate::harness::presence::snapshot_presence();
-    for (session_id, p) in &live {
+    for (session_id, p) in live {
         let belongs = p.agent.as_deref() == Some(agent_id)
             || session_id.strip_prefix("inbox-") == Some(agent_id)
             || (agent_id == crate::lead::SESSION_ID && session_id == crate::lead::SESSION_ID);
@@ -227,7 +284,9 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
             continue;
         }
         let mapped = match p.state.as_str() {
-            "waiting" => "waiting",
+            // A provider can wait with no request the user can act on. The
+            // persisted request below is authoritative, even for a live session.
+            "waiting" => continue,
             "blocked" => "blocked",
             "reviewing" => "reviewing",
             "typing" => "typing",
@@ -279,7 +338,6 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
             let Some(attention) = visible_session_ask(store, &session_id) else {
                 continue;
             };
-            question_sessions.insert(session_id.clone());
             let q_detail = extract_question_detail(&state_json);
             let detail = if !q_detail.is_empty() {
                 q_detail
@@ -296,6 +354,19 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                     })
                     .unwrap_or_default()
             };
+            items.push(NeedsYouItem {
+                session_id: Some(session_id.clone()),
+                event_id: attention
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                at: Some(updated_at.clone()),
+                ..NeedsYouItem::new(if attention["type"] == "approval" {
+                    "approval"
+                } else {
+                    "session_question"
+                })
+            });
             push_candidate(
                 &mut best,
                 Candidate {
@@ -398,9 +469,6 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                     },
                 );
             } else if let Some(mode) = awaiting_verdict(store, &task, t_state.as_ref()) {
-                if mode == VerifyMode::User {
-                    review_tasks.insert(task.id.clone());
-                }
                 let detail = t_state
                     .as_ref()
                     .and_then(|s| s.pending_report.as_ref())
@@ -408,6 +476,15 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(task.title.as_str())
                     .to_string();
+                if mode == VerifyMode::User && review_tasks.insert(task.id.clone()) {
+                    items.push(NeedsYouItem {
+                        task_id: Some(task.id.clone()),
+                        session_id: Some(session.clone()),
+                        thread_id: Some(task.thread_id.clone()),
+                        at: Some(since_rfc.clone()),
+                        ..NeedsYouItem::new("task_review")
+                    });
+                }
                 push_candidate(
                     &mut best,
                     Candidate {
@@ -454,11 +531,36 @@ pub fn agent_presence_and_needs(store: &Store, agent_id: &str) -> (Option<AgentP
         }
     }
 
-    let own_ask = u64::from(open_desk_ask(store, agent_id).is_some());
-    let open_thread_asks = store.open_thread_needs_you_count(agent_id).unwrap_or(0);
-    let needs_you =
-        (question_sessions.len() + review_tasks.len()) as u64 + own_ask + open_thread_asks;
-    (best.map(Candidate::into_presence), needs_you)
+    items.extend(
+        store
+            .open_desk_questions(agent_id, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|q| NeedsYouItem {
+                event_id: Some(q.event_id),
+                thread_id: Some(q.thread_id),
+                text: q
+                    .payload
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                at: Some(q.created_at),
+                ..NeedsYouItem::new("desk_question")
+            }),
+    );
+    items.extend(
+        store
+            .open_thread_needs_you(agent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, event, thread)| NeedsYouItem {
+                loose_end_id: Some(id),
+                event_id: Some(event),
+                thread_id: Some(thread),
+                ..NeedsYouItem::new("loose_end")
+            }),
+    );
+    (best.map(Candidate::into_presence), items)
 }
 
 fn task_step_summary(task: &Task, state: Option<&TaskState>) -> String {
@@ -539,7 +641,7 @@ pub(crate) async fn agent_now(State(d): State<Shared>, Path(agent_id): Path<Stri
     }
 
     let now = chrono::Utc::now();
-    let (presence, _needs_you) = agent_presence_and_needs(&d.store, &agent_id);
+    let (presence, needs_you_items) = agent_presence_and_items(&d.store, &agent_id);
 
     // Load all non-removed seats for this agent.
     let seat_rows: Vec<(String, String, String, Option<String>, String)> = d
@@ -684,6 +786,8 @@ pub(crate) async fn agent_now(State(d): State<Shared>, Path(agent_id): Path<Stri
     Json(json!({
         "agent_id": agent_id,
         "presence": presence,
+        "needs_you": needs_you_items.len(),
+        "needs_you_items": needs_you_items,
         "current_task": current_task_json,
         "sessions": sessions_json,
         "counts": {
@@ -737,6 +841,17 @@ mod tests {
         assert!(open_desk_ask(&store, "scout").is_none());
         let q1 = say(desk, human, "b", Some("question"), None);
         let q2 = say(desk, human, "c", Some("question"), None);
+        let (_, items) = agent_presence_and_items(&store, "scout");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].event_id.as_deref(), Some(q2.event_id.as_str()));
+        assert_eq!(items[1].event_id.as_deref(), Some(q1.event_id.as_str()));
+        assert_eq!(items[1].thread_id.as_deref(), Some(q1.thread_id.as_str()));
+        assert!(
+            serde_json::to_value(&items[0])
+                .unwrap()
+                .get("text")
+                .is_none()
+        );
         say(human, desk, "d", None, None);
         say(desk, human, "e", Some("status"), None);
         say(human, desk, "f", Some("status"), Some(&q2.event_id));
@@ -745,6 +860,9 @@ mod tests {
             q2.event_id
         );
         say(human, desk, "g", None, Some(&q2.event_id));
+        let (_, items) = agent_presence_and_items(&store, "scout");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event_id.as_deref(), Some(q1.event_id.as_str()));
         assert_eq!(
             open_desk_ask(&store, "scout").unwrap()["event_id"],
             q1.event_id
@@ -955,6 +1073,30 @@ mod tests {
             .map(|a| a.session_id)
             .collect();
         assert_eq!(hidden, vec!["s-hidden".to_string()]);
+    }
+
+    #[test]
+    fn a_live_wait_without_a_visible_request_does_not_mask_work() {
+        let store = Store::open_in_memory().unwrap();
+        let live = [("ghost-wait", "waiting"), ("real-work", "tool")]
+            .into_iter()
+            .map(|(id, state)| {
+                (
+                    id.into(),
+                    crate::harness::presence::SessionPresence {
+                        state: state.into(),
+                        detail: String::new(),
+                        since: 100,
+                        agent: Some("ghost-test-agent".into()),
+                    },
+                )
+            })
+            .collect();
+        let (presence, items) = agent_presence_and_items_from(&store, "ghost-test-agent", &live);
+        assert!(items.is_empty());
+        let presence = presence.unwrap();
+        assert_eq!(presence.state, "working");
+        assert_eq!(presence.session, "real-work");
     }
 
     #[test]

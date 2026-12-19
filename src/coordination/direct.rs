@@ -632,12 +632,23 @@ impl Store {
         &self,
         agent_id: &str,
     ) -> Result<Option<CoordinationEvent>, StoreError> {
+        Ok(self
+            .open_desk_questions(agent_id, Some(1))?
+            .into_iter()
+            .next())
+    }
+
+    /// The exact direct questions this desk still needs the human to answer.
+    pub(crate) fn open_desk_questions(
+        &self,
+        agent_id: &str,
+        limit: Option<i64>,
+    ) -> Result<Vec<CoordinationEvent>, StoreError> {
         let human = ("human", super::LOCAL_HUMAN_ID);
         let thread = direct_thread_id(("agent", agent_id), human);
         self.with_read_connection(|c| {
-            c.query_row(
-                &format!(
-                    "SELECT {EVENT_COLUMNS_QUALIFIED}
+            let mut q = c.prepare(&format!(
+                "SELECT {EVENT_COLUMNS_QUALIFIED}
                  FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
                  WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
                    AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
@@ -646,12 +657,18 @@ impl Store {
                    AND json_extract(e.payload_json, '$.auto') IS NULL
                    AND json_extract(e.payload_json, '$.attention_post') IS NULL
                    AND json_extract(e.payload_json, '$.open_threads') IS NULL
-                 ORDER BY e.sequence DESC LIMIT 1"
-                ),
-                params![thread, agent_id, actor_ref(human.0, human.1)],
+                 ORDER BY e.sequence DESC LIMIT ?4"
+            ))?;
+            q.query_map(
+                params![
+                    thread,
+                    agent_id,
+                    actor_ref(human.0, human.1),
+                    limit.unwrap_or(-1)
+                ],
                 event_from_row,
-            )
-            .optional()
+            )?
+            .collect()
         })
     }
 

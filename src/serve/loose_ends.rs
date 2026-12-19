@@ -18,8 +18,11 @@ use serde_json::{Value, json};
 
 use super::{Shared, api_error};
 use crate::coordination::loose_ends::{
-    DecideError, DecideOutcome, OpenThread, OpenThreadDecision, allowed_open_thread_actions,
+    DecideError, DecideOutcome, OpenThread, OpenThreadDecision, OpenThreadPage,
+    allowed_open_thread_actions,
 };
+use crate::coordination::{BlockedReason, Task, TaskStatus};
+use crate::store::Store;
 
 pub fn router() -> Router<Shared> {
     Router::new()
@@ -29,6 +32,7 @@ pub fn router() -> Router<Shared> {
 
 #[derive(Deserialize)]
 struct ListQuery {
+    id: Option<String>,
     #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
@@ -41,18 +45,69 @@ struct ListQuery {
     limit: Option<usize>,
 }
 
-fn item_json(item: &OpenThread) -> Value {
+fn item_json(store: &Store, item: &OpenThread, task: Option<&Task>) -> Value {
     let mut v = serde_json::to_value(item).unwrap_or_default();
     if let Some(map) = v.as_object_mut() {
-        map.insert(
-            "allowed".into(),
-            json!(allowed_open_thread_actions(item)),
-        );
+        map.insert("allowed".into(), json!(allowed_open_thread_actions(item)));
+        let asked_thread = item
+            .asked_message
+            .as_deref()
+            .and_then(|event| store.event_by_id(event).ok().flatten())
+            .map(|event| event.thread_id);
+        if let Some(thread) = asked_thread {
+            map.insert("asked_thread".into(), json!(thread));
+        }
+        if let Some(task) = task {
+            map.insert("task_status".into(), json!(task.status));
+            if task.status == TaskStatus::Blocked {
+                let report = task
+                    .notifications
+                    .iter()
+                    .rev()
+                    .find(|n| n.kind == "blocked")
+                    .filter(|n| !n.message.trim().is_empty())
+                    .filter(|_| {
+                        matches!(
+                            task.blocked_reason,
+                            Some(BlockedReason::WorkerReport) | None
+                        )
+                    })
+                    .map(|n| n.message.clone());
+                let detail = report.unwrap_or_else(|| match task.blocked_reason.as_ref() {
+                    Some(BlockedReason::Limit {
+                        resets_at: Some(at),
+                    }) if *at > chrono::Utc::now().timestamp() => {
+                        "Waiting for the usage limit to reset".into()
+                    }
+                    Some(BlockedReason::Dependency) => "Waiting on another task".into(),
+                    Some(BlockedReason::Paths) => {
+                        "Waiting for another task to release its files".into()
+                    }
+                    _ => super::blocked::reason(task),
+                });
+                let one_line = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut chars = one_line.chars();
+                let mut clipped: String = chars.by_ref().take(280).collect();
+                if chars.next().is_some() {
+                    clipped.push('…');
+                }
+                map.insert("task_blocker".into(), json!(clipped));
+            }
+        }
     }
     v
 }
 
-fn emit_open_thread_event(item: &OpenThread) {
+fn single_item_json(store: &Store, item: &OpenThread) -> Value {
+    let task = item
+        .task_id
+        .as_deref()
+        .filter(|_| item.state == "tasked")
+        .and_then(|id| store.get_task(id).ok().flatten());
+    item_json(store, item, task.as_ref())
+}
+
+pub(super) fn emit_open_thread_event(item: &OpenThread) {
     crate::session::emit_device_event(json!({
         "kind": "open_thread",
         "id": item.id,
@@ -63,13 +118,27 @@ fn emit_open_thread_event(item: &OpenThread) {
 
 async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Response {
     let limit = q.limit.unwrap_or(50);
-    let result = d.store.list_open_threads_human(
-        q.state.as_deref(),
-        q.thread_id.as_deref(),
-        q.owner.as_deref(),
-        q.cursor.as_deref(),
-        limit,
-    );
+    let result = if let Some(id) = q.id.as_deref() {
+        d.store
+            .get_open_thread_human(
+                id,
+                q.state.as_deref(),
+                q.thread_id.as_deref(),
+                q.owner.as_deref(),
+            )
+            .map(|item| OpenThreadPage {
+                items: item.into_iter().collect(),
+                next_cursor: None,
+            })
+    } else {
+        d.store.list_open_threads_human(
+            q.state.as_deref(),
+            q.thread_id.as_deref(),
+            q.owner.as_deref(),
+            q.cursor.as_deref(),
+            limit,
+        )
+    };
     match result {
         Ok(page) => {
             let counts = d
@@ -80,11 +149,23 @@ async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) ->
                 .store
                 .open_thread_latest_messages(&page.items)
                 .unwrap_or_default();
+            // Several related follow-ups often share one task. Read it just once.
+            let mut linked_tasks = std::collections::HashMap::new();
             let items: Vec<Value> = page
                 .items
                 .iter()
                 .map(|item| {
-                    let mut v = item_json(item);
+                    let task = if let Some(id) =
+                        item.task_id.as_deref().filter(|_| item.state == "tasked")
+                    {
+                        linked_tasks
+                            .entry(id)
+                            .or_insert_with(|| d.store.get_task(id).ok().flatten())
+                            .as_ref()
+                    } else {
+                        None
+                    };
+                    let mut v = item_json(&d.store, item, task);
                     if let (Some(map), Some(m)) = (v.as_object_mut(), latest.get(&item.id)) {
                         map.insert("latest_message".into(), m.clone());
                     }
@@ -122,7 +203,12 @@ async fn track_loose_end(State(d): State<Shared>, Json(req): Json<TrackReq>) -> 
         Ok(c) => c,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let owner = match req.owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+    let owner = match req
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    {
         Some(owner) => {
             if !candidates.iter().any(|c| c == owner) {
                 return api_error(
@@ -170,18 +256,13 @@ async fn track_loose_end(State(d): State<Shared>, Json(req): Json<TrackReq>) -> 
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
-    match d.store.track_open_thread_origin_with_check(
-        &owner,
-        &title,
-        None,
-        message_id,
-        &key,
-        &now,
-        None,
-    ) {
+    match d
+        .store
+        .track_open_thread_origin_with_check(&owner, &title, None, message_id, &key, &now, None)
+    {
         Ok(item) => {
             emit_open_thread_event(&item);
-            (StatusCode::OK, Json(item_json(&item))).into_response()
+            (StatusCode::OK, Json(single_item_json(&d.store, &item))).into_response()
         }
         Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -236,16 +317,66 @@ async fn decide_loose_end(
     match d.store.decide_open_thread(&decision) {
         Ok(DecideOutcome::Applied(item)) | Ok(DecideOutcome::Replayed(item)) => {
             emit_open_thread_event(&item);
-            (StatusCode::OK, Json(item_json(&item))).into_response()
+            (StatusCode::OK, Json(single_item_json(&d.store, &item))).into_response()
         }
         Err(DecideError::NotFound) => {
             api_error(StatusCode::NOT_FOUND, "no such visible Open Thread")
         }
         Err(DecideError::Conflict(item)) => (
             StatusCode::CONFLICT,
-            Json(json!({"error": "stale or mismatched decision identity", "item": item_json(item.as_ref())})),
+            Json(json!({"error": "stale or mismatched decision identity", "item": single_item_json(&d.store, item.as_ref())})),
         )
             .into_response(),
         Err(DecideError::Invalid(message)) => api_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordination::NotificationMarker;
+
+    #[test]
+    fn a_tasked_item_exposes_the_linked_worker_blocker() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let mut task = Task::filed_by_human(
+            "linked-task".into(),
+            "Mobile polish".into(),
+            "Apply polish".into(),
+            "session".into(),
+            0,
+            now.into(),
+        );
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some(BlockedReason::WorkerReport);
+        task.notifications.push(NotificationMarker {
+            target: "a".into(),
+            kind: "blocked".into(),
+            message: "Waiting for the test phone".into(),
+            delivered: true,
+            origin_reported: false,
+        });
+        store.create_task(&task).unwrap();
+        let item = store
+            .track_open_thread(
+                "a",
+                "Confirm on device",
+                None,
+                None,
+                Some("direct:agent:a|human:local"),
+                now,
+                "link-test",
+            )
+            .unwrap();
+        let item = store
+            .link_open_thread_task(&item.id, "a", item.version, &task.id, true, now)
+            .unwrap()
+            .unwrap();
+        let value = item_json(&store, &item, Some(&task));
+        assert_eq!(value["state"], "tasked");
+        assert_eq!(value["task_status"], "blocked");
+        assert_eq!(value["task_blocker"], "Waiting for the test phone");
+        assert!(value.get("notifications").is_none());
     }
 }
