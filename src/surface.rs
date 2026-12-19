@@ -129,12 +129,12 @@ const PRESENT: Surface = Surface {
         act(
             "show",
             "present_file",
-            "show the user a file; title creates an artifact, artifact_id adds a version.",
+            "show a file in this session; title creates an artifact, artifact_id adds a version.",
         ),
         act(
             "share",
             "share_artifact",
-            "send a file or artifact to the user, an agent, group or channel.",
+            "share a file, artifact or canvas in its intended chat; title labels the card.",
         ),
     ],
 };
