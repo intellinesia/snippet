@@ -42,6 +42,7 @@ fn connect(path: &Path) -> Result<Connection, Error> {
         .map_err(|_| Error::Store)?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS vault_rule_docs(name TEXT PRIMARY KEY, revision TEXT NOT NULL, rules TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_live_scopes(name TEXT PRIMARY KEY, revision TEXT NOT NULL, binding TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS vault_live_control(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_rule_events(id INTEGER PRIMARY KEY, name TEXT NOT NULL, revision TEXT NOT NULL, action TEXT NOT NULL, provider TEXT, at INTEGER NOT NULL);").map_err(|_| Error::Store)?;
     Ok(conn)
 }
@@ -207,6 +208,71 @@ pub(crate) fn valid_repo(s: &str) -> bool {
         && r.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
+/// Daemon-wide gate, independent of keys, previews, and individual grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct LiveControl {
+    pub enabled: bool,
+    pub revision: String,
+}
+fn control(conn: &Connection) -> Result<LiveControl, Error> {
+    let load = || {
+        conn.query_row(
+            "SELECT enabled,revision FROM vault_live_control WHERE id=1",
+            [],
+            |r| {
+                Ok(LiveControl {
+                    enabled: r.get(0)?,
+                    revision: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| Error::Store)
+    };
+    if let Some(gate) = load()? {
+        return Ok(gate);
+    }
+    // Preserve existing scoped consent at upgrade. This gate by itself never
+    // grants access. Even initial revisions must not be valid on other daemons.
+    conn.execute(
+        "INSERT OR IGNORE INTO vault_live_control(id,enabled,revision) VALUES(1,1,?)",
+        [Uuid::new_v4().to_string()],
+    )
+    .map_err(|_| Error::Store)?;
+    load()?.ok_or(Error::Store)
+}
+pub(crate) fn live_control(path: &Path) -> Result<LiveControl, Error> {
+    control(&connect(path)?)
+}
+pub(crate) fn set_live_control(
+    path: &Path,
+    expected: &str,
+    enabled: bool,
+) -> Result<LiveControl, Error> {
+    let mut conn = connect(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Store)?;
+    let old = control(&tx)?;
+    if old.revision != expected {
+        return Err(Error::Stale);
+    }
+    if old.enabled == enabled {
+        tx.commit().map_err(|_| Error::Store)?;
+        return Ok(old);
+    }
+    let next = LiveControl {
+        enabled,
+        revision: Uuid::new_v4().to_string(),
+    };
+    tx.execute(
+        "UPDATE vault_live_control SET enabled=?,revision=? WHERE id=1",
+        params![enabled, next.revision],
+    )
+    .map_err(|_| Error::Store)?;
+    tx.commit().map_err(|_| Error::Store)?;
+    Ok(next)
+}
 pub(crate) fn read_live(path: &Path, name: &str, rev: &str) -> Result<Option<LiveScope>, Error> {
     let conn = connect(path)?;
     // Distinguish an off switch (NULL) from a stale or unreadable document.
@@ -280,12 +346,18 @@ pub(crate) fn commit_live(
     name: &str,
     rev: &str,
     scope: &LiveScope,
+    gate: &LiveControl,
     event: &'static str,
 ) -> Result<(), Error> {
     let mut conn = connect(path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Store)?;
+    // Check the same revision inside the dispatch transaction: even a pause
+    // followed by a resume invalidates a classifier verdict already in flight.
+    if !gate.enabled || control(&tx)? != *gate {
+        return Err(Error::Stale);
+    }
     let raw:Option<String>=tx.query_row("SELECT l.binding FROM vault_live_scopes l JOIN vault_rule_docs d ON d.name=l.name AND d.revision=l.revision WHERE l.name=? AND d.revision=?", params![name,rev], |r|r.get(0)).optional().map_err(|_|Error::Store)?;
     if raw
         .as_deref()
@@ -355,6 +427,67 @@ impl Intent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn global_pause_survives_reopen_and_preserves_each_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let scope = LiveScope {
+            agent: "reviewer".into(),
+            agent_instance: "fixture".into(),
+            repository: "example/repo".into(),
+            provider: LiveProvider::Google,
+        };
+        let on = live_control(&path).unwrap();
+        let other = dir.path().join("other-daemon.db");
+        assert_ne!(live_control(&other).unwrap(), on);
+        assert!(matches!(
+            set_live_control(&other, &on.revision, false),
+            Err(Error::Stale)
+        ));
+        let docs = ["A:g1", "B:g2"].map(|name| {
+            let initial = read(&path, name).unwrap();
+            let doc = write(
+                &path,
+                name,
+                &initial.revision,
+                vec!["Repository status only.".into()],
+            )
+            .unwrap();
+            (
+                name,
+                set_live(&path, name, &doc.revision, Some(&scope)).unwrap(),
+            )
+        });
+        let off = set_live_control(&path, &on.revision, false).unwrap();
+        assert_eq!(live_control(&path).unwrap(), off);
+        for (name, doc) in &docs {
+            assert_eq!(read(&path, name).unwrap(), *doc);
+            assert_eq!(
+                read_live(&path, name, &doc.revision).unwrap().as_ref(),
+                Some(&scope)
+            );
+            assert!(matches!(
+                commit_live(&path, name, &doc.revision, &scope, &on, "live_scoped_read"),
+                Err(Error::Stale)
+            ));
+        }
+        let resumed = set_live_control(&path, &off.revision, true).unwrap();
+        for (name, doc) in &docs {
+            assert!(matches!(
+                commit_live(&path, name, &doc.revision, &scope, &on, "live_scoped_read"),
+                Err(Error::Stale)
+            ));
+            commit_live(
+                &path,
+                name,
+                &doc.revision,
+                &scope,
+                &resumed,
+                "live_scoped_read",
+            )
+            .unwrap();
+        }
+    }
     #[test]
     fn revision_blocks_stale_edit_and_inflight_preview_even_after_recreate() {
         let t = tempfile::tempdir().unwrap();

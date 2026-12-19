@@ -405,6 +405,74 @@ async fn flow() {
         }
         assert_eq!(t.reads.load(Ordering::SeqCst), 0)
     }
+    // Real settings route. The pause is not consent to enable any secret.
+    let global = "/vault/live-approvals?token=fixture-pairing";
+    assert_eq!(
+        call("GET", "/vault/live-approvals", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (s, before) = call("GET", global, Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(before["enabled"], true);
+    let update = |g: &Value, enabled: bool| json!({"revision":g["revision"],"enabled":enabled});
+    assert_eq!(
+        call("PUT", "/vault/live-approvals", update(&before, false))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (s, off) = call("PUT", global, update(&before, false)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(off["enabled"], false);
+    assert_eq!(call("GET", global, Value::Null).await.1, off);
+    assert_eq!(
+        call("PUT", global, update(&before, true)).await.0,
+        StatusCode::CONFLICT
+    );
+    let idle = Fake::new(Verdict::Match);
+    assert!(matches!(
+        inspect(&d, &ctx, &args, false, &idle).await,
+        Outcome::Manual(PAUSED)
+    ));
+    assert_eq!(idle.judges.load(Ordering::SeqCst), 0);
+    assert_eq!(idle.reads.load(Ordering::SeqCst), 0);
+    let (_, held) = call("GET", get, Value::Null).await;
+    assert_eq!(held["vault_live_enabled"], false);
+    assert_eq!(held["live"], active["live"]);
+    assert_eq!(held["revision"], active["revision"]);
+    let (s, p) = call(
+        "POST",
+        "/vault/rules/preview?token=fixture-pairing",
+        json!({
+            "name":name,"revision":active["revision"],"intent":"read_status","provider":"local"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(p["mode"], "preview_only");
+    let (s, resumed) = call("PUT", global, update(&off, true)).await;
+    assert_eq!(s, StatusCode::OK);
+    let blocked = Fake {
+        pause: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let toggle = async {
+        blocked.begin.notified().await;
+        let (s, off) = call("PUT", global, update(&resumed, false)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            call("PUT", global, update(&off, true)).await.0,
+            StatusCode::OK
+        );
+        blocked.resume.notify_one();
+    };
+    let (outcome, ()) = tokio::join!(inspect(&d, &ctx, &args, false, &blocked), toggle);
+    assert!(matches!(outcome, Outcome::Manual(GATE_CHANGED)));
+    assert_eq!(blocked.reads.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        inspect(&d, &ctx, &args, false, &idle).await,
+        Outcome::Handled(_)
+    ));
     // Change the policy from the owner's actual endpoint while a positive
     // classifier verdict is in flight. It may not trigger a credential use.
     assert!(super::super::LIVE_DAEMON.set(d.clone()).is_ok());
