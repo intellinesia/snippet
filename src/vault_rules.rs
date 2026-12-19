@@ -1,6 +1,5 @@
-//! Human-authored, per-secret *preview* rules. No function in this module can
-//! inject a credential or answer a live approval. The current bash/custom-tool
-//! execution paths cannot attest to an operation or destination.
+//! Per-secret owner rules, opt-in scopes, and bounded decision receipts.
+//! This store never injects credentials or authorizes a shell command.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -42,6 +41,7 @@ fn connect(path: &Path) -> Result<Connection, Error> {
     conn.busy_timeout(std::time::Duration::from_secs(2))
         .map_err(|_| Error::Store)?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS vault_rule_docs(name TEXT PRIMARY KEY, revision TEXT NOT NULL, rules TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS vault_live_scopes(name TEXT PRIMARY KEY, revision TEXT NOT NULL, binding TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_rule_events(id INTEGER PRIMARY KEY, name TEXT NOT NULL, revision TEXT NOT NULL, action TEXT NOT NULL, provider TEXT, at INTEGER NOT NULL);").map_err(|_| Error::Store)?;
     Ok(conn)
 }
@@ -80,6 +80,8 @@ fn forget(conn: &mut Connection, scope: &str) -> Result<(), Error> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Store)?;
     tx.execute("DELETE FROM vault_rule_docs WHERE name=?", [scope])
+        .map_err(|_| Error::Store)?;
+    tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [scope])
         .map_err(|_| Error::Store)?;
     tx.execute("DELETE FROM vault_rule_events WHERE name=?", [scope])
         .map_err(|_| Error::Store)?;
@@ -166,6 +168,137 @@ pub(crate) fn write(
         rules,
     })
 }
+// The binding is revision-specific. Even a rule edit by an older compatible
+// daemon invalidates it without relying on an optional cleanup callback.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LiveProvider {
+    Jev,
+    Google,
+}
+impl LiveProvider {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Jev => "jev",
+            Self::Google => "google",
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveScope {
+    pub provider: LiveProvider,
+    pub agent: String,
+    pub agent_instance: String,
+    pub repository: String,
+}
+pub(crate) fn valid_repo(s: &str) -> bool {
+    let Some((o, r)) = s.split_once('/') else {
+        return false;
+    };
+    !o.is_empty()
+        && o.len() <= 39
+        && !o.starts_with('-')
+        && !o.ends_with('-')
+        && o.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !r.is_empty()
+        && r.len() <= 100
+        && !matches!(r, "." | "..")
+        && r.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+pub(crate) fn read_live(path: &Path, name: &str, rev: &str) -> Result<Option<LiveScope>, Error> {
+    let conn = connect(path)?;
+    // Distinguish an off switch (NULL) from a stale or unreadable document.
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT l.binding FROM vault_rule_docs d LEFT JOIN vault_live_scopes l
+           ON l.name=d.name AND l.revision=d.revision WHERE d.name=? AND d.revision=?",
+            params![name, rev],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Store)?
+        .ok_or(Error::Stale)?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| Error::Store))
+        .transpose()
+}
+pub(crate) fn set_live(
+    path: &Path,
+    name: &str,
+    expected: &str,
+    scope: Option<&LiveScope>,
+) -> Result<Policy, Error> {
+    let mut conn = connect(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Store)?;
+    let mut doc = read_or_init(&tx, name)?;
+    if doc.revision != expected {
+        return Err(Error::Stale);
+    }
+    if scope.is_some() && doc.rules.is_empty() {
+        return Err(Error::Rules);
+    }
+    doc.revision = Uuid::new_v4().to_string();
+    tx.execute(
+        "UPDATE vault_rule_docs SET revision=? WHERE name=?",
+        params![doc.revision, name],
+    )
+    .map_err(|_| Error::Store)?;
+    tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [name])
+        .map_err(|_| Error::Store)?;
+    if let Some(s) = scope {
+        tx.execute(
+            "INSERT INTO vault_live_scopes VALUES(?,?,?)",
+            params![
+                name,
+                doc.revision,
+                serde_json::to_string(s).map_err(|_| Error::Store)?
+            ],
+        )
+        .map_err(|_| Error::Store)?;
+    }
+    record(
+        &tx,
+        name,
+        &doc.revision,
+        if scope.is_some() {
+            "live_enabled"
+        } else {
+            "live_disabled"
+        },
+        scope.map(|s| s.provider.id()),
+    )?;
+    tx.commit().map_err(|_| Error::Store)?;
+    Ok(doc)
+}
+/// This transaction is the linearization point of a single scoped use, not a grant
+/// remembered for later requests. Call inside the Vault generation lock.
+pub(crate) fn commit_live(
+    path: &Path,
+    name: &str,
+    rev: &str,
+    scope: &LiveScope,
+    event: &'static str,
+) -> Result<(), Error> {
+    let mut conn = connect(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Store)?;
+    let raw:Option<String>=tx.query_row("SELECT l.binding FROM vault_live_scopes l JOIN vault_rule_docs d ON d.name=l.name AND d.revision=l.revision WHERE l.name=? AND d.revision=?", params![name,rev], |r|r.get(0)).optional().map_err(|_|Error::Store)?;
+    if raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<LiveScope>(s).ok())
+        .as_ref()
+        != Some(scope)
+    {
+        return Err(Error::Stale);
+    }
+    record(&tx, name, rev, event, Some(scope.provider.id()))?;
+    tx.commit().map_err(|_| Error::Store)
+}
+
 pub(crate) fn finish_preview(
     path: &Path,
     name: &str,

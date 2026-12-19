@@ -468,6 +468,21 @@ impl Vault {
         Ok(Some(id))
     }
 
+    /// Resolve exactly one generation, atomically with the caller's authorization
+    /// transaction. An old verdict can never select a rotated credential.
+    pub(crate) fn with_current_secret<T>(
+        name: &str,
+        generation: &str,
+        f: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        let _guard = lock_vault().ok()?;
+        let current = Self::load();
+        if current.policy_generation(name) != Some(generation) {
+            return None;
+        }
+        f(current.secrets.get(name)?)
+    }
+
     fn save(&self) -> Result<(), String> {
         use std::io::Write;
         let path = vault_path();
