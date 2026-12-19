@@ -422,6 +422,7 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
     // One chat surface over every thread kind: list them, read any, post to any.
     registry.insert(Chats);
     registry.insert(ReadChat);
+    crate::theme_tools::add_theme_tools(registry);
 }
 
 /// Open the store the daemon owns: the path bound to this session when present,
