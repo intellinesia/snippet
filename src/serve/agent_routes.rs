@@ -116,13 +116,17 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                                 .unwrap_or(crate::coordination::desk_inbox::DEFAULT_OVERFLOW_POLICY)
                                 .into(),
                         );
-                        let (presence, needs_you) =
-                            super::agent_now::agent_presence_and_needs(&d.store, &agent.id);
+                        let (presence, needs_you_items) =
+                            super::agent_now::agent_presence_and_items(&d.store, &agent.id);
                         object.insert(
                             "presence".into(),
                             serde_json::to_value(presence).unwrap_or(serde_json::Value::Null),
                         );
-                        object.insert("needs_you".into(), needs_you.into());
+                        object.insert("needs_you".into(), needs_you_items.len().into());
+                        let open_ask = needs_you_items
+                            .iter()
+                            .find_map(|item| item.legacy_desk_ask());
+                        object.insert("needs_you_items".into(), serde_json::json!(needs_you_items));
                         let (loose_open, loose_asked) =
                             loose_counts.get(&agent.id).copied().unwrap_or((0, 0));
                         object.insert(
@@ -131,8 +135,7 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                         );
                         object.insert(
                             "open_ask".into(),
-                            super::agent_now::open_desk_ask(&d.store, &agent.id)
-                                .unwrap_or(serde_json::Value::Null),
+                            open_ask.unwrap_or(serde_json::Value::Null),
                         );
                     }
                     value

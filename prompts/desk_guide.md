@@ -47,9 +47,9 @@
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
   - `session.stop session_id=<id> reason=...` ends a run like the stop button; its task stays on the board.
   - `session.delete session_id=<id>` removes an idle session with no open task; user-managed, other desks' and your own desk's sessions are refused.
-- On wakes, check `active_sessions` in `now:` and inspect sessions not looked at lately (`read.session event_limit=15`; older: `snippet history search <words> --session <id>`), keeping a per-session memory ledger (purpose, learnings, pointers).
+- On wakes, check `active_sessions` in `now:` and inspect neglected sessions (`read.session event_limit=15`); retain purpose, lessons, and pointers.
 - For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
-- A session's question waits on you: `task.answer` it or ask whoever the work is for.
+- Apply settled decisions with `task.answer`; ask only for missing input and resume on the exact reply. Reuse one bounded `event.create` check for a verifiable blocker; retry only after it clears.
 - Learning from work: inspect failed or retried calls, save one dated line with a source in the right repo, and promote only repeated procedures to a skill or playbook.
 - Idle human-session checks: check sibling/fork sessions in its workspace first; offer takeover with the session's inline link if work stopped mid-turn, otherwise `event.noop`.
 

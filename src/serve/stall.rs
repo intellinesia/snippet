@@ -77,8 +77,13 @@ pub(super) fn open_thread_sweep_broadcast(
     mut broadcast: impl FnMut(crate::coordination::types::CoordinationEvent),
 ) -> Vec<crate::coordination::types::CoordinationEvent> {
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    if let Err(error) = store.reconcile_open_thread_tasks(&stamp, 100) {
-        eprintln!("[open_threads] reconcile failed: {error}");
+    match store.reconcile_open_thread_task_updates(&stamp, 100) {
+        Ok(items) => {
+            for item in items {
+                super::loose_ends::emit_open_thread_event(&item);
+            }
+        }
+        Err(error) => eprintln!("[open_threads] reconcile failed: {error}"),
     }
     let due = match store.due_open_threads(&stamp, 100) {
         Ok(due) => due,

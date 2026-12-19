@@ -115,6 +115,39 @@ fn retire_open_thread_check_tx(
     Ok(())
 }
 
+/// Keep the current owner check bound to the edited item and its new version.
+/// The same event remains outstanding and retains its existing deadline.
+fn refresh_open_thread_check_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old: &OpenThread,
+    title: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let Some(check_id) = old.check_inbox_id.as_deref() else {
+        return Ok(());
+    };
+    let id = &old.id;
+    let version = old.version + 1;
+    let title_now = title.map(str::trim).unwrap_or(old.title.as_str());
+    let summary = format!(
+        "Open Thread {id} needs an owner check: {title_now}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version."
+    );
+    let updated = tx.execute(
+        "UPDATE desk_inbox SET summary=?2,payload_json=json_set(
+            CASE WHEN json_type(payload_json)='object' THEN payload_json ELSE '{}' END,
+            '$.open_thread_id',?3,'$.version',?4),updated_at=?5
+         WHERE id=?1 AND resolved_at IS NULL",
+        params![check_id, summary, id, version, now],
+    )?;
+    if updated == 1 {
+        tx.execute(
+            "UPDATE open_threads SET check_version=?2 WHERE id=?1 AND kind='thread'",
+            params![id, version],
+        )?;
+    }
+    Ok(())
+}
+
 /// The result of trying to bind one human reply to the live Open Thread ask it
 /// answered. Multi-item posts deliberately produce candidates only: free text
 /// never chooses among several asks.
@@ -1029,39 +1062,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             }
-            if let Some(check_id) = old.check_inbox_id.as_deref() {
-                let current: Option<String> = tx
-                    .query_row(
-                        "SELECT payload_json FROM desk_inbox WHERE id=?1 AND resolved_at IS NULL",
-                        [check_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(payload_json) = current {
-                    let mut payload = serde_json::from_str::<serde_json::Value>(&payload_json)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    if !payload.is_object() {
-                        payload = serde_json::json!({});
-                    }
-                    payload["open_thread_id"] = serde_json::json!(id);
-                    payload["version"] = serde_json::json!(version + 1);
-                    let title_now = title.unwrap_or(old.title.as_str());
-                    let summary = format!(
-                        "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
-                        id, title_now
-                    );
-                    let updated = tx.execute(
-                        "UPDATE desk_inbox SET summary=?2,payload_json=?3,updated_at=?4 WHERE id=?1 AND resolved_at IS NULL",
-                        params![check_id, summary, payload.to_string(), now],
-                    )?;
-                    if updated == 1 {
-                        tx.execute(
-                            "UPDATE open_threads SET check_version=?2 WHERE id=?1 AND kind='thread'",
-                            params![id, version + 1],
-                        )?;
-                    }
-                }
-            }
+            refresh_open_thread_check_tx(&tx, &old, title, &now)?;
             tx.execute(
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,?7,?5,?6)",
                 params![id, version + 1, old.cycle, owner, now, key, if output.is_some() { "select_artifact" } else { "edit" }],
@@ -1500,16 +1501,25 @@ impl Store {
     }
     pub fn due_open_threads(&self, now: &str, limit: usize) -> Result<Vec<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1) OR (phase='checking' AND check_event IS NOT NULL AND next_check_at<=?1)) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
+        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1) OR (phase='checking' AND next_check_at<=?1 AND (check_event IS NOT NULL OR (check_inbox_id IS NULL AND check_version IS NULL)))) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
+    #[cfg(test)]
     pub fn reconcile_open_thread_tasks(
         &self,
         now: &str,
         limit: usize,
     ) -> Result<usize, StoreError> {
+        Ok(self.reconcile_open_thread_task_updates(now, limit)?.len())
+    }
+
+    pub(crate) fn reconcile_open_thread_task_updates(
+        &self,
+        now: &str,
+        limit: usize,
+    ) -> Result<Vec<OpenThread>, StoreError> {
         let now = norm(now)?;
         if limit == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let candidates = self.with_connection(|c| {
             let mut q = c.prepare(
@@ -1524,9 +1534,9 @@ impl Store {
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })?;
-        let mut changed = 0;
+        let mut changed = Vec::new();
         for (id, task_id) in candidates {
-            let did_change = self.with_connection(|c| {
+            let updated = self.with_connection(|c| {
                 let tx = c.unchecked_transaction()?;
                 let Some(item) = tx
                     .query_row(
@@ -1537,7 +1547,7 @@ impl Store {
                     .optional()?
                 else {
                     tx.commit()?;
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let task_row: Option<(String, Option<String>)> = tx
                     .query_row(
@@ -1556,7 +1566,7 @@ impl Store {
                 let (state, detach, completion, note, action) = match outcome {
                     LinkedTaskOutcome::Pending => {
                         tx.commit()?;
-                        return Ok(false);
+                        return Ok(None);
                     }
                     LinkedTaskOutcome::Close { completion, note } => {
                         ("done", false, completion, note, "task_reconciled")
@@ -1587,7 +1597,7 @@ impl Store {
                 )?;
                 if rows != 1 {
                     tx.commit()?;
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if detach {
                     reset_open_thread_ask_tx(&tx, &item.id)?;
@@ -1612,11 +1622,13 @@ impl Store {
                     note,
                     &now,
                 )?;
+                let updated = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),
+                    [&item.id], row)?;
                 tx.commit()?;
-                Ok(true)
+                Ok(Some(updated))
             })?;
-            if did_change {
-                changed += 1;
+            if let Some(updated) = updated {
+                changed.push(updated);
             }
         }
         Ok(changed)
@@ -1765,7 +1777,7 @@ impl Store {
         now: &str,
     ) -> Result<Option<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND check_inbox_id=?2 AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
+        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND (check_inbox_id=?2 OR (?2='' AND check_event IS NULL AND check_inbox_id IS NULL AND check_version IS NULL)) AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
             let exhausted = old.checks>=3;
             let (state,phase,park) = if exhausted && old.action_requested {("dormant","off",Some("owner_missed"))} else if exhausted {("open","queued",None)} else {("open","scheduled",None)};
             let due=now.clone();
@@ -2050,6 +2062,7 @@ impl Store {
             } else {
                 next_check
             };
+            let keep_check = d.action == "edit" && old.state == "open" && old.phase == "checking";
             let new_version = old.version + 1;
             let n = tx.execute(
                 "UPDATE open_threads SET state=?3,phase=?4,cycle=?5,next_check_at=?6,action_requested=?7,checks=?8,snoozes=?9,chases=?10,
@@ -2063,7 +2076,9 @@ impl Store {
                    title=COALESCE(?15,title),detail=COALESCE(?16,detail),
                    task_id=CASE WHEN ?19 THEN NULL ELSE task_id END,
                    task_fulfills=CASE WHEN ?19 THEN 0 ELSE task_fulfills END,
-                   check_event=NULL,check_inbox_id=NULL,check_version=NULL,
+                   check_event=CASE WHEN ?20 THEN check_event END,
+                   check_inbox_id=CASE WHEN ?20 THEN check_inbox_id END,
+                   check_version=CASE WHEN ?20 THEN check_version END,
                    version=?17,updated_at=?18
                  WHERE id=?1 AND version=?2 AND kind='thread'",
                 params![
@@ -2071,14 +2086,18 @@ impl Store {
                     action_requested, checks, snoozes, chases, clear_ask,
                     edit_phase, now, d.reason.map(str::trim),
                     d.title.map(str::trim), d.detail, new_version, now,
-                    d.action == "revive"
+                    d.action == "revive", keep_check
                 ],
             )?;
             if n != 1 {
                 let fresh = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [d.id], row)?;
                 return Ok(Err(DecideError::Conflict(Box::new(fresh))));
             }
-            retire_open_thread_check_tx(&tx, &old, &now)?;
+            if keep_check {
+                refresh_open_thread_check_tx(&tx, &old, d.title, &now)?;
+            } else {
+                retire_open_thread_check_tx(&tx, &old, &now)?;
+            }
             tx.execute(
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,?2,?3,'human',?4,?5,?6,?7)",
                 params![d.id, new_version, edit_cycle, d.action, now, d.request_key, hash],
@@ -2346,6 +2365,31 @@ impl Store {
                 None
             };
             Ok(OpenThreadPage { items, next_cursor })
+        })
+    }
+
+    /// Exact lookup through the same visibility constraint as the list.
+    pub(crate) fn get_open_thread_human(
+        &self,
+        id: &str,
+        state: Option<&str>,
+        thread_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<Option<OpenThread>, StoreError> {
+        if let Some(s) = state.filter(|s| !STATES.contains(s)) {
+            return Err(StoreError::InvalidInput(format!("invalid state {s}")));
+        }
+        self.with_read_connection(|c| {
+            c.query_row(
+                &format!(
+                    "{SELECT} WHERE {HUMAN_VISIBLE} AND id=?1
+                       AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR thread_id=?3)
+                       AND (?4 IS NULL OR owner=?4)"
+                ),
+                params![id, state, thread_id, owner],
+                row,
+            )
+            .optional()
         })
     }
 
@@ -3534,6 +3578,84 @@ mod tests {
         assert!(!row.summary.contains("old title"));
         assert_eq!(row.payload["version"].as_i64(), Some(edited.version));
         assert_eq!(edited.check_version, Some(edited.version));
+    }
+
+    #[test]
+    fn human_edit_keeps_a_live_check_current_and_legacy_orphans_expire() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let deadline = "2026-12-16T10:00:00Z";
+        let item = store
+            .track_open_thread(
+                "a",
+                "old title",
+                None,
+                None,
+                Some("direct:agent:a|human:local"),
+                now,
+                "human-edit-track",
+            )
+            .unwrap();
+        let event = super::super::desk_inbox::NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "loose_end".into(),
+            summary: "old title".into(),
+            payload: Some(serde_json::json!({"open_thread_id": item.id})),
+            deadline_at: Some(deadline.into()),
+            wake: true,
+            ..Default::default()
+        };
+        assert!(
+            store
+                .issue_open_thread_check_with_event(&item.id, item.version, &event, deadline, now,)
+                .unwrap()
+        );
+        let checking = store
+            .get_open_thread_human(&item.id, None, None, None)
+            .unwrap()
+            .unwrap();
+        let decision = OpenThreadDecision {
+            title: Some("new title"),
+            ..human_decision(&checking, "edit", None, "human-edit", now)
+        };
+        let DecideOutcome::Applied(edited) = store.decide_open_thread(&decision).unwrap() else {
+            panic!("edit was not applied");
+        };
+        assert_eq!(edited.check_inbox_id, checking.check_inbox_id);
+        assert_eq!(edited.check_version, Some(edited.version));
+        let check = store
+            .get_desk_event("a", edited.check_inbox_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(check.resolved_at.is_none());
+        assert!(check.summary.contains("new title"));
+        assert_eq!(check.payload["version"].as_i64(), Some(edited.version));
+        assert!(store.due_open_threads(now, 10).unwrap().is_empty());
+
+        // Reproduce the three missing refs created by the old human edit.
+        store.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            retire_open_thread_check_tx(&tx, &edited, now)?;
+            tx.execute("UPDATE open_threads SET check_event=NULL,check_inbox_id=NULL,check_version=NULL WHERE id=?1", [&item.id])?;
+            tx.commit()
+        }).unwrap();
+        let due = store.due_open_threads(deadline, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        let repaired = store
+            .expire_open_thread_check(&due[0].id, "", deadline)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.phase, "scheduled");
+        assert_eq!(
+            repaired.checks, 1,
+            "recovery must not reset the finite check budget"
+        );
+        assert!(
+            store
+                .expire_open_thread_check(&due[0].id, "", deadline)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

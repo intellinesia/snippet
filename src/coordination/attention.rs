@@ -776,18 +776,33 @@ impl Store {
     /// only once its post is committed or notified. Unrelated messages do not
     /// clear these; a decision or binding transition changes the item state.
     pub fn open_thread_needs_you_count(&self, owner: &str) -> Result<u64, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT COUNT(DISTINCT ot.id) FROM open_threads ot
+        Ok(self.open_thread_needs_you(owner)?.len() as u64)
+    }
+
+    /// Item ID, actual attention post event ID, and its chat thread.
+    pub(crate) fn open_thread_needs_you(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.with_read_connection(|conn| {
+            let mut q = conn.prepare(
+                "SELECT DISTINCT ot.id, ap.event_id, ap.thread_id
+                 FROM open_threads ot
                  JOIN attention_posts ap ON ap.event_id=ot.asked_message
+                 JOIN board_events e ON e.event_id=ap.event_id
                  WHERE ot.kind='thread' AND ot.owner=?1 AND ot.state='asked'
                    AND ot.phase IN ('waiting','reminder_queued')
                    AND ot.action_requested=0
-                   AND ap.status IN ('committed','notified')",
-                [owner],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n as u64)
+                   AND ap.status IN ('committed','notified')
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
+                   AND (ap.thread_id LIKE '%|human:local'
+                        OR ap.thread_id LIKE 'direct:human:local|%'
+                        OR EXISTS(SELECT 1 FROM board_participants bp
+                            WHERE bp.thread_id=ap.thread_id AND bp.actor_kind='human'))
+                 ORDER BY ot.asked_at DESC,ot.id",
+            )?;
+            q.query_map([owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
         })
     }
 }
