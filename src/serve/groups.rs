@@ -542,7 +542,7 @@ fn group_message_envelope(
     } else if !replies.is_empty() {
         "this post has already been answered (replies below). message.group (op: post) reaches the group; plain text is visible only in this session."
     } else if reply_expected {
-        "this post is waiting on the group. message.group (op: post) with in_reply_to set to the event answers it; plain text is visible only in this session. Other members may be answering the same post."
+        "This post is waiting on the group. Use message.group (op: post) with in_reply_to set to this event. reply_stage=status or clarification leaves it owed; answer delivers the result. Plain text stays in this session."
     } else {
         "a member posted this to the group. message.group (op: post) reaches the group; plain text is visible only in this session. Other members may be answering the same post."
     };
@@ -1087,10 +1087,7 @@ async fn check_round_failovers(d: &Shared) {
         let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
             continue;
         };
-        if d.store
-            .has_agent_reply_after(&round.thread_id, post.sequence)
-            .unwrap_or(false)
-        {
+        if d.store.group_post_answered(&post).unwrap_or(false) {
             continue;
         }
         let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;

@@ -150,7 +150,9 @@ fn direct_message_envelope(
         .attr_opt("about_task_title", payload_str("about_task_title"));
     envelope = crate::coordination::typed::envelope_attrs(envelope, &event.payload);
     if let Some(target_id) = payload_str("reply_to")
-        && let Some(target) = history.iter().find(|prior| prior.event_id == target_id)
+        && let Some(target) = history
+            .iter()
+            .find(|prior| prior.event_id == target_id && usable_dm_quote(event, prior))
     {
         let quoted = crate::attachments::clip(
             target
@@ -358,7 +360,7 @@ pub(crate) fn post_to_human(
     key: &str,
     text: &str,
     extra: serde_json::Map<String, serde_json::Value>,
-) {
+) -> bool {
     let mut fields = crate::coordination::typed::payload_fields(
         None,
         crate::coordination::typed::Urgency::Normal,
@@ -377,12 +379,106 @@ pub(crate) fn post_to_human(
         about_task,
         fields,
     ) {
-        Ok(saved) => crate::session::emit_device_event(json!({
-            "kind": "coordination_event",
-            "event": saved,
-        })),
-        Err(error) => eprintln!("relay desk reply for {session_id}: {error}"),
+        Ok(saved) => {
+            crate::session::emit_device_event(json!({
+                "kind": "coordination_event",
+                "event": saved,
+            }));
+            true
+        }
+        Err(error) => {
+            eprintln!("relay desk reply for {session_id}: {error}");
+            false
+        }
     }
+}
+
+fn usable_dm_quote(
+    event: &crate::coordination::types::CoordinationEvent,
+    target: &crate::coordination::types::CoordinationEvent,
+) -> bool {
+    target.thread_id == event.thread_id
+        && target.sequence < event.sequence
+        && target.event_type == "direct_message.sent"
+        && !crate::coordination::unsend::is_unsent(&target.payload)
+        && target.payload.get("system").and_then(|v| v.as_bool()) != Some(true)
+        && ["auto", "reaction"]
+            .iter()
+            .all(|key| target.payload.get(*key).is_none_or(|v| v.is_null()))
+}
+
+fn exact_dm_quote(
+    store: &crate::store::Store,
+    event: &crate::coordination::types::CoordinationEvent,
+) -> Option<crate::envelope::Envelope> {
+    if event.event_type != "direct_message.sent"
+        || event.payload.get("reaction").is_some_and(|r| !r.is_null())
+        || crate::coordination::unsend::is_unsent(&event.payload)
+    {
+        return None;
+    }
+    let target_id = event.payload.get("reply_to")?.as_str()?;
+    let target = store.event_by_id(target_id).ok()??;
+    if !usable_dm_quote(event, &target) {
+        return None;
+    }
+    let body = target.payload.get("body")?.as_str()?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(
+        crate::envelope::Envelope::new("reply_context")
+            .attr("for_message", &event.event_id)
+            .attr("event_id", &target.event_id)
+            .attr("thread_id", &event.thread_id)
+            .child("quoted", crate::attachments::clip(body, 160, "")),
+    )
+}
+
+fn with_dm_quote(
+    store: &crate::store::Store,
+    event: &crate::coordination::types::CoordinationEvent,
+    envelope: String,
+) -> String {
+    if crate::envelope::child(&envelope, "quoted").is_none()
+        && let Some(quote) = exact_dm_quote(store, event)
+    {
+        crate::envelope::insert_before_child(&envelope, "body", &quote.render())
+    } else {
+        envelope
+    }
+}
+
+fn with_desk_dm_quotes(
+    store: &crate::store::Store,
+    events: &[crate::coordination::desk_inbox::DeskEvent],
+    mut envelope: String,
+) -> String {
+    for row in events.iter().filter(|e| e.kind == "dm") {
+        // Limit to the inputs represented in the coalesced desk row. The most
+        // recent input may be unquoted while an earlier displayed one isn't.
+        let Ok(ids) = store.with_read_connection(|conn| {
+            let mut q = conn.prepare("SELECT message_id FROM loose_origins WHERE inbox_id=?1 AND owner=?2 AND thread_id=?3 ORDER BY rowid DESC LIMIT ?4")?;
+            q.query_map(rusqlite::params![row.id, row.agent_id, row.thread_id, crate::coordination::desk_inbox::RECENT_PARTS as i64], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+        }) else { continue };
+        for id in ids.iter().rev() {
+            let Some(event) = store.event_by_id(id).ok().flatten() else {
+                continue;
+            };
+            let recipient = format!("agent:{}", row.agent_id);
+            if row.thread_id.as_deref() != Some(event.thread_id.as_str())
+                || event.payload.get("recipient").and_then(|r| r.as_str())
+                    != Some(recipient.as_str())
+            {
+                continue;
+            }
+            if let Some(quote) = exact_dm_quote(store, &event) {
+                envelope =
+                    crate::envelope::insert_before_child(&envelope, "event", &quote.render());
+            }
+        }
+    }
+    envelope
 }
 
 /// The agent a session works for, when the session names one at all.
@@ -610,8 +706,26 @@ fn schedule_desk_fallback(
     key: String,
     index: usize,
     body: String,
-    extra: serde_json::Map<String, serde_json::Value>,
+    mut extra: serde_json::Map<String, serde_json::Value>,
 ) {
+    // Bind when scheduled: a session can be assigned different work later.
+    let mut body = body;
+    if let Ok(Some(task)) = store.open_task_of_session(session_id) {
+        let group = store
+            .task_review_origin(desk, &task.id)
+            .ok()
+            .flatten()
+            .filter(|id| id.starts_with("group:"))
+            .and_then(|id| store.get_group(&id).ok().flatten())
+            .filter(|g| g.archived_at.is_none());
+        let context = match group {
+            Some(g) => format!("{} · {}", g.title, task.title),
+            None => task.title.clone(),
+        };
+        extra.insert("about_task".into(), json!(task.id));
+        extra.insert("about_task_title".into(), json!(task.title));
+        body = format!("{}\n{}", crate::attachments::clip(&context, 160, "…"), body);
+    }
     let now = chrono::Utc::now();
     let fallback = crate::coordination::desk_fallbacks::DeskFallback {
         key,
@@ -718,44 +832,92 @@ fn tell_desk_of_question(
 }
 
 pub(super) fn fallback_still_pending(
+    store: &crate::store::Store,
     f: &crate::coordination::desk_fallbacks::DeskFallback,
-) -> bool {
-    let Some(state) = crate::session::state_path_for_id(&f.session_id)
-        .and_then(|path| crate::session::read_session_meta(&path))
-    else {
-        return false;
+) -> Result<bool, crate::store::StoreError> {
+    // Metadata alone has no event log. Use the same persisted request identity
+    // as the app's attention card, including its exact stored ordinal.
+    let Some(request) = store.current_attention_request(&f.session_id)? else {
+        return Ok(false);
     };
-    match f.what.as_str() {
-        "approval" => pending_approval(&state).map(|(i, _)| i) == Some(f.event_index),
-        "question" => {
-            state.status == crate::harness::HarnessStatus::WaitingForInput
-                && state.pending_question.is_some()
-                && state
-                    .events
-                    .iter()
-                    .rposition(|e| matches!(e, crate::harness::HarnessEvent::UserQuestion { .. }))
-                    == Some(f.event_index)
+    let Some((ordinal, _)) = request.id.split_once(':') else {
+        return Ok(false);
+    };
+    if ordinal.parse::<usize>().ok() != Some(f.event_index) {
+        return Ok(false);
+    }
+    match (f.what.as_str(), request.kind.as_str()) {
+        ("question", "user_question") => Ok(true),
+        ("approval", "approval_request") => {
+            let (events, _) = store
+                .load_conversation_events_from(&f.session_id, f.event_index.saturating_add(1))?;
+            Ok(!events.iter().any(|e| matches!(e, crate::harness::HarnessEvent::Decision {request, ..} if request == "approval")))
         }
-        _ => false,
+        _ => Ok(false),
+    }
+}
+
+// The user still owes an answer after a transport failure. Retry the same key
+// with backoff. After the limit, stop automatic sends but leave its desk event
+// open with the failure recorded; never record a successful delivery.
+fn retry_desk_fallback(
+    store: &crate::store::Store,
+    mut row: crate::coordination::due::DueRow,
+    now: &str,
+    error: &str,
+) {
+    let attempt = row.payload["failed_attempts"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(1);
+    row.payload["failed_attempts"] = json!(attempt);
+    row.payload["delivery_error"] = json!(error.chars().take(200).collect::<String>());
+    let delay = match attempt {
+        1 => 15,
+        2 => 60,
+        3 => 300,
+        _ => {
+            if let Err(e) = store.with_connection(|conn| conn.execute("UPDATE due_rows SET kind='desk_fallback_failed', payload_json=?2, claimed_until=NULL WHERE key=?1 AND done_at IS NULL",
+            rusqlite::params![row.key, row.payload.to_string()]).map(|_| ())) { eprintln!("[relay] record failed retry: {e}"); }
+            return;
+        }
+    };
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(now) else {
+        return;
+    };
+    if let Err(e) = store.reschedule_due(
+        &row.key,
+        &(at + chrono::Duration::seconds(delay)).to_rfc3339(),
+        &row.payload,
+    ) {
+        eprintln!("[relay] reschedule failed retry: {e}");
     }
 }
 
 pub(super) fn run_desk_fallbacks(
     store: &crate::store::Store,
     now: &str,
-    pending: impl Fn(&crate::coordination::desk_fallbacks::DeskFallback) -> bool,
+    pending: impl Fn(
+        &crate::coordination::desk_fallbacks::DeskFallback,
+    ) -> Result<bool, crate::store::StoreError>,
 ) {
     let Ok(due) = store.claim_due(crate::coordination::desk_fallbacks::KIND, now, 20) else {
         return;
     };
     for row in due {
-        let f = crate::coordination::desk_fallbacks::from_due(row);
-        let posted = pending(&f);
+        let f = crate::coordination::desk_fallbacks::from_due(row.clone());
+        let posted = match pending(&f) {
+            Ok(pending) => pending,
+            Err(error) => {
+                retry_desk_fallback(store, row, now, &error.to_string());
+                continue;
+            }
+        };
         if posted {
             let mut extra = f.extra.clone();
             extra.insert("fallback".into(), json!(true));
             extra.insert("session".into(), json!(f.session_id));
-            post_to_human(
+            if !post_to_human(
                 store,
                 &f.desk,
                 &f.session_id,
@@ -764,7 +926,10 @@ pub(super) fn run_desk_fallbacks(
                 &f.key,
                 &f.body,
                 extra,
-            );
+            ) {
+                retry_desk_fallback(store, row, now, "message not stored");
+                continue;
+            }
         }
         let _ = store.finish_desk_fallback(&f.key, now);
         let resolution = if posted { "fallback" } else { "settled" };
@@ -1094,7 +1259,11 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
             let mut envelope = with_aliases(
                 &d.store,
                 &batch.agent_id,
-                desk_events_envelope(&batch.events, &rosters),
+                with_desk_dm_quotes(
+                    &d.store,
+                    &batch.events,
+                    desk_events_envelope(&batch.events, &rosters),
+                ),
             );
             let batch_ids: Vec<&str> = batch
                 .events
@@ -2063,7 +2232,7 @@ async fn deliver_direct(
                 with_aliases(
                     &d.store,
                     &session_owner(d, &session_id),
-                    direct_message_envelope(event, &history),
+                    with_dm_quote(&d.store, event, direct_message_envelope(event, &history)),
                 ),
                 &event.payload,
                 event.actor_kind == "human"
@@ -2083,7 +2252,11 @@ async fn deliver_direct(
                 "this answers the message you sent; carry on with your piece, using it. No reply is needed unless you have a follow-up.",
                 &body,
             );
-            if crate::lanes::deliver_to_lane(&session_id, lane, envelope) {
+            if crate::lanes::deliver_to_lane(
+                &session_id,
+                lane,
+                with_dm_quote(&d.store, event, envelope),
+            ) {
                 return Ok(());
             }
         }
@@ -2094,7 +2267,8 @@ async fn deliver_direct(
                 ),
                 None => "this answers the message this session sent; carry on with what you were doing, using it. No reply is needed unless you have a follow-up.".to_string(),
             };
-            let envelope = agent_reply_envelope(event, &note, &body);
+            let envelope =
+                with_dm_quote(&d.store, event, agent_reply_envelope(event, &note, &body));
             let source_via = if event.actor_kind == "human" {
                 "desk"
             } else {
@@ -2136,11 +2310,15 @@ async fn deliver_direct(
             let envelope = with_aliases(
                 &d.store,
                 &session_owner(d, &session_id),
-                session_message_envelope(
+                with_dm_quote(
+                    &d.store,
                     event,
-                    Some(&reply_to),
-                    "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
-                    &body,
+                    session_message_envelope(
+                        event,
+                        Some(&reply_to),
+                        "this was sent to this session directly; act on it or answer it with message.send to reply_to.",
+                        &body,
+                    ),
                 ),
             );
             deliver_by_urgency(
@@ -2162,7 +2340,11 @@ async fn deliver_direct(
                 "sent to this lane while it runs; act on it now.",
                 &body,
             );
-            let reached = crate::lanes::deliver_to_lane(parent, lane, envelope);
+            let reached = crate::lanes::deliver_to_lane(
+                parent,
+                lane,
+                with_dm_quote(&d.store, event, envelope),
+            );
             eprintln!(
                 "[coordination] message to lane {lane} of {parent}: live mailbox reached = {reached}"
             );
@@ -2230,7 +2412,11 @@ async fn deliver_direct(
         .into_iter()
         .filter(|prior| prior.sequence < event.sequence)
         .collect();
-    let envelope = with_aliases(&d.store, agent_id, direct_message_envelope(event, &history));
+    let envelope = with_aliases(
+        &d.store,
+        agent_id,
+        with_dm_quote(&d.store, event, direct_message_envelope(event, &history)),
+    );
     drop(tx);
     // The user is talking to the agent: steer a running desk turn rather than
     // wait behind it, as an agent's reply already does.
@@ -5402,6 +5588,64 @@ mod tests {
     }
 
     #[test]
+    fn failed_fallback_stays_owed_then_posts_once_with_its_task_title() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        let state = waiting_question_state();
+        import_waiting_session(&store, "sess-1", "a", &state);
+        store.set_session_managed_by("sess-1", "agent").unwrap();
+        working_task(&store, "release-prep", "sess-1");
+        super::relay_question(&store, "sess-1", &state);
+        store.with_connection(|conn| conn.execute_batch("CREATE TEMP TRIGGER fail_card BEFORE INSERT ON board_events WHEN NEW.event_type='direct_message.sent' BEGIN SELECT RAISE(ABORT,'temporarily busy'); END;")).unwrap();
+        let run = |at| {
+            super::run_desk_fallbacks(&store, at, |f| super::fallback_still_pending(&store, f))
+        };
+        run("2999-01-01T00:00:00+00:00");
+        assert!(thread_events(&store, "a").is_empty());
+        assert!(!store.list_open_desk_events("a", 10).unwrap().is_empty());
+        store
+            .with_connection(|conn| conn.execute_batch("DROP TRIGGER fail_card"))
+            .unwrap();
+        run("2999-01-01T00:00:30+00:00");
+        run("2999-01-01T00:01:00+00:00");
+        let sent = thread_events(&store, "a");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].payload["about_task_title"], "Task release-prep");
+        assert!(
+            sent[0].payload["body"]
+                .as_str()
+                .unwrap()
+                .contains("Task release-prep")
+        );
+    }
+
+    #[test]
+    fn queued_desk_recovers_the_exact_quote_even_before_an_unquoted_followup() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut original = event(1, "a", "Original release choice", "human:local");
+        original.actor_kind = "agent".into();
+        store.append_event(&original).unwrap();
+        let mut reply = event(2, "local", "that one", "agent:a");
+        reply.payload["reply_to"] = json!(original.event_id);
+        let reply = store.append_event(&reply).unwrap();
+        enqueue_direct_for_desk(&store, "a", &reply).unwrap();
+        let newest = store
+            .append_event(&event(3, "local", "also tonight", "agent:a"))
+            .unwrap();
+        enqueue_direct_for_desk(&store, "a", &newest).unwrap();
+        let rows = store.list_open_desk_events("a", 10).unwrap();
+        let env = with_desk_dm_quotes(&store, &rows, desk_events_envelope(&rows, &[]));
+        assert!(env.contains("Original release choice"), "{env}");
+        assert!(env.contains("for_message=\"e2\""), "{env}");
+        let mut wrong = original.clone();
+        wrong.thread_id = "other-room".into();
+        assert!(!usable_dm_quote(&reply, &wrong));
+        let mut removed = original;
+        removed.payload["unsent"] = json!(true);
+        assert!(!usable_dm_quote(&reply, &removed));
+    }
+
+    #[test]
     fn relay_question_posts_once_per_question_event() {
         let store = crate::store::Store::open_in_memory().unwrap();
         store.create_agent(&agent("a")).unwrap();
@@ -5415,8 +5659,8 @@ mod tests {
             "the desk speaks first"
         );
         let later = "2999-01-01T00:00:00Z";
-        super::run_desk_fallbacks(&store, later, |_| true);
-        super::run_desk_fallbacks(&store, later, |_| true);
+        super::run_desk_fallbacks(&store, later, |f| super::fallback_still_pending(&store, f));
+        super::run_desk_fallbacks(&store, later, |f| super::fallback_still_pending(&store, f));
         let asks: Vec<_> = thread_events(&store, "a")
             .into_iter()
             .filter(|e| e.payload.get("auto").and_then(|v| v.as_str()) == Some("ask"))
@@ -5585,8 +5829,8 @@ mod tests {
             "the desk speaks first"
         );
         let later = "2999-01-01T00:00:00Z";
-        super::run_desk_fallbacks(&store, later, |_| true);
-        super::run_desk_fallbacks(&store, later, |_| true);
+        super::run_desk_fallbacks(&store, later, |f| super::fallback_still_pending(&store, f));
+        super::run_desk_fallbacks(&store, later, |f| super::fallback_still_pending(&store, f));
         let notices = thread_events(&store, "snippet");
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].payload["session"], "sess-agent");
@@ -5613,7 +5857,7 @@ mod tests {
         import_waiting_session(&store, "sess-1", "a", &state);
         store.set_session_managed_by("sess-1", "agent").unwrap();
         super::relay_question(&store, "sess-1", &state);
-        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| false);
+        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(false));
         assert!(thread_events(&store, "a").is_empty(), "answered already");
 
         let mut second = waiting_question_state();
@@ -5649,7 +5893,7 @@ mod tests {
         store
             .ack_desk_events("a", &[relay.id.clone()], &chrono::Utc::now().to_rfc3339())
             .unwrap();
-        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| true);
+        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(true));
         let events = thread_events(&store, "a");
         assert_eq!(events.len(), 1, "only the desk's own words");
         assert_eq!(events[0].idempotency_key, "desk-own");
@@ -5676,7 +5920,7 @@ mod tests {
                 serde_json::Map::new(),
             )
             .unwrap();
-        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| true);
+        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(true));
         let events = thread_events(&store, "a");
         assert_eq!(events.len(), 2, "the fallback still reaches the user");
         let closed = store.list_open_desk_events("a", 10).unwrap();
@@ -6325,7 +6569,7 @@ mod tests {
         import_waiting_session(&store, "sess-1", "a", &state);
         store.set_session_managed_by("sess-1", "agent").unwrap();
         super::relay_question(&store, "sess-1", &state);
-        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| true);
+        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(true));
         let ask = thread_events(&store, "a")
             .into_iter()
             .find(|e| e.payload.get("auto").and_then(|v| v.as_str()) == Some("ask"))
@@ -6375,7 +6619,7 @@ mod tests {
         import_waiting_session(&store, "sess-1", "a", &state);
         store.set_session_managed_by("sess-1", "agent").unwrap();
         super::relay_question(&store, "sess-1", &state);
-        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| true);
+        super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(true));
         // What the ws `answer` frame does: find the relayed question, mirror it.
         for _ in 0..2 {
             let question = super::latest_question_event(&store, "sess-1").unwrap();

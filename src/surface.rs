@@ -228,7 +228,7 @@ const MESSAGE: Surface = Surface {
         op(
             "group",
             "group_thread",
-            "post chat to the exact group thread; in_reply_to targets the message. Also create groups or manage membership.",
+            "post to the exact group thread; a threaded post needs in_reply_to and reply_stage (status, clarification or answer). Also create groups or manage membership.",
         ),
         act(
             "unsend",

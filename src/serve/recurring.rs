@@ -207,9 +207,9 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: i64) {
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let (status, summary) = match store.recurring_attempt_outcome(run_id) {
-            Ok(Some((status, _))) if status == "timed_out" => return,
             Ok(Some((status, summary))) if status != "running" => {
-                (status, summary.unwrap_or_default())
+                let summary = outcome_summary(&status, summary);
+                (status, summary)
             }
             Ok(Some(_)) => {
                 let now = tokio::time::Instant::now();
@@ -226,7 +226,7 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: i64) {
                         run_id,
                         &job.session_id,
                         "timed_out",
-                        None,
+                        Some(TIMEOUT_SUMMARY),
                         chrono::Utc::now().timestamp(),
                     );
                 }
@@ -235,28 +235,100 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: i64) {
             Ok(None) => return,
             _ => continue,
         };
-        let previous = job.last_result.clone();
-        let _ = recurring::update_job(&daemon.recurring_root, &job.id, |j| {
-            j.last_result = Some(if status == "completed" {
-                summary.clone()
-            } else {
-                format!("{status}: {summary}")
-            });
-        });
-        let reported = match &job.wake {
+        let previous = job.last_result.as_deref();
+        let primary = match &job.wake {
             Some(wake) => {
-                report_wake(&daemon, &job, wake, &status, &summary, previous.as_deref()).await
+                report_wake(&daemon, &job, wake, run_id, &status, &summary, previous).await
             }
-            None => report_run_to_lead(&daemon, &job.title, &job.session_id, &status, &summary)
-                .await
-                .to_string(),
+            None => {
+                report_run_to_lead(&daemon, &job.title, &job.session_id, &status, &summary).await
+            }
         };
-        let reported = match report_run_to_group(&daemon, &job, &status, &summary) {
-            Some(group) => format!("{reported}; {group}"),
-            None => reported,
+        let same_group = job.report_group.as_deref().is_some_and(|thread| {
+            job.wake.as_ref().is_some_and(|w| {
+                crate::agent_wakes::route(&w.report, &status, &summary, previous)
+                    == Some(crate::agent_wakes::ReportTo::Group)
+                    && w.report.group.as_deref() == Some(thread)
+            })
+        });
+        // Retry only a failed group leg, never the successful lead/phone leg.
+        let secondary = if same_group {
+            None
+        } else {
+            report_run_to_group(&daemon, &job, run_id, &status, &summary).await
         };
-        let _ = store.note_recurring_attempt_reported(run_id, &reported);
+        let outcome = match (primary, secondary) {
+            (Ok(p), Some(Ok(s))) => Ok(format!("{p}; {s}")),
+            (Ok(p), None) => Ok(p),
+            (Err(e), _) | (_, Some(Err(e))) => Err(e),
+        };
+        if let Err(e) = finish_report(
+            &daemon.recurring_root,
+            &store,
+            &job,
+            run_id,
+            &status,
+            &summary,
+            outcome,
+        ) {
+            eprintln!("[recurring] report for run {run_id}: {e}");
+        }
         return;
+    }
+}
+
+const TIMEOUT_SUMMARY: &str = "No result arrived before the four-hour active run limit.";
+
+fn outcome_summary(status: &str, summary: Option<String>) -> String {
+    summary.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        if status == "timed_out" {
+            TIMEOUT_SUMMARY.into()
+        } else {
+            String::new()
+        }
+    })
+}
+
+fn finish_report(
+    root: &std::path::Path,
+    store: &crate::store::Store,
+    job: &recurring::RecurringJob,
+    run_id: i64,
+    status: &str,
+    summary: &str,
+    outcome: Result<String, String>,
+) -> Result<(), String> {
+    match outcome {
+        Ok(destinations) => {
+            store
+                .note_recurring_attempt_reported(run_id, &destinations)
+                .map_err(|e| e.to_string())?;
+            let latest = store
+                .list_recurring_runs(Some(&job.id), None, 1)
+                .map_err(|e| e.to_string())?;
+            if latest.first().is_some_and(|run| run.id == run_id) {
+                recurring::update_job(root, &job.id, |j| {
+                    if j.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("Report delivery failed:"))
+                    {
+                        j.last_error = None;
+                    }
+                    j.last_result = Some(if status == "completed" {
+                        summary.to_owned()
+                    } else {
+                        format!("{status}: {summary}")
+                    });
+                })?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            recurring::update_job(root, &job.id, |j| {
+                j.last_error = Some(format!("Report delivery failed: {error}"))
+            })?;
+            Err(error)
+        }
     }
 }
 
@@ -264,17 +336,18 @@ async fn report_wake(
     daemon: &Shared,
     job: &recurring::RecurringJob,
     wake: &crate::agent_wakes::WakePolicy,
+    run_id: i64,
     status: &str,
     summary: &str,
     previous: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     use crate::agent_wakes::ReportTo;
     let Some(to) = crate::agent_wakes::route(&wake.report, status, summary, previous) else {
-        return if wake.report.to == ReportTo::None {
+        return Ok(if wake.report.to == ReportTo::None {
             "none".into()
         } else {
             "suppressed: no change".into()
-        };
+        });
     };
     let label = if job.title.trim().is_empty() {
         wake.owner.as_str()
@@ -282,10 +355,10 @@ async fn report_wake(
         job.title.trim()
     };
     match to {
-        ReportTo::None => "none".into(),
+        ReportTo::None => Ok("none".into()),
         ReportTo::User => match crate::mission_autonomy::ping(label, summary, "update") {
-            Ok(sent) => format!("user: {sent}"),
-            Err(error) => format!("user: failed: {error}"),
+            Ok(sent) => Ok(format!("user: {sent}")),
+            Err(error) => Err(format!("user: {error}")),
         },
         ReportTo::Lead => {
             let text = crate::envelope::Envelope::new("agent_wake_report")
@@ -303,9 +376,9 @@ async fn report_wake(
                 daemon
                     .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
                     .await;
-                "lead".into()
+                Ok("lead".into())
             } else {
-                "lead: unavailable".into()
+                Err("lead: unavailable".into())
             }
         }
         ReportTo::Group => {
@@ -316,14 +389,14 @@ async fn report_wake(
                 wake.owner_kind,
             ) {
                 Ok(poster) => poster,
-                Err(error) => return format!("group: failed: {error}"),
+                Err(error) => return Err(format!("group: {error}")),
             };
             let body = if status == "completed" {
                 format!("{label}: {summary}")
             } else {
                 format!("{label} ({status}): {summary}")
             };
-            post_run_card(daemon, &thread, &poster, &body)
+            post_run_card(daemon, run_id, &thread, &poster, &body).await
         }
         ReportTo::TaskRoom => {
             let task_id = wake.report.task_id.clone().unwrap_or_default();
@@ -333,8 +406,8 @@ async fn report_wake(
                 &task_id,
                 &format!("Scheduled wake ({status}): {summary}"),
             ) {
-                Ok(()) => format!("task_room: {task_id}"),
-                Err(error) => format!("task_room: failed: {error}"),
+                Ok(()) => Ok(format!("task_room: {task_id}")),
+                Err(error) => Err(format!("task_room: {error}")),
             }
         }
     }
@@ -359,12 +432,13 @@ fn post_to_task_room(
 /// noted for the next wake; others open a turn. Only while automated wakes are on.
 /// Posts the run's outcome to the job's group, waking nobody: the run itself
 /// names whoever it hands work to.
-fn report_run_to_group(
+async fn report_run_to_group(
     daemon: &Shared,
     job: &recurring::RecurringJob,
+    run_id: i64,
     status: &str,
     summary: &str,
-) -> Option<String> {
+) -> Option<Result<String, String>> {
     let thread = job.report_group.as_deref()?;
     let poster = recurring::group_poster(&daemon.store, &job.session_id);
     let label = if job.title.trim().is_empty() {
@@ -377,27 +451,52 @@ fn report_run_to_group(
     } else {
         format!("{label} ({status}): {summary}")
     };
-    Some(post_run_card(daemon, thread, &poster, &body))
+    Some(post_run_card(daemon, run_id, thread, &poster, &body).await)
 }
 
-fn post_run_card(daemon: &Shared, thread: &str, poster: &str, body: &str) -> String {
-    match daemon.store.post_group_card(
-        thread,
-        ("agent", poster),
-        body,
-        None,
-        &uuid::Uuid::new_v4().to_string(),
-        &chrono::Utc::now().to_rfc3339(),
-    ) {
-        Ok(event) => {
-            crate::session::emit_device_event(serde_json::json!({
-                "kind": "coordination_event",
-                "event": event,
-            }));
-            format!("group: {thread}")
+async fn retry_group<T>(
+    mut post: impl FnMut() -> Result<T, String>,
+    pause: Duration,
+) -> Result<T, String> {
+    for n in 1..=3 {
+        match post() {
+            Ok(saved) => return Ok(saved),
+            Err(e) if n == 3 => return Err(e),
+            Err(_) => tokio::time::sleep(pause * n).await,
         }
-        Err(error) => format!("group: failed: {error}"),
     }
+    unreachable!()
+}
+
+async fn post_run_card(
+    daemon: &Shared,
+    run_id: i64,
+    thread: &str,
+    poster: &str,
+    body: &str,
+) -> Result<String, String> {
+    let key = format!("scheduled-report:{run_id}:{thread}");
+    let event = retry_group(
+        || {
+            daemon
+                .store
+                .post_group_card(
+                    thread,
+                    ("agent", poster),
+                    body,
+                    None,
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .map_err(|e| format!("group: {e}"))
+        },
+        Duration::from_secs(2),
+    )
+    .await?;
+    crate::session::emit_device_event(
+        serde_json::json!({"kind":"coordination_event","event":event}),
+    );
+    Ok(format!("group: {thread}"))
 }
 
 async fn report_run_to_lead(
@@ -406,9 +505,9 @@ async fn report_run_to_lead(
     session_id: &str,
     status: &str,
     summary: &str,
-) -> &'static str {
+) -> Result<String, String> {
     if !crate::mission_autonomy::is_on() {
-        return "none: automated wakes off";
+        return Ok("none: automated wakes off".into());
     }
     let label = if title.trim().is_empty() {
         "untitled job"
@@ -419,12 +518,12 @@ async fn report_run_to_lead(
         let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let line: String = line.chars().take(240).collect();
         let note = format!("- {label} · {line}");
-        let _ = crate::mission_autonomy::update(|s| {
+        crate::mission_autonomy::update(|s| {
             s.run_notes.push(note);
             let excess = s.run_notes.len().saturating_sub(20);
             s.run_notes.drain(..excess);
-        });
-        return "lead: next wake";
+        })?;
+        return Ok("lead: next wake".into());
     }
     let text = crate::envelope::Envelope::new("recurring_run_report")
         .attr("job", label)
@@ -437,10 +536,115 @@ async fn report_run_to_lead(
         )
         .render();
     if super::lead::open_lead(daemon, None).await.is_err() {
-        return "lead: unavailable";
+        return Err("lead: unavailable".into());
     }
     daemon
         .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
         .await;
-    "lead"
+    Ok("lead".into())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn unsuccessful_delivery_neither_marks_reported_nor_changes_the_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = recurring::create_job(
+            root,
+            "Scheduled status",
+            "work",
+            "Check status",
+            recurring::Schedule::Interval { every_secs: 300 },
+            None,
+        )
+        .unwrap();
+        let store = recurring::store_at(root).unwrap();
+        let id = store
+            .insert_recurring_run(&job.id, None, "work", 10)
+            .unwrap();
+        let summary = outcome_summary("timed_out", None);
+        assert!(!summary.is_empty());
+        store
+            .settle_recurring_attempt(id, "work", "timed_out", Some(&summary), 20)
+            .unwrap();
+        assert!(
+            finish_report(
+                root,
+                &store,
+                &job,
+                id,
+                "timed_out",
+                &summary,
+                Err("room unavailable".into())
+            )
+            .is_err()
+        );
+        let row = || {
+            store
+                .list_recurring_runs(Some(&job.id), None, 1)
+                .unwrap()
+                .remove(0)
+        };
+        assert_eq!(row().reported_to, None);
+        assert_eq!(
+            store
+                .get_recurring_job(&job.id)
+                .unwrap()
+                .unwrap()
+                .last_result,
+            None
+        );
+        finish_report(
+            root,
+            &store,
+            &job,
+            id,
+            "timed_out",
+            &summary,
+            Ok("group: test".into()),
+        )
+        .unwrap();
+        assert_eq!(row().reported_to.as_deref(), Some("group: test"));
+        assert!(
+            store
+                .get_recurring_job(&job.id)
+                .unwrap()
+                .unwrap()
+                .last_result
+                .unwrap()
+                .contains("active run limit")
+        );
+    }
+    #[tokio::test]
+    async fn group_retries_are_bounded_and_return_the_actual_result() {
+        let mut calls = 0;
+        let result = retry_group(
+            || {
+                calls += 1;
+                if calls == 2 {
+                    Ok("stored")
+                } else {
+                    Err("database busy".into())
+                }
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(result.unwrap(), "stored");
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let result: Result<(), _> = retry_group(
+            || {
+                calls += 1;
+                Err("unreachable".into())
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 3);
+    }
 }

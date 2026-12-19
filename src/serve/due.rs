@@ -16,7 +16,9 @@ pub(crate) async fn due_loop(d: Shared) {
         let now = at.to_rfc3339();
         direct::present_desk_batches(&d, &now).await;
         if sweeps % DESK_FALLBACK_TICKS == 0 {
-            direct::run_desk_fallbacks(&d.store, &now, direct::fallback_still_pending);
+            direct::run_desk_fallbacks(&d.store, &now, |f| {
+                direct::fallback_still_pending(&d.store, f)
+            });
         }
         if sweeps % 600 == 0 {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);

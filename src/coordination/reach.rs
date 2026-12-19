@@ -361,12 +361,21 @@ pub(crate) fn reach_with_key(
 ) -> Decision {
     let cfg = load(store, agent_id);
     let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_in(store);
-    let decision = decide(&cfg, kind, quiet, on_call, urgent);
+    let mut decision = decide(&cfg, kind, quiet, on_call, urgent);
+    // Unimplemented transports are not successful deliveries.
+    decision
+        .used
+        .retain(|c| matches!(c, Channel::Chat | Channel::Push));
+    decision.held.retain(|c| *c == Channel::Push);
+    if decision.used.is_empty() {
+        decision.used.push(Channel::Chat);
+        decision.reason = "chat fallback";
+    }
     let ping_kind = kind.ping_kind(urgent);
     let notify_key = uuid::Uuid::new_v4().to_string();
 
     if decision.held.contains(&Channel::Push) {
-        let _ = crate::mission_autonomy::hold_ping_in(
+        let held = crate::mission_autonomy::hold_ping_in(
             store,
             agent_id,
             title,
@@ -374,10 +383,14 @@ pub(crate) fn reach_with_key(
             ping_kind,
             Some(&notify_key),
         );
+        if held.is_err() {
+            decision.held.clear();
+        }
     }
 
+    let mut stored_channels = Vec::new();
     for &channel in &decision.used {
-        match channel {
+        let sent = match channel {
             Channel::Chat => {
                 let mut extra = payload_extra.clone();
                 extra.insert("channel".into(), json!("chat"));
@@ -410,23 +423,28 @@ pub(crate) fn reach_with_key(
                     key,
                     body,
                     extra,
-                );
+                )
             }
-            Channel::Push => {
-                let _ = crate::mission_autonomy::send_ping_in(
-                    store,
-                    agent_id,
-                    title,
-                    body,
-                    ping_kind,
-                    urgent,
-                    Some(&notify_key),
-                );
-            }
-            Channel::TaskRoom | Channel::Voice => {}
+            Channel::Push => crate::mission_autonomy::send_ping_in(
+                store,
+                agent_id,
+                title,
+                body,
+                ping_kind,
+                urgent,
+                Some(&notify_key),
+            )
+            .is_ok(),
+            Channel::TaskRoom | Channel::Voice => false,
+        };
+        if sent {
+            stored_channels.push(channel);
         }
     }
-
+    decision.used = stored_channels;
+    if decision.used.is_empty() && decision.held.is_empty() {
+        decision.reason = "delivery failed";
+    }
     decision
 }
 
@@ -861,6 +879,40 @@ mod tests {
         assert_eq!(disabled_fallback.reason, "disabled");
     }
 
+    #[test]
+    fn unwired_question_routes_actually_post_to_chat() {
+        let store = Store::open_in_memory().unwrap();
+        for channel in [Channel::Voice, Channel::TaskRoom] {
+            let mut cfg = Reach::default_for("scout");
+            cfg.channels.get_mut(&channel).unwrap().enabled = true;
+            cfg.channels.get_mut(&channel).unwrap().quiet_hours = false;
+            cfg.policy.insert(Kind::Question, vec![channel]);
+            save(&store, "scout", &cfg).unwrap();
+            let got = reach(
+                &store,
+                "scout",
+                Kind::Question,
+                "Check",
+                "Need a decision",
+                false,
+                None,
+                None,
+            );
+            assert_eq!(got.used, vec![Channel::Chat]);
+            assert_eq!(got.reason, "chat fallback");
+        }
+        let thread = crate::coordination::direct_thread_id(
+            ("agent", "scout"),
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+        );
+        assert_eq!(
+            store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
     #[test]
     fn store_save_and_load_round_trips_and_defaults_when_empty() {
         let store = Store::open_in_memory().unwrap();

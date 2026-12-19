@@ -759,6 +759,9 @@ pub(crate) fn apply_verdict(
             "verdict": if approve { "approved" } else { "sent_back" },
             "by": by,
             "task_id": task.id,
+            "task_title": task.title,
+            "reason": findings.iter().map(|f| f.trim()).find(|f| !f.is_empty())
+                .map(|f| f.chars().take(200).collect::<String>()),
             "findings_count": findings.len(),
             "at": at,
         }),
@@ -1541,6 +1544,8 @@ How: re-ran everything"
         assert_eq!(verdict.payload["by"], "reviewer-1");
         assert_eq!(verdict.payload["task_id"], "rv1");
         assert_eq!(verdict.payload["findings_count"], 1);
+        assert_eq!(verdict.payload["task_title"], task.title);
+        assert_eq!(verdict.payload["reason"], "src/a.rs:3 unchecked unwrap");
         assert_eq!(verdict.actor_kind, "agent");
         assert_eq!(verdict.actor_id, "reviewer-1");
     }

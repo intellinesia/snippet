@@ -2759,6 +2759,7 @@ impl Tool for GroupThread {
                     "body": {"type": "string", "description": POST_BODY},
                     "mentions": {"type": "array", "items": {"type": "string"}},
                     "in_reply_to": {"type": "string"},
+                    "reply_stage": {"type":"string", "enum":["status","clarification","answer"], "description":"Required for a threaded message, except a reaction. Only answer settles the original request."},
                     "choices": {"type": "array", "items": {"type": "string"}},
                     "reaction": {"type": "string"},
                     "after_sequence": {"type": "integer"},
@@ -2878,6 +2879,9 @@ impl Tool for GroupThread {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                 {
+                    if arguments.get("reply_stage").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::msg("a reaction cannot include reply_stage"));
+                    }
                     if arguments.get("choices").is_some_and(|v| !v.is_null()) {
                         return Err(ToolError::msg("a reaction cannot include `choices`"));
                     }
@@ -2905,7 +2909,31 @@ impl Tool for GroupThread {
                 check_body_newlines(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
-                let extra = choices.map(|c| json!({ "choices": c }));
+                let stage = arguments.get("reply_stage").filter(|v| !v.is_null());
+                let mut extra = serde_json::Map::new();
+                match (in_reply_to, stage.and_then(Value::as_str)) {
+                    (Some(_), Some(s @ ("status" | "clarification" | "answer"))) => {
+                        if s == "answer" && choices.is_some() {
+                            return Err(ToolError::msg(
+                                "a choice question is a clarification, not a final answer",
+                            ));
+                        }
+                        extra.insert("reply_stage".into(), json!(s));
+                    }
+                    (Some(_), None) if choices.is_some() => {
+                        extra.insert("reply_stage".into(), json!("clarification"));
+                    }
+                    (None, None) if stage.is_none() => {}
+                    _ => {
+                        return Err(ToolError::msg(
+                            "For a threaded message pass in_reply_to and reply_stage: status, clarification or answer.",
+                        ));
+                    }
+                }
+                if let Some(c) = choices {
+                    extra.insert("choices".into(), json!(c));
+                }
+                let extra = (!extra.is_empty()).then_some(Value::Object(extra));
                 let event = db
                     .post_group_message_ex(
                         thread_id,
@@ -6340,6 +6368,8 @@ mod tests {
             first.value["data"]["event_id"],
             replay.value["data"]["event_id"]
         );
+        assert!(db.group_post_answered(&origin).unwrap());
+        assert_eq!(db.group_post_replies(&origin.event_id).unwrap().len(), 1);
         // Synthetic expiry: the original card no longer resolves, but the
         // exact selected file is still present. A retry repairs the same card.
         let event_id = first.value["data"]["event_id"].as_str().unwrap();
@@ -7147,6 +7177,7 @@ mod tests {
                     "thread_id": group.id,
                     "body": update,
                     "in_reply_to": &seed_id,
+                    "reply_stage":"answer",
                 }),
             )
             .await
