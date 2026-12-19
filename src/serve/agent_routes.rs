@@ -116,13 +116,17 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                                 .unwrap_or(crate::coordination::desk_inbox::DEFAULT_OVERFLOW_POLICY)
                                 .into(),
                         );
-                        let (presence, needs_you) =
-                            super::agent_now::agent_presence_and_needs(&d.store, &agent.id);
+                        let (presence, needs_you_items) =
+                            super::agent_now::agent_presence_and_items(&d.store, &agent.id);
                         object.insert(
                             "presence".into(),
                             serde_json::to_value(presence).unwrap_or(serde_json::Value::Null),
                         );
-                        object.insert("needs_you".into(), needs_you.into());
+                        object.insert("needs_you".into(), needs_you_items.len().into());
+                        let open_ask = needs_you_items
+                            .iter()
+                            .find_map(|item| item.legacy_desk_ask());
+                        object.insert("needs_you_items".into(), serde_json::json!(needs_you_items));
                         let (loose_open, loose_asked) =
                             loose_counts.get(&agent.id).copied().unwrap_or((0, 0));
                         object.insert(
@@ -131,8 +135,7 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                         );
                         object.insert(
                             "open_ask".into(),
-                            super::agent_now::open_desk_ask(&d.store, &agent.id)
-                                .unwrap_or(serde_json::Value::Null),
+                            open_ask.unwrap_or(serde_json::Value::Null),
                         );
                     }
                     value
@@ -580,17 +583,19 @@ pub(crate) async fn set_agent_color(
     }
 }
 
+const MAX_EXPLICIT_CHARACTER: u8 = 46;
+
 pub(crate) fn normalize_agent_character(raw: Option<&str>) -> Result<Option<String>, &'static str> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let valid = trimmed.len() == 2
         && trimmed.bytes().all(|b| b.is_ascii_digit())
-        && matches!(trimmed.parse::<u8>(), Ok(1..=36));
+        && matches!(trimmed.parse::<u8>(), Ok(1..=MAX_EXPLICIT_CHARACTER));
     if valid {
         Ok(Some(trimmed.to_string()))
     } else {
-        Err("character must be 01..36")
+        Err("character must be 01..46")
     }
 }
 

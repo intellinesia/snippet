@@ -36,7 +36,7 @@ fn waits_on_something(store: &Store, task: &Task, now: DateTime<Utc>) -> bool {
     !store.blockers_of(&task.id).unwrap_or_default().is_empty()
 }
 
-fn reason(task: &Task) -> String {
+pub(super) fn reason(task: &Task) -> String {
     match &task.blocked_reason {
         Some(BlockedReason::Limit { resets_at: Some(_) }) => {
             "usage window ended, check scope before retrying".into()

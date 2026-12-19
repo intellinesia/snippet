@@ -319,7 +319,7 @@ impl CodingHarness {
             *content = MARKER
                 .replace_all(content, |caps: &regex::Captures| {
                     let path = caps[2].trim();
-                    if &caps[1] == "image" {
+                    if &caps[1] == "image" && !images.iter().any(|p| p == path) {
                         images.push(path.to_string());
                     }
                     format!("[attached {}: {path}]", &caps[1])

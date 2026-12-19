@@ -185,6 +185,8 @@ struct OpenThreadUpdateArgs {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    fulfills: Option<bool>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -207,7 +209,7 @@ impl Tool for OpenThreadUpdate {
             name: "loose_update".into(),
             description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"with task_id: true only if that task finishing done itself completes this thread; otherwise the link tracks it and you get a check when it finishes"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
                 &["id", "version"],
             ),
         }
@@ -270,6 +272,9 @@ impl Tool for OpenThreadUpdate {
             return Ok(ToolResult::error(
                 "loose.update requires exactly one operation; done requires reason, Drop is user-only",
             ));
+        }
+        if a.fulfills.is_some() && a.task_id.is_none() {
+            return Ok(ToolResult::error("fulfills requires task_id"));
         }
         if a.select_artifact.is_none()
             && (a.artifact_version.is_some() || a.artifact_session.is_some())
@@ -341,6 +346,7 @@ impl Tool for OpenThreadUpdate {
                         owner,
                         a.version,
                         task,
+                        a.fulfills.unwrap_or(false),
                         &chrono::Utc::now().to_rfc3339(),
                     )
                     .map_err(|e| e);
@@ -876,6 +882,9 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
             out["removed"] = json!(true);
         }
     }
+    if let Some(forwarded) = event.payload.get("forwarded_from") {
+        out["forwarded_from"] = forwarded.clone();
+    }
     out
 }
 
@@ -1030,6 +1039,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 pub struct SendAgentMessage;
 
 pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
 pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
@@ -1048,7 +1058,7 @@ impl Tool for SendAgentMessage {
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
-                    "forward":{"type":"string","description":"event id of a chat message to quote under your body as context"},
+                    "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
                 &["to"],
@@ -1332,14 +1342,7 @@ impl Tool for SendAgentMessage {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                let clipped: String = orig_body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(1500)
-                    .collect();
-                forwarded_text = clipped;
+                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS, "");
             }
             extra.insert(
                 "forwarded_from".into(),
@@ -2670,16 +2673,19 @@ fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
             "Too long for one post. Put long material in a file shared with present.share (path, to: the group) and post the gist.",
         );
     }
-    let stripped = strip_leading_mentions(trimmed).trim_end();
-    if stripped.chars().count() <= 80 && !stripped.contains('?') {
+    let stripped = strip_leading_mentions(trimmed);
+    if !stripped.contains('?') {
         let lower = stripped.to_ascii_lowercase();
-        for prefix in ACK_PREFIXES {
-            if let Some(after) = lower.strip_prefix(prefix)
-                && after
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            {
+        let separator = |c: char| !c.is_alphanumeric() && c != '_';
+        let mut rest = lower.as_str();
+        // Acknowledgement-only posts belong in reactions. A substantive next
+        // clause ("On it. I'll check the logs.") belongs in the original chat.
+        while let Some(after) = ACK_PREFIXES.iter().find_map(|ack| {
+            rest.strip_prefix(ack)
+                .filter(|s| s.chars().next().is_none_or(separator))
+        }) {
+            rest = after.trim_start_matches(separator);
+            if rest.is_empty() {
                 return Err(
                     "That only acknowledges. React to the post instead: reaction \"check\" with in_reply_to.",
                 );
@@ -5869,6 +5875,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarding_a_long_message_keeps_its_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b"] {
+            db.create_agent(&Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        }
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
+        let body = format!("{}\n\n{marker}", "x".repeat(1600));
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let at = "2026-01-01T00:00:00Z";
+
+        let direct = db
+            .send_direct_message_typed(
+                human,
+                ("agent", "a"),
+                &body,
+                "k-direct",
+                at,
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let group = db
+            .create_group("G", human, &["a".into(), "b".into()], Some("a"), at)
+            .unwrap();
+        let group = db
+            .post_group_message(&group.id, ("agent", "b"), &body, &[], None, "k-group", at)
+            .unwrap();
+
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        for source in [&direct, &group] {
+            for (to, peer) in [("b", ("agent", "b")), ("human", human)] {
+                SendAgentMessage
+                    .execute(&ctx, json!({"to": to, "forward": source.event_id}))
+                    .await
+                    .unwrap();
+                let thread = crate::coordination::direct_thread_id(("agent", "a"), peer);
+                let sent = db
+                    .recent_direct_thread_events(&thread, 1)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let quote = &sent.payload["forwarded_from"];
+                assert_eq!(quote["event_id"], source.event_id);
+                let text = quote["text"].as_str().unwrap();
+                assert_eq!(text, format!("{} {marker}", "x".repeat(1500)));
+                assert_eq!(
+                    json!(crate::attachments::parse(text)),
+                    source.payload["attachments"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn share_artifact_payload_shape_channels_and_unknown_errors() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
@@ -6045,7 +6116,7 @@ mod tests {
             now.into(),
         );
         db.create_task(&task).unwrap();
-        db.link_open_thread_task(request, &owner, 1, &task.id, now)
+        db.link_open_thread_task(request, &owner, 1, &task.id, true, now)
             .unwrap()
             .unwrap();
         db.move_task(&task.id, TaskStatus::Done, "Build succeeded", now)
@@ -6921,7 +6992,8 @@ mod tests {
                 json!({
                     "action": "post",
                     "thread_id": group.id,
-                    "body": "Build passed; ready to tag?",
+                    // An acknowledgement with a useful next step, through the real group post path.
+                    "body": "On it. I’ll check what happens when the app resumes.",
                 }),
             )
             .await
@@ -6942,6 +7014,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(ack_err.contains("React to the post instead"), "{ack_err}");
+
+        let update = "The debug tunnel is back.\n\n[Open the debug tunnel](https://example.com)";
+        let posted = GroupThread
+            .execute(
+                &ctx,
+                json!({
+                    "action": "post",
+                    "thread_id": group.id,
+                    "body": update,
+                    "in_reply_to": &seed_id,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.value["data"]["payload"]["body"], update);
 
         let len_err = GroupThread
             .execute(

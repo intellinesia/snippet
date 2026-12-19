@@ -34,17 +34,8 @@ impl Space {
 }
 
 pub(super) fn statvfs(path: &Path) -> Option<Space> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return None;
-    }
-    let frsize = s.f_frsize as u64;
-    Some(Space {
-        total: s.f_blocks as u64 * frsize,
-        avail: s.f_bavail as u64 * frsize,
-    })
+    let (total, avail) = crate::scratch::fs_space(path)?;
+    Some(Space { total, avail })
 }
 
 pub(super) fn min_free_pct() -> f64 {

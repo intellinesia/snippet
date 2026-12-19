@@ -1502,7 +1502,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
     assert_eq!(custom.status(), StatusCode::CREATED);
 
     let mut invalid_req = create_agent_req("bad-char");
-    invalid_req.character = Some("37".into());
+    invalid_req.character = Some("47".into());
     let invalid_create = create_agent(State(d.clone()), Json(invalid_req)).await;
     assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
 
@@ -1524,7 +1524,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
     assert_eq!(by_id.get("custom-char").map(String::as_str), Some("07"));
 
     // Invalid character values are rejected.
-    for bad in ["00", "37", "1", "abc", "-1"] {
+    for bad in ["00", "47", "1", "abc", "-1"] {
         let resp = set_agent_character(
             State(d.clone()),
             axum::extract::Path("snippet".into()),
@@ -1541,7 +1541,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
         State(d.clone()),
         axum::extract::Path("snippet".into()),
         Json(AgentCharacterReq {
-            character: Some("23".into()),
+            character: Some("46".into()),
         }),
     )
     .await;
@@ -1555,7 +1555,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
         .find(|v| v["id"] == "snippet")
         .and_then(|v| v["character"].as_str())
         .unwrap();
-    assert_eq!(snippet_char, "23");
+    assert_eq!(snippet_char, "46");
 
     let cleared = set_agent_character(
         State(d.clone()),

@@ -60,6 +60,7 @@ mod review_limits;
 pub mod review_tools;
 pub mod routing;
 pub mod sanitize;
+pub mod scratch;
 pub mod serve;
 pub mod session;
 pub mod session_handoff_tool;

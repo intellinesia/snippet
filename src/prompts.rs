@@ -345,7 +345,7 @@ mod seat_layer_tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const HARNESS_CORE_MAX_BYTES: usize = 5_100;
+    const HARNESS_CORE_MAX_BYTES: usize = 5_300;
     const DESK_LAYER_MAX_BYTES: usize = 7_250;
     const WORK_SESSION_LAYER_MAX_BYTES: usize = 4_400;
     const LANE_LAYER_MAX_BYTES: usize = 1_900;
