@@ -65,14 +65,14 @@ fn cancel_delegated_task_tool() -> NativeToolDefinition {
 fn present_file_tool() -> NativeToolDefinition {
     NativeToolDefinition {
         name: "present_file".to_string(),
-        description: "Present a file to the user. Sending is the default; a titled artifact is for a deliverable to view and iterate on. Re-present with its `artifact_id` to add a version. Markdown, CSV and images are inline by default; HTML is a card. HTML artifacts must be self-contained (inline CSS/JS; libraries from cdnjs or jsdelivr). Present a folder to send a collection. Presenting does not end your turn."
+        description: "Present a file in this session. Give a deliverable a readable title to create an artifact. To deliver it to a different chat, share it there. Re-present with its `artifact_id` to add a version. Markdown, CSV and images are inline by default; HTML is a card. HTML artifacts must be self-contained (inline CSS/JS; libraries from cdnjs or jsdelivr). Present a folder to send a collection. Presenting does not end your turn."
             .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative or absolute path."},
                 "caption": {"type": "string", "description": "One-line caption."},
-                "title": {"type": "string", "description": "Artifact title."},
+                "title": {"type": "string", "description": "Reader-facing name, not a build identifier."},
                 "artifact_id": {"type": "string", "description": "Existing artifact id to version."},
                 "display": {"type": "string", "enum": ["inline", "card"], "description": "Artifact display style; defaults by kind."}
             },

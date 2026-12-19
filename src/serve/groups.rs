@@ -471,10 +471,6 @@ enum GroupWakeKind {
     Peer,
 }
 
-// Delivered on the turn that writes the reply, including to already-running desks.
-// Routing and evidence remain available, but neither is a draft for the group.
-pub(super) const GROUP_REPLY_NOTE: &str = "Reply to the latest message, not the whole rollout. Lead with the answer or a labeled link to the result. Keep one result in one message. A short paragraph is usually enough. Use a blank line for a separate action or material caveat. Keep build details on the task unless asked. Don't repeat the result in a second summary.";
-
 fn group_message_envelope(
     event: &crate::coordination::types::CoordinationEvent,
     title: &str,
@@ -551,7 +547,7 @@ fn group_message_envelope(
         format!("{note} Recent history only; use read.thread for more."),
     );
     if reply_expected && replies.is_empty() && group_human_body(event).is_some() {
-        envelope = envelope.child("reply_style", GROUP_REPLY_NOTE);
+        envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
     }
     envelope = super::direct::with_history(envelope, history).child("body", body);
     let mut answered = String::new();

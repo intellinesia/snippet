@@ -1295,12 +1295,10 @@ fn task_artifacts_block(session_id: &str, created_at: &str) -> String {
             let path = crate::artifacts::version_dir(&dir, &a.id, v.n)?.join(&v.entry);
             path.exists().then(|| {
                 format!(
-                    "- {} ({}, v{}): {} · link {}",
-                    a.title,
+                    "- {} ({}, v{})",
+                    crate::artifacts::markdown_link(session_id, &a.title, &a.id, v.n),
                     a.kind,
-                    v.n,
-                    path.display(),
-                    crate::artifacts::markdown_link(session_id, &a.title, &a.id, v.n)
+                    v.n
                 )
             })
         })
@@ -1323,6 +1321,7 @@ fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) ->
             task_artifacts_block(&task.session_id, &task.created_at),
         )
         .child("instructions", WORKFLOW_REPORT)
+        .child("reply_style", crate::prompts::REPORT_REPLY)
         .render()
 }
 
