@@ -702,9 +702,9 @@ impl Store {
             } else { false };
             if !grounded { return Ok("unsupported"); }
             tx.execute("UPDATE message_deliveries SET awaiting_reply=NULL,
-                       question_closure_json=json_object('by',?3,'at',?4,'reason',?5,'evidence',?6,'quote',NULLIF(?7,''))
+                       question_closure_json=json_object('by',?3,'at',?4,'evidence',?5)
                        WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
-                       params![question,peer,owner,now,reason,evidence,quote])?;
+                       params![question,peer,owner,now,evidence])?;
             tx.commit()?;
             Ok("withdrawn")
         })?;
