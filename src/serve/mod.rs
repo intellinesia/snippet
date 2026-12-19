@@ -1544,6 +1544,7 @@ pub async fn run_serve(
         )
         .route("/config/manual_approval", post(set_manual_approval))
         .route("/config/voice", post(config_routes::set_voice))
+        .merge(config_routes::classifier_router())
         .route("/config/web_search", post(config_routes::set_web_search))
         .route("/config/routing", post(set_routing))
         .route("/provider/models", post(provider_models))

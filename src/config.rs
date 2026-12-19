@@ -191,9 +191,12 @@ pub struct SnippetConfig {
     /// before any table).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exa_api_key: Option<String>,
-    /// TypeSafe key for the ambient voice classifier; local config only.
+    /// Jev key shared by classifier consumers; keep the legacy persisted name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typesafe_api_key: Option<String>,
+    /// Dedicated Gemini Decisions credential, not an agent inference profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_classifier_api_key: Option<String>,
     /// AssemblyAI key for streaming speech recognition (ambient); local config only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assemblyai_api_key: Option<String>,
@@ -327,6 +330,7 @@ impl Default for SnippetConfig {
             model: InferenceProfileConfig::default(),
             exa_api_key: None,
             typesafe_api_key: None,
+            gemini_classifier_api_key: None,
             assemblyai_api_key: None,
             deepgram_api_key: None,
             rime_api_key: None,
@@ -604,6 +608,14 @@ fn default_voice_max_seconds() -> u32 {
 }
 
 impl SnippetConfig {
+    pub(crate) fn jev_classifier_key(&self) -> Option<&str> {
+        self.typesafe_api_key.as_deref().filter(|k| !k.trim().is_empty())
+    }
+
+    pub(crate) fn gemini_classifier_key(&self) -> Option<&str> {
+        self.gemini_classifier_api_key.as_deref().filter(|k| !k.trim().is_empty())
+    }
+
     pub async fn load(path: impl AsRef<Path>) -> Result<Self, ToolError> {
         let path = path.as_ref();
 

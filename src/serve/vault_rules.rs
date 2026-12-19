@@ -72,23 +72,24 @@ fn valid_secret(name: &str) -> Result<crate::vault::Vault, Response> {
 fn env_on(name: &str) -> bool {
     std::env::var(name).ok().as_deref() == Some("1")
 }
-fn key(d: &Shared, p: Provider) -> Option<String> {
-    let k = match p {
+fn configured_key(c: &crate::config::SnippetConfig, p: Provider, enabled: bool) -> Option<&str> {
+    if !enabled {
+        return None;
+    }
+    match p {
         Provider::Local => None,
-        Provider::Jev if env_on("SNIPPET_VAULT_JEV_PREVIEW") => {
-            d.config.lock().ok()?.typesafe_api_key.clone()
-        }
-        Provider::Google if env_on("SNIPPET_VAULT_GOOGLE_PREVIEW") => {
-            // Use the explicitly selected server-side Gemini profile, never an
-            // arbitrary active profile or a plaintext key inherited by tools.
-            let name = std::env::var("SNIPPET_VAULT_GOOGLE_PROFILE").ok()?;
-            let config = d.config.lock().ok()?;
-            let profile = config.setups.as_ref()?.get(&name)?;
-            (profile.provider == "gemini").then(|| profile.api_key.clone())
-        }
-        _ => None,
+        Provider::Jev => c.jev_classifier_key(),
+        Provider::Google => c.gemini_classifier_key(),
+    }
+}
+fn key(d: &Shared, p: Provider) -> Option<String> {
+    let flag = match p {
+        Provider::Local => return None,
+        Provider::Jev => "SNIPPET_VAULT_JEV_PREVIEW",
+        Provider::Google => "SNIPPET_VAULT_GOOGLE_PREVIEW",
     };
-    k.filter(|s| !s.trim().is_empty())
+    let config = d.config.lock().ok()?;
+    configured_key(&config, p, env_on(flag)).map(str::to_owned)
 }
 fn doc(d: &Shared, name: &str, policy: Policy) -> Value {
     let mut providers = vec!["local"];
@@ -99,9 +100,15 @@ fn doc(d: &Shared, name: &str, policy: Policy) -> Value {
     }
     json!({"mode":store::MODE,"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers})
 }
-fn safe_rules(rs: &[String], vault: &crate::vault::Vault) -> bool {
-    rs.iter()
-        .all(|s| crate::canvas::secrets::check_text("rule", s, &|t| vault.scrub_str(t)).is_ok())
+fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
+    let Ok(c) = d.config.lock() else {
+        return false;
+    };
+    let classifier_keys = [c.jev_classifier_key(), c.gemini_classifier_key()];
+    rs.iter().all(|s| {
+        !classifier_keys.iter().flatten().any(|key| s.contains(*key))
+            && crate::canvas::secrets::check_text("rule", s, &|t| vault.scrub_str(t)).is_ok()
+    })
 }
 pub(super) async fn get(State(d): State<Shared>, Query(q): Query<Lookup>) -> Response {
     if let Err(e) = valid_secret(&q.name) {
@@ -120,7 +127,7 @@ pub(super) async fn put(State(d): State<Shared>, Json(q): Json<Save>) -> Respons
     if q.rules.len() > store::MAX_RULES || q.rules.iter().any(|s| s.len() > 1280) {
         return error(store::Error::Rules);
     }
-    if !safe_rules(&q.rules, &vault) {
+    if !safe_rules(&d, &q.rules, &vault) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "Remove credential-like data from the rule.",
@@ -198,7 +205,11 @@ async fn read_provider(
 ) -> Option<bool> {
     let req = match p {
         Provider::Jev => req.bearer_auth(key),
-        Provider::Google => req.header("x-goog-api-key", key),
+        Provider::Google => {
+            let mut header = reqwest::header::HeaderValue::from_str(key).ok()?;
+            header.set_sensitive(true);
+            req.header("x-goog-api-key", header)
+        }
         Provider::Local => return None,
     };
     let mut res = req.json(&payload(p, rules, i)).send().await.ok()?;
@@ -272,7 +283,7 @@ pub(super) async fn preview(State(d): State<Shared>, Json(q): Json<Preview>) -> 
             "The selected classifier is not configured for Vault previews.",
         );
     };
-    if !safe_rules(&pol.rules, &v)
+    if !safe_rules(&d, &pol.rules, &v)
         || pol.rules.iter().any(|rule| {
             v.names()
                 .iter()
@@ -306,17 +317,41 @@ pub(super) async fn preview(State(d): State<Shared>, Json(q): Json<Preview>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_uses_only_its_explicit_key_with_vault_opted_in() {
+        let mut config = crate::config::SnippetConfig::default();
+        config.model.provider = "gemini".into();
+        config.model.api_key = "not-a-classifier-key".into();
+        assert!(configured_key(&config, Provider::Google, true).is_none());
+
+        config.gemini_classifier_api_key = Some("  ".into());
+        assert!(configured_key(&config, Provider::Google, true).is_none());
+
+        config.gemini_classifier_api_key = Some("synthetic-gemini".into());
+        assert!(configured_key(&config, Provider::Google, false).is_none());
+        assert_eq!(
+            configured_key(&config, Provider::Google, true),
+            Some("synthetic-gemini")
+        );
+        assert!(configured_key(&config, Provider::Jev, true).is_none());
+    }
+
     #[tokio::test]
     async fn provider_transport_posts_only_rule_text_and_canonical_example() {
         use axum::{Router, http::HeaderMap, routing::post};
         let rules = vec!["Only for a staging deploy.".to_owned()];
+        let mut config = crate::config::SnippetConfig::default();
+        config.typesafe_api_key = Some("synthetic-jev".into());
+        config.gemini_classifier_api_key = Some("synthetic-gemini".into());
         for provider in [Provider::Google, Provider::Jev] {
             let expected = payload(provider, &rules, Intent::DeployStaging);
             let thread=Router::new().route("/classify",post(move |headers:HeaderMap, Json(body):Json<Value>| async move {
                 assert_eq!(body, expected);
+                assert!(!body.to_string().contains("synthetic-gemini"));
+                assert!(!body.to_string().contains("synthetic-jev"));
                 match provider {
-                    Provider::Google=>assert_eq!(headers.get("x-goog-api-key").unwrap(),"synthetic-test-key"),
-                    Provider::Jev=>assert_eq!(headers.get("authorization").unwrap(),"Bearer synthetic-test-key"),
+                    Provider::Google=>assert_eq!(headers.get("x-goog-api-key").unwrap(),"synthetic-gemini"),
+                    Provider::Jev=>assert_eq!(headers.get("authorization").unwrap(),"Bearer synthetic-jev"),
                     Provider::Local=>unreachable!(),
                 };
                 Json(json!({"answers":{"match":{"type":"noul","noul":0.99},"exception":{"type":"noul","noul":0.0001}}}))
@@ -336,7 +371,7 @@ mod tests {
                     provider,
                     &rules,
                     Intent::DeployStaging,
-                    "synthetic-test-key"
+                    configured_key(&config, provider, true).unwrap()
                 )
                 .await,
                 Some(true)
@@ -453,8 +488,21 @@ mod surface_tests {
         vault.set(key, fixture).unwrap();
         let mut daemon = super::super::tests::test_daemon();
         daemon.token = "paired-test".into();
+        daemon.config_path = crate::config::snippet_home().join("config.toml");
+        let legacy_jev = "synthetic-legacy-jev";
+        let explicit_gemini = "synthetic-explicit-gemini";
+        {
+            let mut config = daemon.config.lock().unwrap();
+            config.typesafe_api_key = Some(legacy_jev.to_owned());
+            crate::config::save_config(&config, &daemon.config_path).unwrap();
+        }
         let d = std::sync::Arc::new(daemon);
         let app = router()
+            .merge(super::super::config_routes::classifier_router())
+            .route(
+                "/ambient/settings",
+                axum::routing::get(super::super::ambient_routes::get_settings),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 d.clone(),
                 super::super::require_token,
@@ -472,10 +520,51 @@ mod surface_tests {
                 let res = app.oneshot(req).await.unwrap();
                 let code = res.status();
                 let bytes = to_bytes(res.into_body(), 32768).await.unwrap();
+                let response = String::from_utf8_lossy(&bytes);
+                assert!(!response.contains(legacy_jev) && !response.contains(explicit_gemini));
                 let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 (code, json)
             }
         };
+        let settings = "/settings/classifier?token=paired-test";
+        let (s, _) = call(
+            "PUT",
+            "/settings/classifier",
+            json!({"gemini_api_key": explicit_gemini}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call("GET", settings, Value::Null).await,
+            (
+                StatusCode::OK,
+                json!({"jev_key_set":true,"gemini_key_set":false})
+            ),
+        );
+        assert_eq!(
+            call("PUT", settings, json!({"gemini_api_key": explicit_gemini})).await,
+            (
+                StatusCode::OK,
+                json!({"jev_key_set":true,"gemini_key_set":true})
+            ),
+        );
+        // A read reloads the private daemon config. The old Voice read still
+        // reports the same Jev credential without exposing either key.
+        assert_eq!(
+            call("GET", settings, Value::Null).await.1["gemini_key_set"],
+            true
+        );
+        let (s, voice) = call("GET", "/ambient/settings?token=paired-test", Value::Null).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(voice["watcher_key_set"], true);
+        let (s, _) = call(
+            "PUT",
+            settings,
+            json!({"gemini_api_key": [explicit_gemini]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
         let doc_path = "/vault/rules?name=EXAMPLE_STATUS_KEY&token=paired-test";
         let preview_path = "/vault/rules/preview?token=paired-test";
         let (s, _) = call("GET", "/vault/rules?name=EXAMPLE_STATUS_KEY", Value::Null).await;
@@ -484,11 +573,19 @@ mod surface_tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(doc["mode"], "preview_only");
         assert_eq!(doc["rules"], json!([]));
+        assert_eq!(doc["providers"], json!(["local"])); // saved keys do not opt in Vault
         let rev = &doc["revision"];
         let (s, _) = call(
             "PUT",
             doc_path,
             json!({"name":key,"revision":rev,"rules":[fixture]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = call(
+            "PUT",
+            doc_path,
+            json!({"name":key,"revision":rev,"rules":[explicit_gemini]}),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -549,5 +646,12 @@ mod surface_tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(new_doc["rules"], json!([]));
         assert_ne!(new_doc["revision"], doc["revision"]);
+        assert_eq!(
+            call("PUT", settings, json!({"gemini_api_key": "  "})).await,
+            (
+                StatusCode::OK,
+                json!({"jev_key_set":true,"gemini_key_set":false})
+            ),
+        );
     }
 }

@@ -114,9 +114,7 @@ fn settings_view(d: &Daemon) -> serde_json::Value {
         let c = d.config.lock().unwrap();
         (
             c.ambient.clone(),
-            c.typesafe_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty()),
+            c.jev_classifier_key().is_some(),
             has_key(&c.assemblyai_api_key),
             has_key(&c.deepgram_api_key),
             has_key(&c.rime_api_key),

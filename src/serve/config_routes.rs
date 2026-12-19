@@ -508,6 +508,83 @@ pub(crate) async fn set_voice(State(d): State<Shared>, Json(req): Json<VoiceReq>
 }
 
 #[derive(Serialize)]
+struct ClassifierSettingsView {
+    jev_key_set: bool,
+    gemini_key_set: bool,
+}
+
+impl ClassifierSettingsView {
+    fn from(c: &SnippetConfig) -> Self {
+        Self {
+            jev_key_set: c.jev_classifier_key().is_some(),
+            gemini_key_set: c.gemini_classifier_key().is_some(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassifierSettingsReq {
+    jev_api_key: Option<String>,
+    gemini_api_key: Option<String>,
+}
+
+async fn classifier_settings(State(d): State<Shared>) -> Response {
+    d.reload_config().await;
+    Json(ClassifierSettingsView::from(&d.config.lock().unwrap())).into_response()
+}
+
+async fn set_classifier_settings(
+    State(d): State<Shared>,
+    payload: Result<Json<ClassifierSettingsReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(req)) = payload else {
+        // JSON rejection diagnostics may include submitted values. Never echo them.
+        return api_error(StatusCode::BAD_REQUEST, "Invalid classifier settings.");
+    };
+    let valid = |v: &Option<String>| {
+        v.as_deref().is_none_or(|key| {
+            let key = key.trim();
+            key.is_empty() || ((8..=1024).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))
+        })
+    };
+    if !valid(&req.jev_api_key) || !valid(&req.gemini_api_key) {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid classifier key.");
+    }
+
+    d.reload_config().await;
+    let mut current = d.config.lock().unwrap();
+    let mut next = current.clone();
+    // Omitted (or null) is unchanged; an explicit blank clears the saved key.
+    let key_value = |value: Option<String>, previous: Option<String>| match value {
+        Some(key) => (!key.trim().is_empty()).then(|| key.trim().to_owned()),
+        None => previous,
+    };
+    next.typesafe_api_key = key_value(req.jev_api_key, next.typesafe_api_key);
+    next.gemini_classifier_api_key =
+        key_value(req.gemini_api_key, next.gemini_classifier_api_key);
+    if next.typesafe_api_key != current.typesafe_api_key
+        || next.gemini_classifier_api_key != current.gemini_classifier_api_key
+    {
+        if save_config(&next, &d.config_path).is_err() {
+            // Config parse or disk errors may contain contents or paths.
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save classifier settings.");
+        }
+        *current = next;
+    }
+    Json(ClassifierSettingsView::from(&current)).into_response()
+}
+
+pub(super) fn classifier_router() -> axum::Router<Shared> {
+    axum::Router::new().route(
+        "/settings/classifier",
+        get(classifier_settings)
+            .put(set_classifier_settings)
+            .layer(axum::extract::DefaultBodyLimit::max(4096)),
+    )
+}
+
+#[derive(Serialize)]
 pub(crate) struct WebSearchView {
     key_set: bool,
 }

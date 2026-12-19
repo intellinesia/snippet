@@ -745,7 +745,7 @@ pub(crate) async fn classify(
     let (key, watcher, phrases, chat_context, policy) = {
         let c = d.config.lock().unwrap();
         (
-            c.typesafe_api_key.clone().filter(|k| !k.trim().is_empty()),
+            c.jev_classifier_key().map(str::to_owned),
             c.ambient.watcher.clone(),
             c.ambient.wake_phrases.clone(),
             c.ambient.watcher_chat_context,
@@ -915,7 +915,7 @@ pub(crate) async fn classify_live(
     let (key, watcher, phrases, chat_context, policy) = {
         let c = d.config.lock().unwrap();
         (
-            c.typesafe_api_key.clone().filter(|k| !k.trim().is_empty()),
+            c.jev_classifier_key().map(str::to_owned),
             c.ambient.watcher.clone(),
             c.ambient.wake_phrases.clone(),
             c.ambient.watcher_chat_context,
