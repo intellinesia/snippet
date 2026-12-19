@@ -471,6 +471,10 @@ enum GroupWakeKind {
     Peer,
 }
 
+// Delivered on the turn that writes the reply, including to already-running desks.
+// Routing and evidence remain available, but neither is a draft for the group.
+pub(super) const GROUP_REPLY_NOTE: &str = "Reply to the latest message, not the whole rollout. Lead with the answer or a labeled link to the result. Keep one result in one message. A short paragraph is usually enough. Use a blank line for a separate action or material caveat. Keep build details on the task unless asked. Don't repeat the result in a second summary.";
+
 fn group_message_envelope(
     event: &crate::coordination::types::CoordinationEvent,
     title: &str,
@@ -524,7 +528,7 @@ fn group_message_envelope(
         Some((_, true)) => envelope.child_with(
             "lead",
             &[("agent", "you")],
-            "You lead this round: you own what it commits to (a schedule, a follow-up, the summary the user gets). Say so in your post when you take one on, and see it through.",
+            "You lead this round. See through anything you commit to. You don't need to describe who owns the work.",
         ),
         Some((lead, false)) => envelope.child_with(
             "lead",
@@ -546,6 +550,9 @@ fn group_message_envelope(
         "note",
         format!("{note} Recent history only; use read.thread for more."),
     );
+    if reply_expected && replies.is_empty() && group_human_body(event).is_some() {
+        envelope = envelope.child("reply_style", GROUP_REPLY_NOTE);
+    }
     envelope = super::direct::with_history(envelope, history).child("body", body);
     let mut answered = String::new();
     for reply in replies {
@@ -631,7 +638,7 @@ fn member_label(id: &str, nickname: Option<&str>) -> String {
     }
 }
 
-fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+fn group_human_body(event: &crate::coordination::types::CoordinationEvent) -> Option<&str> {
     if event.actor_kind != "human"
         || event.actor_id != "human"
         || event.event_type != "group_message"
@@ -653,19 +660,24 @@ fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) 
     if body.is_empty() {
         return None;
     }
+    Some(body)
+}
+
+fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+    let body = group_human_body(event)?;
     Some(format!(
         "In {} (message {}):\n{body}",
         event.thread_id, event.event_id
     ))
 }
 
-pub(super) fn desk_batch_human_direction(
+pub(super) fn desk_group_turn(
     store: &crate::coordination::Store,
     events: &[crate::coordination::desk_inbox::DeskEvent],
-) -> Option<String> {
+) -> (Option<String>, Option<crate::envelope::Envelope>) {
     // Only one side reference travels with a mixed batch; all of the original
     // messages stay on the board and the batch's actual delivery is unchanged.
-    events
+    let origin = events
         .iter()
         .filter(|e| e.kind == "group" && e.wake && e.resolved_at.is_none())
         .filter_map(|e| {
@@ -674,12 +686,79 @@ pub(super) fn desk_batch_human_direction(
                 .ok()
                 .flatten()
         })
-        .filter_map(|event| {
-            let direction = group_human_direction(&event)?;
-            Some((event.created_at, event.sequence, direction))
-        })
-        .max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))
-        .map(|(_, _, direction)| direction)
+        .filter(|event| group_human_body(event).is_some())
+        .max_by(|a, b| (&a.created_at, a.sequence).cmp(&(&b.created_at, b.sequence)));
+    let Some(origin) = origin else {
+        return (None, None);
+    };
+    let direction = group_human_direction(&origin);
+    // Don't carry extra conversation excerpts into cross-destination batches.
+    // The human's own direction is still selected exactly as before.
+    let single_room = events.iter().all(|e| {
+        e.thread_id.as_deref() == Some(origin.thread_id.as_str())
+            && e.reply_thread
+                .as_deref()
+                .is_none_or(|thread| thread == origin.thread_id)
+    });
+    let context = single_room
+        .then(|| prior_group_post(store, &origin))
+        .flatten();
+    (direction, context)
+}
+
+// This excerpt is public conversation context, never part of human direction.
+// Prefer the actual quote to nearby text; don't substitute another message for
+// a deleted quote. Without a quote, only show the immediately preceding agent.
+fn prior_group_post(
+    store: &crate::coordination::Store,
+    origin: &crate::coordination::types::CoordinationEvent,
+) -> Option<crate::envelope::Envelope> {
+    let quote = origin.payload.get("in_reply_to").and_then(|v| v.as_str());
+    let prior = if let Some(id) = quote {
+        store.event_by_id(id).ok()??
+    } else {
+        store
+            .events_before(&origin.thread_id, origin.sequence, 1)
+            .ok()?
+            .pop()?
+    };
+    if prior.thread_id != origin.thread_id
+        || prior.sequence >= origin.sequence
+        || prior.event_type != "group_message"
+        || !(prior.actor_kind == "agent" || (quote.is_some() && prior.actor_kind == "human"))
+        || crate::coordination::unsend::is_unsent(&prior.payload)
+        || ["auto", "reaction"]
+            .iter()
+            .any(|k| prior.payload.get(k).is_some_and(|v| !v.is_null()))
+        || prior.payload.get("system").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let body = prior.payload.get("body")?.as_str()?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let mut chars = body.chars();
+    let mut excerpt: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    Some(
+        crate::envelope::Envelope::new("group_context")
+            .attr("thread_id", &origin.thread_id)
+            .attr("for_message", &origin.event_id)
+            .attr("event_id", &prior.event_id)
+            .attr(
+                "relation",
+                if quote.is_some() {
+                    "quoted"
+                } else {
+                    "previous"
+                },
+            )
+            .attr("from", format!("{}:{}", prior.actor_kind, prior.actor_id))
+            .child("excerpt", excerpt),
+    )
 }
 
 /// Hand one scheduled group wake to its agent's session. A deferred wake
@@ -1408,7 +1487,7 @@ mod tests {
         assert_eq!(mixed.id, first.id);
         assert!(mixed.summary.contains("Peer context"));
         assert_eq!(
-            super::desk_batch_human_direction(&db, std::slice::from_ref(&mixed)),
+            super::desk_group_turn(&db, std::slice::from_ref(&mixed)).0,
             Some(format!(
                 "In {thread} (message {}):\n@a Stop the test on task:abc-42",
                 post.event_id
@@ -1416,7 +1495,80 @@ mod tests {
         );
         db.unsend_message(&post.event_id, Some(&thread), ("human", "human"), T2)
             .unwrap();
-        assert!(super::desk_batch_human_direction(&db, &[mixed]).is_none());
+        assert!(super::desk_group_turn(&db, &[mixed]).0.is_none());
+    }
+
+    #[test]
+    fn group_followup_wake_keeps_reference_scoped_to_the_public_room() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        let (db, thread) = group();
+        let post = |actor, body: &str, quoted, key| {
+            db.post_group_message(&thread, actor, body, &["a".into()], quoted, key, T0)
+                .unwrap()
+        };
+        let quoted = post(
+            ("agent", "b"),
+            "The <preview> build is ready.",
+            None,
+            "quoted",
+        );
+        let _noise = post(("agent", "c"), "An unrelated report", None, "noise");
+        let request = post(
+            ("human", "human"),
+            "@a Which build?",
+            Some(&quoted.event_id),
+            "follow",
+        );
+        let row = db
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "group".into(),
+                    thread_id: Some(thread.clone()),
+                    reply_thread: Some(thread.clone()),
+                    source_ref: Some(request.event_id.clone()),
+                    summary: "Follow-up in build".into(),
+                    payload: Some(serde_json::json!({"origin_message_id":request.event_id,
+                "open_thread_eligible":true,"awaits_reply":true})),
+                    wake: true,
+                    ..Default::default()
+                },
+                T1,
+            )
+            .unwrap();
+        let rows = [row.clone()];
+        let (direction, reference) = desk_group_turn(&db, &rows);
+        let reference = reference.unwrap().render();
+        assert!(reference.contains("relation=\"quoted\""));
+        assert!(reference.contains("The &lt;preview&gt; build is ready."));
+        assert!(!reference.contains("unrelated report"));
+        assert!(!direction.unwrap().contains("preview"));
+        let mut other = row.clone();
+        other.reply_thread = Some("dm:a:human".into());
+        assert!(desk_group_turn(&db, &[row.clone(), other]).1.is_none());
+        let mut unquoted = request.clone();
+        unquoted
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("in_reply_to");
+        assert!(
+            prior_group_post(&db, &unquoted)
+                .unwrap()
+                .render()
+                .contains("An unrelated report")
+        );
+        unquoted.thread_id = "group:another".into();
+        unquoted.payload["in_reply_to"] = serde_json::json!(quoted.event_id);
+        assert!(prior_group_post(&db, &unquoted).is_none());
+        db.unsend_message(&quoted.event_id, Some(&thread), ("agent", "b"), T2)
+            .unwrap();
+        let (direction, reference) = desk_group_turn(&db, &rows);
+        assert!(direction.is_some());
+        assert!(
+            reference.is_none(),
+            "never substitute later conversation for a missing quote"
+        );
     }
 
     /// The spec's scripted three-agent test with a fake deliverer: pending
