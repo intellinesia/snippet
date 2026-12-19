@@ -927,9 +927,25 @@ mod tests {
         assert_eq!(disabled_fallback.reason, "disabled");
     }
 
+    // Fresh stores inherit an overnight quiet window. These fixtures are
+    // about an available daytime route or an active call, not the runner clock.
+    fn store_without_quiet_hours() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        crate::mission_autonomy::update_in(&store, |state| {
+            state.settings.quiet_start = None;
+            state.settings.quiet_end = None;
+        })
+        .unwrap();
+        store
+    }
+
     #[test]
     fn unwired_question_routes_actually_post_to_chat() {
-        let store = Store::open_in_memory().unwrap();
+        let store = store_without_quiet_hours();
+        assert_eq!(
+            crate::mission_autonomy::quiet_and_call_in(&store),
+            (false, false)
+        );
         for channel in [Channel::Voice, Channel::TaskRoom] {
             let mut cfg = Reach::default_for("scout");
             cfg.channels.get_mut(&channel).unwrap().enabled = true;
@@ -990,7 +1006,7 @@ mod tests {
 
     #[test]
     fn automatic_reach_keeps_push_held_without_an_unrequested_chat() {
-        let store = Store::open_in_memory().unwrap();
+        let store = store_without_quiet_hours();
         crate::mission_autonomy::update_in(&store, |state| {
             state.user_call = Some(crate::mission_autonomy::UserCall {
                 about: "test".into(),
@@ -999,6 +1015,10 @@ mod tests {
             });
         })
         .unwrap();
+        assert_eq!(
+            crate::mission_autonomy::quiet_and_call_in(&store),
+            (false, true)
+        );
         let mut cfg = Reach::default_for("scout");
         cfg.policy
             .insert(Kind::Blocker, vec![Channel::Push, Channel::TaskRoom]);

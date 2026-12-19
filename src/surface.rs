@@ -218,12 +218,12 @@ const MESSAGE: Surface = Surface {
         act(
             "send",
             "send_agent_message",
-            "DM: copy incoming reply_to as to; set reply_to to the exact event ID.",
+            "DM: copy incoming reply_to as to; reply_to is the exact message event id.",
         ),
         act(
             "task",
             "post_task_coordination",
-            "Task room: to names who acts. Not a verdict.",
+            "Post to the named task room; to names who acts. Not a verdict.",
         ),
         op(
             "group",
