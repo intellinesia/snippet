@@ -1,4 +1,4 @@
-//! App-level stores: managed sessions, control settings, recurring jobs, and the
+//! App-level stores: control settings, recurring jobs, and the
 //! notification journal.
 //!
 //! These were JSON files under `~/.snippet`. They live in the same SQLite
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::mission_control::{ControlSettings, ManagedSession, SessionStatus};
+use crate::lead::ControlSettings;
 use crate::recurring::{Delivery, RecurringJob, RecurringRun, Schedule};
 use crate::store::{Store, StoreError};
 
@@ -36,97 +36,20 @@ fn encode<T: Serialize>(what: &str, value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|e| StoreError::AppDecode(format!("encode {what}: {e}")))
 }
 
-/// The persisted spelling of a session status.
-fn status_str(status: &SessionStatus) -> &'static str {
-    match status {
-        SessionStatus::Active => "active",
-        SessionStatus::Archived => "archived",
-    }
-}
-
-fn status_from(raw: &str) -> SessionStatus {
-    match raw {
-        "archived" => SessionStatus::Archived,
-        _ => SessionStatus::Active,
-    }
-}
-
 impl Store {
-    // ---- managed sessions -------------------------------------------------
-
-    pub fn upsert_managed_session(&self, session: &ManagedSession) -> Result<(), StoreError> {
-        let tags = encode("session tags", &session.tags)?;
-        self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO managed_sessions
-                   (id, label, workspace, status, created_at, updated_at, tags_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                   label = excluded.label,
-                   workspace = excluded.workspace,
-                   status = excluded.status,
-                   updated_at = excluded.updated_at,
-                   tags_json = excluded.tags_json",
-                params![
-                    session.id,
-                    session.label,
-                    session.workspace.to_string_lossy(),
-                    status_str(&session.status),
-                    session.created_at as i64,
-                    session.updated_at as i64,
-                    tags,
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn get_managed_session(&self, id: &str) -> Result<Option<ManagedSession>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, label, workspace, status, created_at, updated_at, tags_json
-                 FROM managed_sessions WHERE id = ?1",
-            )?;
-            let mut rows = stmt.query_map(params![id], managed_session_from_row)?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
-        })
-    }
-
-    /// Every managed session, optionally only the active ones.
-    ///
-    /// Newest first: the UI lists recent work, and an unordered read would
-    /// reshuffle between refreshes.
-    pub fn list_managed_sessions(
-        &self,
-        active_only: bool,
-    ) -> Result<Vec<ManagedSession>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, label, workspace, status, created_at, updated_at, tags_json
-                 FROM managed_sessions
-                 WHERE (?1 = 0 OR status = 'active')
-                 ORDER BY created_at DESC, id",
-            )?;
-            let rows = stmt.query_map(params![active_only as i64], managed_session_from_row)?;
-            rows.collect()
-        })
-    }
-
     // ---- control settings -------------------------------------------------
 
     pub fn load_control_settings(&self) -> Result<ControlSettings, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT mission_control_session_id, notification_policy
+                "SELECT lead_session_id, notification_policy, obligation_chase
                  FROM control_settings WHERE id = 1",
             )?;
             let mut rows = stmt.query_map([], |row| {
                 Ok(ControlSettings {
-                    mission_control_session_id: row.get(0)?,
+                    lead_session_id: row.get(0)?,
                     notification_policy: row.get(1)?,
+                    obligation_chase: row.get(2)?,
                 })
             })?;
             match rows.next() {
@@ -142,14 +65,16 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO control_settings
-                   (id, mission_control_session_id, notification_policy)
-                 VALUES (1, ?1, ?2)
+                   (id, lead_session_id, notification_policy, obligation_chase)
+                 VALUES (1, ?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET
-                   mission_control_session_id = excluded.mission_control_session_id,
-                   notification_policy = excluded.notification_policy",
+                   lead_session_id = excluded.lead_session_id,
+                   notification_policy = excluded.notification_policy,
+                   obligation_chase = excluded.obligation_chase",
                 params![
-                    settings.mission_control_session_id,
-                    settings.notification_policy
+                    settings.lead_session_id,
+                    settings.notification_policy,
+                    settings.obligation_chase
                 ],
             )?;
             Ok(())
@@ -285,12 +210,13 @@ impl Store {
             .transpose()?;
         self.with_connection(|conn| {
             conn.execute(
-                "INSERT INTO recurring_jobs
+                "INSERT INTO wakes
                    (id, title, session_id, prompt, plan_path, schedule_json, delivery,
                     enabled, next_run_at, last_run_at, last_error, queued,
-                    created_at, updated_at, wake_json, last_result, report_group)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                    created_at, updated_at, wake_json, last_result, report_group, kind, owner)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'every',?18)
                  ON CONFLICT(id) DO UPDATE SET
+                   owner = excluded.owner,
                    title = excluded.title,
                    session_id = excluded.session_id,
                    prompt = excluded.prompt,
@@ -324,6 +250,7 @@ impl Store {
                     wake,
                     job.last_result,
                     job.report_group,
+                    job.wake.as_ref().map(|w| w.owner.as_str()),
                 ],
             )?;
             Ok(())
@@ -333,7 +260,7 @@ impl Store {
     pub fn get_recurring_job(&self, id: &str) -> Result<Option<RecurringJob>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {JOB_COLUMNS} FROM recurring_jobs WHERE id = ?1"
+                "SELECT {JOB_COLUMNS} FROM wakes WHERE id = ?1 AND kind = 'every'"
             ))?;
             let mut rows = stmt.query_map(params![id], recurring_job_from_row)?;
             match rows.next() {
@@ -346,7 +273,7 @@ impl Store {
     pub fn list_recurring_jobs(&self) -> Result<Vec<RecurringJob>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {JOB_COLUMNS} FROM recurring_jobs ORDER BY created_at, id"
+                "SELECT {JOB_COLUMNS} FROM wakes WHERE kind = 'every' ORDER BY created_at, id"
             ))?;
             let rows = stmt.query_map([], recurring_job_from_row)?;
             rows.collect()
@@ -355,7 +282,10 @@ impl Store {
 
     pub fn delete_recurring_job(&self, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
-            Ok(conn.execute("DELETE FROM recurring_jobs WHERE id = ?1", params![id])? == 1)
+            Ok(conn.execute(
+                "DELETE FROM wakes WHERE id = ?1 AND kind = 'every'",
+                params![id],
+            )? == 1)
         })
     }
 
@@ -392,6 +322,65 @@ impl Store {
         })
     }
 
+    /// Compare and settle only the still-running attempt owned by this session.
+    pub(crate) fn settle_recurring_attempt(
+        &self,
+        run_id: i64,
+        session_id: &str,
+        status: &str,
+        summary: Option<&str>,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE recurring_runs SET status = ?3, summary = ?4, finished_at = ?5
+                 WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
+                params![run_id, session_id, status, summary, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn recurring_attempt_outcome(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT status, summary FROM recurring_runs WHERE id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn note_recurring_attempt_reported(
+        &self,
+        run_id: i64,
+        reported_to: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE recurring_runs SET reported_to = ?2 WHERE id = ?1 AND status != 'running'",
+                params![run_id, reported_to],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn running_recurring_attempts(
+        &self,
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, job_id, session_id FROM recurring_runs WHERE status = 'running'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
     /// Runs left `running` by a daemon that stopped mid-run.
     pub fn interrupt_running_recurring_runs(&self, now: i64) -> Result<usize, StoreError> {
         self.with_connection(|conn| {
@@ -399,38 +388,6 @@ impl Store {
                 "UPDATE recurring_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
                 params![now],
             )
-        })
-    }
-
-    pub fn keep_warm_entries(&self) -> Result<Vec<String>, StoreError> {
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare("SELECT entry_json FROM keep_warm ORDER BY owner")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect()
-        })
-    }
-
-    pub fn put_keep_warm(
-        &self,
-        owner: &str,
-        entry_json: &str,
-        updated_at: i64,
-    ) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO keep_warm (owner, entry_json, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(owner) DO UPDATE SET entry_json = excluded.entry_json,
-                     updated_at = excluded.updated_at",
-                params![owner, entry_json, updated_at],
-            )
-            .map(|_| ())
-        })
-    }
-
-    pub fn delete_keep_warm(&self, owner: &str) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            conn.execute("DELETE FROM keep_warm WHERE owner = ?1", params![owner])
-                .map(|n| n > 0)
         })
     }
 
@@ -671,20 +628,6 @@ fn delivery_from(raw: &str) -> Delivery {
         "message" => Delivery::Message,
         _ => Delivery::Goal,
     }
-}
-
-fn managed_session_from_row(row: &rusqlite::Row<'_>) -> Result<ManagedSession, rusqlite::Error> {
-    let raw_tags: String = row.get(6)?;
-    let tags = serde_json::from_str(&raw_tags).unwrap_or_default();
-    Ok(ManagedSession {
-        id: row.get(0)?,
-        label: row.get(1)?,
-        workspace: PathBuf::from(row.get::<_, String>(2)?),
-        status: status_from(&row.get::<_, String>(3)?),
-        created_at: row.get::<_, i64>(4)? as u64,
-        updated_at: row.get::<_, i64>(5)? as u64,
-        tags,
-    })
 }
 
 fn recurring_job_from_row(row: &rusqlite::Row<'_>) -> Result<RecurringJob, rusqlite::Error> {

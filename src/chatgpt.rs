@@ -204,6 +204,8 @@ impl AgentModel for ChatGptModel {
         }
         let max_attempts = self.config.max_retries.saturating_add(1).max(1);
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut fatal = false;
         let mut refreshed = false;
         let mut attempts = 0u32;
@@ -259,6 +261,8 @@ impl AgentModel for ChatGptModel {
                                 if !e.retryable() {
                                     return Err(e);
                                 }
+                                last_status = e.http_status();
+                                last_code = e.provider_code().map(str::to_string);
                                 last_error = e.to_string();
                                 if attempt == max_attempts {
                                     break;
@@ -304,6 +308,8 @@ impl AgentModel for ChatGptModel {
                     let limit_snapshot = parse_codex_rate_limits(response.headers());
                     let text = response.text().await.unwrap_or_default();
                     last_error = crate::llm::humanize_http_error(status, &text);
+                    last_status = Some(status.as_u16());
+                    last_code = crate::llm::provider_error_code(&text);
                     if crate::accounts::is_limit_response(
                         status,
                         &text,
@@ -346,6 +352,8 @@ impl AgentModel for ChatGptModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     if !is_retryable_transport_error(&error) {
                         fatal = true;
                         break;
@@ -367,10 +375,16 @@ impl AgentModel for ChatGptModel {
         if let Some(sink) = sink.as_ref() {
             StreamBuffer::clear(sink);
         }
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 }
 
@@ -459,7 +473,7 @@ fn build_responses_request(
                     message_item("user", text)
                 });
             }
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 input.push(message_item("user", content));
             }
             HarnessMessage::Assistant {
@@ -495,7 +509,7 @@ fn build_responses_request(
                     // Orphaned result (call was compacted away) — send as plain text.
                     input.push(message_item(
                         "user",
-                        &format!("[tool_result {tool_name}]\n{output}\n[/tool_result]"),
+                        &crate::harness::tool_result_envelope(tool_name, &output),
                     ));
                 } else {
                     input.push(json!({
@@ -517,10 +531,10 @@ fn build_responses_request(
                     }
                 }
             }
-            HarnessMessage::Summary { kind, content } => {
+            HarnessMessage::Summary { kind, content, .. } => {
                 input.push(message_item(
                     "user",
-                    &format!("[summary:{kind}]\n{content}\n[/summary]"),
+                    &crate::harness::summary_envelope(kind, content),
                 ));
             }
         }
@@ -627,6 +641,7 @@ async fn parse_responses_sse(
     let mut streamed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut usage: Option<TokenUsage> = None;
     let mut failure: Option<String> = None;
+    let mut failure_code: Option<String> = None;
     let mut incomplete = false;
 
     crate::sse::for_each_event(response, |data| {
@@ -796,12 +811,15 @@ async fn parse_responses_sse(
                     });
                 }
             }
-            "response.failed" | "response.incomplete" => {
+            "error" | "response.failed" | "response.incomplete" => {
                 if chunk.get("type").and_then(Value::as_str) == Some("response.incomplete") {
                     incomplete = true;
                 }
+                failure_code = crate::llm::sse_error_code(&chunk);
                 failure = chunk
                     .pointer("/response/error/message")
+                    .or_else(|| chunk.pointer("/error/message"))
+                    .or_else(|| chunk.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| Some("response failed".to_string()));
@@ -816,13 +834,18 @@ async fn parse_responses_sse(
     .map_err(|e| ToolError::model_request(format!("chatgpt stream error: {e}"), true))?;
 
     if let Some(err) = failure
-        && text.is_empty()
-        && calls.is_empty()
+        && (!incomplete || (text.is_empty() && calls.is_empty()))
     {
-        let fatal = err.contains("context_length")
+        let fatal = crate::llm::context_overflow(failure_code.as_deref(), &err)
+            || err.contains("context_length")
             || err.contains("insufficient_quota")
             || err.contains("usage_not_included");
-        return Err(ToolError::model_request(format!("chatgpt: {err}"), !fatal));
+        return Err(ToolError::ModelRequest {
+            message: format!("chatgpt: {err}"),
+            retryable: !fatal,
+            status: None,
+            code: failure_code,
+        });
     }
 
     Ok(ModelOutput {

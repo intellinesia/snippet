@@ -184,6 +184,8 @@ impl GeminiModel {
         let can_degrade =
             thinking_kind(&self.config.model) != Thinking::Budget && !self.skip_thought_signatures;
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut empty_retries = 0u32;
         let mut invalid_arg_count = 0u32;
         let mut degraded_body: Option<Value> = None;
@@ -209,6 +211,8 @@ impl GeminiModel {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             last_error = crate::llm::humanize_transport_error(&error);
+                            last_status = None;
+                            last_code = None;
                             if attempt < max_attempts {
                                 sleep(self.delay(attempt)).await;
                             }
@@ -218,6 +222,8 @@ impl GeminiModel {
                     if !status.is_success() {
                         let detail = String::from_utf8_lossy(&bytes);
                         last_error = crate::llm::humanize_http_error(status, detail.as_ref());
+                        last_status = Some(status.as_u16());
+                        last_code = crate::llm::provider_error_code(detail.as_ref());
                         if is_invalid_argument(status, detail.as_ref()) {
                             log_invalid_argument(
                                 attempt,
@@ -272,6 +278,8 @@ impl GeminiModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     let retryable = error.is_timeout() || error.is_connect() || error.is_request();
                     if retryable && attempt < max_attempts {
                         sleep(self.delay(attempt)).await;
@@ -283,10 +291,16 @@ impl GeminiModel {
             }
         }
 
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 
     /// Streaming counterpart to `post_generate`: hit `streamGenerateContent?alt=sse`
@@ -303,6 +317,8 @@ impl GeminiModel {
         let can_degrade =
             thinking_kind(&self.config.model) != Thinking::Budget && !self.skip_thought_signatures;
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut invalid_arg_count = 0u32;
         let mut degraded_body: Option<Value> = None;
         let mut fatal = false;
@@ -327,6 +343,8 @@ impl GeminiModel {
                     if !status.is_success() {
                         let detail = response.text().await.unwrap_or_default();
                         last_error = crate::llm::humanize_http_error(status, &detail);
+                        last_status = Some(status.as_u16());
+                        last_code = crate::llm::provider_error_code(&detail);
                         if is_invalid_argument(status, &detail) {
                             log_invalid_argument(
                                 attempt,
@@ -374,8 +392,10 @@ impl GeminiModel {
                             }
                             return Ok(parsed);
                         }
-                        Err(error) => {
+                        Err((error, code)) => {
                             last_error = error;
+                            last_status = None;
+                            last_code = code;
                             if attempt < max_attempts {
                                 sleep(self.delay(attempt)).await;
                                 continue;
@@ -386,6 +406,8 @@ impl GeminiModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     let retryable = error.is_timeout() || error.is_connect() || error.is_request();
                     if retryable && attempt < max_attempts {
                         sleep(self.delay(attempt)).await;
@@ -398,10 +420,16 @@ impl GeminiModel {
         }
 
         StreamBuffer::clear(sink);
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 
     fn delay(&self, attempt: u32) -> Duration {
@@ -431,7 +459,7 @@ fn build_contents(
                 "user",
                 vec![json!({ "text": crate::llm::system_reminder(content) })],
             ),
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 push_content(&mut contents, "user", vec![json!({ "text": content })])
             }
             HarnessMessage::Assistant {
@@ -483,10 +511,10 @@ fn build_contents(
                 }
                 push_content(&mut contents, "user", parts);
             }
-            HarnessMessage::Summary { kind, content } => push_content(
+            HarnessMessage::Summary { kind, content, .. } => push_content(
                 &mut contents,
                 "user",
-                vec![json!({ "text": format!("[summary:{kind}]\n{content}\n[/summary]") })],
+                vec![json!({ "text": crate::harness::summary_envelope(kind, content) })],
             ),
         }
     }
@@ -567,15 +595,22 @@ fn map_response(response: GeminiResponse, model: &str) -> (ModelOutput, Option<S
 async fn parse_gemini_sse(
     response: reqwest::Response,
     sink: &StreamHandle,
-) -> Result<GeminiResponse, String> {
+) -> Result<GeminiResponse, (String, Option<String>)> {
     let mut text = String::new();
     let mut thought = String::new();
     let mut calls: Vec<CandidatePart> = Vec::new();
     let mut usage: Option<UsageMetadata> = None;
     let mut finish: Option<String> = None;
+    let mut stream_error: Option<(String, Option<String>)> = None;
 
     crate::sse::for_each_event(response, |data| {
         if data.is_empty() {
+            return;
+        }
+        if let Ok(raw) = serde_json::from_str::<Value>(data)
+            && let Some(err) = raw.pointer("/error/message").and_then(Value::as_str)
+        {
+            stream_error = Some((err.to_string(), crate::llm::sse_error_code(&raw)));
             return;
         }
         let Ok(chunk) = serde_json::from_str::<GeminiResponse>(data) else {
@@ -608,7 +643,12 @@ async fn parse_gemini_sse(
             }
         }
     })
-    .await?;
+    .await
+    .map_err(|e| (e, None))?;
+
+    if let Some((err, code)) = stream_error {
+        return Err((format!("gemini stream error: {err}"), code));
+    }
 
     let mut parts = Vec::new();
     if !text.is_empty() {

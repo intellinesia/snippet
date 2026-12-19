@@ -1,6 +1,6 @@
 use super::*;
 
-fn test_daemon() -> Daemon {
+pub(super) fn test_daemon() -> Daemon {
     Daemon {
         config: std::sync::Mutex::new(SnippetConfig::default()),
         config_path: PathBuf::new(),
@@ -12,11 +12,53 @@ fn test_daemon() -> Daemon {
         seen_nonces: std::sync::Mutex::new(HashMap::new()),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
-        mission_control_root: tempfile::tempdir().expect("temporary directory").keep(),
+        lead_root: tempfile::tempdir().expect("temporary directory").keep(),
         store: crate::store::Store::open_in_memory().unwrap(),
         coordination_events: tokio::sync::broadcast::channel(256).0,
         recurring_root: tempfile::tempdir().expect("temporary directory").keep(),
+        canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
+            tempfile::tempdir().expect("temporary directory").keep(),
+        )),
     }
+}
+
+#[tokio::test]
+async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
+    let daemon = test_daemon();
+    let input = || LoopInput::UserMessage("test brief".into());
+    assert_eq!(
+        daemon
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
+            .await
+            .unwrap(),
+        DeliveryOutcome::Stale,
+    );
+    daemon
+        .store
+        .with_connection(|c| c.execute_batch("ALTER TABLE tasks RENAME TO unavailable_tasks"))
+        .unwrap();
+    assert!(
+        daemon
+            .deliver_guarded(
+                "not-a-session",
+                input(),
+                Some(TaskDeliveryGuard {
+                    task_id: "no-longer-active",
+                    attempt: Some(1),
+                    brief: None
+                })
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -78,6 +120,7 @@ fn create_agent_req(id: &str) -> AgentReq {
         capabilities: vec!["web_search".into()],
         profile: None,
         nickname: None,
+        character: None,
     }
 }
 
@@ -156,23 +199,20 @@ async fn message_route_requires_a_body() {
             to: Vec::new(),
             body: "   ".into(),
             idempotency_key: None,
+            attachments: Vec::new(),
         }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-/// A human post must wake Mission Control (that is what makes the board
-/// interactive); Mission Control's own reply must not, or it would loop.
+/// A human post must wake Lead (that is what makes the board
+/// interactive); Lead's own reply must not, or it would loop.
 #[test]
-fn board_posts_wake_mission_control_except_its_own() {
-    assert!(coordination::should_wake_mission_control("human"));
-    assert!(coordination::should_wake_mission_control(
-        "rust-pr-reviewer"
-    ));
-    assert!(!coordination::should_wake_mission_control(
-        crate::mission_control::SESSION_ID
-    ));
+fn board_posts_wake_lead_except_its_own() {
+    assert!(coordination::should_wake_lead("human"));
+    assert!(coordination::should_wake_lead("rust-pr-reviewer"));
+    assert!(!coordination::should_wake_lead(crate::lead::SESSION_ID));
 }
 
 #[test]
@@ -193,14 +233,26 @@ fn board_message_envelope_carries_sender_thread_and_reply_rule() {
         created_at: "2020-01-01T00:00:00Z".into(),
     };
     let envelope = coordination::board_message_envelope(&event, &[]);
-    assert!(envelope.starts_with("[coordination_board_message]"));
-    assert!(envelope.contains("thread_id: system"));
-    assert!(envelope.contains("from_id: human"));
-    assert!(envelope.contains("from_kind: human"));
-    assert!(envelope.contains("body: please investigate X"));
+    assert!(crate::envelope::is(&envelope, "coordination_board_message"));
+    assert_eq!(
+        crate::envelope::attr(&envelope, "thread_id").as_deref(),
+        Some("system")
+    );
+    assert_eq!(
+        crate::envelope::attr(&envelope, "from_id").as_deref(),
+        Some("human")
+    );
+    assert_eq!(
+        crate::envelope::attr(&envelope, "from_kind").as_deref(),
+        Some("human")
+    );
+    assert_eq!(
+        crate::envelope::child(&envelope, "body").as_deref(),
+        Some("please investigate X")
+    );
     // The reply contract is what stops a silent no-op.
-    assert!(envelope.contains("send_agent_message to the sender"));
-    assert!(envelope.contains("[/coordination_board_message]"));
+    assert!(envelope.contains("message.send to the sender"));
+    assert!(envelope.ends_with("</coordination_board_message>"));
 }
 
 /// The body is last so a client can read everything up to the closing tag as
@@ -223,12 +275,14 @@ fn board_message_body_is_the_final_field_before_the_closing_tag() {
         created_at: "2020-01-01T00:00:00Z".into(),
     };
     let envelope = coordination::board_message_envelope(&event, &[]);
-    let after_body = envelope.split_once("body: ").expect("body field present").1;
-    assert!(after_body.starts_with("line one\nline two"));
+    assert_eq!(
+        crate::envelope::child(&envelope, "body").as_deref(),
+        Some("line one\nline two")
+    );
     assert!(
-        after_body
+        envelope
             .trim_end()
-            .ends_with("[/coordination_board_message]")
+            .ends_with("</body>\n</coordination_board_message>")
     );
 }
 
@@ -259,14 +313,14 @@ fn room_wake_carries_the_ledger_but_a_ledger_update_carries_only_its_delta() {
         0,
         "2020-01-01T00:00:00Z".into(),
     );
-    let ledger = "[task_ledger v4]\ncurrent step: tests\n[/task_ledger]";
+    let ledger = "ledger v4 current step: tests";
     let wake =
         coordination::board_message_envelope_with_task(&event, &[], Some(&task), Some(ledger));
-    assert!(wake.contains("[task_ledger v4]"), "{wake}");
+    assert!(wake.contains("ledger v4"), "{wake}");
     event.event_type = "task.state_updated".into();
     let delta =
         coordination::board_message_envelope_with_task(&event, &[], Some(&task), Some(ledger));
-    assert!(!delta.contains("[task_ledger"), "{delta}");
+    assert!(!delta.contains("ledger v4"), "{delta}");
 }
 
 #[test]
@@ -294,13 +348,7 @@ fn the_task_api_exposes_ledger_acceptance_verify_mode_review_and_revision_additi
     let patch: crate::coordination::StatePatch =
         serde_json::from_value(serde_json::json!({"verify_mode": "reviewer"})).unwrap();
     store
-        .patch_task_state(
-            "api1",
-            &patch,
-            None,
-            "mission-control",
-            "2020-01-02T00:00:00Z",
-        )
+        .patch_task_state("api1", &patch, None, "lead", "2020-01-02T00:00:00Z")
         .unwrap();
     task = store
         .update_task_in("api1", "2020-01-03T00:00:00Z", |t| {
@@ -337,18 +385,24 @@ fn board_message_envelope_includes_bounded_history() {
     };
     let current = prior(5, "human", "what is the status?");
     let history = [
-        prior(3, "mission-control", "started the review"),
+        prior(3, "lead", "started the review"),
         prior(4, "reviewer", "found two issues"),
     ];
 
     let envelope = coordination::board_message_envelope(&current, &history);
     // Both prior turns appear, attributed.
-    assert!(envelope.contains("mission-control: started the review"));
+    assert!(envelope.contains("lead: started the review"));
     assert!(envelope.contains("reviewer: found two issues"));
-    assert!(envelope.contains("history: last 2 message(s)"));
+    assert_eq!(
+        crate::envelope::child_attrs(&envelope, "history")
+            .iter()
+            .find(|(k, _)| k == "messages")
+            .map(|(_, v)| v.as_str()),
+        Some("2")
+    );
     // The new message is still the final body, and history precedes it.
-    let body_at = envelope.find("body: what is the status?").unwrap();
-    let history_at = envelope.find("history:").unwrap();
+    let body_at = envelope.find("<body>what is the status?").unwrap();
+    let history_at = envelope.find("<history").unwrap();
     assert!(history_at < body_at);
     // A multi-line prior body is collapsed so it can't break the layout.
     let wrapped =
@@ -375,7 +429,10 @@ fn board_message_envelope_marks_an_empty_room() {
         created_at: "2020-01-01T00:00:00Z".into(),
     };
     let envelope = coordination::board_message_envelope(&event, &[]);
-    assert!(envelope.contains("history: (start of the room)"));
+    assert_eq!(
+        crate::envelope::child(&envelope, "history").as_deref(),
+        Some("(start of the room)")
+    );
 }
 
 #[tokio::test]
@@ -392,6 +449,7 @@ async fn message_route_publishes_to_the_live_event_feed() {
             to: Vec::new(),
             body: "hello live".into(),
             idempotency_key: None,
+            attachments: Vec::new(),
         }),
     )
     .await;
@@ -405,6 +463,49 @@ async fn message_route_publishes_to_the_live_event_feed() {
 }
 
 #[tokio::test]
+async fn message_route_round_trips_an_attachment() {
+    let d = authed_daemon();
+    let file = std::env::temp_dir().join(format!(
+        "attach-route-{}.pdf",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&file, b"%PDF").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let posted = coordination::post_message(
+        State(d.clone()),
+        axum::extract::Path("attach".to_string()),
+        Json(coordination::CoordinationMessageReq {
+            to: Vec::new(),
+            body: String::new(),
+            idempotency_key: None,
+            attachments: vec![crate::attachments::AttachmentInput {
+                path: path.clone(),
+                name: Some("Q3 report.pdf".into()),
+            }],
+        }),
+    )
+    .await;
+    assert!(posted.status().is_success());
+    let events = d.store.events_for_thread("attach", 0, 10).unwrap();
+    let payload = &events[0].payload;
+    assert_eq!(
+        payload["body"],
+        format!("[attached file — Q3 report.pdf; read it at this exact path: {path}]")
+    );
+    assert_eq!(
+        payload["attachments"],
+        serde_json::json!([{
+            "path": path,
+            "name": "Q3 report.pdf",
+            "kind": "file",
+            "mime": "application/pdf",
+            "size": 4
+        }])
+    );
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
 async fn message_route_posts_and_replays_by_cursor() {
     let d = authed_daemon();
     for body in ["first", "second"] {
@@ -415,6 +516,7 @@ async fn message_route_posts_and_replays_by_cursor() {
                 to: Vec::new(),
                 body: body.into(),
                 idempotency_key: None,
+                attachments: Vec::new(),
             }),
         )
         .await;
@@ -470,7 +572,7 @@ fn member(agent_id: &str, status: &str) -> crate::coordination::TaskAgent {
 
 fn room() -> Vec<(String, String)> {
     vec![
-        ("mission-control".into(), "agent".into()),
+        ("lead".into(), "agent".into()),
         ("snippet".into(), "agent".into()),
         ("reviewer".into(), "agent".into()),
     ]
@@ -492,7 +594,7 @@ fn a_post_never_wakes_the_session_it_came_from() {
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
     let targets =
         coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
-    assert_eq!(sessions(&targets), ["mission-control", "inbox-reviewer"]);
+    assert_eq!(sessions(&targets), ["lead", "inbox-reviewer"]);
 }
 
 #[test]
@@ -565,12 +667,12 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             None
         )
         .is_empty(),
-        "result posts always wake Mission Control even after a long exchange"
+        "result posts always wake Lead even after a long exchange"
     );
 
     history.push(board_event(
         "message.posted",
-        ("agent", "mission-control"),
+        ("agent", "lead"),
         serde_json::json!({"body": "next revision"}),
     ));
     assert!(
@@ -584,7 +686,7 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             None
         )
         .is_empty(),
-        "a post from Mission Control re-arms the room just like a human post"
+        "a post from Lead re-arms the room just like a human post"
     );
 }
 
@@ -643,10 +745,10 @@ fn a_lease_transfer_wakes_only_the_incoming_agent() {
     assert_eq!(sessions(&targets), ["work-1"]);
 }
 
-/// Reports and worker messages reach Mission Control as task notifications,
+/// Reports and worker messages reach Lead as task notifications,
 /// so the room post must not wake it a second time.
 #[test]
-fn notified_events_do_not_wake_mission_control_twice() {
+fn notified_events_do_not_wake_lead_twice() {
     let event = board_event(
         "task.reported",
         ("agent", "snippet"),
@@ -670,11 +772,11 @@ fn removed_members_and_quiet_events_wake_no_one() {
     let roster = [member("snippet", "active"), gone];
     let targets =
         coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
-    assert_eq!(sessions(&targets), ["mission-control"]);
+    assert_eq!(sessions(&targets), ["lead"]);
 
     let assigned = board_event(
         "task.agent_assigned",
-        ("agent", "mission-control"),
+        ("agent", "lead"),
         serde_json::json!({}),
     );
     assert!(
@@ -686,13 +788,13 @@ fn removed_members_and_quiet_events_wake_no_one() {
 fn queued_task(id: &str, paths: &[&str]) -> crate::coordination::Task {
     crate::coordination::Task::dispatched_to(
         id.into(),
-        "work-1".into(),
+        format!("work-{id}"),
         id.into(),
         "do it".into(),
         paths.iter().map(PathBuf::from).collect(),
         crate::coordination::HandoffMode::Resume,
         "agent",
-        "mission-control",
+        "lead",
         "2026-01-01T00:00:00Z".into(),
     )
 }
@@ -710,22 +812,19 @@ async fn a_path_conflict_waits_in_the_queue_without_a_dependency() {
         .unwrap();
 
     for _ in 0..3 {
-        let task = mission_control::dispatch_mission_task(&d, "waiter")
-            .await
-            .unwrap();
+        let task = lead::dispatch_mission_task(&d, "waiter").await.unwrap();
         assert_eq!(task.status, crate::coordination::TaskStatus::Todo);
     }
     let waiter = d.store.get_task("waiter").unwrap().unwrap();
-    assert_eq!(
-        waiter.notifications.len(),
-        1,
-        "reported once, not every tick"
+    assert!(
+        waiter.notifications.is_empty(),
+        "path-queued task stays Todo without waking Lead"
     );
     assert!(d.store.blockers_of("waiter").unwrap().is_empty());
 }
 
 /// A failed dependency parks its dependent once. It used to re-queue it every
-/// tick, where dispatch blocked it again and messaged Mission Control.
+/// tick, where dispatch blocked it again and messaged Lead.
 #[tokio::test]
 async fn a_failed_dependency_parks_its_dependent_once() {
     let d = test_daemon();
@@ -752,9 +851,7 @@ async fn a_failed_dependency_parks_its_dependent_once() {
         )
         .unwrap();
 
-    let parked = mission_control::dispatch_mission_task(&d, "second")
-        .await
-        .unwrap();
+    let parked = lead::dispatch_mission_task(&d, "second").await.unwrap();
     assert_eq!(parked.status, crate::coordination::TaskStatus::Blocked);
     assert!(parked.notifications[0].message.contains("first is failed"));
     assert!(
@@ -794,7 +891,7 @@ async fn a_cancelled_dependency_releases_its_dependent() {
         .unwrap();
 
     // Past the dependency check, it fails only on the unknown test session.
-    let _ = mission_control::dispatch_mission_task(&d, "second").await;
+    let _ = lead::dispatch_mission_task(&d, "second").await;
     let second = d.store.get_task("second").unwrap().unwrap();
     assert!(
         second
@@ -802,7 +899,7 @@ async fn a_cancelled_dependency_releases_its_dependent() {
             .iter()
             .all(|n| !n.message.contains("dependency"))
     );
-    let line = mission_control::input_line(&d.store.get_task("first").unwrap().unwrap());
+    let line = lead::input_line(&d.store.get_task("first").unwrap().unwrap());
     assert!(line.contains("blocker first cancelled"), "{line}");
     assert!(line.contains("user dropped it"));
 }
@@ -839,7 +936,7 @@ fn the_task_api_adds_the_derived_board_fields() {
 fn identity_overlay_is_only_for_a_foreign_agent() {
     let d = test_daemon();
     let home = crate::coordination::AgentHome::new(
-        crate::coordination::agents_root(&d.mission_control_root),
+        crate::coordination::agents_root(&d.lead_root),
         "reviewer",
     )
     .unwrap();
@@ -847,7 +944,7 @@ fn identity_overlay_is_only_for_a_foreign_agent() {
         .unwrap();
 
     let overlay = coordination::identity_overlay(&d, "reviewer", "unowned-session");
-    assert!(overlay.starts_with("[agent_identity]"));
+    assert!(crate::envelope::is(&overlay, "agent_identity"));
     assert!(overlay.contains("Checks every change twice."));
     assert!(coordination::identity_overlay(&d, "snippet", "unowned-session").is_empty());
 }
@@ -879,7 +976,7 @@ async fn a_self_started_task_is_never_offered_back() {
         crate::session::WorkspaceMode::Folder,
     )
     .unwrap();
-    // The tool files under its own mission-control root, so the daemon's
+    // The tool files under its own lead root, so the daemon's
     // dispatch stops at the unknown session AFTER await_claim has run —
     // exactly where an offer would have been sent.
     let tool_root = tempfile::tempdir().unwrap();
@@ -888,7 +985,7 @@ async fn a_self_started_task_is_never_offered_back() {
         .with_durable_session_id(crate::session::inbox_session_id("desk-agent"))
         .with_store_path(dir.path().join("snippet.db"))
         .with_agent_id("desk-agent")
-        .with_mission_control_root(tool_root.path());
+        .with_lead_root(tool_root.path());
     let res = crate::mission_tools::StartTask
         .execute(
             &ctx,
@@ -902,19 +999,16 @@ async fn a_self_started_task_is_never_offered_back() {
         .unwrap();
     let task_id = res.value["data"]["task_id"].as_str().unwrap().to_string();
 
-    let _ = mission_control::dispatch_mission_task(&d, &task_id).await;
+    let _ = lead::dispatch_mission_task(&d, &task_id).await;
 
-    let thread = crate::coordination::direct_thread_id(
-        ("agent", "mission-control"),
-        ("agent", "desk-agent"),
-    );
+    let thread = crate::coordination::direct_thread_id(("agent", "lead"), ("agent", "desk-agent"));
     let offers = |events: &[crate::coordination::types::CoordinationEvent]| {
         events
             .iter()
             .filter(|e| {
                 e.payload["body"]
                     .as_str()
-                    .is_some_and(|b| b.contains("[task_offer]"))
+                    .is_some_and(|b| b.contains("<task_offer "))
             })
             .count()
     };
@@ -922,29 +1016,33 @@ async fn a_self_started_task_is_never_offered_back() {
     assert_eq!(offers(&events), 0, "the desk was offered its own task");
 
     // Contrast: a task filed the old way (offered roster) IS offered back.
-    let mc_ctx = crate::tools::ToolContext::mission_control(dir.path())
+    let routed_folder = tempfile::tempdir().unwrap();
+    let routed_session = crate::session::create_blank_session(
+        routed_folder.path(), "Routed work", true, crate::session::WorkspaceMode::Folder,
+    ).unwrap();
+    let lead_ctx = crate::tools::ToolContext::lead(dir.path())
         .unwrap()
         .with_store_path(dir.path().join("snippet.db"))
-        .with_mission_control_root(tool_root.path());
+        .with_lead_root(tool_root.path());
     let filed = crate::mission_tools::create_task_value(
-        &mc_ctx,
+        &lead_ctx,
         serde_json::json!({
             "title": "routed task",
             "description": "brief",
-            "session": session.id,
+            "session": routed_session.id,
             "agent_id": "desk-agent",
         }),
     )
     .await
     .unwrap();
     let other_id = filed["task"]["id"].as_str().unwrap().to_string();
-    let _ = mission_control::dispatch_mission_task(&d, &other_id).await;
+    let _ = lead::dispatch_mission_task(&d, &other_id).await;
     let events = d.store.direct_thread_events(&thread, 0, 50).unwrap();
     assert_eq!(offers(&events), 1, "an offered task still gets its offer");
     assert!(events.iter().any(|e| {
         e.payload["body"]
             .as_str()
-            .is_some_and(|b| b.contains("[task_offer]") && b.contains(&other_id))
+            .is_some_and(|b| b.contains("<task_offer ") && b.contains(&other_id))
     }));
 }
 
@@ -977,13 +1075,13 @@ async fn a_blocked_self_started_task_starts_without_an_offer() {
     .unwrap();
     let blocker = crate::coordination::Task::dispatched_to(
         "blk".into(),
-        session.id.clone(),
+        "blocker-work".into(),
         "blocker".into(),
         "d".into(),
         vec![],
         crate::coordination::HandoffMode::Resume,
         "agent",
-        "mission-control",
+        "lead",
         "2026-01-01T00:00:00Z".into(),
     );
     d.store.create_task(&blocker).unwrap();
@@ -993,7 +1091,7 @@ async fn a_blocked_self_started_task_starts_without_an_offer() {
         .with_durable_session_id(crate::session::inbox_session_id("desk-agent"))
         .with_store_path(dir.path().join("snippet.db"))
         .with_agent_id("desk-agent")
-        .with_mission_control_root(tool_root.path());
+        .with_lead_root(tool_root.path());
     let res = crate::mission_tools::StartTask
         .execute(
             &ctx,
@@ -1025,18 +1123,15 @@ async fn a_blocked_self_started_task_starts_without_an_offer() {
         vec![task_id.clone()]
     );
 
-    let _ = mission_control::dispatch_mission_task(&d, &task_id).await;
+    let _ = lead::dispatch_mission_task(&d, &task_id).await;
 
-    let thread = crate::coordination::direct_thread_id(
-        ("agent", "mission-control"),
-        ("agent", "desk-agent"),
-    );
+    let thread = crate::coordination::direct_thread_id(("agent", "lead"), ("agent", "desk-agent"));
     let events = d.store.direct_thread_events(&thread, 0, 50).unwrap();
     assert!(
         events.iter().all(|e| {
             !e.payload["body"]
                 .as_str()
-                .is_some_and(|b| b.contains("[task_offer]"))
+                .is_some_and(|b| b.contains("<task_offer "))
         }),
         "a blocked self-start was offered back to its desk"
     );
@@ -1075,9 +1170,7 @@ async fn a_paused_worker_holds_its_task_in_the_queue() {
         )
         .unwrap();
     for _ in 0..2 {
-        let task = mission_control::dispatch_mission_task(&d, "t1")
-            .await
-            .unwrap();
+        let task = lead::dispatch_mission_task(&d, "t1").await.unwrap();
         assert_eq!(task.status, crate::coordination::TaskStatus::Todo);
     }
     let task = d.store.get_task("t1").unwrap().unwrap();
@@ -1138,12 +1231,12 @@ fn task_in_review(store: &crate::store::Store, id: &str) {
         id.into(),
         "T".into(),
         "d".into(),
-        "s1".into(),
+        format!("session-{id}"),
         0,
         "2026-01-01T00:00:00Z".into(),
     );
     task.status = crate::coordination::TaskStatus::InProgress;
-    task.reporting_session = Some("s1".into());
+    task.reporting_session = Some(format!("session-{id}"));
     store.create_task(&task).unwrap();
     store
         .update_task_in(id, "t", |t| {
@@ -1161,15 +1254,63 @@ fn task_in_review(store: &crate::store::Store, id: &str) {
 }
 
 #[tokio::test]
+async fn tracked_verdict_needs_the_checklist_version_actually_displayed() {
+    use crate::coordination::{
+        TaskStatus, VerifyMode,
+        checklist::{ChecklistStatus, TaskChecklist},
+    };
+    let d = authed_daemon();
+    task_in_review(&d.store, "tracked");
+    d.store
+        .modify_task_state("tracked", "t", |s| {
+            s.verify_mode = Some(VerifyMode::User);
+            s.checklist = TaskChecklist::new(&["Receipt".into()], "t").unwrap();
+            s.checklist.items[0].status = ChecklistStatus::Done;
+            s.checklist.revision = 3;
+            s.held_checklist_revision = Some(3);
+        })
+        .unwrap();
+    let send = |verdict: &str, revision: Option<u64>| {
+        coordination::task_verdict(
+            State(d.clone()),
+            axum::extract::Path("tracked".to_string()),
+            Json(coordination::TaskVerdictReq {
+                verdict: verdict.to_owned(),
+                checklist_revision: revision,
+                findings: vec!["review".into()],
+            }),
+        )
+    };
+    for verdict in ["approve", "waive", "changes"] {
+        for rev in [None, Some(1)] {
+            assert_eq!(send(verdict, rev).await.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                d.store.get_task("tracked").unwrap().unwrap().status,
+                TaskStatus::InReview
+            );
+        }
+    }
+    assert_eq!(send("approve", Some(3)).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
     let d = authed_daemon();
     task_in_review(&d.store, "vt1");
     task_in_review(&d.store, "vt2");
 
+    for id in ["vt1", "vt2"] {
+        d.store
+            .modify_task_state(id, "t", |s| {
+                s.verify_mode = Some(crate::coordination::VerifyMode::User)
+            })
+            .unwrap();
+    }
     let bad = coordination::task_verdict(
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "maybe".into(),
             findings: vec![],
         }),
@@ -1181,6 +1322,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt2".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "changes".into(),
             findings: vec![],
         }),
@@ -1192,6 +1334,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt2".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "changes".into(),
             findings: vec!["src/a.rs:1 fix it".into()],
         }),
@@ -1207,6 +1350,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -1221,6 +1365,7 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
         State(d.clone()),
         axum::extract::Path("vt1".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -1228,10 +1373,38 @@ async fn verdict_route_approves_a_task_in_review_and_conflicts_otherwise() {
     .await;
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
+    // No standing waiver: it only accepts a finished report already held for this human.
+    let waive = |id: &str| {
+        coordination::task_verdict(
+            State(d.clone()),
+            axum::extract::Path(id.to_owned()),
+            Json(coordination::TaskVerdictReq {
+                checklist_revision: None,
+                verdict: "waive".into(),
+                findings: vec![],
+            }),
+        )
+    };
+    assert_eq!(waive("vt2").await.status(), StatusCode::CONFLICT);
+    task_in_review(&d.store, "vt3");
+    d.store
+        .modify_task_state("vt3", "t", |s| {
+            s.verify_mode = Some(crate::coordination::VerifyMode::User)
+        })
+        .unwrap();
+    assert_eq!(waive("vt3").await.status(), StatusCode::OK);
+    let revised =
+        crate::review_tools::revise_task(&d.store, "vt3", "New scope", "lead", "t").unwrap();
+    assert_eq!(
+        crate::review_tools::gate_done(&d.store, &revised, "t").unwrap(),
+        Some(crate::coordination::VerifyMode::User)
+    );
+
     let missing = coordination::task_verdict(
         State(d),
         axum::extract::Path("nope".to_string()),
         Json(coordination::TaskVerdictReq {
+            checklist_revision: None,
             verdict: "approve".into(),
             findings: vec![],
         }),
@@ -1276,7 +1449,6 @@ async fn release_route_ends_the_turn_lease_and_seat() {
         )
         .unwrap();
     d.store.open_turn("rt1", "w", "sess-w", "{}", &now).unwrap();
-    d.store.sync_task_lease("rt1", &now).unwrap();
     assert!(d.store.lease_of("rt1").unwrap().is_some());
 
     let missing = agent_routes::release_agent_session(
@@ -1312,6 +1484,818 @@ async fn release_route_ends_the_turn_lease_and_seat() {
     )
     .await;
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn agent_character_route_validates_and_resolves_defaults() {
+    use axum::body::to_bytes;
+
+    let d = authed_daemon();
+    let mc = create_agent(State(d.clone()), Json(create_agent_req("lead"))).await;
+    assert_eq!(mc.status(), StatusCode::CREATED);
+    let snip = create_agent(State(d.clone()), Json(create_agent_req("snippet"))).await;
+    assert_eq!(snip.status(), StatusCode::CREATED);
+
+    let mut custom_req = create_agent_req("custom-char");
+    custom_req.character = Some("07".into());
+    let custom = create_agent(State(d.clone()), Json(custom_req)).await;
+    assert_eq!(custom.status(), StatusCode::CREATED);
+
+    let mut invalid_req = create_agent_req("bad-char");
+    invalid_req.character = Some("47".into());
+    let invalid_create = create_agent(State(d.clone()), Json(invalid_req)).await;
+    assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
+
+    let list_resp = list_agents(State(d.clone()), Query(agents_query())).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let bytes = to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let by_id: HashMap<String, String> = list
+        .iter()
+        .map(|v| {
+            (
+                v["id"].as_str().unwrap().to_string(),
+                v["character"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(by_id.get("lead").map(String::as_str), Some("14"));
+    assert_eq!(by_id.get("snippet").map(String::as_str), Some("01"));
+    assert_eq!(by_id.get("custom-char").map(String::as_str), Some("07"));
+
+    // Invalid character values are rejected.
+    for bad in ["00", "47", "1", "abc", "-1"] {
+        let resp = set_agent_character(
+            State(d.clone()),
+            axum::extract::Path("snippet".into()),
+            Json(AgentCharacterReq {
+                character: Some(bad.into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={bad}");
+    }
+
+    // Valid update overrides default, null clears back to default.
+    let updated = set_agent_character(
+        State(d.clone()),
+        axum::extract::Path("snippet".into()),
+        Json(AgentCharacterReq {
+            character: Some("46".into()),
+        }),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+
+    let list_resp = list_agents(State(d.clone()), Query(agents_query())).await;
+    let bytes = to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let snippet_char = list
+        .iter()
+        .find(|v| v["id"] == "snippet")
+        .and_then(|v| v["character"].as_str())
+        .unwrap();
+    assert_eq!(snippet_char, "46");
+
+    let cleared = set_agent_character(
+        State(d.clone()),
+        axum::extract::Path("snippet".into()),
+        Json(AgentCharacterReq { character: None }),
+    )
+    .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+
+    let list_resp = list_agents(State(d.clone()), Query(agents_query())).await;
+    let bytes = to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let snippet_char = list
+        .iter()
+        .find(|v| v["id"] == "snippet")
+        .and_then(|v| v["character"].as_str())
+        .unwrap();
+    assert_eq!(snippet_char, "01");
+
+    // Unknown agent returns 404.
+    let missing = set_agent_character(
+        State(d.clone()),
+        axum::extract::Path("no-such-agent".into()),
+        Json(AgentCharacterReq {
+            character: Some("01".into()),
+        }),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Deterministic default hash stays in 01..36.
+    let h = agent_routes::default_agent_character("some-arbitrary-agent");
+    assert_eq!(h.len(), 2);
+    let n: u8 = h.parse().unwrap();
+    assert!((1..=36).contains(&n));
+    assert_eq!(
+        h,
+        agent_routes::default_agent_character("some-arbitrary-agent")
+    );
+}
+
+fn handoff_test_daemon() -> (Shared, tempfile::TempDir) {
+    let ws = tempfile::tempdir().unwrap();
+    let d = authed_daemon();
+    *d.config.lock().unwrap() = toml::from_str(
+        "[setups.p_default]\nprovider = \"openai\"\nmodel = \"m0\"\napi_key = \"\"\n\
+         [setups.p_snippet]\nprovider = \"openai\"\nmodel = \"m1\"\napi_key = \"\"\n\
+         [setups.p_rook]\nprovider = \"openai\"\nmodel = \"m2\"\napi_key = \"\"\n\
+         [setups.p_rook2]\nprovider = \"openai\"\nmodel = \"m2b\"\napi_key = \"\"\n\
+         [setups.p_pin]\nprovider = \"openai\"\nmodel = \"m3\"\napi_key = \"\"\n\
+         [setups.p_task]\nprovider = \"openai\"\nmodel = \"m4\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    lead::register_builtin_agents(&d);
+    for (id, status) in [
+        ("rook", crate::coordination::types::AgentStatus::Active),
+        ("sage", crate::coordination::types::AgentStatus::Active),
+        ("paused", crate::coordination::types::AgentStatus::Paused),
+    ] {
+        d.store
+            .create_agent(&crate::coordination::types::Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status,
+                capabilities: vec![],
+            })
+            .unwrap();
+    }
+    (d, ws)
+}
+
+fn insert_test_session(
+    d: &Daemon,
+    id: &str,
+    workspace: &Path,
+    status: &str,
+    role: &str,
+    kind: &str,
+    agent_id: Option<&str>,
+) {
+    d.store
+        .create_conversation(
+            &crate::conversations::SessionRow {
+                id: id.into(),
+                workspace_key: "wk".into(),
+                workspace: workspace.display().to_string(),
+                title: Some("Test".into()),
+                status: status.into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                last_active: Some(10),
+                profile: None,
+                role: role.into(),
+                agent_id: agent_id.map(str::to_string),
+                kind: kind.into(),
+                settled_at: None,
+                keep_awake: false,
+                resume_mode: "ask".into(),
+                last_changes: None,
+                total_changes: None,
+                user_seen_at: None,
+                finished_at: None,
+                result_summary: None,
+                pending_handoff: None,
+                managed_by: "human".into(),
+            },
+            &[],
+            "[]",
+        )
+        .unwrap();
+    d.store.set_session_role(id, role, agent_id).unwrap();
+    if kind != "conversation" {
+        d.store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE sessions SET kind = ?2 WHERE id = ?1",
+                    rusqlite::params![id, kind],
+                )
+            })
+            .unwrap();
+    }
+}
+
+fn assert_listed_matches(d: &Daemon, sp: &std::path::Path) {
+    let row = crate::session::all_device_sessions_in(&d.store)
+        .into_iter()
+        .find(|s| s.id == "s-prec")
+        .unwrap();
+    assert_eq!(
+        d.listed_profile(&row, &d.in_progress_task_profiles()),
+        d.resume_profile("s-prec", sp)
+    );
+}
+
+#[test]
+fn profile_precedence_task_over_pin_over_agent_over_default() {
+    let (d, ws) = handoff_test_daemon();
+    insert_test_session(
+        &d,
+        "s-prec",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    let sp = state_path_for_id("s-prec").unwrap();
+
+    // 4. Default (no task, no pin, no agent profile).
+    assert_eq!(d.resume_profile("s-prec", &sp), None);
+    assert_listed_matches(&d, &sp);
+
+    // 3. Owner agent profile ("snippet" by default, then "rook").
+    d.store
+        .set_agent_profile("snippet", Some("p_snippet"))
+        .unwrap();
+    assert_eq!(
+        d.resume_profile("s-prec", &sp).as_deref(),
+        Some("p_snippet")
+    );
+    assert_listed_matches(&d, &sp);
+    d.store
+        .set_session_role("s-prec", "standard", Some("rook"))
+        .unwrap();
+    d.store.set_agent_profile("rook", Some("p_rook")).unwrap();
+    assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_rook"));
+    assert_listed_matches(&d, &sp);
+
+    // 2. Session pin overrides owner agent profile.
+    d.store
+        .set_session_profile("s-prec", Some("p_pin"))
+        .unwrap();
+    assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
+    assert_listed_matches(&d, &sp);
+
+    // 1. In-progress task overrides session pin; a task without its own profile
+    // keeps the pin rather than the worker agent's profile.
+    let mut unpinned = crate::coordination::Task::dispatched_to(
+        "t-agent".into(),
+        "s-prec".into(),
+        "Task".into(),
+        "scope".into(),
+        vec![],
+        crate::coordination::HandoffMode::Resume,
+        "human",
+        "human",
+        "2026-01-01T00:00:00Z".into(),
+    );
+    unpinned.status = crate::coordination::TaskStatus::InProgress;
+    d.store.create_task(&unpinned).unwrap();
+    d.store
+        .add_task_agent_full(
+            "t-agent",
+            "rook",
+            "implementer",
+            None,
+            "",
+            "active",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(d.task_profile(&unpinned).as_deref(), Some("p_pin"));
+    assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_pin"));
+    assert_listed_matches(&d, &sp);
+    d.store
+        .update_task_in("t-agent", "2026-01-01T00:01:00Z", |t| {
+            t.profile = Some("p_task".into())
+        })
+        .unwrap();
+    assert_eq!(d.resume_profile("s-prec", &sp).as_deref(), Some("p_task"));
+    assert_listed_matches(&d, &sp);
+}
+
+#[tokio::test]
+async fn open_session_uses_owner_profile_without_pinning_unless_explicit() {
+    let (d, ws) = handoff_test_daemon();
+    d.store
+        .set_agent_profile("snippet", Some("p_snippet"))
+        .unwrap();
+
+    let resp = open_session(
+        State(d.clone()),
+        Json(OpenReq {
+            folder: ws.path().display().to_string(),
+            resume: false,
+            profile: None,
+            new_conversation: true,
+            workspace: crate::session::WorkspaceMode::Folder,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16384).await.unwrap())
+            .unwrap();
+    let id = body["id"].as_str().unwrap().to_string();
+    {
+        let mut sessions = d.sessions.lock().await;
+        let live = sessions.remove(&id).unwrap();
+        assert_eq!(live.profile.as_deref(), Some("p_snippet"));
+        live.join.abort();
+    }
+    assert_eq!(
+        d.store
+            .get_session_row(&id)
+            .unwrap()
+            .and_then(|r| r.profile),
+        None
+    );
+}
+
+#[tokio::test]
+async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
+    let (d, ws) = handoff_test_daemon();
+    d.store.set_agent_profile("rook", Some("p_rook")).unwrap();
+    insert_test_session(
+        &d,
+        "s-hand",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    let mut rx = subscribe_device_events();
+
+    // Unpinned hand-off to rook moves owner and adopts rook's profile.
+    let resp = handoff::handoff_route(
+        State(d.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "session": "s-hand",
+                "to_agent": "rook",
+                "note": "take over security audit"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16384).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "session": "s-hand",
+            "from": "snippet",
+            "to": "rook",
+            "pending": false
+        })
+    );
+
+    let row = d.store.get_session_row("s-hand").unwrap().unwrap();
+    assert_eq!(row.agent_id.as_deref(), Some("rook"));
+    {
+        let sessions = d.sessions.lock().await;
+        assert_eq!(sessions["s-hand"].profile.as_deref(), Some("p_rook"));
+    }
+    let events = d.store.load_conversation_events("s-hand").unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(HarnessEvent::SessionHandoff {
+            from,
+            to,
+            note,
+            by,
+            pending: false,
+            ..
+        }) if from == "snippet" && to == "rook" && note == "take over security audit" && by == "human"
+    ));
+
+    let mut saw_device_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.get("kind").and_then(|k| k.as_str()) == Some("session_handoff")
+            && ev.get("session").and_then(|s| s.as_str()) == Some("s-hand")
+        {
+            assert!(
+                ev.get("status")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            );
+            saw_device_event = true;
+        }
+    }
+    assert!(saw_device_event, "expected session_handoff device event");
+
+    // Pin stays on hand-off even when moving to an agent with a different (or no) profile.
+    d.store
+        .set_session_profile("s-hand", Some("p_pin"))
+        .unwrap();
+    let out = handoff::hand_off_session(&d, "s-hand", "sage", "review", "human")
+        .await
+        .unwrap();
+    assert!(!out.pending);
+    {
+        let sessions = d.sessions.lock().await;
+        assert_eq!(sessions["s-hand"].profile.as_deref(), Some("p_pin"));
+    }
+    assert_eq!(
+        d.store
+            .get_session_row("s-hand")
+            .unwrap()
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("p_pin")
+    );
+
+    // Handing back to "snippet" writes agent_id = None.
+    handoff::hand_off_session(&d, "s-hand", "snippet", "", "human")
+        .await
+        .unwrap();
+    assert_eq!(
+        d.store.get_session_row("s-hand").unwrap().unwrap().agent_id,
+        None
+    );
+    if let Some(live) = d.sessions.lock().await.remove("s-hand") {
+        live.join.abort();
+    }
+}
+
+#[tokio::test]
+async fn handoff_refuses_invalid_targets_and_oversized_notes() {
+    let (d, ws) = handoff_test_daemon();
+    insert_test_session(
+        &d,
+        "s-ref",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    insert_test_session(
+        &d,
+        crate::lead::SESSION_ID,
+        ws.path(),
+        "idle",
+        "lead",
+        "lead",
+        None,
+    );
+    insert_test_session(
+        &d,
+        "inbox-rook",
+        ws.path(),
+        "idle",
+        "coordination",
+        "inbox",
+        Some("rook"),
+    );
+    insert_test_session(
+        &d,
+        "coord-1",
+        ws.path(),
+        "idle",
+        "coordination",
+        "conversation",
+        Some("rook"),
+    );
+
+    // Refuses MC, desk, coordination session.
+    for target in [crate::lead::SESSION_ID, "inbox-rook", "coord-1"] {
+        assert!(
+            handoff::hand_off_session(&d, target, "sage", "hi", "human")
+                .await
+                .is_err(),
+            "{target} must be refused"
+        );
+    }
+    // Refuses unknown, inactive, non-worker, same-owner, and >4000-char notes.
+    assert!(
+        handoff::hand_off_session(&d, "s-ref", "ghost", "hi", "human")
+            .await
+            .is_err()
+    );
+    assert!(
+        handoff::hand_off_session(&d, "s-ref", "paused", "hi", "human")
+            .await
+            .is_err()
+    );
+    assert!(
+        handoff::hand_off_session(&d, "s-ref", crate::lead::SESSION_ID, "hi", "human")
+            .await
+            .is_err()
+    );
+    assert!(
+        handoff::hand_off_session(&d, "s-ref", "snippet", "hi", "human")
+            .await
+            .is_err()
+    );
+    let long_note = "a".repeat(4001);
+    assert!(
+        handoff::hand_off_session(&d, "s-ref", "rook", &long_note, "human")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
+    let (d, ws) = handoff_test_daemon();
+    d.store.set_agent_profile("rook", Some("p_rook")).unwrap();
+    insert_test_session(
+        &d,
+        "s-pend",
+        ws.path(),
+        "running",
+        "standard",
+        "conversation",
+        None,
+    );
+
+    let first = handoff::hand_off_session(&d, "s-pend", "rook", "first", "human")
+        .await
+        .unwrap();
+    assert!(first.pending);
+    let second = handoff::hand_off_session(&d, "s-pend", "sage", "newer", "human")
+        .await
+        .unwrap();
+    assert!(second.pending);
+
+    let events = d.store.load_conversation_events("s-pend").unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[1],
+        HarnessEvent::SessionHandoff { to, pending: true, .. } if to == "sage"
+    ));
+
+    // Still waiting_for_input does not apply yet.
+    d.store
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE sessions SET status = 'waiting_for_input' WHERE id = 's-pend'",
+                [],
+            )
+        })
+        .unwrap();
+    handoff::apply_pending_handoff(&d, "s-pend", None).await;
+    assert!(
+        d.store
+            .get_session_row("s-pend")
+            .unwrap()
+            .unwrap()
+            .pending_handoff
+            .is_some()
+    );
+
+    // Transitioning to idle applies the latest pending hand-off.
+    d.store
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = 's-pend'",
+                [],
+            )
+        })
+        .unwrap();
+    handoff::apply_pending_handoff(&d, "s-pend", None).await;
+
+    let row = d.store.get_session_row("s-pend").unwrap().unwrap();
+    assert_eq!(row.pending_handoff, None);
+    assert_eq!(row.agent_id.as_deref(), Some("sage"));
+    let events = d.store.load_conversation_events("s-pend").unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(HarnessEvent::SessionHandoff { to, note, pending: false, .. }) if to == "sage" && note == "newer"
+    ));
+    if let Some(live) = d.sessions.lock().await.remove("s-pend") {
+        live.join.abort();
+    }
+}
+
+#[tokio::test]
+async fn unpinned_live_session_follows_agent_profile_change() {
+    let (d, ws) = handoff_test_daemon();
+    d.store.set_agent_profile("rook", Some("p_rook")).unwrap();
+    insert_test_session(
+        &d,
+        "s-unpinned",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        Some("rook"),
+    );
+    insert_test_session(
+        &d,
+        "s-pinned",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        Some("rook"),
+    );
+    d.store
+        .set_session_profile("s-pinned", Some("p_pin"))
+        .unwrap();
+
+    d.run_session_on_profile("s-unpinned", "p_rook", false)
+        .await
+        .unwrap();
+    d.run_session_on_profile("s-pinned", "p_pin", false)
+        .await
+        .unwrap();
+
+    d.store.set_agent_profile("rook", Some("p_rook2")).unwrap();
+    d.follow_agent_profile("rook", false);
+
+    // Wait briefly for the spawned follow_agent_profile task to switch the unpinned session.
+    let mut switched = false;
+    for _ in 0..30 {
+        {
+            let sessions = d.sessions.lock().await;
+            if sessions
+                .get("s-unpinned")
+                .and_then(|s| s.profile.as_deref())
+                == Some("p_rook2")
+            {
+                switched = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(switched, "unpinned session should follow agent profile");
+
+    let mut sessions = d.sessions.lock().await;
+    assert_eq!(sessions["s-pinned"].profile.as_deref(), Some("p_pin"));
+    for id in ["s-unpinned", "s-pinned"] {
+        if let Some(live) = sessions.remove(id) {
+            live.join.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn seen_route_clears_came_back_and_404s_unknown() {
+    let (d, ws) = handoff_test_daemon();
+    insert_test_session(
+        &d,
+        "s-seen",
+        ws.path(),
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    d.store
+        .set_session_finished("s-seen", 1000, Some("All done"))
+        .unwrap();
+    let row = d.store.get_session_row("s-seen").unwrap().unwrap();
+    assert!(crate::session::compute_came_back(
+        &row.id,
+        &row.status,
+        row.finished_at,
+        row.user_seen_at
+    ));
+
+    let resp = session_routes::seen_session(
+        State(d.clone()),
+        Json(serde_json::from_value(serde_json::json!({ "session": "s-seen" })).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let row = d.store.get_session_row("s-seen").unwrap().unwrap();
+    assert!(!crate::session::compute_came_back(
+        &row.id,
+        &row.status,
+        row.finished_at,
+        row.user_seen_at
+    ));
+
+    let missing = session_routes::seen_session(
+        State(d),
+        Json(serde_json::from_value(serde_json::json!({ "session": "missing" })).unwrap()),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn task_detail_api_tracks_the_assigned_sessions_checklist() {
+    use crate::coordination::checklist::{Actor, Change, ChecklistStatus, TaskChecklist};
+    use crate::coordination::{Task, TaskStatus};
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    async fn read_task(app: Router, id: &str) -> serde_json::Value {
+        let response = app
+            .oneshot(
+                axum::http::Request::get(format!("/coordination/tasks/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap()
+    }
+
+    const NOW: &str = "2026-12-01T14:30:00Z";
+    let d = Arc::new(test_daemon());
+    let app = super::coordination::router().with_state(d.clone());
+    let legacy = Task::filed_by_human(
+        "legacy".into(),
+        "Older task".into(),
+        "".into(),
+        "other-session".into(),
+        0,
+        NOW.into(),
+    );
+    d.store.create_task(&legacy).unwrap();
+    assert!(
+        read_task(app.clone(), "legacy")
+            .await
+            .get("checklist")
+            .is_none()
+    );
+
+    let mut task = Task::filed_by_human(
+        "contract".into(),
+        "Polish reply UI".into(),
+        "".into(),
+        "worker-one".into(),
+        0,
+        NOW.into(),
+    );
+    task.created_by_kind = "agent".into();
+    task.created_by_id = "desk-one".into();
+    task.status = TaskStatus::InProgress;
+    task.reporting_session = Some("worker-one".into());
+    let list = TaskChecklist::new(&["Reply fits at large text size".into()], NOW).unwrap();
+    d.store
+        .create_task_with_contract(&task, &[], &list)
+        .unwrap();
+    let opened = read_task(app.clone(), "contract").await;
+    let first = &opened["checklist"]["items"][0];
+    let item = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["removed"], false);
+
+    let (progress, event) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Session("worker-one"),
+            Some(list.revision),
+            Some(Change::Progress {
+                id: item.clone(),
+                status: ChecklistStatus::InProgress,
+                note: None,
+            }),
+            NOW,
+        )
+        .unwrap();
+    let event = event.unwrap();
+    assert_eq!(event.event_type, "task.checklist_updated");
+    assert_eq!(event.payload["task_id"], task.id);
+    assert_eq!(
+        read_task(app.clone(), "contract").await["checklist"]["items"][0]["status"],
+        "in_progress"
+    );
+
+    let (expanded, _) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Desk("desk-one"),
+            Some(progress.revision),
+            Some(Change::Add("Verify the same layout on desktop".into())),
+            NOW,
+        )
+        .unwrap();
+    let (done, _) = d
+        .store
+        .checklist_call(
+            &task.id,
+            Actor::Session("worker-one"),
+            Some(expanded.revision),
+            Some(Change::Progress {
+                id: item.clone(),
+                status: ChecklistStatus::Done,
+                note: Some("Phone widget test passed".into()),
+            }),
+            NOW,
+        )
+        .unwrap();
+    let updated = read_task(app, "contract").await;
+    assert_eq!(updated["checklist"]["revision"], done.revision);
+    assert_eq!(updated["checklist"]["items"][0]["id"], item);
+    assert_eq!(updated["checklist"]["items"][0]["status"], "done");
+    assert_eq!(
+        updated["checklist"]["items"][0]["note"],
+        "Phone widget test passed"
+    );
+    assert_eq!(updated["checklist"]["items"][1]["status"], "pending");
+    assert_eq!(updated["status"], "in_progress");
 }
 
 // -- Theme routes ----------------------------------------------------------

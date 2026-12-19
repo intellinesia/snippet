@@ -26,11 +26,22 @@ pub enum ToolError {
     InvalidArguments { tool: String },
     #[error("path `{path}` escapes workspace root `{root}`")]
     PathEscapesWorkspace { path: String, root: String },
+    /// The harness declined the call to steer the agent; `user_message` is the copy clients show.
+    #[error("{message}")]
+    PolicyRejected {
+        message: String,
+        user_message: String,
+    },
     /// A model request that failed, tagged with whether a retry could plausibly
     /// help. Fatal (`retryable: false`) covers auth/permission/not-found/bad-
     /// request — retrying those just floods the screen and never succeeds.
     #[error("{message}")]
-    ModelRequest { message: String, retryable: bool },
+    ModelRequest {
+        message: String,
+        retryable: bool,
+        status: Option<u16>,
+        code: Option<String>,
+    },
 }
 
 impl ToolError {
@@ -38,10 +49,49 @@ impl ToolError {
         Self::Message(message.into())
     }
 
+    pub fn policy(message: impl Into<String>, user_message: impl Into<String>) -> Self {
+        Self::PolicyRejected {
+            message: message.into(),
+            user_message: user_message.into(),
+        }
+    }
+
     pub fn model_request(message: impl Into<String>, retryable: bool) -> Self {
         Self::ModelRequest {
             message: message.into(),
             retryable,
+            status: None,
+            code: None,
+        }
+    }
+
+    pub fn model_http(
+        status: u16,
+        code: Option<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::ModelRequest {
+            message: message.into(),
+            retryable,
+            status: Some(status),
+            code,
+        }
+    }
+
+    /// HTTP status / provider error code when this is a `ModelRequest` that saw
+    /// a provider response; `None` for other variants and transport failures.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::ModelRequest { status, .. } => *status,
+            _ => None,
+        }
+    }
+
+    pub fn provider_code(&self) -> Option<&str> {
+        match self {
+            Self::ModelRequest { code, .. } => code.as_deref(),
+            _ => None,
         }
     }
 
@@ -73,14 +123,14 @@ pub struct ToolContext {
     /// external edits, another lane, or a concurrent process). Optimistic
     /// concurrency; replaces the former lock registry.
     seen: Arc<Mutex<HashMap<PathBuf, u64>>>,
-    mission_control: bool,
+    lead: bool,
     /// Durable session identity (state path relative to the workspaces root).
     /// Set for daemon-managed sessions; lets `report_mission_task` verify the
     /// caller actually owns the task it is reporting on.
     durable_session_id: Option<String>,
-    /// Same store the daemon dispatcher uses. Set for Mission Control so tools
+    /// Same store the daemon dispatcher uses. Set for Lead so tools
     /// do not recompute the root from HOME independently.
-    mission_control_root: Option<PathBuf>,
+    lead_root: Option<PathBuf>,
     /// Absolute path to the SQLite store (`~/.snippet/snippet.db`). Set for every
     /// daemon-managed session so coordination tools reach the same database the
     /// daemon writes.
@@ -93,8 +143,6 @@ pub struct ToolContext {
     lane_origin: Option<(String, String)>,
     /// A writing lane's declared paths; `change_files` outside them is refused.
     write_scope: Vec<PathBuf>,
-    /// Investigation lane: shell commands that modify files are refused.
-    read_only_shell: bool,
     /// Fencing token of the task lease this lane was started under.
     lease_token: Option<u64>,
     /// The shell's working directory, carried across `bash` calls. Relative
@@ -107,11 +155,11 @@ impl ToolContext {
         Self::with_owner(workspace_root, "main")
     }
 
-    pub fn mission_control(workspace_root: impl Into<PathBuf>) -> Result<Self, ToolError> {
+    pub fn lead(workspace_root: impl Into<PathBuf>) -> Result<Self, ToolError> {
         let root = workspace_root.into();
-        let mut context = Self::with_owner(root.clone(), "mission_control")?;
-        context.mission_control = true;
-        context.mission_control_root = Some(root);
+        let mut context = Self::with_owner(root.clone(), "lead")?;
+        context.lead = true;
+        context.lead_root = Some(root);
         Ok(context)
     }
 
@@ -133,14 +181,13 @@ impl ToolContext {
             workspace_root: root,
             owner: owner.into(),
             seen: Arc::new(Mutex::new(HashMap::new())),
-            mission_control: false,
+            lead: false,
             durable_session_id: None,
-            mission_control_root: None,
+            lead_root: None,
             store_path: None,
             agent_id: None,
             lane_origin: None,
             write_scope: Vec::new(),
-            read_only_shell: false,
             lease_token: None,
         })
     }
@@ -168,8 +215,8 @@ impl ToolContext {
         &self.owner
     }
 
-    pub fn is_mission_control(&self) -> bool {
-        self.mission_control
+    pub fn is_lead(&self) -> bool {
+        self.lead
     }
 
     /// Bind this context to a durable daemon-managed session id. Called by the
@@ -190,13 +237,13 @@ impl ToolContext {
         self.durable_session_id.as_deref()
     }
 
-    pub fn mission_control_root(&self) -> Option<PathBuf> {
-        self.mission_control_root.clone()
+    pub fn lead_root(&self) -> Option<PathBuf> {
+        self.lead_root.clone()
     }
 
-    /// Bind the Mission Control root used to locate agent homes.
-    pub fn with_mission_control_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.mission_control_root = Some(root.into());
+    /// Bind the Lead root used to locate agent homes.
+    pub fn with_lead_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.lead_root = Some(root.into());
         self
     }
 
@@ -251,15 +298,6 @@ impl ToolContext {
 
     pub fn write_scope(&self) -> &[PathBuf] {
         &self.write_scope
-    }
-
-    pub fn with_read_only_shell(mut self, on: bool) -> Self {
-        self.read_only_shell = on;
-        self
-    }
-
-    pub fn read_only_shell(&self) -> bool {
-        self.read_only_shell
     }
 
     pub fn with_lease_token(mut self, token: Option<u64>) -> Self {
@@ -423,12 +461,25 @@ impl ToolRegistry {
     pub fn definitions(&self) -> Vec<NativeToolDefinition> {
         let mut defs: Vec<NativeToolDefinition> =
             self.tools.values().map(|tool| tool.definition()).collect();
-        defs.extend(
-            self.custom_tools()
-                .iter()
-                .map(crate::agent_tools::definition),
-        );
+        defs.extend(self.custom_definitions());
         defs
+    }
+
+    pub fn custom_definitions(&self) -> Vec<NativeToolDefinition> {
+        self.custom_tools()
+            .iter()
+            .map(crate::agent_tools::definition)
+            .collect()
+    }
+
+    pub fn definition_for(&self, name: &str) -> Option<NativeToolDefinition> {
+        if let Some(tool) = self.tools.get(name) {
+            return Some(tool.definition());
+        }
+        self.custom_tools()
+            .into_iter()
+            .find(|t| t.name == name)
+            .map(|t| crate::agent_tools::definition(&t))
     }
 
     pub fn is_custom(&self, name: &str) -> bool {
@@ -461,7 +512,19 @@ impl ToolRegistry {
             None => return self.execute_custom(ctx, name, arguments).await,
         };
         let label = crate::progress::call_label(&arguments);
-        let mut result = tool.execute(ctx, arguments).await?;
+        let mut result = if let Some((store, agent, id)) = crate::review_limits::active(ctx)? {
+            crate::review_limits::reserve(&store, agent, id, name, &arguments)
+                .map_err(ToolError::msg)?;
+            let mut out = crate::review_limits::REVIEW
+                .scope(id, tool.execute(ctx, arguments))
+                .await?;
+            if let Some(map) = out.value.as_object_mut() {
+                map.insert("source".into(), Value::from("self_review"));
+            }
+            out
+        } else {
+            tool.execute(ctx, arguments).await?
+        };
         if let (crate::ownership::Gate::Warn(note), Some(map)) =
             (&gate, result.value.as_object_mut())
         {
@@ -513,7 +576,7 @@ impl ToolRegistry {
 fn note_session_activity(ctx: &ToolContext) {
     static LAST: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
         std::sync::LazyLock::new(Default::default);
-    if ctx.is_mission_control() {
+    if ctx.is_lead() {
         return;
     }
     let Some(session) = ctx
@@ -540,14 +603,14 @@ fn note_session_activity(ctx: &ToolContext) {
 
 /// Inline ceiling before a tool result is spilled to a scratch file the agent
 /// reads with the shell. Ported from wacht's `apply_output_postprocess`.
-const MAX_INLINE_OUTPUT_CHARS: usize = 60_000;
+const MAX_INLINE_OUTPUT_CHARS: usize = 96_000;
 
 /// Keep tool output bounded: when a result renders larger than the inline
 /// ceiling, write the full payload to `<workspace>/.snippet/scratch/` and return
 /// a small preview envelope pointing at it. `bash` truncates and saves its own
 /// output and `view_image` carries an image, so they're exempt.
 fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
-    if matches!(name, "view_image" | "bash") {
+    if matches!(name, "view_image" | "canvas_thumbnail" | "bash") {
         return value;
     }
     let rendered = serde_json::to_string_pretty(&value).unwrap_or_default();
@@ -596,5 +659,53 @@ fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
             "original_stats": stats,
             "hint": "Output exceeded the inline limit; rerun with a narrower command or read a smaller slice.",
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value_with_rendered_chars(target: usize) -> (Value, String) {
+        let unicode = "é🙂";
+        let empty = json!({ "payload": "" });
+        let overhead = serde_json::to_string_pretty(&empty)
+            .expect("render empty payload")
+            .chars()
+            .count();
+        let filler_len = target - overhead - unicode.chars().count();
+        let payload = format!("{}{}", unicode, "x".repeat(filler_len));
+        let value = json!({ "payload": payload });
+        let rendered = serde_json::to_string_pretty(&value).expect("render payload");
+        assert_eq!(rendered.chars().count(), target);
+        (value, rendered)
+    }
+
+    #[test]
+    fn inline_boundary_stays_inline_and_over_spills_to_scratch() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        let ctx = ToolContext::new(dir.path()).expect("tool context");
+
+        let (inline_value, inline_rendered) = value_with_rendered_chars(MAX_INLINE_OUTPUT_CHARS);
+        assert_eq!(inline_rendered.chars().count(), 96_000);
+        assert!(inline_rendered.contains("é🙂"));
+        let inline_output = bound_tool_output(&ctx, "read.sessions", inline_value.clone());
+        assert_eq!(inline_output, inline_value);
+
+        let (spilled_value, spilled_rendered) =
+            value_with_rendered_chars(MAX_INLINE_OUTPUT_CHARS + 1);
+        let spilled_output = bound_tool_output(&ctx, "read.sessions", spilled_value.clone());
+        assert_eq!(spilled_output["truncated"], Value::Bool(true));
+        assert_eq!(
+            spilled_output["original_stats"]["char_count"],
+            Value::from(MAX_INLINE_OUTPUT_CHARS + 1)
+        );
+        let saved_rel = spilled_output["saved_output_path"]
+            .as_str()
+            .expect("spilled output path");
+        let saved = std::fs::read_to_string(dir.path().join(saved_rel)).expect("scratch output");
+        assert_eq!(saved, spilled_rendered);
+        let recovered: Value = serde_json::from_str(&saved).expect("recover scratch output");
+        assert_eq!(recovered, spilled_value);
     }
 }

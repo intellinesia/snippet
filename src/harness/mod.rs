@@ -70,7 +70,7 @@ pub struct HarnessConfig {
     pub compact_at_pct: u8,
     /// Start fresh runs in manual approval mode (bash + file edits wait for y/n).
     pub manual_approval: bool,
-    /// Inject the `[memory]` block (each scope's path and MEMORY.md) into the
+    /// Inject the `<memory>` block (each scope's path and MEMORY.md) into the
     /// system prefix each session.
     pub memory_enabled: bool,
     /// Run the reflection pass after a request that did real work (main session only).
@@ -79,7 +79,7 @@ pub struct HarnessConfig {
     /// status only (tool names/paths, never prompts) and is not user-addressable.
     pub progress_tx: Option<mpsc::UnboundedSender<crate::lanes::LaneProgress>>,
     pub progress_id: Option<String>,
-    /// Mission Control coordinates durable sessions rather than spawning lanes.
+    /// Lead coordinates durable sessions rather than spawning lanes.
     pub allow_lane_control: bool,
     pub lane_approval: Option<crate::lanes::LaneApprovalRoute>,
     pub lane_mailbox: Option<std::sync::Arc<crate::lanes::LaneMailbox>>,
@@ -87,6 +87,9 @@ pub struct HarnessConfig {
     /// Inference profile this session runs on; lanes without their own inherit it.
     pub profile: Option<String>,
     pub hidden_meta: &'static [&'static str],
+    pub seat_role: crate::surface::SeatRole,
+    /// Fixed tool mode; None follows the session, agent and universal switches.
+    pub tool_mode: Option<crate::config::ToolMode>,
 }
 
 impl Default for HarnessConfig {
@@ -113,6 +116,8 @@ impl Default for HarnessConfig {
             session_title: None,
             profile: None,
             hidden_meta: &[],
+            seat_role: crate::surface::SeatRole::Work,
+            tool_mode: None,
         }
     }
 }
@@ -170,7 +175,7 @@ pub enum HarnessEvent {
     /// coordinator's transcript shows what was sent out on its behalf.
     ///
     /// A NOTICE, never a wake: the work is already routed to a worker, so waking
-    /// Mission Control would spend a turn on something that needs no decision.
+    /// Lead would spend a turn on something that needs no decision.
     TaskDispatched {
         task_id: String,
         title: String,
@@ -230,11 +235,40 @@ pub enum HarnessEvent {
         summary: String,
         index: usize,
         total: usize,
+        /// Short headline: bash's `label`, else the call's `title` argument.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Why the agent needs this, from the call's `reason` argument.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The session allow-rule `approve_rule` would grant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<allow_rules::AllowRule>,
+    },
+    /// Record of how an approval or question request was resolved.
+    Decision {
+        request: String,
+        request_id: String,
+        outcome: String,
+        #[serde(default)]
+        answer: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+        by: String,
+        via: String,
+        at: i64,
+        /// Label of the allow-rule granted with, or that auto-approved, the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<String>,
     },
     /// A delegated lane was started.
     LaneSpawned {
         id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_of: Option<String>,
     },
     LaneCancelled {
         id: String,
@@ -259,6 +293,16 @@ pub enum HarnessEvent {
     InvalidToolCall {
         tool_name: String,
         error: String,
+    },
+    /// Session ownership passed from one agent to another.
+    SessionHandoff {
+        from: String,
+        to: String,
+        note: String,
+        by: String,
+        at: i64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pending: bool,
     },
     /// An event kind this build no longer produces (e.g. the retired `note`),
     /// read from an older session and ignored.
@@ -293,16 +337,14 @@ pub struct HarnessOutcome {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessStatus {
-    /// No active turn; awaiting the next user input or lane report.
+    /// No active turn; `HarnessState::why` says how the last one ended.
     #[default]
+    #[serde(alias = "completed", alias = "interrupted")]
     Idle,
     Running,
-    /// Paused on an `ask_user` question; awaiting the user's answer.
+    /// Paused on a question, approval or vault prompt.
     WaitingForInput,
-    /// The user cancelled the run.
-    Interrupted,
-    /// One-shot run finished via `complete`.
-    Completed,
+    /// Stays failed until the next input.
     Failed,
 }
 
@@ -323,153 +365,9 @@ pub enum ApprovalDecision {
     Approve,
     /// Approve this call and switch to Auto for the rest of the run.
     ApproveAll,
+    /// Approve this call and grant the request's allow-rule for the session.
+    ApproveRule,
     Deny,
-}
-
-/// An active `/goal`: the agent auto-continues toward it each idle turn (the loop
-/// re-prompts it as the user) until it's complete, the user cancels, or a rate
-/// limit is hit. It keeps its plans/artifacts/findings in `dir` under
-/// `.snippet/goals/…`. Persisted with the session so it survives restart.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Goal {
-    /// What the user asked the agent to accomplish.
-    pub text: String,
-    /// The agent's goal workspace dir (it picks/creates one under
-    /// `.snippet/goals/…`); empty until the agent has chosen it.
-    #[serde(default)]
-    pub dir: String,
-    #[serde(default)]
-    pub status: GoalStatus,
-    /// Autonomous (loop-driven, non-user) turns taken toward the goal — drives the
-    /// periodic self-evaluation checkpoint.
-    #[serde(default)]
-    pub autonomous_turns: usize,
-    /// When Paused by a rate limit, the unix epoch seconds the window resets (0 if
-    /// unknown) — shown to the user so they know when it can resume.
-    #[serde(default)]
-    pub resume_at: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalStatus {
-    /// The agent is actively driving toward the goal (auto-continues).
-    #[default]
-    Active,
-    /// Rate-limited — the loop stopped auto-continuing until the window resets.
-    Paused,
-    /// The agent reported the goal 100% done.
-    Complete,
-    /// The user cancelled it.
-    Cancelled,
-}
-
-/// Autonomous goal turns between forced self-evaluations — the runaway guard for
-/// providers with no rate limit: the agent steps back, checks progress, and
-/// decides for itself whether to keep going.
-const GOAL_SELF_CHECK_EVERY: usize = 300;
-
-/// Where the agent keeps its goal scratch space, phrased for a directive.
-fn goal_dir_phrase(dir: &str) -> String {
-    if dir.trim().is_empty() {
-        "your goal workspace under `.snippet/goals/`".to_string()
-    } else {
-        format!("your goal workspace (`{dir}`)")
-    }
-}
-
-fn goal_start_directive(text: &str) -> String {
-    format!(
-        "[goal] The user has given you a goal to carry through on your own: {text}\n\n\
-You'll get a nudge after each turn to keep going, so work through it end to end without \
-checking in on ordinary steps.\n\
-1. Pick a goal folder under `.snippet/goals/` (a new one, or a relevant existing one). It \
-survives compaction, so keep your plan, findings, decisions and artifacts there.\n\
-2. Lay out the steps with `update_plan` and save the plan in that folder too.\n\
-3. Start on the first step.\n\n\
-When the goal is fully done, call `complete_goal` with a short summary. If you hit something \
-only the user can resolve, say exactly what you need."
-    )
-}
-
-fn goal_headline(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(|l| l.trim().trim_matches('*').trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut out: String = line.chars().take(160).collect();
-    if line.chars().count() > 160 {
-        out.push('…');
-    }
-    out
-}
-
-fn goal_reference(messages: &[HarnessMessage], text: &str) -> String {
-    let started = messages.iter().any(|m| {
-        matches!(m, HarnessMessage::User { content }
-            if content.starts_with("[goal] The user has given you a goal") && content.contains(text))
-    });
-    if started {
-        goal_headline(text)
-    } else {
-        text.to_string()
-    }
-}
-
-fn goal_stalled_directive(text: &str) -> String {
-    format!(
-        "[goal] Your last turn ended without calling any tool or `complete_goal`, so nothing \
-happened. Saying you'll do something doesn't do it. In this reply, make the actual call for the \
-next step of: {text}. If it's finished, call `complete_goal`; if only the user can unblock \
-it, say exactly what you need."
-    )
-}
-
-fn goal_continue_directive(text: &str, dir: &str) -> String {
-    format!(
-        "[goal] Carry on with your goal: {text}\n\
-    Your plan and notes are in {where}. Pick up the next unfinished step and do it, keeping the \
-    plan current as you go; no recap needed unless something material changed. When it's fully \
-    done, call `complete_goal`.",
-        where = goal_dir_phrase(dir)
-    )
-}
-
-fn goal_selfcheck_directive(text: &str, dir: &str, n: usize) -> String {
-    format!(
-        "[goal] Time for a check-in: you've taken {n} turns on this goal: {text}\n\
-    Re-read your plan in {where} and be honest with yourself: is this making real progress, or \
-    going in circles? If it's done, call `complete_goal`. If you're blocked on something only the \
-    user can give, say exactly what. Otherwise adjust course if needed and carry on.",
-        where = goal_dir_phrase(dir)
-    )
-}
-
-fn goal_cancel_directive(text: &str, dir: &str) -> String {
-    format!(
-        "[goal] The user has CANCELLED this goal. STOP working toward it now. Give a brief summary of \
-    what you accomplished and where you left off (your work is saved in {where}). Take no further \
-    action on the goal: {text}",
-        where = goal_dir_phrase(dir)
-    )
-}
-
-/// Whether a model error is a rate/usage limit (429) — matches the humanized
-/// "Rate limited …" message plus a couple of raw fallbacks.
-fn is_rate_limit_error(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    message.starts_with("Rate limited") || m.contains("rate limit") || m.contains("429")
-}
-
-/// The soonest window reset (unix epoch secs) across a rate-limit snapshot, or None.
-fn earliest_reset(snap: &crate::llm::RateLimitSnapshot) -> Option<i64> {
-    [snap.primary.as_ref(), snap.secondary.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(|w| w.resets_at)
-        .filter(|&t| t > 0)
-        .min()
 }
 
 /// A human message the session owes an answer to; cleared once the human is told something.
@@ -479,9 +377,6 @@ pub struct HumanWait {
     pub since: String,
     #[serde(default)]
     pub steered: bool,
-    /// `state.events.len()` when the wait was noted; the desk tool budget counts from here.
-    #[serde(default)]
-    pub event_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -504,10 +399,7 @@ pub struct HarnessState {
     /// renaming replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// An active `/goal` the agent is autonomously working toward (None = normal
-    /// interactive mode). See [`Goal`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<Goal>,
+
     /// True while a history-compaction pass is running (manual or auto). Surfaced
     /// so the UI can show a distinct "Compacting…" state instead of a generic
     /// "Running" — compaction can take a while and otherwise looks like a normal turn.
@@ -542,6 +434,10 @@ pub struct HarnessState {
     /// Auto (run mutating tools freely) vs Manual (per-call approval).
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    /// Allow-rules granted with `approve_rule`; in Manual mode a call they
+    /// cover runs without asking. Survive mode switches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_rules: Vec<allow_rules::AllowRule>,
     /// Cumulative model token usage for this session (across all turns).
     #[serde(default)]
     pub total_tokens: u64,
@@ -599,10 +495,14 @@ pub struct HarnessState {
     /// must not force a full rewrite of the event log.
     #[serde(skip)]
     pub events_rewritten: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<StatusWhy>,
+    #[serde(skip)]
+    pub transitions: Vec<StatusChange>,
 }
 
 impl HarnessState {
-    /// Idle persisted conversation with no turns — used when Mission Control
+    /// Idle persisted conversation with no turns — used when Lead
     /// opens a new chat so it can dispatch into it.
     pub fn blank(workspace: impl Into<String>, title: Option<String>) -> Self {
         let now = Utc::now().to_rfc3339();
@@ -637,13 +537,16 @@ impl HarnessState {
             self.messages.truncate(message_index);
         } else {
             self.messages.push(HarnessMessage::System {
-                content: format!(
-                    "[rewind] The user rewound this session to before their message \"{}\". \
-                     Everything after that point was undone, including file changes. Your \
-                     context summary still describes some of that later work: treat it as \
-                     not having happened.",
-                    cp.label
-                ),
+                content: crate::envelope::Envelope::new("rewind")
+                    .attr("message", &cp.label)
+                    .child(
+                        "note",
+                        "The user rewound this session to before the message named in `message`. \
+                         Everything after that point was undone, including file changes. Your \
+                         context summary still describes some of that later work: treat it as \
+                         not having happened.",
+                    )
+                    .render(),
             });
         }
         // A rewind moves history backwards, which an append-only store cannot
@@ -657,7 +560,7 @@ impl HarnessState {
         self.compacting_started_at = None;
         self.turn_started_at = None;
         self.queued_inputs.clear();
-        self.status = HarnessStatus::Idle;
+        transition(self, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
         Ok(cp.label)
     }
 
@@ -665,7 +568,7 @@ impl HarnessState {
     /// part of the session metadata or public wire model.
     pub fn initial_request(&self) -> Option<&str> {
         self.messages.iter().find_map(|message| match message {
-            HarnessMessage::User { content } => Some(content.as_str()),
+            HarnessMessage::User { content, .. } => Some(content.as_str()),
             _ => None,
         })
     }
@@ -726,12 +629,19 @@ pub enum LoopInput {
     Answer(String),
     /// Request a manual history compaction pass.
     Compact,
+    /// Park this session as intentionally waiting on an external obligation.
+    Wait {
+        on: String,
+        until: String,
+    },
     /// Archive the history and continue from a handover (the cache has lapsed).
     ContinueLean,
     /// Approve / deny the currently pending mutating tool call (manual mode).
     Approve,
     /// Approve the pending call and switch to Auto for the rest of the run.
     ApproveAll,
+    /// Approve the pending call and grant its allow-rule for the session.
+    ApproveRule,
     Deny,
     /// Switch between Auto and Manual (approval) mode.
     SetMode(ApprovalMode),
@@ -746,12 +656,6 @@ pub enum LoopInput {
     DropQueued,
     /// Rename the session (user-set title override).
     SetTitle(String),
-    /// Set (or replace) the autonomous `/goal` — the agent begins driving toward it.
-    SetGoal(String),
-    /// Resume a paused rate-limited goal without replacing its text.
-    ResumeGoal,
-    /// Cancel the active goal — the agent is told and winds down.
-    CancelGoal,
     /// Cancel the run.
     Interrupt,
     /// Record an event WITHOUT starting a turn.
@@ -765,11 +669,109 @@ pub enum LoopInput {
     Rewind {
         checkpoint: String,
     },
-    /// Re-read the provider's cached prefix with a minimal request, adding
-    /// nothing to the transcript; answered through `keep_warm::complete(id)`.
-    KeepWarm(String),
     /// Start a lane on the session's behalf (the daemon starting a task review).
     SpawnLane(LaneSpawn),
+    /// Stop a running or paused lane on the user's behalf; answered via `lanes::complete_control`.
+    CancelLane {
+        request_id: String,
+        lane_id: String,
+        reason: String,
+    },
+    /// Retry a failed or cancelled lane; answered via `lanes::complete_control`.
+    RetryLane {
+        request_id: String,
+        lane_id: String,
+    },
+    /// Internal wrapper carrying who sent an input and through which surface.
+    #[serde(skip)]
+    Sourced {
+        input: Box<LoopInput>,
+        by: String,
+        via: String,
+        human_direction: Option<String>,
+    },
+}
+
+/// Who resolved an approval or question, and from which surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionSource {
+    pub by: String,
+    pub via: String,
+    pub(crate) human_direction: Option<String>,
+}
+
+impl LoopInput {
+    pub fn with_source(self, by: impl Into<String>, via: impl Into<String>) -> Self {
+        match self {
+            LoopInput::Sourced { .. } => self,
+            other => LoopInput::Sourced {
+                input: Box::new(other),
+                by: by.into(),
+                via: via.into(),
+                human_direction: None,
+            },
+        }
+    }
+
+    /// Only call at a verified human ingress, with the original text rather than its envelope.
+    pub(crate) fn with_human_direction(self, via: impl Into<String>, text: String) -> Self {
+        self.with_decision_source(DecisionSource {
+            by: "human".into(),
+            via: via.into(),
+            human_direction: Some(text),
+        })
+    }
+
+    /// Attributing text for a later summary must not turn its containing
+    /// envelope or batch into a human answer or approval.
+    pub(crate) fn with_compaction_direction(self, text: String) -> Self {
+        self.with_decision_source(DecisionSource {
+            by: String::new(),
+            via: String::new(),
+            human_direction: Some(text),
+        })
+    }
+
+    pub(crate) fn with_decision_source(self, source: DecisionSource) -> Self {
+        match self {
+            LoopInput::Sourced { .. } => self,
+            other => LoopInput::Sourced {
+                input: Box::new(other),
+                by: source.by,
+                via: source.via,
+                human_direction: source.human_direction,
+            },
+        }
+    }
+
+    pub fn unwrap_source(self) -> (LoopInput, Option<DecisionSource>) {
+        match self {
+            LoopInput::Sourced {
+                input,
+                by,
+                via,
+                human_direction,
+            } => {
+                let (inner, nested) = input.unwrap_source();
+                (
+                    inner,
+                    nested.or(Some(DecisionSource {
+                        by,
+                        via,
+                        human_direction,
+                    })),
+                )
+            }
+            other => (other, None),
+        }
+    }
+
+    pub fn inner(&self) -> &LoopInput {
+        match self {
+            LoopInput::Sourced { input, .. } => input.inner(),
+            other => other,
+        }
+    }
 }
 
 /// What the daemon asks the session to delegate.
@@ -780,6 +782,8 @@ pub struct LaneSpawn {
     pub read_only: bool,
     pub agent: Option<String>,
     pub profile: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 // --- Runtime corrections ---
@@ -851,6 +855,8 @@ struct LoopVars {
     /// `HarnessState::compactions` when `reminded` was last valid; compaction
     /// drops the old reminders from history, so everything is told again.
     reminded_compactions: u64,
+    /// Tool mode active on the previous step, to emit a switch notice when it changes.
+    last_tool_mode: Option<crate::config::ToolMode>,
     /// Output fingerprint of each bash command run during this request, so an
     /// identical rerun returns a short notice instead of the same output again.
     bash_outputs: std::collections::HashMap<String, u64>,
@@ -902,6 +908,7 @@ enum StepResult {
     ModelError {
         message: String,
         retryable: bool,
+        class: crate::routing::ErrorClass,
     },
 }
 
@@ -931,9 +938,11 @@ pub struct CodingHarness {
     presence: std::sync::Mutex<presence::Presence>,
 }
 
+pub mod allow_rules;
 mod cli_agent;
 pub(crate) use cli_agent::{claude_binary, claude_supported_models};
 mod compactor;
+pub(crate) mod desk_cap;
 mod dispatch;
 mod events;
 mod guards;
@@ -944,7 +953,7 @@ mod meta_tools;
 mod persistence;
 pub mod presence;
 pub(crate) use persistence::ensure_snippet_gitignored;
-mod prompts;
+pub(crate) mod prompts;
 mod runner;
 pub mod state;
 mod step;
@@ -957,7 +966,7 @@ use prompts::*;
 pub use state::*;
 use transcript::*;
 
-pub(crate) use transcript::notice_text;
+pub(crate) use transcript::{notice_text, summary_envelope, tool_result_envelope};
 
 #[cfg(test)]
 mod tests;
@@ -987,10 +996,23 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
     {
         return true;
     }
-    first.len() > 2
-        && first.starts_with('[')
-        && first.ends_with(']')
-        && first[1..first.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c == '_')
+    crate::envelope::kind(first).is_some_and(|tag| tag != "ambient_turn")
+}
+
+static NEXT_SHELL_GRANTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Arm a one-time approval bypass for the next gated `bash` command on `session_id`.
+pub fn grant_next_shell(session_id: &str) {
+    if let Ok(mut set) = NEXT_SHELL_GRANTS.lock() {
+        set.insert(session_id.to_string());
+    }
+}
+
+/// Consume a pending one-time shell grant for `session_id`.
+pub fn take_next_shell(session_id: &str) -> bool {
+    NEXT_SHELL_GRANTS
+        .lock()
+        .map(|mut set| set.remove(session_id))
+        .unwrap_or(false)
 }

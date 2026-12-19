@@ -36,7 +36,7 @@ pub enum VerifyMode {
     #[serde(rename = "self")]
     SelfCheck,
     Reviewer,
-    MissionControl,
+    Lead,
     User,
 }
 
@@ -48,7 +48,7 @@ impl VerifyMode {
         match self {
             Self::SelfCheck => "self",
             Self::Reviewer => "reviewer",
-            Self::MissionControl => "mission_control",
+            Self::Lead => "lead",
             Self::User => "user",
         }
     }
@@ -70,6 +70,9 @@ pub struct Decision {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskState {
+    /// Desk-owned outcomes; deliberately not writable via the general ledger patch.
+    #[serde(default, skip_serializing_if = "super::checklist::TaskChecklist::untouched")]
+    pub checklist: super::checklist::TaskChecklist,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -103,6 +106,9 @@ pub struct TaskState {
     pub revises_task_id: String,
     #[serde(default)]
     pub pending_report: Option<PendingReport>,
+    /// Contract the worker completed before this report could enter review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_checklist_revision: Option<u64>,
     /// Reviews that sent the work back.
     #[serde(default)]
     pub review_rounds: u32,
@@ -112,11 +118,11 @@ pub struct TaskState {
     pub review_started_at: String,
     #[serde(default)]
     pub review_escalated: bool,
-    /// review_due envelopes already sent while Mission Control or the user
+    /// review_due envelopes already sent while Lead or the user
     /// held the verdict; persisted so a restart does not re-nag.
     #[serde(default)]
     pub review_nudges: u32,
-    /// Why verification was waived (set by Mission Control on the user's word).
+    /// Why verification was waived (set by Lead on the user's word).
     #[serde(default)]
     pub waiver: String,
     /// How many times finished work was reopened with feedback.
@@ -164,6 +170,18 @@ fn set_text(slot: &mut String, new: &Option<String>, name: &str, changes: &mut V
 }
 
 impl TaskState {
+    /// Compare the reviewer's observed contract, not one read on their behalf.
+    pub(crate) fn check_reviewed_revision(&self, seen: Option<u64>) -> Result<(), StoreError> {
+        if self.checklist.revision != 0
+            && (self.held_checklist_revision != seen || seen != Some(self.checklist.revision))
+        {
+            return Err(StoreError::ChecklistConflict(
+                "The task checklist changed. Read the current report and submit its checklist_revision.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn seeded(task: &super::Task) -> Self {
         let brief = task
             .handoff
@@ -264,9 +282,15 @@ impl TaskState {
         changes
     }
 
-    /// The mode in force: the one set, else a reviewer when there is something
-    /// to check against, else the worker's own word. A waiver always wins.
+    pub fn requires_human_verdict(&self) -> bool {
+        // Unknown/legacy agent waiver strings never confer human authority.
+        self.verify_mode == Some(VerifyMode::User)
+    }
+
     pub fn effective_mode(&self) -> VerifyMode {
+        if self.requires_human_verdict() {
+            return VerifyMode::User;
+        }
         if !self.waiver.is_empty() {
             return VerifyMode::SelfCheck;
         }
@@ -276,60 +300,60 @@ impl TaskState {
     /// The ledger as an envelope block. `full` lists everything; otherwise it is
     /// the compact form used where a worker already holds the brief.
     pub fn render(&self, full: bool) -> String {
-        let mut out = format!("[task_ledger v{}]\n", self.version);
-        let line = |label: &str, value: &str, out: &mut String| {
-            if !value.trim().is_empty() {
-                out.push_str(&format!("{label}: {}\n", value.trim()));
-            }
-        };
-        if full {
-            line("brief", &self.brief, &mut out);
+        use crate::envelope::Envelope;
+        let mut env = Envelope::new("task_ledger").attr("version", self.version.to_string());
+        let brief = if full {
+            self.brief.clone()
         } else {
-            line("brief", &clip(&self.brief, 300), &mut out);
-        }
-        line("audience", &self.audience, &mut out);
-        line("definition of good", &self.definition_of_good, &mut out);
+            clip(&self.brief, 300)
+        };
+        env = env
+            .child("brief", brief)
+            .child("audience", &self.audience)
+            .child("definition_of_good", &self.definition_of_good);
         if !self.deliverables.is_empty() {
-            line("deliverables", &self.deliverables.join("; "), &mut out);
+            env = env.child("deliverables", self.deliverables.join("; "));
         }
         let (keep, files) = if full { (10, 20) } else { (3, 8) };
         if !self.decisions.is_empty() {
-            out.push_str("decisions:\n");
             let skip = self.decisions.len().saturating_sub(keep);
+            let mut lines = Vec::new();
             if skip > 0 {
-                out.push_str(&format!("  (+{skip} earlier)\n"));
+                lines.push(format!("(+{skip} earlier)"));
             }
             for d in self.decisions.iter().skip(skip) {
-                out.push_str(&format!(
-                    "  - {} ({}): {}\n",
+                lines.push(format!(
+                    "- {} ({}): {}",
                     d.author,
                     d.at.get(..10).unwrap_or(&d.at),
                     clip(&d.text, 240)
                 ));
             }
+            env = env.child("decisions", lines.join("\n"));
         }
         if !self.open_questions.is_empty() {
-            line("open questions", &self.open_questions.join("; "), &mut out);
+            env = env.child("open_questions", self.open_questions.join("; "));
         }
         if self.revision > 0 {
-            line("revision", &self.revision.to_string(), &mut out);
+            env = env.attr("revision", self.revision.to_string());
         }
         if let Some(mode) = self.verify_mode {
-            line("verification", mode.as_str(), &mut out);
+            env = env.attr("verification", mode.as_str());
         }
-        if !self.waiver.is_empty() {
-            line("verification waived", &self.waiver, &mut out);
-        }
+        env = env.child("verification_waived", &self.waiver);
         if !self.review_findings.is_empty() {
-            out.push_str(&format!(
-                "review findings to fix (round {}):\n",
-                self.review_rounds
-            ));
-            for f in &self.review_findings {
-                out.push_str(&format!("  - {}\n", clip(f, 400)));
-            }
+            let items: Vec<String> = self
+                .review_findings
+                .iter()
+                .map(|f| format!("- {}", clip(f, 400)))
+                .collect();
+            env = env.child_with(
+                "review_findings",
+                &[("round", &self.review_rounds.to_string())],
+                items.join("\n"),
+            );
         }
-        line("current step", &self.current_step, &mut out);
+        env = env.child("current_step", &self.current_step);
         if !self.changed_files.is_empty() {
             let shown: Vec<&str> = self
                 .changed_files
@@ -343,14 +367,13 @@ impl TaskState {
             } else {
                 String::new()
             };
-            line(
-                &format!("changed files ({})", self.changed_files.len()),
-                &format!("{}{tail}", shown.join(", ")),
-                &mut out,
+            env = env.child_with(
+                "changed_files",
+                &[("count", &self.changed_files.len().to_string())],
+                format!("{}{tail}", shown.join(", ")),
             );
         }
-        out.push_str("[/task_ledger]");
-        out
+        env.render()
     }
 }
 
@@ -365,7 +388,7 @@ fn decode(row: (String, i64, String, String)) -> Result<TaskState, rusqlite::Err
     Ok(state)
 }
 
-fn read_state(
+pub(super) fn read_state(
     conn: &rusqlite::Connection,
     task_id: &str,
 ) -> Result<Option<TaskState>, rusqlite::Error> {
@@ -379,7 +402,7 @@ fn read_state(
     .transpose()
 }
 
-fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
+pub(super) fn write_state(conn: &rusqlite::Connection, state: &TaskState) -> Result<(), rusqlite::Error> {
     conn.execute(
         "INSERT INTO task_state (task_id, version, state_json, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(task_id) DO UPDATE SET version = ?2, state_json = ?3, updated_at = ?4",
@@ -400,7 +423,11 @@ impl Store {
             if let Some(state) = read_state(conn, task_id)? {
                 return Ok(Some(state));
             }
-            let task = conn
+            // A concurrent first checklist edit may seed this ledger on another
+            // connection. Never overwrite that contract with a stale empty seed.
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(state)=read_state(&tx,task_id)?{return Ok(Some(state));}
+            let task = tx
                 .query_row(
                     &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
                     params![task_id],
@@ -409,7 +436,8 @@ impl Store {
                 .optional()?;
             let Some(task) = task else { return Ok(None) };
             let state = TaskState::seeded(&task);
-            write_state(conn, &state)?;
+            write_state(&tx, &state)?;
+            tx.commit()?;
             Ok(Some(state))
         })
     }
@@ -460,7 +488,18 @@ impl Store {
             let mut state =
                 read_state(&tx, task_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             if let Some(expected) = expected_version.filter(|v| *v != state.version) {
-                return Ok(Err((expected, state.version)));
+                return Ok(Err(StoreError::StaleTaskState {
+                    task_id: task_id.to_owned(),
+                    expected,
+                    actual: state.version,
+                }));
+            }
+            if state.verify_mode == Some(VerifyMode::User)
+                && patch
+                    .verify_mode
+                    .is_some_and(|mode| mode != VerifyMode::User)
+            {
+                return Ok(Err(StoreError::HumanReviewRequired(task_id.to_owned())));
             }
             let changes = state.apply(patch, author, now);
             if !changes.is_empty() {
@@ -471,11 +510,7 @@ impl Store {
             tx.commit()?;
             Ok(Ok((state, changes)))
         })?;
-        outcome.map_err(|(expected, actual)| StoreError::StaleTaskState {
-            task_id: task_id.to_string(),
-            expected,
-            actual,
-        })
+        outcome
     }
 }
 
@@ -521,7 +556,7 @@ mod tests {
                     "current_step": "writing tests",
                 })),
                 Some(1),
-                "mission-control",
+                "lead",
                 "2026-01-02T00:00:00Z",
             )
             .unwrap();
@@ -530,7 +565,7 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|c| c.contains("decision by mission-control: use sqlite"))
+                .any(|c| c.contains("decision by lead: use sqlite"))
         );
         let (again, none) = db
             .patch_task_state(
@@ -592,8 +627,8 @@ mod tests {
         assert_eq!(state.changed_files, ["src/a.rs", "src/b.rs"]);
         let text = state.render(false);
         assert!(
-            text.contains("changed files (2): src/a.rs, src/b.rs")
-                && text.starts_with("[task_ledger v2]"),
+            crate::envelope::child(&text, "changed_files").as_deref() == Some("src/a.rs, src/b.rs")
+                && crate::envelope::attr(&text, "version").as_deref() == Some("2"),
             "{text}"
         );
     }

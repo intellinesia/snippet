@@ -23,7 +23,7 @@ impl Tool for SearchSkillsTool {
                     .to_string(),
             input_schema: object_schema(
                 json!({
-                    "query": {"type": "string", "description": "What you're trying to do — keywords or a short phrase. Empty lists all skills."}
+                    "query": {"type": "string", "description": "What you're trying to do: keywords or a short phrase. Empty lists all skills."}
                 }),
                 &[],
             ),
@@ -39,7 +39,7 @@ impl Tool for SearchSkillsTool {
         let note = if skills.is_empty() {
             "no skills installed"
         } else {
-            "call skill(name) to load a skill's full instructions"
+            "call skill.load with its name to load a skill's full instructions"
         };
         Ok(ToolResult::success(json!({
             "query": args.query,
@@ -63,7 +63,7 @@ impl Tool for SkillTool {
         NativeToolDefinition {
             name: "skill".to_string(),
             description:
-                "Load an Agent Skill by name (find one first with search_skills) — returns its full instructions (SKILL.md) plus the absolute paths of its bundled files. After loading, follow the instructions; read referenced files and run bundled scripts with bash (their contents stay out of context until you do)."
+                "Load an Agent Skill by name (find one first with search_skills); returns its full instructions (SKILL.md) plus the absolute paths of its bundled files. After loading, follow the instructions; read referenced files and run bundled scripts with bash (their contents stay out of context until you do)."
                     .to_string(),
             input_schema: object_schema(
                 json!({

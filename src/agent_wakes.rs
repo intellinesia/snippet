@@ -16,12 +16,12 @@ use crate::llm::NativeToolDefinition;
 use crate::recurring::{self, Delivery, RecurringJob, Schedule};
 use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
 
-/// Shortest interval an agent or Mission Control may set.
+/// Shortest interval an agent or Lead may set.
 pub const MIN_AGENT_INTERVAL_SECS: u64 = 15 * 60;
 pub const DEFAULT_MAX_RUNS_PER_DAY: u32 = 48;
 pub const MAX_RUNS_PER_DAY_CEILING: u32 = 288;
-/// Schedules Mission Control may hold on other agents at once.
-pub const MAX_SET_BY_MISSION_CONTROL: usize = 12;
+/// Schedules Lead may hold on other agents at once.
+pub const MAX_SET_BY_LEAD: usize = 12;
 pub const NO_CHANGE: &str = "NO_CHANGE";
 /// Named wakes one owner may hold.
 pub const MAX_WAKES_PER_OWNER: usize = 8;
@@ -31,7 +31,7 @@ const BRIEF_MAX_CHARS: usize = 4000;
 #[serde(rename_all = "snake_case")]
 pub enum Setter {
     User,
-    MissionControl,
+    Lead,
     #[serde(rename = "self")]
     Owner,
 }
@@ -40,7 +40,7 @@ pub enum Setter {
 #[serde(rename_all = "snake_case")]
 pub enum ReportTo {
     #[default]
-    MissionControl,
+    Lead,
     User,
     TaskRoom,
     Group,
@@ -66,7 +66,7 @@ fn yes() -> bool {
 impl Default for ReportPolicy {
     fn default() -> Self {
         Self {
-            to: ReportTo::MissionControl,
+            to: ReportTo::Lead,
             task_id: None,
             group: None,
             only_on_change: true,
@@ -86,7 +86,7 @@ pub struct WakePolicy {
     pub quiet_start: Option<String>,
     #[serde(default)]
     pub quiet_end: Option<String>,
-    /// None follows the user's offset from Mission Control's settings.
+    /// None follows the user's offset from Lead's settings.
     #[serde(default)]
     pub utc_offset_minutes: Option<i32>,
     #[serde(default)]
@@ -104,10 +104,10 @@ fn default_cap() -> u32 {
 pub enum OwnerKind {
     Agent,
     Session,
-    MissionControl,
+    Lead,
 }
 
-/// What the user, an agent or Mission Control asks for. Absent fields keep
+/// What the user, an agent or Lead asks for. Absent fields keep
 /// the current value on an update; an empty quiet clock clears quiet hours.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WakeSpec {
@@ -136,19 +136,44 @@ pub struct WakeSpec {
 pub fn session_for(owner: &str, kind: OwnerKind) -> String {
     match kind {
         OwnerKind::Agent => crate::session::inbox_session_id(owner),
-        OwnerKind::MissionControl => crate::mission_control::SESSION_ID.to_string(),
+        OwnerKind::Lead => crate::lead::SESSION_ID.to_string(),
         OwnerKind::Session => owner.to_string(),
     }
 }
 
-/// An agent id, Mission Control, or an existing session id.
+impl OwnerKind {
+    pub(crate) fn board_actor(self) -> &'static str {
+        match self { Self::Agent => "agent", Self::Session => "session", Self::Lead => "system" }
+    }
+}
+
+/// Same task-room audience as a direct post: Lead, a current board participant
+/// (kind AND id), or the session to which the task is dispatched. The *owner*
+/// posts, irrespective of who set the schedule. No content is read to check it.
+pub(crate) fn permitted_task_room(
+    conn: &rusqlite::Connection, owner: &str, kind: OwnerKind, task_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::{params, OptionalExtension};
+    if kind == OwnerKind::Lead && owner != crate::lead::SESSION_ID { return Ok(None); }
+    let lead = kind == OwnerKind::Lead;
+    conn.query_row(
+        "SELECT t.thread_id FROM tasks t JOIN board_threads b ON b.id=t.thread_id
+         WHERE t.id=?1 AND (?2 OR t.session_id=?3 OR EXISTS (
+           SELECT 1 FROM board_participants p WHERE p.thread_id=t.thread_id
+             AND p.actor_kind=?4 AND p.actor_id=?5))",
+        params![task_id, lead, session_for(owner, kind), kind.board_actor(), owner],
+        |row| row.get(0),
+    ).optional()
+}
+
+/// An agent id, Lead, or an existing session id.
 pub fn resolve_owner(store: &crate::store::Store, owner: &str) -> Result<OwnerKind, String> {
     let owner = owner.trim();
     if owner.is_empty() {
         return Err("owner is required".into());
     }
-    if owner == crate::mission_control::SESSION_ID {
-        return Ok(OwnerKind::MissionControl);
+    if owner == crate::lead::SESSION_ID {
+        return Ok(OwnerKind::Lead);
     }
     if store.get_agent(owner).map_err(|e| e.to_string())?.is_some() {
         return Ok(OwnerKind::Agent);
@@ -222,7 +247,7 @@ pub fn group_poster(root: &Path, owner: &str, kind: OwnerKind) -> Result<String,
     match kind {
         OwnerKind::Agent => Ok(owner.to_string()),
         OwnerKind::Session => Ok(recurring::group_poster(&recurring::store_at(root)?, owner)),
-        OwnerKind::MissionControl => Err("Mission Control's wakes can't report to a group".into()),
+        OwnerKind::Lead => Err("Lead's wakes can't report to a group".into()),
     }
 }
 
@@ -264,23 +289,19 @@ pub fn set(
             "`{owner}` already holds {MAX_WAKES_PER_OWNER} wakes; clear one first"
         ));
     }
-    if let (Some(job), Setter::MissionControl) = (&existing, setter)
+    if let (Some(job), Setter::Lead) = (&existing, setter)
         && job.wake.as_ref().is_some_and(|w| w.set_by == Setter::User)
     {
         return Err("the user set this schedule; ask them to change it".into());
     }
-    if setter == Setter::MissionControl && existing.is_none() {
+    if setter == Setter::Lead && existing.is_none() {
         let held = list(root)?
             .iter()
-            .filter(|j| {
-                j.wake
-                    .as_ref()
-                    .is_some_and(|w| w.set_by == Setter::MissionControl)
-            })
+            .filter(|j| j.wake.as_ref().is_some_and(|w| w.set_by == Setter::Lead))
             .count();
-        if held >= MAX_SET_BY_MISSION_CONTROL {
+        if held >= MAX_SET_BY_LEAD {
             return Err(format!(
-                "Mission Control already holds {held} wake schedules; clear one first"
+                "Lead already holds {held} wake schedules; clear one first"
             ));
         }
     }
@@ -308,13 +329,14 @@ pub fn set(
         .report
         .or_else(|| current.as_ref().map(|w| w.report.clone()))
         .unwrap_or_default();
-    if report.to == ReportTo::TaskRoom
-        && report
-            .task_id
-            .as_deref()
-            .is_none_or(|t| t.trim().is_empty())
-    {
-        return Err("report to task_room needs task_id".into());
+    if report.to == ReportTo::TaskRoom {
+        let task = report.task_id.as_deref().filter(|v| !v.trim().is_empty())
+            .ok_or("report to task_room needs task_id")?;
+        let store = recurring::store_at(root)?;
+        if store.with_connection(|conn| permitted_task_room(conn, &owner, kind, task))
+            .map_err(|e| e.to_string())?.is_none() {
+            return Err("this wake owner cannot post to that task room".into());
+        }
     }
     if report.to == ReportTo::Group {
         let group = report
@@ -520,7 +542,7 @@ pub fn goal_addendum(
     last_run_at: Option<u64>,
 ) -> String {
     let dest = match policy.report.to {
-        ReportTo::MissionControl => "Mission Control".to_string(),
+        ReportTo::Lead => "Lead".to_string(),
         ReportTo::User => "the user as a notification".to_string(),
         ReportTo::TaskRoom => format!(
             "task room {}",
@@ -530,11 +552,10 @@ pub fn goal_addendum(
             "group {} (posted for you, so don't post it there yourself)",
             policy.report.group.as_deref().unwrap_or("?")
         ),
-        ReportTo::None => "the run log only".to_string(),
+        ReportTo::None => "the run log".to_string(),
     };
-    let mut out = format!(
-        "\n\n---\n\nThis is your scheduled wake. Your complete_goal summary goes to {dest}"
-    );
+    let mut out =
+        format!("\n\n---\n\nThis is your scheduled wake. Your final reply summary goes to {dest}");
     if policy.report.only_on_change {
         out.push_str(&format!(
             ", unless nothing changed: then start it with {NO_CHANGE}"
@@ -608,7 +629,7 @@ pub fn limits() -> Value {
         "min_interval_secs": {"user": recurring::MIN_INTERVAL_SECS, "agent": MIN_AGENT_INTERVAL_SECS},
         "default_max_runs_per_day": DEFAULT_MAX_RUNS_PER_DAY,
         "max_runs_per_day": {"user": MAX_RUNS_PER_DAY_CEILING, "agent": DEFAULT_MAX_RUNS_PER_DAY},
-        "max_set_by_mission_control": MAX_SET_BY_MISSION_CONTROL,
+        "max_set_by_lead": MAX_SET_BY_LEAD,
     })
 }
 
@@ -637,6 +658,10 @@ struct WakeToolArgs {
     task_id: Option<String>,
     #[serde(default)]
     only_on_change: Option<bool>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    plan_path: Option<String>,
 }
 
 fn own_view(state: &crate::mission_autonomy::AutonomyState) -> Value {
@@ -663,7 +688,7 @@ fn own_minutes(schedule: &str) -> Option<u32> {
     }
 }
 
-/// Mission Control's own automated wakes: the heartbeat the user also sets in the app.
+/// Lead's own automated wakes: the heartbeat the user also sets in the app.
 fn own_wakes(args: &WakeToolArgs) -> Result<ToolResult, ToolError> {
     use crate::mission_autonomy as auto;
     match args.action.as_str() {
@@ -723,6 +748,79 @@ fn own_wakes(args: &WakeToolArgs) -> Result<ToolResult, ToolError> {
     }
 }
 
+pub struct AutomatedWakesTool;
+
+#[async_trait]
+impl Tool for AutomatedWakesTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "automated_wakes".into(),
+            description: "Show, set or clear Lead's own automated wakes, the heartbeat the app's Wakes settings also show. schedule `every 60m` or `hourly` sets the interval (10m minimum); quiet_start and quiet_end (HH:MM, empty clears) set quiet hours; enabled turns them on or off; clear turns them off.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["show", "set", "clear"]},
+                    "schedule": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                    "quiet_start": {"type": "string"},
+                    "quiet_end": {"type": "string"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        if !ctx.is_lead() {
+            return Err(ToolError::msg("only Lead has automated wakes"));
+        }
+        let args: WakeToolArgs =
+            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        own_wakes(&args)
+    }
+}
+
+fn all_schedules(root: &Path, now: u64) -> Result<ToolResult, ToolError> {
+    let rows: Vec<Value> = recurring::list_jobs(root)
+        .map_err(ToolError::msg)?
+        .iter()
+        .map(|job| {
+            if job.wake.is_some() {
+                view_with_runs(root, job, now)
+            } else {
+                json!({
+                    "job_id": job.id,
+                    "title": job.title,
+                    "session_id": job.session_id,
+                    "schedule": job.schedule.display(),
+                    "plan_path": job.plan_path,
+                    "enabled": job.enabled,
+                    "next_run": recurring::fmt_local_and_utc(job.next_run_at),
+                    "report_group": job.report_group,
+                })
+            }
+        })
+        .collect();
+    Ok(ToolResult::success(json!({"schedules": rows})))
+}
+
+fn clear_by_id(root: &Path, id: &str) -> Result<ToolResult, ToolError> {
+    let id = id.trim();
+    let job = recurring::list_jobs(root)
+        .map_err(ToolError::msg)?
+        .into_iter()
+        .find(|j| j.id == id)
+        .ok_or_else(|| ToolError::msg(format!("no schedule with id `{id}`")))?;
+    if job.wake.is_some_and(|w| w.set_by == Setter::User) {
+        return Err(ToolError::msg(
+            "the user set this schedule; ask them to change it",
+        ));
+    }
+    recurring::delete_job(root, id).map_err(ToolError::msg)?;
+    Ok(ToolResult::success(json!({"cleared": true, "job_id": id})))
+}
+
 pub struct WakeScheduleTool;
 
 #[async_trait]
@@ -730,19 +828,21 @@ impl Tool for WakeScheduleTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "wake_schedule".into(),
-            description: "Show, set or clear a recurring wake: on each one you get the brief as a goal and your complete_goal summary is reported (to Mission Control by default, only when something changed). Work you're asked to repeat is yours: name each job and report where it was asked. Schedule: `every 30m` (15m minimum), `daily 09:00`, `weekdays 09:00`, `mon,thu 18:00`, in the user's local time, not UTC. Mission Control may pass agent_id to manage another agent's.".into(),
+            description: "Show, set or clear a recurring wake: each run gives the owner the brief as a goal, and its complete_goal summary is reported (to Lead by default, only on change). Schedule: `every 30m` (15m minimum), `daily 09:00`, `weekdays 09:00`, `mon,thu 18:00`, or one-off `at 14:00` / `in 30m`, in the user's local time, not UTC. Lead passes agent_id (an agent or a session id) to manage another's; its show without agent_id lists every schedule, and clear takes an id from that list.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["show", "set", "clear"]},
-                    "agent_id": {"type": "string", "description": "Mission Control: the agent or session to manage. Omitted, Mission Control manages its own automated wakes: schedule `every 60m` or `hourly` sets the interval (10m minimum), quiet_start and quiet_end set quiet hours, enabled turns them on or off, clear turns them off."},
+                    "agent_id": {"type": "string", "description": "Lead: an agent or session id."},
+                    "id": {"type": "string", "description": "Lead: a job_id to clear."},
+                    "plan_path": {"type": "string", "description": "File appended to the brief each run."},
                     "name": {"type": "string", "description": "Which of your wakes, e.g. `linkedin-sync`. show without it lists them all."},
                     "schedule": {"type": "string"},
                     "brief": {"type": "string", "description": "What to do on each wake."},
                     "enabled": {"type": "boolean"},
                     "quiet_start": {"type": "string", "description": "HH:MM; empty clears."},
                     "quiet_end": {"type": "string", "description": "HH:MM; empty clears."},
-                    "report_to": {"type": "string", "enum": ["mission_control", "user", "task_room", "group", "none"]},
+                    "report_to": {"type": "string", "enum": ["lead", "user", "task_room", "group", "none"]},
                     "task_id": {"type": "string", "description": "For report_to task_room."},
                     "group": {"type": "string", "description": "For report_to group: its thread id."},
                     "only_on_change": {"type": "boolean", "description": "Default true."}
@@ -761,13 +861,26 @@ impl Tool for WakeScheduleTool {
             .as_deref()
             .map(str::trim)
             .filter(|a| !a.is_empty());
-        let (owner, setter) = match (ctx.is_mission_control(), named) {
-            (true, Some(other)) => (other.to_string(), Setter::MissionControl),
-            (true, None) => return own_wakes(&args),
-            (false, Some(_)) => {
+        let (owner, setter) = match (ctx.is_lead(), named) {
+            (true, Some(other)) if crate::lead::is_session_id(other) => {
                 return Err(ToolError::msg(
-                    "only Mission Control can set another agent's wake",
+                    "your own heartbeat is set with automated_wakes; a recurring wake targets an agent or a worker session",
                 ));
+            }
+            (true, Some(other)) => (other.to_string(), Setter::Lead),
+            (true, None) => {
+                let root = recurring::default_root();
+                let now = chrono::Utc::now().timestamp() as u64;
+                return match (args.action.as_str(), args.id.as_deref()) {
+                    ("show", _) => all_schedules(&root, now),
+                    ("clear", Some(id)) => clear_by_id(&root, id),
+                    _ => Err(ToolError::msg(
+                        "pass agent_id (an agent or session id), or id to clear; automated_wakes sets your own heartbeat",
+                    )),
+                };
+            }
+            (false, Some(_)) => {
+                return Err(ToolError::msg("only Lead can set another agent's wake"));
             }
             (false, None) => {
                 let at_desk = ctx.agent_id().filter(|a| {
@@ -802,7 +915,7 @@ impl Tool for WakeScheduleTool {
                 Ok(ToolResult::success(json!({"owner": owner, "wakes": wakes})))
             }
             "clear" => {
-                if setter == Setter::MissionControl
+                if setter == Setter::Lead
                     && get_named(&root, &owner, args.name.as_deref())
                         .map_err(ToolError::msg)?
                         .and_then(|j| j.wake)
@@ -851,7 +964,13 @@ impl Tool for WakeScheduleTool {
                     report,
                     ..WakeSpec::default()
                 };
-                let job = set(&root, &owner, kind, spec, setter, now).map_err(ToolError::msg)?;
+                let mut job =
+                    set(&root, &owner, kind, spec, setter, now).map_err(ToolError::msg)?;
+                if let Some(path) = args.plan_path {
+                    let path = Some(path.trim().to_string()).filter(|p| !p.is_empty());
+                    job = recurring::update_job(&root, &job.id, |j| j.plan_path = path)
+                        .map_err(ToolError::msg)?;
+                }
                 Ok(ToolResult::success(view_with_runs(&root, &job, now)))
             }
             other => Err(ToolError::msg(format!("unknown action `{other}`"))),
@@ -880,6 +999,32 @@ mod tests {
 
     fn ist() -> chrono::FixedOffset {
         chrono::FixedOffset::east_opt(330 * 60).unwrap()
+    }
+
+    #[test]
+    fn scheduled_task_reports_require_the_owners_current_seat() {
+        let r = root();
+        let store = recurring::store_at(r.path()).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let task = crate::coordination::Task::filed_by_human("test".into(), "Research".into(), "Read only".into(), "worker".into(), 0, now.into());
+        store.create_task(&task).unwrap();
+        store.create_agent(&crate::coordination::types::Agent {
+            id: "peer".into(), display_name:"Peer".into(), handle:"peer".into(),
+            kind:crate::coordination::types::AgentKind::Worker, status:crate::coordination::types::AgentStatus::Active, capabilities:vec![],
+        }).unwrap();
+        store.add_task_agent("test", "peer", "reviewer", now).unwrap();
+        let schedule = || WakeSpec { report: Some(ReportPolicy { to: ReportTo::TaskRoom, task_id: Some("test".into()), ..Default::default() }), ..spec("every 1h") };
+        set(r.path(), "peer", OwnerKind::Agent, schedule(), Setter::User, T0).unwrap();
+        // Owning the target session, participating as an agent, and Lead all still work.
+        for (actor, kind) in [("peer", OwnerKind::Agent), ("worker", OwnerKind::Session), ("lead", OwnerKind::Lead)] {
+            let event = store.append_wake_task_report("test", actor, kind, "result").unwrap().unwrap();
+            assert_eq!((event.thread_id.as_str(), event.actor_id.as_str()), ("task:test", actor));
+        }
+        assert!(store.append_wake_task_report("test", "peer", OwnerKind::Session, "wrong identity kind").unwrap().is_none());
+        store.remove_task_agent("test", "peer", now).unwrap();
+        assert!(store.append_wake_task_report("test", "peer", OwnerKind::Agent, "later report").unwrap().is_none());
+        // A human configuring it doesn't confer the human's own membership on the posting agent.
+        assert!(set(r.path(), "peer", OwnerKind::Agent, schedule(), Setter::User, T0).is_err());
     }
 
     #[test]
@@ -1109,7 +1254,7 @@ mod tests {
             "jev",
             OwnerKind::Agent,
             spec("every 10m"),
-            Setter::MissionControl,
+            Setter::Lead,
             T0,
         )
         .unwrap_err();
@@ -1128,15 +1273,15 @@ mod tests {
     }
 
     #[test]
-    fn mission_control_is_capped_and_cannot_override_the_user() {
+    fn lead_is_capped_and_cannot_override_the_user() {
         let r = root();
-        for i in 0..MAX_SET_BY_MISSION_CONTROL {
+        for i in 0..MAX_SET_BY_LEAD {
             set(
                 r.path(),
                 &format!("a{i}"),
                 OwnerKind::Agent,
                 spec("every 1h"),
-                Setter::MissionControl,
+                Setter::Lead,
                 T0,
             )
             .unwrap();
@@ -1146,7 +1291,7 @@ mod tests {
             "one-more",
             OwnerKind::Agent,
             spec("every 1h"),
-            Setter::MissionControl,
+            Setter::Lead,
             T0,
         )
         .unwrap_err();
@@ -1157,7 +1302,7 @@ mod tests {
                 "a0",
                 OwnerKind::Agent,
                 spec("every 2h"),
-                Setter::MissionControl,
+                Setter::Lead,
                 T0
             )
             .is_ok()
@@ -1177,7 +1322,7 @@ mod tests {
             "mine",
             OwnerKind::Agent,
             spec("every 2h"),
-            Setter::MissionControl,
+            Setter::Lead,
             T0,
         )
         .unwrap_err();
@@ -1324,24 +1469,21 @@ mod tests {
         let p = ReportPolicy::default();
         assert_eq!(
             route(&p, "completed", "Two new mentions", Some("One mention")),
-            Some(ReportTo::MissionControl)
+            Some(ReportTo::Lead)
         );
         assert_eq!(route(&p, "completed", "NO_CHANGE: still quiet", None), None);
         assert_eq!(
             route(&p, "completed", "one  mention", Some("One mention")),
             None
         );
-        assert_eq!(
-            route(&p, "paused", "NO_CHANGE", None),
-            Some(ReportTo::MissionControl)
-        );
+        assert_eq!(route(&p, "paused", "NO_CHANGE", None), Some(ReportTo::Lead));
         let always = ReportPolicy {
             only_on_change: false,
             ..ReportPolicy::default()
         };
         assert_eq!(
             route(&always, "completed", "NO_CHANGE", None),
-            Some(ReportTo::MissionControl)
+            Some(ReportTo::Lead)
         );
         let silent = ReportPolicy {
             to: ReportTo::None,
@@ -1366,7 +1508,7 @@ mod tests {
         job.last_run_at = Some(T0);
         let goal = job.render_goal(None).unwrap();
         assert!(goal.contains("Check the X mentions"));
-        assert!(goal.contains("goes to Mission Control"));
+        assert!(goal.contains("goes to Lead"));
         assert!(goal.contains(NO_CHANGE));
         assert!(
             goal.contains("Last run (2026-10-31 18:30): Three mentions"),
@@ -1419,7 +1561,7 @@ mod tests {
         assert_eq!(v["quiet_hours"], json!({"start": "22:00", "end": "08:00"}));
         assert_eq!(
             v["report"],
-            json!({"to": "mission_control", "task_id": null, "group": null, "only_on_change": true})
+            json!({"to": "lead", "task_id": null, "group": null, "only_on_change": true})
         );
         assert_eq!(v["runs_last_day"], 2);
         assert_eq!(limits()["min_interval_secs"]["agent"], 900);
@@ -1445,13 +1587,7 @@ mod tests {
             .insert_recurring_run(&job.id, Some("jev"), &job.session_id, T0 as i64 - 60)
             .unwrap();
         store
-            .finish_recurring_run(
-                a,
-                "completed",
-                Some("ok"),
-                Some("mission_control"),
-                T0 as i64 - 89_000,
-            )
+            .finish_recurring_run(a, "completed", Some("ok"), Some("lead"), T0 as i64 - 89_000)
             .unwrap();
         assert_eq!(
             store
@@ -1467,7 +1603,7 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].id, b);
         assert_eq!(runs[0].status, "interrupted");
-        assert_eq!(runs[1].reported_to.as_deref(), Some("mission_control"));
+        assert_eq!(runs[1].reported_to.as_deref(), Some("lead"));
         let v = view_with_runs(r.path(), &job, T0);
         assert_eq!(v["last_status"], "interrupted");
     }
@@ -1478,7 +1614,7 @@ mod own_wake_tests {
     use super::own_minutes;
 
     #[test]
-    fn reads_the_intervals_mission_control_may_ask_for() {
+    fn reads_the_intervals_lead_may_ask_for() {
         assert_eq!(own_minutes("every 30m"), Some(30));
         assert_eq!(own_minutes("every 2h"), Some(120));
         assert_eq!(own_minutes("Hourly"), Some(60));

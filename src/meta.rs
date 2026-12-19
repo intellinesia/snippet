@@ -10,38 +10,38 @@ use serde_json::{Value, json};
 use crate::llm::NativeToolDefinition;
 
 /// Names the harness loop must intercept instead of dispatching to the registry.
-pub const META_TOOL_NAMES: [&str; 8] = [
-    "update_plan",
+pub const META_TOOL_NAMES: [&str; 5] = [
     "ask_user",
     "delegate_task",
     "cancel_delegated_task",
-    "complete_goal",
     "monitor",
     "present_file",
-    "set_session_title",
 ];
 
 pub fn is_meta_tool(name: &str) -> bool {
     META_TOOL_NAMES.contains(&name)
 }
 
+pub fn definition_for(name: &str) -> Option<NativeToolDefinition> {
+    match name {
+        "ask_user" => Some(ask_user_tool()),
+        "delegate_task" => Some(delegate_task_tool()),
+        "cancel_delegated_task" => Some(cancel_delegated_task_tool()),
+        "monitor" => Some(monitor_tool()),
+        "present_file" => Some(present_file_tool()),
+        "terminate_loop" => Some(terminate_loop_tool()),
+        _ => None,
+    }
+}
+
 pub fn conversation_meta_definitions_for(
-    goal_active: bool,
+    _goal_active: bool,
     allow_lane_control: bool,
 ) -> Vec<NativeToolDefinition> {
-    let mut tools = vec![
-        update_plan_tool(),
-        ask_user_tool(),
-        monitor_tool(),
-        present_file_tool(),
-        set_session_title_tool(),
-    ];
+    let mut tools = vec![ask_user_tool(), monitor_tool(), present_file_tool()];
     if allow_lane_control {
         tools.push(delegate_task_tool());
         tools.push(cancel_delegated_task_tool());
-    }
-    if goal_active {
-        tools.push(complete_goal_tool());
     }
     tools
 }
@@ -49,7 +49,7 @@ pub fn conversation_meta_definitions_for(
 fn cancel_delegated_task_tool() -> NativeToolDefinition {
     NativeToolDefinition {
         name: "cancel_delegated_task".to_string(),
-        description: "Stop one running or paused delegated task and reclaim its scope before doing that work yourself. Use only when the user redirects, the work is now unnecessary, or you must deliberately take over. Give the lane_id and a concise reason. The lane's partial workspace changes are preserved; validate them before relying on them.".to_string(),
+        description: "Stop one running or paused delegated task and reclaim its scope before doing that work yourself. Takes the lane_id and a reason. The lane's partial workspace changes are preserved.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -58,23 +58,6 @@ fn cancel_delegated_task_tool() -> NativeToolDefinition {
             },
             "required": ["lane_id", "reason"],
             "additionalProperties": false,
-        }),
-    }
-}
-fn set_session_title_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "set_session_title".to_string(),
-        description: "Change the title of the current session. Use a short, descriptive title that reflects the user's request or the work underway. This is a harmless conversation action and does not require approval.".to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "The new session title. Use an empty string to clear the custom title."
-                }
-            },
-            "required": ["title"],
-            "additionalProperties": false
         }),
     }
 }
@@ -133,28 +116,6 @@ fn monitor_tool() -> NativeToolDefinition {
     }
 }
 
-fn complete_goal_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "complete_goal".to_string(),
-        description: "Finish the current /goal once every part of it is done and verified; the loop then \
-            stops nudging you to continue. Pass a short `summary` of what you accomplished, which \
-            the user sees. A pause, a question or remaining work isn't a finish: keep going, or say \
-            what you need."
-            .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": "A short summary of what the goal accomplished (shown to the user)."
-                }
-            },
-            "required": ["summary"],
-            "additionalProperties": false,
-        }),
-    }
-}
-
 /// Explicit completion tool for HEADLESS runs (delegated lanes, one-shot
 /// `run()`) — not advertised to the user-facing conversation agent. A lane ends
 /// by calling this with a deliberate `summary` (the structured handoff folded
@@ -207,45 +168,6 @@ pub fn terminate_loop_tool() -> NativeToolDefinition {
     }
 }
 
-fn update_plan_tool() -> NativeToolDefinition {
-    NativeToolDefinition {
-        name: "update_plan".to_string(),
-        description: "Keep a short, visible plan for work with several distinct steps; the user \
-            sees it as a checklist. Send the whole list every time: short concrete steps, each \
-            `pending`, `in_progress` or `done`, with exactly one `in_progress` while you work. Mark \
-            a step done as soon as it is, in the same batch as the work, and finish with every \
-            step done or removed. Reshape the list when you learn something that \
-            changes the work (say why in `explanation`). Skip it for small tasks. Updating the \
-            plan is not progress by itself: after updating it, do the work."
-            .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "steps": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 12,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "step": { "type": "string", "description": "A short, concrete step." },
-                            "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
-                        },
-                        "required": ["step", "status"],
-                        "additionalProperties": false
-                    }
-                },
-                "explanation": {
-                    "type": "string",
-                    "description": "Optional: why the plan changed."
-                }
-            },
-            "required": ["steps"],
-            "additionalProperties": false,
-        }),
-    }
-}
-
 fn ask_user_tool() -> NativeToolDefinition {
     NativeToolDefinition {
         name: "ask_user".to_string(),
@@ -257,37 +179,37 @@ fn ask_user_tool() -> NativeToolDefinition {
                 "questions": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "One or more questions presented together.",
+                    "description": "Questions shown together.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string", "description": "Optional; only to tell several questions apart."},
-                            "text": {"type": "string", "description": "Question text shown to the user."},
-                            "header": {"type": "string", "description": "One or two words naming the question when several are asked together."},
+                            "id": {"type": "string", "description": "Optional disambiguator."},
+                            "text": {"type": "string", "description": "User-facing question."},
+                            "header": {"type": "string", "description": "1–2 words for multi-question prompts."},
                             "answer_kind": {
                                 "type": "object",
                                 "properties": {
                                     "kind": {
                                         "type": "string",
                                         "enum": ["free_text", "single_choice", "multi_choice", "yes_no", "confirm"],
-                                        "description": "The answer's shape."
+                                        "description": "Answer shape."
                                     },
                                     "choices": {
                                         "type": "array",
-                                        "description": "Options for single_choice or multi_choice, most likely first.",
+                                        "description": "Choice options, most likely first.",
                                         "items": {
                                             "type": "object",
                                             "properties": {
                                                 "value": {"type": "string"},
                                                 "label": {"type": "string", "description": "A few words."},
-                                                "description": {"type": "string", "description": "One line on what choosing this means or costs."},
-                                                "recommended": {"type": "boolean", "description": "The option you would pick; shown first and preselected. At most one for single_choice."}
+                                                "description": {"type": "string", "description": "One line on meaning or cost."},
+                                                "recommended": {"type": "boolean", "description": "Shown first and preselected; at most one for single_choice."}
                                             },
                                             "required": ["value", "label"]
                                         }
                                     },
-                                    "confirm_label": {"type": "string", "description": "confirm: label for the confirm action."},
-                                    "cancel_label": {"type": "string", "description": "confirm: label for the cancel action."}
+                                    "confirm_label": {"type": "string", "description": "Confirm action label."},
+                                    "cancel_label": {"type": "string", "description": "Cancel action label."}
                                 },
                                 "required": ["kind"]
                             }
@@ -297,7 +219,7 @@ fn ask_user_tool() -> NativeToolDefinition {
                 },
                 "context": {
                     "type": "string",
-                    "description": "Optional one-paragraph explanation of why you're asking, shown above the questions."
+                    "description": "Optional paragraph above questions explaining why."
                 }
             },
             "required": ["questions"],
@@ -316,37 +238,33 @@ fn delegate_task_tool() -> NativeToolDefinition {
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "A 2–5 word label for the lane, shown to the user (e.g. 'audit auth flow'). Required for a new lane."
+                    "description": "User-facing 2–5 word label (e.g. 'audit auth flow'); required for a new lane."
                 },
                 "description": {
                     "type": "string",
-                    "description": "The brief. State what to inspect/do, what to ignore, and the concrete output expected (e.g. a file to write or a finding to report). Minimum ~80 chars. With lane_id: your message to that lane, any length."
+                    "description": "Scope, exclusions and concrete output (file or finding); ~80 chars min. With lane_id: message of any length."
                 },
                 "lane_id": {
                     "type": "string",
-                    "description": "Talk to this lane instead of starting a new one: a running lane gets the description as a message; a finished one continues with it as a follow-up, context intact."
+                    "description": "Send description to a running lane, or resume a finished lane with its context."
                 },
                 "review_of": {
                     "type": "string",
-                    "description": "Finished lane id whose work this lane reviews; the lane runs read_only and gets that lane's report and changed files in its brief."
+                    "description": "Review this finished lane read_only, with its report and changed files."
                 },
                 "access": {
                     "type": "string",
                     "enum": ["full", "read_only"],
-                    "description": "read_only removes the lane's file-editing tools (investigation/review lanes). Default full."
+                    "description": "read_only removes edit tools for investigations/reviews; default full."
                 },
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Full-access lanes: the files or directories the lane may change. Edits elsewhere are refused; overlapping a running lane's paths is refused."
-                },
-                "agent": {
-                    "type": "string",
-                    "description": "Optional specialized agent identity for this lane (e.g. 'rust-pr-reviewer')."
+                    "description": "Files/dirs a full-access lane may edit. Other edits and overlap with active lanes are refused."
                 },
                 "profile": {
                     "type": "string",
-                    "description": "A name from list_profiles; omitted, the lane runs on your profile."
+                    "description": "From delegate.profiles; defaults to yours."
                 }
             },
             "required": ["description"],
@@ -369,8 +287,6 @@ pub struct DelegateBrief {
     pub review_of: Option<String>,
     /// Strip the lane's file-mutation tools (investigation lanes).
     pub read_only: bool,
-    /// Specialized agent identity.
-    pub agent: Option<String>,
     /// Optional inference profile name.
     pub profile: Option<String>,
     /// Paths a writing lane will change; edits outside them are refused.
@@ -397,12 +313,6 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
     if review_of.is_some() && lane_id.is_some() {
         return Err("review_of starts a new lane; omit lane_id".to_string());
     }
-    let agent = arguments
-        .get("agent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let profile = arguments
         .get("profile")
         .and_then(Value::as_str)
@@ -418,7 +328,7 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         Some("read_only") => true,
         Some(other) => {
             return Err(format!(
-                "delegate_task `access` must be `full` or `read_only`, not `{other}`."
+                "delegate.run `access` must be `full` or `read_only`, not `{other}`."
             ));
         }
     };
@@ -431,7 +341,7 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
     // A follow-up reuses the existing lane's title; a new lane needs one.
     if title.is_empty() && lane_id.is_none() {
         return Err(
-            "delegate_task requires a non-empty `title` (or a `lane_id` to follow up).".to_string(),
+            "delegate.run requires a non-empty `title` (or a `lane_id` to follow up).".to_string(),
         );
     }
 
@@ -452,14 +362,14 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         .count();
     if lane_id.is_some() && description.is_empty() {
         return Err(
-            "delegate_task with a lane_id needs a description: the message for that lane."
+            "delegate.run with a lane_id needs a description: the message for that lane."
                 .to_string(),
         );
     }
     if lane_id.is_none() && collapsed_len < MIN_DELEGATE_DESCRIPTION_CHARS {
         return Err(format!(
-            "delegate_task needs a brief describing what the lane should do and what it should \
-             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters — a sentence or two)."
+            "delegate.run needs a brief describing what the lane should do and what it should \
+             produce (at least {MIN_DELEGATE_DESCRIPTION_CHARS} characters, a sentence or two)."
         ));
     }
 
@@ -469,7 +379,6 @@ pub fn parse_delegate_brief(arguments: &Value) -> Result<DelegateBrief, String> 
         lane_id,
         review_of,
         read_only,
-        agent,
         profile,
         paths: arguments
             .get("paths")
@@ -609,22 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_delegate_brief_with_agent() {
-        let payload = json!({
-            "title": "security audit",
-            "description": "Inspect all authentication endpoints and verify timing-safe token comparison is applied.",
-            "access": "read_only",
-            "agent": "security"
-        });
-        let brief = parse_delegate_brief(&payload).expect("should parse");
-        assert_eq!(brief.title, "security audit");
-        assert_eq!(brief.read_only, true);
-        assert_eq!(brief.agent.as_deref(), Some("security"));
-        assert!(brief.lane_id.is_none());
-    }
-
-    #[test]
-    fn test_parse_delegate_brief_without_agent() {
+    fn test_parse_delegate_brief_defaults() {
         let payload = json!({
             "title": "refactor handlers",
             "description": "Refactor route handlers to use the shared error type and return structured responses."
@@ -632,7 +526,6 @@ mod tests {
         let brief = parse_delegate_brief(&payload).expect("should parse");
         assert_eq!(brief.title, "refactor handlers");
         assert_eq!(brief.read_only, false);
-        assert_eq!(brief.agent, None);
         assert_eq!(brief.profile, None);
     }
 

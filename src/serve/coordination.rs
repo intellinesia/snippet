@@ -8,7 +8,6 @@ use serde::Deserialize;
 
 use crate::coordination::types::CoordinationEvent;
 use crate::coordination::{Task, TaskFilter, TaskLink, TaskLinkKind, TaskStatus};
-use crate::mission_control;
 use crate::serve::task_summary;
 
 use super::{LoopInput, Shared, direct};
@@ -199,6 +198,8 @@ pub struct CoordinationTaskLinkReq {
 pub struct TaskVerdictReq {
     pub verdict: String,
     #[serde(default)]
+    pub checklist_revision: Option<u64>,
+    #[serde(default)]
     pub findings: Vec<String>,
 }
 
@@ -209,13 +210,14 @@ pub(super) async fn task_verdict(
     Path(task_id): Path<String>,
     Json(req): Json<TaskVerdictReq>,
 ) -> Response {
+    let waiver = req.verdict.trim() == "waive";
     let approve = match req.verdict.trim() {
-        "approve" => true,
+        "approve" | "waive" => true,
         "changes" => false,
         other => {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                format!("verdict must be approve or changes, got `{other}`"),
+                format!("verdict must be approve, changes or waive, got `{other}`"),
             );
         }
     };
@@ -241,20 +243,37 @@ pub(super) async fn task_verdict(
             );
         }
     };
+    let state = match d.store.task_state(&task_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "task ledger not found"),
+        Err(e) => return store_error(e),
+    };
+    if let Err(error) = state.check_reviewed_revision(req.checklist_revision) {
+        return api_error(StatusCode::CONFLICT, error.to_string());
+    }
+    // A human can explicitly accept this held report without checking it. This
+    // is a verdict on that report only, never a standing waiver on future work.
+    if waiver && !state.requires_human_verdict() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Only human review on a finished report may be waived here",
+        );
+    }
     if task.status != TaskStatus::InReview {
         return api_error(
             StatusCode::CONFLICT,
             format!("task `{task_id}` is {}, not in_review", task.status),
         );
     }
-    let state = d
-        .store
-        .task_state(&task_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let workspace = crate::members::task_workspace(&d.store, &task)
-        .unwrap_or_else(|| d.mission_control_root.clone());
+    let mut findings = findings;
+    if waiver {
+        findings.insert(
+            0,
+            "User explicitly waived review of this report.".to_owned(),
+        );
+    }
+    let workspace =
+        crate::members::task_workspace(&d.store, &task).unwrap_or_else(|| d.lead_root.clone());
     let ctx = crate::ToolContext::with_owner(workspace, "user")
         .unwrap_or_else(|_| crate::ToolContext::with_owner("/", "user").unwrap())
         .with_agent_id("user")
@@ -266,7 +285,7 @@ pub(super) async fn task_verdict(
         &state,
         approve,
         &findings,
-        "user",
+        crate::review_tools::VerdictBy::Human,
         chrono::Utc::now().to_rfc3339(),
     ) {
         Ok(done) => Json(serde_json::json!({
@@ -315,6 +334,8 @@ pub struct CoordinationMessageReq {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
 async fn list_tasks(State(d): State<Shared>, Query(q): Query<CoordinationTasksQuery>) -> Response {
@@ -389,26 +410,13 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
             "session_id must name a real session",
         );
     };
-    let Some(state) = crate::session::read_session_meta(&target_path) else {
+    if crate::session::read_session_meta(&target_path).is_none() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "session_id must name a real session",
         );
-    };
-    let session_id = crate::session::session_id_for_state_path(&target_path);
-    if mission_control::get_session(&d.mission_control_root, &session_id).is_err()
-        && let Err(error) = mission_control::create_session(
-            &d.mission_control_root,
-            &session_id,
-            state.title.as_deref().unwrap_or("Managed session"),
-            std::path::Path::new(&state.workspace),
-        )
-    {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("register managed session: {error}"),
-        );
     }
+    let session_id = crate::session::session_id_for_state_path(&target_path);
     let now = chrono::Utc::now().to_rfc3339();
     let id = req
         .id
@@ -428,6 +436,9 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
     }
     match d.store.create_task(&task) {
         Ok(()) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(error @ crate::store::StoreError::SessionAssigned { .. }) => {
+            api_error(StatusCode::CONFLICT, error.to_string())
+        }
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("create task: {error}"),
@@ -445,6 +456,16 @@ pub(super) fn task_with_sub_status(store: &crate::store::Store, task: &Task) -> 
     ) {
         map.extend(extra);
         map.extend(crate::task_state_tools::api_fields(store, task));
+        // The lease holder is the room's turn holder; `since` is unix seconds.
+        if let Ok(Some(lease)) = store.lease_of(&task.id) {
+            let since = chrono::DateTime::parse_from_rfc3339(&lease.acquired_at)
+                .map(|at| at.timestamp())
+                .unwrap_or(0);
+            map.insert(
+                "turn".into(),
+                serde_json::json!({"agent": lease.agent_id, "since": since}),
+            );
+        }
     }
     value
 }
@@ -511,7 +532,9 @@ pub(super) fn store_error(error: crate::store::StoreError) -> Response {
     use crate::store::StoreError;
     let code = match &error {
         StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => StatusCode::NOT_FOUND,
-        StoreError::AlreadyTerminal { .. }
+        StoreError::ChecklistConflict(_)
+        | StoreError::HumanReviewRequired(_)
+        | StoreError::AlreadyTerminal { .. }
         | StoreError::NotRetryable { .. }
         | StoreError::InvalidTransition { .. }
         | StoreError::NotRevisable { .. }
@@ -699,10 +722,13 @@ async fn transfer_task_lease(
         return api_error(StatusCode::BAD_REQUEST, "to_agent_id is required");
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let live_task = d.store.get_task(&task_id).ok().flatten().filter(|task| {
-        task.status == TaskStatus::InProgress
-            && crate::members::task_workspace(&d.store, task).is_some()
-    });
+    // An in-progress assignment always goes through the atomic turn handoff.
+    // A missing workspace may prevent seating a new worker; it must not
+    // downgrade the operation into changing the lease without the reporter.
+    let live_task = match d.store.get_task(&task_id) {
+        Ok(task) => task.filter(|t| t.status == TaskStatus::InProgress),
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let mut body = format!("Session lease transferred from {agent_id} to {to_agent}");
     let moved = match &live_task {
         Some(task) => {
@@ -790,7 +816,10 @@ pub(super) async fn post_message(
     Path(thread_id): Path<String>,
     Json(req): Json<CoordinationMessageReq>,
 ) -> Response {
-    let body = req.body.trim();
+    let body = match crate::attachments::resolve(&req.attachments) {
+        Ok(found) => crate::attachments::with_markers(&req.body, &found),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
     if body.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "body is required");
     }
@@ -814,7 +843,7 @@ pub(super) async fn post_message(
         };
         let roster = d.store.list_task_agents(&task.id).unwrap_or_default();
         if let Some(stranger) = to.iter().find(|a| {
-            **a != crate::mission_control::SESSION_ID
+            **a != crate::lead::SESSION_ID
                 && !roster
                     .iter()
                     .any(|m| m.agent_id == **a && m.removed_at.is_none())
@@ -826,10 +855,7 @@ pub(super) async fn post_message(
         }
         if crate::members::task_workspace(&d.store, &task).is_some() {
             crate::members::seat_holder(&d.store, &task);
-            for agent in to
-                .iter()
-                .filter(|a| **a != crate::mission_control::SESSION_ID)
-            {
+            for agent in to.iter().filter(|a| **a != crate::lead::SESSION_ID) {
                 if let Err(error) = crate::members::seat(&d.store, &task, agent, &now) {
                     return api_error(StatusCode::CONFLICT, error);
                 }
@@ -893,14 +919,37 @@ pub fn board_message_envelope_with_task(
         .get("body")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let mut digest = String::new();
-    if history.is_empty() {
-        digest.push_str("history: (start of the room)\n");
+    let mut envelope = crate::envelope::Envelope::new("coordination_board_message")
+        .attr("thread_id", &event.thread_id)
+        .attr("from_id", &event.actor_id)
+        .attr("from_kind", &event.actor_kind);
+    envelope = crate::coordination::typed::envelope_attrs(envelope, &event.payload);
+    let mut ledger_xml = None;
+    if let Some(t) = task {
+        envelope = envelope
+            .attr("task_id", &t.id)
+            .attr("task_title", &t.title)
+            .attr("task_status", t.status.to_string())
+            .child("task_plan", t.plan.trim());
+        // A ledger update's body already is the delta; the full ledger would bury it.
+        ledger_xml = ledger.filter(|l| !l.is_empty() && event.event_type != "task.state_updated");
+    }
+    let note = if event.event_type == "task.lease_transferred" {
+        "the turn on this task has passed to you; you may change files now."
     } else {
-        digest.push_str(&format!(
-            "history: last {} message(s), oldest first\n",
-            history.len()
-        ));
+        "a teammate posted on the shared task board; this isn't a turn in your own \
+         conversation. message.task replies on a task thread, message.send to the sender elsewhere."
+    };
+    envelope = envelope.child(
+        "note",
+        format!(
+            "{note} task.inspect shows the task's plan and roster; read.room has more than the recent history shown here."
+        ),
+    );
+    if history.is_empty() {
+        envelope = envelope.child("history", "(start of the room)");
+    } else {
+        let mut lines = String::new();
         for prior in history {
             let prior_body = one_line(
                 prior
@@ -909,53 +958,29 @@ pub fn board_message_envelope_with_task(
                     .and_then(|v| v.as_str())
                     .unwrap_or_default(),
             );
-            digest.push_str(&format!(
-                "  {} [{}] {}: {}\n",
+            lines.push_str(&format!(
+                "{} {}:{}: {}\n",
                 prior.sequence, prior.actor_kind, prior.actor_id, prior_body
             ));
         }
+        envelope = envelope.child_with(
+            "history",
+            &[
+                ("messages", history.len().to_string().as_str()),
+                ("order", "oldest first"),
+            ],
+            lines,
+        );
     }
-    let mut task_meta = String::new();
-    if let Some(t) = task {
-        task_meta.push_str(&format!(
-            "task_id: {}\ntask_title: {}\ntask_status: {}\n",
-            t.id, t.title, t.status
-        ));
-        if !t.plan.trim().is_empty() {
-            task_meta.push_str(&format!("task_plan:\n{}\n", t.plan.trim()));
-        }
-        // A ledger update's body already is the delta; the full ledger would bury it.
-        if let Some(ledger) =
-            ledger.filter(|l| !l.is_empty() && event.event_type != "task.state_updated")
-        {
-            task_meta.push_str(&format!("{ledger}\n"));
-        }
+    let rendered = envelope.child("body", body).render();
+    match ledger_xml {
+        Some(xml) => crate::envelope::insert_before_child(&rendered, "note", xml.trim()),
+        None => rendered,
     }
-    let note = if event.event_type == "task.lease_transferred" {
-        "the turn on this task has passed to you: it's yours to carry out here, and you may change files now."
-    } else {
-        "a teammate posted on the shared task board; this isn't a turn in your own \
-         conversation. If it needs your input or changes what you're doing, reply (post_task_coordination on a task thread, \
-         send_agent_message to the sender elsewhere) or act on it; if not, end your turn \
-         without a reply."
-    };
-    format!(
-        "[coordination_board_message]\nthread_id: {}\nfrom_id: {}\nfrom_kind: {}\n{tags}{task_meta}\
-         note: {note} inspect_task shows the task's plan and roster; only recent history is \
-         shown here, and read_coordination_thread has more.\n{history}body: {body}\n\
-         [/coordination_board_message]",
-        event.thread_id,
-        event.actor_id,
-        event.actor_kind,
-        tags = crate::coordination::typed::envelope_lines(&event.payload),
-        task_meta = task_meta,
-        history = digest,
-        body = body,
-    )
 }
 
-pub(super) fn should_wake_mission_control(actor_id: &str) -> bool {
-    actor_id != crate::mission_control::SESSION_ID
+pub(super) fn should_wake_lead(actor_id: &str) -> bool {
+    actor_id != crate::lead::SESSION_ID
 }
 
 /// Consecutive agent-to-agent messages after which a room stops waking anyone
@@ -976,7 +1001,7 @@ pub(super) fn room_over_budget(
     now: chrono::DateTime<chrono::Utc>,
     tokens: u64,
 ) -> Option<String> {
-    let mc = crate::mission_control::SESSION_ID;
+    let mc = crate::lead::SESSION_ID;
     let start = events
         .iter()
         .rposition(|e| {
@@ -1018,7 +1043,7 @@ pub(super) fn room_over_budget(
 /// Events that are recorded on the room but are not worth a turn for anyone.
 const QUIET_EVENTS: &[&str] = &["task.agent_assigned", "task.dispatched"];
 
-/// Events Mission Control already receives as a task notification; waking it
+/// Events Lead already receives as a task notification; waking it
 /// for the room post as well would deliver the same news twice.
 const NOTIFIED_EVENTS: &[&str] = &[
     "task.reported",
@@ -1049,7 +1074,7 @@ fn agent_chain_exhausted(
     let chatter = |e: &&CoordinationEvent| CHATTER_EVENTS.contains(&e.event_type.as_str());
     let kind = event.payload.get("kind").and_then(|v| v.as_str());
     if !chatter(&event)
-        || event.actor_id == crate::mission_control::SESSION_ID
+        || event.actor_id == crate::lead::SESSION_ID
         || urgency_of(&event.payload) == Urgency::Urgent
         || matches!(kind, Some("result" | "blocker" | "interrupt"))
     {
@@ -1067,7 +1092,7 @@ fn agent_chain_exhausted(
         .rev()
         .take_while(|e| {
             e.actor_kind != "human"
-                && e.actor_id != crate::mission_control::SESSION_ID
+                && e.actor_id != crate::lead::SESSION_ID
                 && chatter(e)
                 && after_human(e)
         })
@@ -1092,7 +1117,7 @@ pub(super) fn wake_targets(
     idle_agents: &[String],
     human_at: Option<&str>,
 ) -> Vec<WakeTarget> {
-    let mc = crate::mission_control::SESSION_ID;
+    let mc = crate::lead::SESSION_ID;
     let seats = roster.iter().any(|m| {
         m.removed_at.is_none() && m.work_session_id.as_deref().is_some_and(|s| !s.is_empty())
     });
@@ -1103,7 +1128,7 @@ pub(super) fn wake_targets(
     }
     let mut targets: Vec<WakeTarget> = Vec::new();
     if participants.is_empty() {
-        if should_wake_mission_control(&event.actor_id) {
+        if should_wake_lead(&event.actor_id) {
             targets.push(WakeTarget {
                 session: mc.to_string(),
                 inbox_agent: None,
@@ -1225,16 +1250,23 @@ pub(super) fn identity_overlay(d: &super::Daemon, agent_id: &str, session_id: &s
         return String::new();
     }
     let identity = crate::coordination::AgentHome::new(
-        crate::coordination::agents_root(&d.mission_control_root),
+        crate::coordination::agents_root(&d.lead_root),
         agent_id,
     )
-    .and_then(|home| home.read_identity());
+    .and_then(|home| crate::prompts::work_identity_at(&home));
     match identity {
         Ok(identity) => format!(
-            "[agent_identity]\nagent_id: {agent_id}\nYou are working this task as \
-             {agent_id} until the lease moves. This identity takes precedence over \
-             the one this session started with.\n\n{}\n[/agent_identity]\n",
-            identity.trim()
+            "{}\n",
+            crate::envelope::Envelope::new("agent_identity")
+                .attr("agent_id", agent_id)
+                .child(
+                    "note",
+                    format!(
+                        "You are working this task as {agent_id} until the lease moves. This identity takes precedence over the one this session started with."
+                    )
+                )
+                .child("identity", identity.trim())
+                .render()
         ),
         Err(error) => {
             eprintln!("[coordination] identity of `{agent_id}` unavailable: {error}");
@@ -1317,7 +1349,10 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
     }
     let room = crate::members::room_line(&roster);
     let ledger = task.as_ref().map(|t| {
-        let ledger = crate::task_state_tools::ledger_block(&d.store, t, false);
+        let mut ledger = crate::task_state_tools::ledger_block(&d.store, t, false);
+        if saved.event_type == "task.lease_transferred" {
+            ledger.push_str(&crate::task_state_tools::checklist_block(&d.store, t));
+        }
         if room.is_empty() {
             ledger
         } else {
@@ -1337,10 +1372,12 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         let from_human = saved.actor_kind == "human";
         let envelope = match incoming {
             Some(agent_id) if target.inbox_agent.is_none() => {
-                format!(
-                    "{}{envelope}",
-                    identity_overlay(d, agent_id, &target.session)
-                )
+                let overlay = identity_overlay(d, agent_id, &target.session);
+                if overlay.trim().is_empty() {
+                    envelope.clone()
+                } else {
+                    crate::envelope::insert_before_child(&envelope, "note", overlay.trim())
+                }
             }
             _ => envelope.clone(),
         };

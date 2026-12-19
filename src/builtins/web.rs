@@ -24,7 +24,7 @@ impl Tool for WebSearchTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "web_search".to_string(),
-            description: "Search the web (via Exa) for anything beyond the local workspace — current events, library/API docs, error messages, release notes, best practices. Returns ranked results with title, URL, publish date, and a text snippet from each page. Use a focused natural-language query.".to_string(),
+            description: "Search the web (via Exa) for anything beyond the local workspace: current events, library/API docs, error messages, release notes, best practices. Returns ranked results with title, URL, publish date, and a text snippet from each page. Use a focused natural-language query.".to_string(),
             input_schema: object_schema(
                 json!({
                     "query": {
@@ -131,7 +131,7 @@ impl Tool for WebReadTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "web_read".to_string(),
-            description: "Fetch and read the full text of a specific web page by URL (via Exa) — use after web_search to read a result in depth, or to read any known URL (docs page, issue, article). Returns the page's extracted text.".to_string(),
+            description: "Fetch and read the full text of a specific web page by URL (via Exa). Use after web_search to read a result in depth, or to read any known URL (docs page, issue, article). Returns the page's extracted text.".to_string(),
             input_schema: object_schema(
                 json!({
                     "url": {
@@ -201,7 +201,7 @@ impl Tool for WebReadTool {
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default();
             return Ok(ToolResult::error(format!(
-                "no content returned for `{}` — the page may be unreachable or blocked.{reason}",
+                "no content returned for `{}`; the page may be unreachable or blocked.{reason}",
                 args.url
             )));
         };

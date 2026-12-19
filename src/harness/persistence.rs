@@ -45,18 +45,36 @@ impl CodingHarness {
             state.history_rewritten = true;
         }
         repair_unanswered_tool_events(&mut state.events, 0);
+        // The process-local approval receiver was lost on restart. Preserve
+        // persisted questions, but don't leave the queue behind a tool call
+        // that is already interrupted and can no longer be approved.
+        let abandoned_approval = state.status == HarnessStatus::WaitingForInput
+            && state.pending_question.is_none()
+            && matches!(
+                state.why.as_ref(),
+                Some(StatusWhy::Approval | StatusWhy::Vault)
+            );
+        if abandoned_approval {
+            self.record_outdated_approval(&mut state, "system", "restart");
+            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Restarted));
+        } else if Self::has_pending_approval_event(&state)
+            && state.status != HarnessStatus::WaitingForInput
+        {
+            self.record_outdated_approval(&mut state, "human", "app");
+        }
         if let Some(request) = initial_request
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
         {
-            state.status = HarnessStatus::Running;
+            self.record_outdated_question(&mut state, "human", "app");
+            transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
-            state.messages.push(HarnessMessage::User {
-                content: request.clone(),
-            });
+            state.messages.push(HarnessMessage::user(request.clone()));
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
+            self.persist_state(&mut state).await?;
+        } else if abandoned_approval {
             self.persist_state(&mut state).await?;
         }
         Ok(state)
@@ -93,31 +111,24 @@ impl CodingHarness {
             content: seeded_system,
         }];
         let mut events = Vec::new();
-        let (status, title) = match request.as_ref() {
+        let (running, title) = match request.as_ref() {
             Some(text) => {
-                messages.push(HarnessMessage::User {
-                    content: text.clone(),
-                });
+                messages.push(HarnessMessage::user(text.clone()));
                 events.push(HarnessEvent::UserInput { text: text.clone() });
-                (HarnessStatus::Running, Some(text.clone()))
+                (true, Some(text.clone()))
             }
-            None => (HarnessStatus::Idle, None),
+            None => (false, None),
         };
         let title = self.config.session_title.clone().or(title);
         let mut state = HarnessState {
             version: 1,
-            status,
+            status: HarnessStatus::Idle,
             created_at: now.clone(),
             updated_at: now.clone(),
             workspace: self.context.workspace_root().display().to_string(),
             title,
-            goal: None,
             compacting: false,
-            turn_started_at: if matches!(status, HarnessStatus::Running) {
-                Some(now.clone())
-            } else {
-                None
-            },
+            turn_started_at: running.then(|| now.clone()),
             compacting_started_at: None,
             watches: Vec::new(),
             messages,
@@ -131,6 +142,7 @@ impl CodingHarness {
             } else {
                 ApprovalMode::Auto
             },
+            allow_rules: Vec::new(),
             total_tokens: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -146,7 +158,12 @@ impl CodingHarness {
             events_rewritten: false,
             compactions: 0,
             reflected_events: Some(0),
+            why: None,
+            transitions: Vec::new(),
         };
+        if running {
+            transition(&mut state, HarnessStatus::Running, None);
+        }
         self.persist_state(&mut state).await?;
         if request.is_some() {
             self.bump_activity();
@@ -195,9 +212,11 @@ impl CodingHarness {
     /// The memory repos this session reads and writes, most general first. A
     /// lane shares its parent session's memory.
     pub(super) fn memory_scopes(&self) -> Vec<crate::memory::MemoryRepo> {
-        let agent = self.context.agent_id().map(str::to_string).or_else(|| {
-            (self.context.owner() == "mission_control").then(|| "mission-control".to_string())
-        });
+        let agent = self
+            .context
+            .agent_id()
+            .map(str::to_string)
+            .or_else(|| (self.context.owner() == "lead").then(|| "lead".to_string()));
         let workspace = self.context.workspace_root();
         let project = !workspace.starts_with(crate::config::snippet_home());
         let mut repos = crate::memory::scopes_for(project.then_some(workspace), agent.as_deref());
@@ -230,7 +249,7 @@ impl CodingHarness {
         }
         format!(
             "{prompt}{guidance}\n\n{}",
-            crate::memory::render_prompt(&self.memory_scopes())
+            crate::memory::render_for_seat(&self.memory_scopes(), self.config.seat_role)
         )
     }
 
@@ -271,6 +290,25 @@ impl CodingHarness {
         let workspace = self.context.workspace_root().display().to_string();
         let key = crate::config::workspace_key(self.context.workspace_root());
         let title = state.title.clone();
+        if state.why == Some(StatusWhy::TurnEnd)
+            && state
+                .transitions
+                .iter()
+                .any(|c| c.from == HarnessStatus::Running)
+        {
+            let since = match state
+                .transitions
+                .iter()
+                .rev()
+                .find(|c| c.to == HarnessStatus::Running)
+            {
+                Some(change) => Some(change.at.clone()),
+                None => store.last_entered(&id, "running").ok().flatten(),
+            };
+            if since.is_some_and(|since| store.reported_since(&id, &since).unwrap_or(false)) {
+                transition(state, HarnessStatus::Idle, Some(StatusWhy::Reported));
+            }
+        }
         let status = crate::session::status_str(state.status);
         let scalar = scalar_json_in_place(state).map_err(ToolError::msg)?;
         let now = state.updated_at.clone();
@@ -298,6 +336,9 @@ impl CodingHarness {
                 )
             })
             .await?;
+            if !state.transitions.is_empty() {
+                on_busy(|| store.append_session_transitions(&id, &state.transitions)).await?;
+            }
 
             let messages_rewritten = state.history_rewritten
                 || self
@@ -336,6 +377,7 @@ impl CodingHarness {
                     .await?;
                 }
             }
+            let mut has_new_decision = false;
             if events_rewritten {
                 on_busy(|| store.replace_conversation_events(&id, &state.events, &now)).await?;
             } else {
@@ -351,17 +393,31 @@ impl CodingHarness {
                                 | HarnessEvent::AssistantText { .. }
                         )
                     });
+                    has_new_decision = state.events[from..]
+                        .iter()
+                        .any(|e| matches!(e, HarnessEvent::Decision { .. }));
                     on_busy(|| store.append_conversation_events(&id, &state.events[from..], &now))
                         .await?;
                 }
+            }
+            if let Some((run_id, status, summary)) = crate::recurring::settled_attempt(state) {
+                let at = Utc::now().timestamp();
+                on_busy(|| store.settle_recurring_attempt(run_id, &id, status, Some(&summary), at))
+                    .await?;
+            }
+            if has_new_decision {
+                crate::session::emit_device_event(serde_json::json!({
+                    "kind": "session_decision",
+                    "session": id,
+                }));
             }
             if active {
                 let ts = Utc::now().timestamp();
                 let _ = on_busy(|| store.set_session_last_active(&id, ts)).await;
             }
-            // Only Mission Control's session is a user thread; other agents' previews come from DMs.
+            // Only Lead's session is a user thread; other agents' previews come from DMs.
             if let Some(text) = turn_text
-                && id == crate::mission_control::SESSION_ID
+                && id == crate::lead::SESSION_ID
             {
                 let _ =
                     store.note_agent_last_message(&id, &text, &Utc::now().to_rfc3339(), "agent");
@@ -372,6 +428,7 @@ impl CodingHarness {
 
         match result {
             Ok(()) => {
+                state.transitions.clear();
                 self.written_messages
                     .store(state.messages.len(), std::sync::atomic::Ordering::Release);
                 self.written_events
@@ -381,12 +438,16 @@ impl CodingHarness {
                 // Park any work a dead session was doing. Done AFTER the write,
                 // so the parked state never contradicts what the store holds.
                 crate::session::park_failed_session_work(&id, &prev_status, state);
+                if prev_status != "running" && status == "running" {
+                    let _ = store.resume_limit_blocked(&id, &now);
+                }
                 if prev_status == "running" && status != "running" {
                     let had_waiting = !state.human_waiting.is_empty();
                     crate::serve::relay_desk_reply(&store, &id, state);
                     if status == "waiting_for_input" && state.pending_question.is_some() {
                         crate::serve::relay_question(&store, &id, state);
                     }
+                    crate::serve::relay_stop(&store, &id, &status, state);
                     // The scalar written above still carries the wait; left there, a
                     // restart reads it and announces a reply that already went out.
                     if had_waiting
@@ -412,6 +473,7 @@ impl CodingHarness {
                     &id,
                     &prev_status,
                     &status,
+                    state.why.as_ref(),
                     title.as_deref(),
                     &workspace,
                     &state
@@ -421,6 +483,9 @@ impl CodingHarness {
                         .map(|lane| lane.title.clone())
                         .collect::<Vec<_>>(),
                 );
+                if !matches!(status.as_str(), "running" | "waiting_for_input") {
+                    crate::serve::handoff::apply_pending_handoff_if_due(&id);
+                }
                 Ok(())
             }
             Err(error) => Err(ToolError::msg(format!("persist session: {error}"))),

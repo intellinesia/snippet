@@ -165,13 +165,29 @@ pub fn exhausted_until(snapshot: &RateLimitSnapshot) -> Option<i64> {
         .max()
 }
 
+fn settle_mark(mark: Option<i64>, snapshot: &RateLimitSnapshot) -> Option<i64> {
+    if let Some(until) = exhausted_until(snapshot) {
+        return Some(until);
+    }
+    let latest_reset = [snapshot.primary.as_ref(), snapshot.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|w| w.resets_at > now())
+        .map(|w| w.resets_at)
+        .max();
+    match (mark, latest_reset) {
+        (Some(mark), Some(latest)) if mark > latest => None,
+        _ => mark,
+    }
+}
+
 pub fn record_usage(provider: &str, id: &str, snapshot: &RateLimitSnapshot) {
     edit(provider, |pool| {
         pool.usage.insert(id.to_string(), snapshot.clone());
-        if let Some(until) = exhausted_until(snapshot) {
-            let slot = pool.limited.entry(id.to_string()).or_insert(until);
-            *slot = (*slot).max(until);
-        }
+        match settle_mark(pool.limited.get(id).copied(), snapshot) {
+            Some(until) => pool.limited.insert(id.to_string(), until),
+            None => pool.limited.remove(id),
+        };
     });
 }
 
@@ -180,21 +196,18 @@ pub fn usage(provider: &str, id: &str) -> Option<RateLimitSnapshot> {
 }
 
 pub fn reset_for(provider: &str, id: &str, hint: Option<i64>) -> i64 {
-    if let Some(at) = hint.filter(|at| *at > now()) {
-        return at;
-    }
     let snapshot = usage(provider, id);
-    if let Some(at) = snapshot.as_ref().and_then(exhausted_until) {
-        return at;
+    let exhausted = snapshot.as_ref().and_then(exhausted_until);
+    match (hint.filter(|at| *at > now()), exhausted) {
+        (Some(hint), Some(at)) => hint.min(at),
+        (Some(at), None) | (None, Some(at)) => at,
+        (None, None) => crate::routing::reset_from(snapshot.as_ref()),
     }
-    crate::routing::reset_from(snapshot.as_ref())
 }
 
 pub fn rotate(provider: &str, from: &str, until: i64) -> Option<String> {
     let next = edit(provider, |pool| {
-        let until = until.max(now() + 60);
-        let slot = pool.limited.entry(from.to_string()).or_insert(until);
-        *slot = (*slot).max(until);
+        pool.limited.insert(from.to_string(), until.max(now() + 60));
         let ids = ids_in(provider, pool);
         ids.into_iter()
             .find(|id| id != from && limited_in(pool, id).is_none())
@@ -226,6 +239,19 @@ pub fn label(provider: &str, id: &str) -> String {
     format!("Account {position}")
 }
 
+fn current_usage(mut snapshot: RateLimitSnapshot) -> RateLimitSnapshot {
+    for window in [snapshot.primary.as_mut(), snapshot.secondary.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        if window.resets_at > 0 && window.resets_at <= now() {
+            window.used_percent = 0.0;
+            window.resets_at = 0;
+        }
+    }
+    snapshot
+}
+
 pub fn list(provider: &str) -> Vec<AccountView> {
     let current = active(provider);
     let pool = load(provider);
@@ -235,7 +261,7 @@ pub fn list(provider: &str) -> Vec<AccountView> {
             label: label(provider, &id),
             active: current.as_deref() == Some(id.as_str()),
             limited_until: limited_in(&pool, &id),
-            usage: pool.usage.get(&id).cloned(),
+            usage: pool.usage.get(&id).cloned().map(current_usage),
             id,
         })
         .collect()
@@ -299,6 +325,18 @@ pub fn remove(provider: &str, id: &str) -> Result<(), String> {
 
 pub fn set_order(provider: &str, order: Vec<String>) {
     edit(provider, |pool| pool.order = order);
+}
+
+/// Puts `id` first and forgets its recorded limit, so the user can retry an
+/// account whose limit was reset early; a real limit is re-recorded on the next call.
+pub fn make_primary(provider: &str, id: &str) {
+    edit(provider, |pool| {
+        let mut order = ids_in(provider, pool);
+        order.retain(|x| x != id);
+        order.insert(0, id.to_string());
+        pool.order = order;
+        pool.limited.remove(id);
+    });
 }
 
 pub fn set_label(provider: &str, id: &str, label: &str) {
@@ -379,6 +417,37 @@ mod tests {
         assert_eq!(id.len(), 8);
         let err = remove("devin", MAIN).unwrap_err();
         assert!(err.contains("Devin") && err.contains("`devin`"), "{err}");
+    }
+
+    #[test]
+    fn fresh_usage_settles_limit_marks() {
+        use crate::llm::RateLimitWindow;
+        let t = now();
+        let snap = |five: f64, week: f64| RateLimitSnapshot {
+            primary: Some(RateLimitWindow {
+                used_percent: five,
+                window_minutes: 300,
+                resets_at: t + 3_600,
+            }),
+            secondary: Some(RateLimitWindow {
+                used_percent: week,
+                window_minutes: 10_080,
+                resets_at: t + 86_400,
+            }),
+            label: None,
+        };
+        let billing = t + 30 * 86_400;
+        assert_eq!(settle_mark(Some(billing), &snap(1.0, 26.0)), None);
+        assert_eq!(
+            settle_mark(Some(billing), &snap(100.0, 26.0)),
+            Some(t + 3_600)
+        );
+        assert_eq!(settle_mark(Some(t + 600), &snap(1.0, 26.0)), Some(t + 600));
+        assert_eq!(settle_mark(None, &snap(100.0, 100.0)), Some(t + 86_400));
+        assert_eq!(
+            settle_mark(Some(billing), &RateLimitSnapshot::default()),
+            Some(billing)
+        );
     }
 
     #[test]

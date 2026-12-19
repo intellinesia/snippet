@@ -298,8 +298,12 @@ pub fn seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Result<Str
     let profile = task
         .profile
         .clone()
-        .or_else(|| store.agent_profile(agent_id).ok().flatten())
+        // The owner agent's profile applies by precedence, so it is not copied
+        // in as a pin; the seat would then stop following the agent's changes.
         .or_else(|| {
+            if store.agent_profile(agent_id).ok().flatten().is_some() {
+                return None;
+            }
             store
                 .get_session_row(&task.session_id)
                 .ok()
@@ -346,26 +350,38 @@ pub fn pass_turn(
     handover: &Handover,
     now: &str,
 ) -> Result<Passed, String> {
+    if handover.task_id != task.id || handover.to_agent != to {
+        return Err("Handover no longer matches its task or addressee.".into());
+    }
     seat_holder(store, task);
+    let lease = store
+        .lease_of(&task.id)
+        .map_err(|e| e.to_string())?
+        .filter(|l| l.agent_id == handover.from_agent)
+        .ok_or_else(|| "The outgoing agent no longer holds this task.".to_string())?;
     let session = seat(store, task, to, now)?;
     let workspace = task_workspace(store, task);
+    let previous = store.open_turn_of(&task.id).map_err(|e| e.to_string())?;
     let (files, commits) = workspace
         .as_deref()
-        .map(|w| close_turn(store, task, w, now))
+        .zip(previous.as_ref())
+        .map(|(w, t)| attributed(store, t, w))
         .unwrap_or_default();
-    store.create_handoff(handover).map_err(|e| e.to_string())?;
-    store
-        .ack_handoff(&task.id, to, now)
-        .map_err(|e| e.to_string())?;
     let snap = workspace
         .as_deref()
         .map(|w| serde_json::to_string(&snapshot(w)).unwrap_or_default())
         .unwrap_or_default();
-    let _ = store.open_turn(&task.id, to, &session, &snap, now);
     store
-        .update_task_in(&task.id, now, |t| {
-            t.reporting_session = Some(session.clone())
-        })
+        .commit_work_pass(
+            handover,
+            &session,
+            lease.fencing_token,
+            previous.map(|t| t.id),
+            &files,
+            &commits,
+            &snap,
+            now,
+        )
         .map_err(|e| e.to_string())?;
     Ok(Passed {
         session,
@@ -375,7 +391,7 @@ pub fn pass_turn(
 }
 
 /// Release one agent's seat on a task: the seat goes inactive, its open turn
-/// closes and the lease follows the roster. `false` when it held no live seat.
+/// closes. `false` when it held no live seat.
 pub fn release_seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Result<bool, String> {
     if !store
         .release_task_agent_seat(&task.id, agent_id)
@@ -384,10 +400,52 @@ pub fn release_seat(store: &Store, task: &Task, agent_id: &str, now: &str) -> Re
         return Ok(false);
     }
     close_open_turn_for(store, task, Some(agent_id), now);
-    store
-        .sync_task_lease(&task.id, now)
-        .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The user took `session` back: every seat holding the turn from it is parked,
+/// its open turn closes. Returns the parked tasks.
+pub fn park_seats_in(store: &Store, session: &str, now: &str) -> Vec<String> {
+    let mut parked = Vec::new();
+    for seat in store.live_task_seats().unwrap_or_default() {
+        if seat.status != "active" {
+            continue;
+        }
+        let Ok(Some(task)) = store.get_task(&seat.task_id) else {
+            continue;
+        };
+        let seat_session = seat
+            .work_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&task.session_id);
+        if task.status.is_terminal() || seat_session != session {
+            continue;
+        }
+        if !store
+            .park_task_agent_seat(&task.id, &seat.agent_id)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        close_open_turn_for(store, &task, Some(&seat.agent_id), now);
+        crate::review_tools::room_event(
+            store,
+            &task,
+            "task.seat_parked",
+            "user",
+            "user",
+            serde_json::json!({
+                "body": format!("{}'s seat is parked: the user took over the session.", seat.agent_id),
+                "task_id": task.id,
+                "agent_id": seat.agent_id,
+                "session": session,
+            }),
+            now,
+        );
+        parked.push(task.id.clone());
+    }
+    parked
 }
 
 /// Release every live seat on a task — for terminal work, where nothing should
@@ -408,7 +466,6 @@ pub fn release_all_seats(store: &Store, task: &Task, now: &str) -> usize {
         }
     }
     close_open_turn_for(store, task, None, now);
-    let _ = store.sync_task_lease(&task.id, now);
     released
 }
 
@@ -435,37 +492,36 @@ fn close_open_turn_for(store: &Store, task: &Task, agent: Option<&str>, now: &st
 /// reader can tell what the member said from what actually moved.
 pub fn handover_body(handover: &Handover, passed: &Passed) -> String {
     let mut body = format!(
-        "{} passed the turn to {}.\nDone: {}{}\nRisks: {}",
-        handover.from_agent,
-        handover.to_agent,
-        handover.done,
-        if handover.next.is_empty() {
-            String::new()
-        } else {
-            format!("\nNext: {}", handover.next)
-        },
-        if handover.risks.is_empty() {
-            "none stated"
-        } else {
-            &handover.risks
-        },
+        "{} passed the turn to {}.",
+        handover.from_agent, handover.to_agent
     );
-    if !handover.files.is_empty() {
-        body.push_str(&format!("\nLook at: {}", handover.files.join(", ")));
-    }
-    body.push_str(&format!(
-        "\nChanged in that turn (measured): {}",
-        if passed.files.is_empty() {
+
+    // Use the fields the author supplied, without reflowing their Markdown.
+    let mut section = |label: &str, text: &str| {
+        if text.trim().is_empty() {
+            return;
+        }
+        if text.contains('\n') {
+            body.push_str(&format!("\n\n**{label}**\n\n{text}"));
+        } else {
+            body.push_str(&format!("\n\n**{label}:** {text}"));
+        }
+    };
+    section("Next", &handover.next);
+    section("Done", &handover.done);
+    section("Risks", &handover.risks);
+    section("Look at", &handover.files.join(", "));
+    section(
+        "Changed in that turn (measured)",
+        &if passed.files.is_empty() {
             "nothing".to_string()
         } else {
             passed.files.join(", ")
-        }
-    ));
-    if !passed.commits.is_empty() {
-        body.push_str(&format!("\nCommits: {}", passed.commits.join("; ")));
-    }
+        },
+    );
+    section("Commits", &passed.commits.join("; "));
     body.push_str(&format!(
-        "\nIt is {}'s turn. When your part is done, pass_turn to whoever goes next, or report_mission_task if the work is finished.",
+        "\n\nIt is {}'s turn. When your part is done, task.pass to whoever goes next, or task.report if the work is finished.",
         handover.to_agent
     ));
     body

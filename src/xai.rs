@@ -251,6 +251,8 @@ impl XaiModel {
         let url = self.responses_url();
         let max_attempts = self.config.inner.max_retries.saturating_add(1).max(1);
         let mut last_error = String::new();
+        let mut last_status: Option<u16> = None;
+        let mut last_code: Option<String> = None;
         let mut fatal = false;
         let mut refreshed = false;
         let mut attempts = 0u32;
@@ -303,6 +305,8 @@ impl XaiModel {
                                 if !e.retryable() {
                                     return Err(e);
                                 }
+                                last_status = e.http_status();
+                                last_code = e.provider_code().map(str::to_string);
                                 last_error = e.to_string();
                                 if attempt == max_attempts {
                                     break;
@@ -346,6 +350,8 @@ impl XaiModel {
                     let retry_after = retry_after_delay(response.headers().get(RETRY_AFTER));
                     let text = response.text().await.unwrap_or_default();
                     last_error = crate::llm::humanize_http_error(status, &text);
+                    last_status = Some(status.as_u16());
+                    last_code = crate::llm::provider_error_code(&text);
                     if self.config.inner.oauth_xai
                         && crate::accounts::is_limit_response(status, &text, None, retry_after)
                         && let Some(from) = self.account.clone()
@@ -380,6 +386,8 @@ impl XaiModel {
                 }
                 Err(error) => {
                     last_error = crate::llm::humanize_transport_error(&error);
+                    last_status = None;
+                    last_code = None;
                     if !is_retryable_transport_error(&error) {
                         fatal = true;
                         break;
@@ -401,10 +409,16 @@ impl XaiModel {
         if let Some(sink) = sink.as_ref() {
             StreamBuffer::clear(sink);
         }
-        Err(ToolError::model_request(
-            crate::llm::final_model_error(&last_error, attempts),
-            !fatal,
-        ))
+        let message = crate::llm::final_model_error(&last_error, attempts);
+        Err(match last_status {
+            Some(status) => ToolError::model_http(status, last_code, message, !fatal),
+            None => ToolError::ModelRequest {
+                message,
+                retryable: !fatal,
+                status: None,
+                code: last_code,
+            },
+        })
     }
 }
 
@@ -432,7 +446,7 @@ fn build_responses_request(
                 instructions = content.clone();
                 if config.x_search {
                     instructions.push_str(
-                        "\n\nYou have `search_x` for X (Twitter): it searches posts, accounts and threads live and returns each post's author, time, status URL and text. Call it whenever you need anything from X, including recent posts in a time window; never assume X search is unavailable. Use `web_search` for the open web, and browser tools only for logged-in sites.",
+                        "\n\nYou have `search_x` for X (Twitter): it searches posts, accounts and threads live and returns each post's author, time, status URL and text. Call it whenever you need anything from X, including recent posts in a time window; never assume X search is unavailable. Use `web.search` for the open web, and browser tools only for logged-in sites.",
                     );
                 }
             }
@@ -441,7 +455,7 @@ fn build_responses_request(
                     message_item("user", text)
                 });
             }
-            HarnessMessage::User { content } => {
+            HarnessMessage::User { content, .. } => {
                 input.push(message_item("user", content));
             }
             HarnessMessage::Assistant {
@@ -481,12 +495,12 @@ fn build_responses_request(
                 if tool_call_id.is_empty() {
                     input.push(message_item(
                         "user",
-                        &format!("[tool_result]\ntool = \"{tool_name}\"\noutput = {output}\n[/tool_result]"),
+                        &crate::harness::tool_result_envelope(tool_name, &output),
                     ));
                 } else if !seen_calls.contains(tool_call_id) {
                     input.push(message_item(
                         "user",
-                        &format!("[tool_result {tool_name}]\n{output}\n[/tool_result]"),
+                        &crate::harness::tool_result_envelope(tool_name, &output),
                     ));
                 } else {
                     input.push(json!({
@@ -508,10 +522,10 @@ fn build_responses_request(
                     }
                 }
             }
-            HarnessMessage::Summary { kind, content } => {
+            HarnessMessage::Summary { kind, content, .. } => {
                 input.push(message_item(
                     "user",
-                    &format!("[summary:{kind}]\n{content}\n[/summary]"),
+                    &crate::harness::summary_envelope(kind, content),
                 ));
             }
         }
@@ -804,7 +818,14 @@ fn parse_responses_value(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        return Err(ToolError::model_request(format!("xAI: {err}"), false));
+        return Err(ToolError::ModelRequest {
+            message: format!("xAI: {err}"),
+            retryable: false,
+            status: None,
+            code: value
+                .pointer("/error")
+                .and_then(crate::llm::provider_error_code_value),
+        });
     }
 
     let mut text = String::new();
@@ -930,6 +951,7 @@ async fn parse_responses_sse(
         std::collections::HashMap::new();
     let mut usage: Option<TokenUsage> = None;
     let mut failure: Option<String> = None;
+    let mut failure_code: Option<String> = None;
     let mut incomplete = false;
     let mut citations: Option<Value> = None;
     let mut used_server_tools = false;
@@ -942,8 +964,17 @@ async fn parse_responses_sse(
             return;
         };
 
-        // Catch top-level error object (xAI error envelope)
-        if let Some(err) = chunk.pointer("/error/message").and_then(Value::as_str) {
+        // Catch top-level error object or Responses `type: "error"` event
+        if let Some(err) = chunk
+            .pointer("/error/message")
+            .or_else(|| {
+                (chunk.get("type").and_then(Value::as_str) == Some("error"))
+                    .then(|| chunk.get("message"))
+                    .flatten()
+            })
+            .and_then(Value::as_str)
+        {
+            failure_code = crate::llm::sse_error_code(&chunk);
             failure = Some(err.to_string());
             return;
         }
@@ -1192,6 +1223,7 @@ async fn parse_responses_sse(
                 if chunk.get("type").and_then(Value::as_str) == Some("response.incomplete") {
                     incomplete = true;
                 }
+                failure_code = crate::llm::sse_error_code(&chunk);
                 failure = chunk
                     .pointer("/response/error/message")
                     .and_then(Value::as_str)
@@ -1259,10 +1291,14 @@ async fn parse_responses_sse(
     }
 
     if let Some(err) = failure
-        && text.is_empty()
-        && calls.is_empty()
+        && (!incomplete || (text.is_empty() && calls.is_empty()))
     {
-        return Err(ToolError::model_request(format!("xAI: {err}"), false));
+        return Err(ToolError::ModelRequest {
+            message: format!("xAI: {err}"),
+            retryable: false,
+            status: None,
+            code: failure_code,
+        });
     }
 
     Ok(ModelOutput {
@@ -1313,9 +1349,7 @@ mod tests {
     fn request_includes_x_search_and_function_tools() {
         let body = build_responses_request(
             &cfg(true),
-            &[HarnessMessage::User {
-                content: "what's on X?".into(),
-            }],
+            &[HarnessMessage::user("what's on X?".into())],
             &sample_tools(),
             false,
         );
@@ -1330,9 +1364,7 @@ mod tests {
     fn request_omits_x_search_when_disabled() {
         let body = build_responses_request(
             &cfg(false),
-            &[HarnessMessage::User {
-                content: "hi".into(),
-            }],
+            &[HarnessMessage::user("hi".into())],
             &sample_tools(),
             false,
         );
@@ -1368,6 +1400,19 @@ mod tests {
         let text = out.content_text.unwrap();
         assert!(text.contains("done"));
         assert!(text.contains("https://x.com/status/1"));
+
+        // A server-only response still returns its answer, but no local call.
+        let value = json!({
+            "status": "completed",
+            "output": [
+                {"type": "x_search_call", "id": "xs_1", "status": "completed"},
+                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
+            ]
+        });
+        let out = parse_responses_value(&value, None).expect("parse");
+        assert!(out.calls.is_empty());
+        assert!(out.used_server_tools);
+        assert_eq!(out.content_text.as_deref(), Some("answer"));
     }
 
     const X_SEARCH_ALIASES: [&str; 4] = [
@@ -1442,21 +1487,6 @@ mod tests {
     }
 
     #[test]
-    fn parser_sets_used_server_tools_for_x_search_call() {
-        let value = json!({
-            "status": "completed",
-            "output": [
-                {"type": "x_search_call", "id": "xs_1", "status": "completed"},
-                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
-            ]
-        });
-        let out = parse_responses_value(&value, None).expect("parse");
-        assert!(out.calls.is_empty());
-        assert!(out.used_server_tools);
-        assert_eq!(out.content_text.as_deref(), Some("answer"));
-    }
-
-    #[test]
     fn parser_filters_non_x_server_calls_from_client_calls() {
         let value = json!({
             "output": [
@@ -1520,9 +1550,7 @@ mod tests {
     fn request_omits_tool_choice_when_tools_empty() {
         let body = build_responses_request(
             &cfg(false),
-            &[HarnessMessage::User {
-                content: "hi".into(),
-            }],
+            &[HarnessMessage::user("hi".into())],
             &[],
             false,
         );

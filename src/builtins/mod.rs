@@ -1,6 +1,5 @@
 pub mod fs;
 pub mod process;
-pub mod read_only_shell;
 pub mod shell_search;
 pub mod skills;
 pub mod web;
@@ -15,12 +14,16 @@ use crate::tools::{ToolError, ToolRegistry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Schema text for the optional `reason` argument on approval-gated tools.
+pub const REASON_DESCRIPTION: &str = "One short sentence on why this is needed; shown on the user's approval card when the session asks before acting.";
+
 pub fn coding_tools(exa_api_key: Option<String>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.insert(BashTool);
     registry.insert(ChangeFilesTool);
     registry.insert(ViewImageTool);
     registry.insert(ManageProcessTool);
+    crate::canvas::add_canvas_tools(&mut registry);
     // Skill tools only when the user actually has skills installed — otherwise they
     // are dead weight in every prompt's tool list.
     if !crate::skills::discover().is_empty() {

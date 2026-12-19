@@ -9,18 +9,396 @@ use crate::coordination::{
 use crate::llm::NativeToolDefinition;
 use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
 
+#[derive(Deserialize)]
+struct OpenThreadTrackArgs {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    check_in: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    request_key: Option<String>,
+    #[serde(default)]
+    review_id: Option<String>,
+    #[serde(default)]
+    require_artifact_delivery: bool,
+    #[serde(default)]
+    ids: Vec<String>,
+}
+pub struct OpenThreadTrack;
+#[async_trait]
+impl Tool for OpenThreadTrack {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_track".into(),
+            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
+            input_schema: schema(
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Keep a file request open until present.share delivers the exact version here"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                &[],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadTrackArgs = serde_json::from_value(args)?;
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        if ctx.lane_origin().is_some() {
+            return Ok(ToolResult::error("lanes cannot manage Open Threads"));
+        }
+        if let Some(review_id) = a.review_id.as_deref() {
+            if a.title.is_some()
+                || a.detail.is_some()
+                || a.check_in.is_some()
+                || a.message_id.is_some()
+                || a.request_key.is_some()
+                || a.require_artifact_delivery
+            {
+                return Ok(ToolResult::error(
+                    "review acceptance is exclusive: pass only review_id and ids",
+                ));
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            return match ctx
+                .store()
+                .and_then(|s| s.accept_loose_end_review(owner, review_id, &a.ids, &now))
+            {
+                Ok(outcomes) => Ok(ToolResult::success(json!({
+                    "review_id": review_id,
+                    "settled": true,
+                    "outcomes": outcomes,
+                }))),
+                Err(e) => Ok(ToolResult::error(e.to_string())),
+            };
+        }
+        if !a.ids.is_empty() {
+            return Ok(ToolResult::error("ids require review_id"));
+        }
+        let Some(title) = a.title.as_deref().filter(|title| !title.trim().is_empty()) else {
+            return Ok(ToolResult::error("title is required"));
+        };
+        if a.require_artifact_delivery {
+            desk_agent(ctx)?;
+            if a.message_id.is_none() {
+                return Ok(ToolResult::error(
+                    "artifact delivery tracking requires the original human message_id",
+                ));
+            }
+        }
+        if a.message_id.is_none() && a.request_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+            return Ok(ToolResult::error(
+                "originless Open Threads require a stable request_key",
+            ));
+        }
+        let key = a.request_key.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = chrono::Utc::now().to_rfc3339();
+        match ctx.store().and_then(|s| {
+            if let Some(message_id) = a.message_id.as_deref() {
+                s.track_open_thread_origin_with_delivery(
+                    owner,
+                    title,
+                    a.detail.as_deref(),
+                    message_id,
+                    &key,
+                    &now,
+                    a.check_in.as_deref(),
+                    a.require_artifact_delivery,
+                )
+            } else {
+                s.track_open_thread_with_check(
+                    owner,
+                    title,
+                    a.detail.as_deref(),
+                    None,
+                    None,
+                    &now,
+                    &key,
+                    a.check_in.as_deref(),
+                )
+            }
+        }) {
+            Ok(item) => Ok(ToolResult::success(json!(item))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct OpenThreadListArgs {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+pub struct OpenThreadList;
+#[async_trait]
+impl Tool for OpenThreadList {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_list".into(),
+            description: "List Open Threads owned by your desk.".into(),
+            input_schema: schema(
+                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100}}),
+                &[],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadListArgs = serde_json::from_value(args)?;
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        match ctx.store().and_then(|s| {
+            s.list_open_threads_page(
+                owner,
+                a.state.as_deref(),
+                a.thread_id.as_deref(),
+                a.cursor.as_deref(),
+                a.limit.unwrap_or(50),
+            )
+        }) {
+            Ok(page) => Ok(ToolResult::success(json!(page))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct OpenThreadUpdateArgs {
+    id: String,
+    version: i64,
+    #[serde(default)]
+    request_key: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    check_in: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    fulfills: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    select_artifact: Option<String>,
+    #[serde(default)]
+    artifact_version: Option<u32>,
+    #[serde(default)]
+    artifact_session: Option<String>,
+}
+pub struct OpenThreadUpdate;
+#[async_trait]
+impl Tool for OpenThreadUpdate {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "loose_update".into(),
+            description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
+            input_schema: schema(
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"with task_id: true only if that task finishing done itself completes this thread; otherwise the link tracks it and you get a check when it finishes"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                &["id", "version"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let a: OpenThreadUpdateArgs = serde_json::from_value(args)?;
+        if let Some(state) = a.state.as_deref()
+            && state != "done"
+        {
+            return Ok(ToolResult::error(
+                "agents can only mark an Open Thread done; open, asked, tasked, dropped and dormant transitions are reserved for the system or user",
+            ));
+        }
+        let Some(owner) = ctx.agent_id() else {
+            return Ok(ToolResult::error(
+                "Open Threads require an owning agent desk",
+            ));
+        };
+        if ctx.lane_origin().is_some() {
+            return Ok(ToolResult::error("lanes cannot manage Open Threads"));
+        }
+        let key = a
+            .request_key
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if let Some(task_id) = a.task_id.as_deref() {
+            let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+            let task = store
+                .get_task(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            let Some(task) = task else {
+                return Ok(ToolResult::error("task not found"));
+            };
+            let member = store
+                .list_task_agents(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .iter()
+                .any(|m| m.agent_id == owner && m.removed_at.is_none());
+            let owns_session = ctx
+                .durable_session_id()
+                .is_some_and(|s| s == task.session_id);
+            if task.created_by_id != owner && !member && !owns_session && !ctx.is_lead() {
+                return Ok(ToolResult::error("task is not accessible to this owner"));
+            }
+        }
+        let operations = [
+            a.state.is_some(),
+            a.check_in.is_some(),
+            a.task_id.is_some(),
+            a.title.is_some() || a.detail.is_some(),
+            a.owner.is_some(),
+            a.select_artifact.is_some(),
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
+        if operations != 1
+            || (a.state.is_some() && a.reason.as_deref().is_none_or(|r| r.trim().is_empty()))
+        {
+            return Ok(ToolResult::error(
+                "loose.update requires exactly one operation; done requires reason, Drop is user-only",
+            ));
+        }
+        if a.fulfills.is_some() && a.task_id.is_none() {
+            return Ok(ToolResult::error("fulfills requires task_id"));
+        }
+        if a.select_artifact.is_none()
+            && (a.artifact_version.is_some() || a.artifact_session.is_some())
+        {
+            return Ok(ToolResult::error(
+                "artifact_version and artifact_session require select_artifact",
+            ));
+        }
+        let output = if let Some(id) = a.select_artifact.as_deref() {
+            desk_agent(ctx)?;
+            let own = ctx
+                .durable_session_id()
+                .ok_or_else(|| ToolError::msg("a desk session is required"))?;
+            let session = artifact_source(ctx, own, a.artifact_session.as_deref())?;
+            let version = a.artifact_version.filter(|n| *n > 0).ok_or_else(|| {
+                ToolError::msg("select_artifact requires its positive artifact_version")
+            })?;
+            if !crate::artifacts::get(&session, id)
+                .is_some_and(|a| a.versions.iter().any(|v| v.n == version))
+            {
+                return Err(ToolError::msg(
+                    "selected artifact version not found in this session",
+                ));
+            }
+            Some(json!({"session":session, "id":id, "version":version}))
+        } else {
+            None
+        };
+        match ctx.store().and_then(|s| {
+            if let Some(selected) = &output {
+                return s.edit_open_thread_with_output(
+                    &a.id,
+                    owner,
+                    a.version,
+                    None,
+                    None,
+                    Some(selected),
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
+            }
+            if let Some(dest) = a.owner.as_deref() {
+                return s
+                    .pass_open_thread_owner(
+                        &a.id,
+                        owner,
+                        dest,
+                        a.version,
+                        &key,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
+            if a.title.is_some() || a.detail.is_some() {
+                return s.edit_open_thread(
+                    &a.id,
+                    owner,
+                    a.version,
+                    a.title.as_deref(),
+                    a.detail.as_deref(),
+                    &key,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
+            }
+            if let Some(task) = a.task_id.as_deref() {
+                return s
+                    .link_open_thread_task(
+                        &a.id,
+                        owner,
+                        a.version,
+                        task,
+                        a.fulfills.unwrap_or(false),
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
+            if let Some(check_in) = a.check_in.as_deref() {
+                return s
+                    .snooze_open_thread(
+                        &a.id,
+                        owner,
+                        a.version,
+                        check_in,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .map_err(|e| e);
+            }
+            s.update_open_thread(
+                &a.id,
+                owner,
+                a.version,
+                a.state.as_deref(),
+                a.check_in.as_deref(),
+                a.task_id.as_deref(),
+                a.reason.as_deref(),
+                owner,
+                &key,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+        }) {
+            Ok(Some(item)) => Ok(ToolResult::success(json!(item))),
+            Ok(None) => Ok(ToolResult::error(
+                "Open Thread not found, not owned, or stale version",
+            )),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
-/// Tools every coordination-aware session (Mission Control and workers) can use
+/// Tools every coordination-aware session (Lead and workers) can use
 /// to discover peers and post to the board.
 pub fn add_coordination_tools(registry: &mut ToolRegistry) {
+    registry.insert(OpenThreadTrack);
+    registry.insert(OpenThreadList);
+    registry.insert(OpenThreadUpdate);
     registry.insert(ListCoordinationAgents);
     registry.insert(PostCoordinationMessage);
     registry.insert(ReadCoordinationThread);
     // Direct peer conversation: the human and any agent can address one named
-    // agent, and every agent can always reach Mission Control.
+    // agent, and every agent can always reach Lead.
     registry.insert(SendAgentMessage);
     registry.insert(ReadAgentThread);
     registry.insert(ReadAgentInbox);
@@ -29,23 +407,21 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
     registry.insert(ReadCoordinationBoard);
     registry.insert(RecordCoordinationNote);
     // Task-based coordination and session lease handoff
-    registry.insert(MessageMissionControl);
+    registry.insert(MessageLead);
     registry.insert(PostTaskCoordination);
     registry.insert(PassTurn);
     registry.insert(InspectTask);
     registry.insert(ClaimAndDispatchTask);
     registry.insert(crate::agent_wakes::WakeScheduleTool);
-    registry.insert(crate::watch_tool::WatchTool);
     registry.insert(crate::agent_context::ContextLimitTool);
-    registry.insert(crate::keep_warm::KeepWarmTool);
+    registry.insert(crate::code_mode::mode::ToolModeTool);
     registry.insert(crate::mission_tools::ReachPolicyTool);
-    registry.insert(crate::harness_map::HarnessMapTool);
     registry.insert(ShareArtifactTool);
     registry.insert(GroupThread);
+    registry.insert(UnsendMessage);
     // One chat surface over every thread kind: list them, read any, post to any.
     registry.insert(Chats);
     registry.insert(ReadChat);
-    registry.insert(PostChat);
     crate::theme_tools::add_theme_tools(registry);
 }
 
@@ -98,7 +474,7 @@ fn actor(ctx: &ToolContext) -> Result<(&'static str, String), ToolError> {
 
 /// Refuse a board thread this session has no place in. Allowed: the shared
 /// room, a room it is a member of, the room of a task dispatched to this
-/// session, and every room for Mission Control, which coordinates them all.
+/// session, and every room for Lead, which coordinates them all.
 /// On a direct thread the participant PAIR (kind and id) must match, so either
 /// end of the conversation — agent or human — reads it and nobody else does.
 fn require_thread_access(
@@ -115,7 +491,7 @@ fn require_thread_access(
     if !db.thread_exists(thread_id).map_err(lookup)? {
         return Err(ToolError::msg(format!("no thread `{thread_id}`")));
     }
-    if actor_id == crate::mission_control::SESSION_ID
+    if actor_id == crate::lead::SESSION_ID
         || db
             .list_thread_participants(thread_id)
             .map_err(lookup)?
@@ -157,7 +533,7 @@ pub(crate) fn session_task(ctx: &ToolContext, session_id: &str) -> Option<(Strin
 
 pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     use crate::coordination::TaskStatus;
-    if ctx.agent_id() == Some(crate::mission_control::SESSION_ID) {
+    if ctx.agent_id() == Some(crate::lead::SESSION_ID) {
         return String::new();
     }
     let path = ctx
@@ -174,6 +550,10 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     if let (Some(agent), Some(session)) = (ctx.agent_id(), session)
         && crate::session::is_inbox_session_id(session)
     {
+        let state = crate::progress::desk_state_render(&db, agent);
+        if !state.is_empty() {
+            out.push(state);
+        }
         let digest = crate::progress::inbox_digest(&db, agent);
         if !digest.is_empty() {
             out.push(digest);
@@ -263,7 +643,7 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     }
     if !current.is_empty() {
         out.push(
-            "Share milestones and blockers with everyone on the task via post_task_coordination; report with report_mission_task when done.".to_string(),
+            "Share milestones and blockers with everyone on the task via message.task; report with task.report when done.".to_string(),
         );
     }
 
@@ -297,12 +677,26 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
             .collect();
         if !others.is_empty() {
             out.push(format!(
-                "Your other open tasks as {agent} (inspect_task for detail; send_agent_message to task:<id> reaches the session doing it):\n{}",
+                "Your other open tasks as {agent} (task.inspect for detail; message.send to task:<id> reaches the session doing it):\n{}",
                 others.join("\n")
             ));
         }
     }
     out.join("\n")
+}
+
+/// Escapes inside backtick code spans are content, and a body that already has real newlines is left unchanged.
+pub(crate) fn check_body_newlines(body: &str) -> Result<(), ToolError> {
+    if body.contains('\n') {
+        return Ok(());
+    }
+    let prose: String = body.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    if prose.contains("\\n") || prose.contains("\\r") {
+        return Err(ToolError::msg(
+            "body contains literal `\\n` escapes and no real newlines, so it would render as one line with visible backslashes; resend it with real line breaks (a heredoc or printf in the shell, or literal newlines in the JSON string), or wrap a literal escape in a code span",
+        ));
+    }
+    Ok(())
 }
 
 fn sanitize_line(text: &str) -> String {
@@ -336,7 +730,7 @@ impl Tool for ListCoordinationAgents {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "list_coordination_agents".into(),
-            description: "The agent directory: every agent's id, status, capabilities, the inference profile it works on (when it has one) and a one-line summary of what it is for. Use it to choose whom to message, invite onto a task (invite_task_agent) or run a lane as (delegate_task agent). Only active agents take new work.".into(),
+            description: "The agent directory: every agent's id, status, capabilities, the inference profile it works on (when it has one) and a one-line summary of what it is for. Only active agents take new work.".into(),
             input_schema: schema(json!({}), &[]),
         }
     }
@@ -345,8 +739,8 @@ impl Tool for ListCoordinationAgents {
             .list_agents()
             .map_err(|e| ToolError::msg(format!("list agents: {e}")))?;
         let root = crate::coordination::agents_root(
-            &ctx.mission_control_root()
-                .unwrap_or_else(|| crate::config::snippet_home().join("mission-control")),
+            &ctx.lead_root()
+                .unwrap_or_else(|| crate::config::snippet_home().join("lead")),
         );
         let profiles = db(ctx)?.agent_profiles().unwrap_or_default();
         let agents: Vec<Value> = agents
@@ -403,7 +797,7 @@ impl Tool for PostCoordinationMessage {
             input_schema: schema(
                 json!({
                     "thread_id":{"type":"string"},
-                    "body":{"type":"string"},
+                    "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"}
                 }),
                 &["thread_id", "body"],
@@ -419,6 +813,7 @@ impl Tool for PostCoordinationMessage {
         if args.body.trim().is_empty() {
             return Err(ToolError::msg("body must not be empty"));
         }
+        check_body_newlines(&args.body)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &args.thread_id)?;
@@ -488,6 +883,9 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
             out["removed"] = json!(true);
         }
     }
+    if let Some(forwarded) = event.payload.get("forwarded_from") {
+        out["forwarded_from"] = forwarded.clone();
+    }
     out
 }
 
@@ -497,7 +895,7 @@ impl Tool for ReadCoordinationThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_coordination_thread".into(),
-            description: "Read the coordination room's messages, oldest first. Call with no arguments for the most recent messages; pass after_sequence to page further back (use the returned oldest_sequence) or forward. The wake message already includes the recent history, so use this only to see more. For direct, group and task threads addressed by peer or id, use read_chat.".into(),
+            description: "Read the coordination room's messages, oldest first. Call with no arguments for the most recent messages; pass after_sequence to page further back (use the returned oldest_sequence) or forward. The wake message already includes the recent history. For direct, group and task threads addressed by peer or id, use read_chat.".into(),
             input_schema: schema(
                 json!({
                     "thread_id":{"type":"string","description":"defaults to the shared room"},
@@ -564,6 +962,7 @@ fn thread_page(
     let messages: Vec<Value> = events
         .iter()
         .filter(|event| !hide_auto || event.payload.get("auto").is_none())
+        .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
         .map(flatten_event)
         .collect();
     Ok(json!({
@@ -578,7 +977,7 @@ fn thread_page(
 
 #[derive(Deserialize)]
 struct SendAgentMessageArgs {
-    recipient_agent_id: String,
+    to: String,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -593,6 +992,8 @@ struct SendAgentMessageArgs {
     reaction: Option<String>,
     #[serde(default)]
     forward: Option<String>,
+    #[serde(default)]
+    choices: Option<Vec<String>>,
 }
 
 /// The session id named by the most recent human message in a direct thread.
@@ -637,24 +1038,31 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// daemon's delivery loop wakes the recipient — a tool call never delivers
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
+
+pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+const FORWARD_MAX_CHARS: usize = 1500;
+pub(crate) const REACTION_TARGET: &str =
+    "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
+pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
 #[async_trait]
 impl Tool for SendAgentMessage {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "send_agent_message".into(),
-            description: "Reply to a message or contact an agent. For session-origin messages, copy the exact `reply_to` value (`session:<id>`); use `human` only if no session was named, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes. Use Mission Control for tasks and `post_task_coordination` for task updates. `urgent` interrupts; reserve it for blockers or wrong direction. reply_to quotes the message you answer; reaction acknowledges one without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking).".into(),
+            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it.".into(),
             input_schema: schema(
                 json!({
-                    "recipient_agent_id":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
-                    "body":{"type":"string"},
+                    "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
+                    "body":{"type":"string","description":POST_BODY},
                     "idempotency_key":{"type":"string"},
-                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"]},
+                    "kind":{"type":"string","enum":["note","question","status","handoff_note","blocker","result","interrupt"],"description":format!("For handoff_note: {}", crate::prompts::HANDOFF_TEXT)},
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
-                    "reply_to":{"type":"string"},
+                    "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
-                    "forward":{"type":"string","description":"event id of a chat message to quote under your body as context"}
+                    "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
+                    "choices":{"type":"array","items":{"type":"string"}}
                 }),
-                &["recipient_agent_id"],
+                &["to"],
             ),
         }
     }
@@ -662,9 +1070,9 @@ impl Tool for SendAgentMessage {
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: SendAgentMessageArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let recipient = args.recipient_agent_id.trim();
+        let recipient = bare_address(&args.to);
         if recipient.is_empty() {
-            return Err(ToolError::msg("recipient_agent_id must not be empty"));
+            return Err(ToolError::msg("to must not be empty"));
         }
         let (reply_to, reaction) = crate::coordination::typed::parse_reply_and_reaction(
             args.reply_to.as_deref(),
@@ -679,6 +1087,7 @@ impl Tool for SendAgentMessage {
         if reaction.is_none() && forward_id.is_none() && args.body.trim().is_empty() {
             return Err(ToolError::msg("body must not be empty"));
         }
+        check_body_newlines(&args.body)?;
         // `human` (or `local`) addresses the operator who is talking to this
         // agent. `session:<id>` answers a message in the session it was asked
         // from, which is where the asker is reading. Without these an agent could
@@ -691,13 +1100,14 @@ impl Tool for SendAgentMessage {
             },
         };
         let db = db(ctx)?;
-        let mut body = if reaction.is_some() {
+        let body = if reaction.is_some() {
             String::new()
         } else {
             args.body.trim().to_string()
         };
         let task_session;
         let mut about_task: Option<String> = None;
+        let mut about_task_title: Option<String> = None;
         let (requested_kind, requested_id) = match recipient.strip_prefix("task:") {
             Some(task_id) => {
                 let task = db
@@ -712,18 +1122,22 @@ impl Tool for SendAgentMessage {
                 }
                 if task.session_id.is_empty() {
                     return Err(ToolError::msg(format!(
-                        "task `{}` has not been dispatched to a session yet. Ask mission-control about it.",
+                        "task `{}` has not been dispatched to a session yet. Ask lead about it.",
                         task.id
                     )));
                 }
                 if reaction.is_none()
                     && task.status == TaskStatus::InReview
-                    && ctx.agent_id() == Some(crate::mission_control::SESSION_ID)
+                    && ctx.agent_id() == Some(crate::lead::SESSION_ID)
                 {
                     let now = now_rfc3339();
                     let back = crate::members::working_session(&db, &task);
-                    let _ = db.update_task_in(&task.id, &now, |t| {
-                        t.status = TaskStatus::InProgress;
+                    let mv = crate::coordination::TaskMove::new(
+                        &[TaskStatus::InReview],
+                        TaskStatus::InProgress,
+                        "lead",
+                    );
+                    let _ = db.transition_task(&task.id, &now, mv, |t| {
                         t.reporting_session = Some(back);
                     });
                     let _ = db.modify_task_state(&task.id, &now, |s| {
@@ -731,10 +1145,8 @@ impl Tool for SendAgentMessage {
                         s.review_started_at.clear();
                     });
                 }
-                if reaction.is_none() && forward_id.is_none() {
-                    body = format!("[about task {}: {}]\n{body}", task.id, task.title);
-                }
                 about_task = Some(task.id.clone());
+                about_task_title = Some(task.title.clone());
                 task_session = crate::members::working_session(&db, &task);
                 ("session", task_session.as_str())
             }
@@ -746,12 +1158,62 @@ impl Tool for SendAgentMessage {
         // to the human's own thread. Decided here rather than left to the
         // argument: a wrong address loses the answer in a thread nobody watches,
         // which is exactly what the guidance in the description failed to prevent.
-        let redirect = if requested_kind == "human" {
-            ctx.agent_id()
-                .and_then(|agent_id| reply_session_for_agent(&db, agent_id, requested_id))
-        } else {
-            None
+        if requested_kind == "human"
+            && reaction.is_none()
+            && let Some(session) = ctx.durable_session_id()
+            && crate::coordination::origin::managing_desk(&db, session).is_some()
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("kind".into(), json!(args.kind.as_deref().unwrap_or("note")));
+            extra.insert("for_user".into(), json!(true));
+            crate::coordination::origin::tell_managing_desk(
+                &db,
+                session,
+                &Uuid::new_v4().to_string(),
+                &body,
+                extra,
+            )
+            .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
+            return Ok(ToolResult::success(json!({
+                "to": "desk",
+                "note": "your desk decides what reaches the user",
+            })));
+        }
+        let (sender_kind, sender_id) = actor(ctx)?;
+        let quoted = reply_to
+            .as_deref()
+            .filter(|_| reaction.is_none())
+            .and_then(|id| db.event_by_id(id).ok().flatten());
+        let valid_quote = |recipient: (&str, &str)| {
+            quoted.as_ref().filter(|e| {
+                e.actor_kind == recipient.0
+                    && e.actor_id == recipient.1
+                    && e.thread_id
+                        == crate::coordination::direct_thread_id(
+                            (sender_kind, &sender_id),
+                            recipient,
+                        )
+                    && !crate::coordination::unsend::is_unsent(&e.payload)
+            })
         };
+        let sender_is_desk = ctx
+            .durable_session_id()
+            .is_some_and(crate::session::is_inbox_session_id);
+        let accepts_quote = |recipient: (&str, &str)| {
+            valid_quote(recipient).is_some_and(|e| {
+                (recipient.0 == "human" && sender_is_desk)
+                    || matches!(e.payload["kind"].as_str(), Some("question" | "blocker"))
+            })
+        };
+        // A valid exact quote keeps an answer or desk acknowledgment in its
+        // original DM, even after a newer message from another session.
+        let redirect =
+            if requested_kind == "human" && !accepts_quote((requested_kind, requested_id)) {
+                ctx.agent_id()
+                    .and_then(|agent_id| reply_session_for_agent(&db, agent_id, requested_id))
+            } else {
+                None
+            };
         let (to_kind, to_id): (&str, &str) = match redirect.as_deref() {
             Some(session) => ("session", session),
             None => (requested_kind, requested_id),
@@ -766,7 +1228,7 @@ impl Tool for SendAgentMessage {
             {
                 None => {
                     return Err(ToolError::msg(format!(
-                        "unknown agent `{to_id}` — list_coordination_agents shows the directory. Use `human` to reply to the person."
+                        "unknown agent `{to_id}`; snippet tool list_coordination_agents shows the directory. Use `human` to reply to the person."
                     )));
                 }
                 Some(agent)
@@ -795,15 +1257,19 @@ impl Tool for SendAgentMessage {
                     "unknown session `{to_id}`. Copy the `reply_to` value from the envelope as written, in full: it names the session the sender is reading."
                 )));
             }
-            if reaction.is_none() && ctx.agent_id() == Some(crate::mission_control::SESSION_ID) {
+            if reaction.is_none() && ctx.agent_id() == Some(crate::lead::SESSION_ID) {
                 let target_canon = crate::conversations::canonical_session_id(to_id);
                 if let Ok(in_review) = db.list_tasks(None, Some(&TaskStatus::InReview)) {
                     let now = now_rfc3339();
                     for t in in_review {
                         let back = crate::members::working_session(&db, &t);
                         if crate::conversations::canonical_session_id(&back) == target_canon {
-                            let _ = db.update_task_in(&t.id, &now, |task| {
-                                task.status = TaskStatus::InProgress;
+                            let mv = crate::coordination::TaskMove::new(
+                                &[TaskStatus::InReview],
+                                TaskStatus::InProgress,
+                                "lead",
+                            );
+                            let _ = db.transition_task(&t.id, &now, mv, |task| {
                                 task.reporting_session = Some(back);
                             });
                             let _ = db.modify_task_state(&t.id, &now, |s| {
@@ -815,7 +1281,6 @@ impl Tool for SendAgentMessage {
                 }
             }
         }
-        let (sender_kind, sender_id) = actor(ctx)?;
         let (kind, urgency) = if reaction.is_some() {
             (
                 Some("reaction"),
@@ -827,39 +1292,58 @@ impl Tool for SendAgentMessage {
         };
         let mut extra =
             crate::coordination::typed::payload_fields(kind, urgency, about_task.as_deref());
+        if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
+            extra.insert("source".into(), json!("self_review"));
+            extra.insert("review_id".into(), json!(id));
+        }
+        let desk_to_user = to_kind == "human" && sender_is_desk;
+        let reply_to = reply_to.filter(|_| reaction.is_some() || accepts_quote((to_kind, to_id)));
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,
             reply_to.as_deref(),
             reaction.as_deref(),
         );
+        if let Some(raw_choices) = args.choices {
+            if reaction.is_some() {
+                return Err(ToolError::msg("a reaction cannot include `choices`"));
+            }
+            if to_kind == "human" {
+                let mut cleaned = Vec::new();
+                for c in raw_choices {
+                    let s = c.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if s.chars().count() > 40 {
+                        return Err(ToolError::msg("each choice must be at most 40 characters"));
+                    }
+                    cleaned.push(s.to_string());
+                }
+                if cleaned.len() > 4 {
+                    return Err(ToolError::msg("at most 4 choices are allowed"));
+                }
+                if !cleaned.is_empty() {
+                    extra.insert("choices".into(), json!(cleaned));
+                }
+            }
+        }
+        if let Some(title) = &about_task_title {
+            extra.insert("about_task_title".into(), json!(title));
+        }
         if let Some(forward_id) = forward_id {
             let orig = db
                 .event_by_id(forward_id)
                 .map_err(|e| ToolError::msg(format!("look up event: {e}")))?
                 .ok_or_else(|| ToolError::msg(format!("no event `{forward_id}`")))?;
             require_thread_access(&db, ctx, (sender_kind, sender_id.as_str()), &orig.thread_id)?;
+            let mut forwarded_text = String::new();
             if reaction.is_none() {
                 let orig_body = orig
                     .payload
                     .get("body")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                let clipped: String = orig_body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(1500)
-                    .collect();
-                let quoted = format!(
-                    "[forwarded from {}:{} in {}, {}]\n{clipped}\n[/forwarded]",
-                    orig.actor_kind, orig.actor_id, orig.thread_id, orig.created_at
-                );
-                body = if body.is_empty() {
-                    quoted
-                } else {
-                    format!("{quoted}\n{body}")
-                };
+                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS, "");
             }
             extra.insert(
                 "forwarded_from".into(),
@@ -868,6 +1352,8 @@ impl Tool for SendAgentMessage {
                     "thread_id": orig.thread_id,
                     "actor_kind": orig.actor_kind,
                     "actor_id": orig.actor_id,
+                    "created_at": orig.created_at,
+                    "text": forwarded_text,
                 }),
             );
             if orig.actor_kind == "human"
@@ -880,9 +1366,7 @@ impl Tool for SendAgentMessage {
         }
         if to_kind == "human" {
             extra.insert("channel".into(), json!("chat"));
-            if sender_kind == "agent"
-                && reaction.is_none()
-                && sender_id != crate::mission_control::SESSION_ID
+            if sender_kind == "agent" && reaction.is_none() && sender_id != crate::lead::SESSION_ID
             {
                 crate::coordination::reach::apply_outbound_human(
                     &db, &sender_id, &body, &mut extra,
@@ -917,19 +1401,24 @@ impl Tool for SendAgentMessage {
             "kind": "coordination_event",
             "event": saved,
         }));
-        Ok(ToolResult::success(json!({
+        let mut res = json!({
             "event_id": saved.event_id,
             "thread_id": saved.thread_id,
             "sequence": saved.sequence,
             "to": format!("{to_kind}:{to_id}"),
-            "note": "Accepted and queued for delivery. This is conversation only — it does not start work.",
-        })))
+            "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
+        });
+        if desk_to_user && reaction.is_none() && body.chars().count() > 400 {
+            res["hint"] =
+                json!("Long DM (>400 chars); keep user DMs to 1-2 lines + link/artifact.");
+        }
+        Ok(ToolResult::success(res))
     }
 }
 
 #[derive(Deserialize)]
 struct ReadAgentThreadArgs {
-    peer_agent_id: String,
+    peer: String,
     #[serde(default)]
     after_sequence: Option<u64>,
     #[serde(default)]
@@ -943,14 +1432,14 @@ impl Tool for ReadAgentThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_agent_thread".into(),
-            description: "Read your direct conversation with one agent — or with `human`/`local` for the user — oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history, so use this only to see more. For group threads, task rooms and any thread by id, use read_chat.".into(),
+            description: "Read your direct conversation with one agent (or with `human`/`local` for the user), oldest first. Omit after_sequence for the most recent messages; pass it to page forward. The wake message already includes the recent history. For group threads, task rooms and any thread by id, use read_chat.".into(),
             input_schema: schema(
                 json!({
-                    "peer_agent_id":{"type":"string"},
+                    "peer":{"type":"string","description":"peer agent id or `human`"},
                     "after_sequence":{"type":"integer","minimum":0},
                     "limit":{"type":"integer","minimum":1,"maximum":100}
                 }),
-                &["peer_agent_id"],
+                &["peer"],
             ),
         }
     }
@@ -958,9 +1447,9 @@ impl Tool for ReadAgentThread {
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: ReadAgentThreadArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let peer = args.peer_agent_id.trim();
+        let peer = args.peer.trim();
         if peer.is_empty() {
-            return Err(ToolError::msg("peer_agent_id must not be empty"));
+            return Err(ToolError::msg("peer must not be empty"));
         }
         let (kind, id) = actor(ctx)?;
         let (peer_kind, peer_id) = match peer {
@@ -981,7 +1470,11 @@ impl Tool for ReadAgentThread {
         Ok(ToolResult::success(json!({
             "thread_id": thread_id,
             "peer": if peer_kind == "human" { "human" } else { peer },
-            "messages": events.iter().map(flatten_event).collect::<Vec<_>>(),
+            "messages": events
+                .iter()
+                .filter(|e| !crate::coordination::unsend::is_unsent(&e.payload))
+                .map(flatten_event)
+                .collect::<Vec<_>>(),
             "oldest_sequence": events.first().map(|e| e.sequence).unwrap_or(0),
             "newest_sequence": events.last().map(|e| e.sequence).unwrap_or(0),
         })))
@@ -1133,7 +1626,7 @@ impl Tool for ReadCoordinationBoard {
             Some(raw) => Some(crate::coordination::BoardEntryKind::parse(raw).ok_or_else(
                 || {
                     ToolError::msg(format!(
-                        "unknown kind `{raw}` — use dispatched, reported, noted, or progress"
+                        "unknown kind `{raw}`; use dispatched, reported, noted, or progress"
                     ))
                 },
             )?),
@@ -1203,7 +1696,7 @@ impl Tool for RecordCoordinationNote {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "record_coordination_note".into(),
-            description: "Write a note to your own coordination memory, so a later turn can recall it. Use it for conclusions worth keeping: what a workspace needs, which agent fits a kind of work, why an approach failed. Keep it to one or two sentences — it is a memory row, not a report. Dispatches and their reports are recorded for you; do not duplicate those.".into(),
+            description: "Write a note to your own coordination memory, so a later turn can recall it. One or two sentences per row. Dispatches and their reports are recorded automatically.".into(),
             input_schema: schema(
                 json!({
                     "summary":{"type":"string","description":"one or two sentences"},
@@ -1282,29 +1775,29 @@ fn board_agent_id(ctx: &ToolContext) -> Result<String, ToolError> {
         })
 }
 #[derive(Deserialize)]
-struct MessageMissionControlArgs {
+struct MessageLeadArgs {
     task_id: String,
     message: String,
 }
 
-pub struct MessageMissionControl;
+pub struct MessageLead;
 #[async_trait]
-impl Tool for MessageMissionControl {
+impl Tool for MessageLead {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
-            name: "message_mission_control".into(),
-            description: "Message Mission Control using the active task board item you are working on. This posts to the task thread, notifies Mission Control, and records the update on the task board so your progress or question is linked to the task.".into(),
+            name: "message_lead".into(),
+            description: "Message Lead using the active task board item you are working on. This posts to the task thread, notifies Lead, and records the update on the task board so your progress or question is linked to the task.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID you are working on"},
-                    "message": {"type": "string", "description": "Message, question, or status update for Mission Control"}
+                    "message": {"type": "string", "description": "Message, question, or status update for Lead"}
                 }),
                 &["task_id", "message"],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: MessageMissionControlArgs =
+        let args: MessageLeadArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let task_id = args.task_id.trim();
         let message = args.message.trim();
@@ -1333,7 +1826,7 @@ impl Tool for MessageMissionControl {
                 json!({
                     "body": message,
                     "task_id": task_id,
-                    "to": "mission_control",
+                    "to": "lead",
                 }),
             ),
             causation_id: None,
@@ -1345,8 +1838,9 @@ impl Tool for MessageMissionControl {
             .append_event(&event)
             .map_err(|e| ToolError::msg(format!("post message: {e}")))?;
         let _ = db.update_task_in(task_id, &now, |t| {
+            let target = t.notification_target();
             t.notifications.push(NotificationMarker {
-                target: "mission_control".into(),
+                target,
                 kind: "message".into(),
                 message: format!("{actor_id}: {message}"),
                 delivered: false,
@@ -1384,11 +1878,11 @@ impl Tool for PostTaskCoordination {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "post_task_coordination".into(),
-            description: "Coordinate with fellow agents assigned to this task board item. Posts context, plan proposals, or status to the task thread. Everyone on the task and Mission Control see it; a post that needs nothing from them can simply be read. The task room is the task's one channel, in task order. Optional `kind` types the post; `urgency: urgent` stops the other sessions' runs and wakes them now (a blocker or wrong direction only), while normal posts wait for their next turn.".into(),
+            description: "Post context, a plan proposal or status to the task thread of a task board item. Everyone on the task and Lead see it. The task room is the task's one channel, in task order. Optional `kind` types the post; `urgency: urgent` stops the other sessions' runs and wakes them now, while normal posts wait for their next turn.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID on the task board"},
-                    "body": {"type": "string", "description": "The coordination message or update"},
+                    "body": {"type": "string", "description": format!("Task-room chat: name the next action or decision and link evidence when useful. {POST_BODY}")},
                     "to": {"type": "array", "items": {"type": "string"}, "description": "The agents this needs an answer or action from; only they are woken. Everyone on the task can still read it. Omit it to reach whoever holds the turn."},
                     "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"], "description": "optional"},
                     "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"}
@@ -1405,6 +1899,7 @@ impl Tool for PostTaskCoordination {
         if task_id.is_empty() || body.is_empty() {
             return Err(ToolError::msg("task_id and body must not be empty"));
         }
+        check_body_newlines(body)?;
         let db = db(ctx)?;
         let task = db
             .get_task(task_id)
@@ -1419,26 +1914,23 @@ impl Tool for PostTaskCoordination {
         let to: Vec<String> = args
             .to
             .iter()
-            .map(|a| a.trim().to_string())
+            .map(|a| bare_address(a).to_string())
             .filter(|a| !a.is_empty())
             .collect();
         if !to.is_empty() {
             let roster = db.list_task_agents(task_id).unwrap_or_default();
             if let Some(stranger) = to.iter().find(|a| {
-                a.as_str() != crate::mission_control::SESSION_ID
+                a.as_str() != crate::lead::SESSION_ID
                     && !roster
                         .iter()
                         .any(|m| m.agent_id == **a && m.removed_at.is_none())
             }) {
                 return Err(ToolError::msg(format!(
-                    "`{stranger}` isn't on this task. Use invite_task_agent to bring them in."
+                    "`{stranger}` isn't on this task. Use task.invite to bring them in."
                 )));
             }
             crate::members::seat_holder(&db, &task);
-            for agent in to
-                .iter()
-                .filter(|a| a.as_str() != crate::mission_control::SESSION_ID)
-            {
+            for agent in to.iter().filter(|a| a.as_str() != crate::lead::SESSION_ID) {
                 crate::members::seat(&db, &task, agent, &now_rfc3339()).map_err(ToolError::msg)?;
             }
             payload["to"] = json!(to);
@@ -1447,10 +1939,14 @@ impl Tool for PostTaskCoordination {
             payload[key] = value;
         }
         let now = now_rfc3339();
-        if task.status == TaskStatus::InReview && actor_id == crate::mission_control::SESSION_ID {
+        if task.status == TaskStatus::InReview && actor_id == crate::lead::SESSION_ID {
             let back = crate::members::working_session(&db, &task);
-            let _ = db.update_task_in(&task.id, &now, |t| {
-                t.status = TaskStatus::InProgress;
+            let mv = crate::coordination::TaskMove::new(
+                &[TaskStatus::InReview],
+                TaskStatus::InProgress,
+                "lead",
+            );
+            let _ = db.transition_task(&task.id, &now, mv, |t| {
                 t.reporting_session = Some(back);
             });
             let _ = db.modify_task_state(&task.id, &now, |s| {
@@ -1498,16 +1994,9 @@ impl Tool for PostTaskCoordination {
                 .collect::<String>();
             let now_step = now_rfc3339();
             let _ = db.touch_task_progress(&task.id, &now_step);
-            if !step_line.is_empty() {
-                let _ = db.update_task_in(&task.id, &now_step, |t| {
-                    if let Some(active) = t.work_plan.iter_mut().find(|s| s.status == "in_progress")
-                    {
-                        active.step = step_line.clone();
-                    }
-                });
-            }
+            let _ = step_line;
             out["note"] = json!(
-                "Posted to the task room. Note: a room post does not complete the task; call report_mission_task when the work is finished."
+                "Posted to the task room. Note: a room post does not complete the task; call task.report when the work is finished."
             );
         }
         Ok(ToolResult::success(out))
@@ -1538,7 +2027,7 @@ impl Tool for PassTurn {
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string", "description": "Any working agent, on the task or not"},
                     "done": {"type": "string", "description": "What is finished"},
-                    "next": {"type": "string", "description": "What the next agent should do"},
+                    "next": {"type": "string", "description": "What to do and how to check it. For multiple steps, use separate lines or bullets; do not repeat done or risks."},
                     "risks": {"type": "string", "description": "What could go wrong; open doubts"},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Files to look at. What actually changed is measured and added for you."}
                 }),
@@ -1708,8 +2197,6 @@ impl Tool for InspectTask {
             "title": task.title,
             "description": task.description,
             "status": task.status,
-            "plan": task.plan,
-            "work_plan": task.work_plan,
             "profile": task.profile,
             "session_id": task.session_id,
             "owned_paths": task.owned_paths,
@@ -1729,7 +2216,7 @@ struct ClaimAndDispatchArgs {
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
-    report_to: Option<String>,
+    context: Option<String>,
 }
 
 pub struct ClaimAndDispatchTask;
@@ -1738,12 +2225,12 @@ impl Tool for ClaimAndDispatchTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "claim_and_dispatch_task".into(),
-            description: "Claim an offered task to start it in its target session under your identity. Pass `profile` only to move it to another model; otherwise the session keeps its model and prompt cache. `report_to`: chat for results (default: the waking chat). Finished or running tasks are refused.".into(),
+            description: "Claim an offered task to start it in its target session under your identity. Pass `profile` only to move it to another model; otherwise the session keeps its model and prompt cache. Finished or running tasks are refused.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to claim"},
-                    "profile": {"type": "string", "description": "Optional inference profile name. Omit to preserve prompt cache affinity."},
-                    "report_to": {"type": "string", "description": "`group:<id>` or `direct:<thread>`"}
+                    "profile": {"type": "string", "description": "Optional inference profile name, for work that outgrew the session's model. Omit to keep its prompt cache."},
+                    "context": {"type": "string", "description": "Add only the memory, skills or past work the worker still needs. Put separate constraints or checks on separate lines; keep exact source links."}
                 }),
                 &["task_id"],
             ),
@@ -1783,37 +2270,19 @@ impl Tool for ClaimAndDispatchTask {
                 "claiming a task needs an agent identity; this session has none",
             ));
         }
-        if actor_id == crate::mission_control::SESSION_ID {
+        if actor_id == crate::lead::SESSION_ID {
             return Err(ToolError::msg(
-                "Mission Control routes work and never takes a task's lease. To send a blocked or failed task to its session again, use retry_mission_task (pass profile to switch the worker's model).",
+                "Lead routes work and never takes a task's lease. To send a blocked or failed task to its session again, use tasks.retry (pass profile to switch the worker's model).",
             ));
         }
         crate::mission_tools::require_working_agent(&db, &actor_id)?;
-        let report_to = args
-            .report_to
+        let now = now_rfc3339();
+        let desk_context = args
+            .context
             .as_deref()
             .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .filter(|c| !c.is_empty())
             .map(str::to_string);
-        if let Some(thread) = report_to.as_deref() {
-            crate::coordination::origin::validate_report_to(&db, thread, Some(&actor_id))
-                .map_err(ToolError::msg)?;
-        }
-        let now = now_rfc3339();
-        // A desk defaults its report-back chat to the thread of the most
-        // recent human-facing delivery that woke it; an existing origin
-        // (filed by Mission Control) is kept unless `report_to` overrides.
-        let desk_session = ctx
-            .durable_session_id()
-            .or(ctx.lane_origin().map(|(session, _)| session));
-        let default_origin = if report_to.is_none()
-            && task.origin_thread.is_none()
-            && desk_session.is_some_and(crate::session::is_inbox_session_id)
-        {
-            crate::coordination::origin::default_origin_thread(&db, &actor_id, &now)
-        } else {
-            None
-        };
         db.add_task_agent_full(task_id, &actor_id, "implementer", None, "", "active", &now)
             .map_err(|e| ToolError::msg(format!("take the lease: {e}")))?;
         db.retry_task(task_id, &now)
@@ -1823,13 +2292,11 @@ impl Tool for ClaimAndDispatchTask {
                 if profile.is_some() {
                     t.profile = profile.clone();
                 }
-                if let Some(thread) = report_to.as_deref() {
-                    t.origin_thread = Some(thread.to_string());
-                    t.origin_attention = None;
-                } else if t.origin_thread.is_none()
-                    && let Some(thread) = default_origin.as_deref()
-                {
-                    t.origin_thread = Some(thread.to_string());
+                if let Some(context) = desk_context.as_deref() {
+                    t.description = format!(
+                        "{}\n\nFrom your desk ({actor_id}), when it took this on:\n{context}",
+                        t.description
+                    );
                 }
             })
             .map_err(|e| ToolError::msg(format!("queue task: {e}")))?;
@@ -1864,7 +2331,7 @@ impl Tool for ClaimAndDispatchTask {
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&queued.session_id),
                 workspace: None,
-                summary: &format!("{task_id} — claimed: {}", task.title),
+                summary: &format!("{task_id} - claimed: {}", task.title),
                 correlation_id: Some(task_id),
                 created_at: &event.created_at,
             },
@@ -1894,7 +2361,7 @@ impl Tool for DeclineTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "decline_task".into(),
-            description: "Turn down a task you were offered, with your reason: it isn't your kind of work, the target session is wrong, the briefing can't be done as written. You leave the roster, the task waits as blocked, and Mission Control is told why so it can reassign or reshape it. Ask Mission Control first instead when a question would settle it.".into(),
+            description: "Turn down a task you were offered, with a reason. You leave the roster, the task waits as blocked, and Lead is told the reason.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The full task id from the offer."},
@@ -1946,7 +2413,18 @@ impl Tool for DeclineTask {
             t.notifications.retain(|n| n.target != marker);
             t.notify_once("declined", &message);
         })
-        .map_err(|e| ToolError::msg(format!("notify Mission Control: {e}")))?;
+        .map_err(|e| ToolError::msg(format!("notify Lead: {e}")))?;
+        let _ = db.record_board_entry(
+            &actor_id,
+            crate::coordination::BoardEntryKind::Noted,
+            &crate::coordination::NewBoardEntry {
+                session_id: Some(&task.session_id),
+                workspace: None,
+                summary: &format!("{task_id} - declined: {reason}"),
+                correlation_id: Some(task_id),
+                created_at: &now,
+            },
+        );
         let event = CoordinationEvent {
             event_id: Uuid::new_v4().to_string(),
             thread_id: task.thread_id.clone(),
@@ -1969,8 +2447,77 @@ impl Tool for DeclineTask {
         Ok(ToolResult::success(json!({
             "declined": true,
             "task_id": task_id,
-            "note": "Mission Control has been told why; the task waits as blocked until it is reassigned or reshaped.",
+            "note": "Lead has been told why; the task waits as blocked until it is reassigned or reshaped.",
         })))
+    }
+}
+
+/// Unsend one of the caller's own group posts or direct messages.
+pub struct UnsendMessage;
+
+#[async_trait]
+impl Tool for UnsendMessage {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "unsend_message".into(),
+            description: "Unsend your own group post or direct message within 30 minutes of posting. The channel hides it with no notice and its notifications are withdrawn; anyone who already read it keeps what they read.".into(),
+            input_schema: schema(
+                json!({
+                    "event_id": {"type": "string", "description": "the message's event id"},
+                    "thread_id": {"type": "string", "description": "optional; must be the message's thread"}
+                }),
+                &["event_id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let event_id = arguments
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::msg("`event_id` is required"))?;
+        let thread_id = arguments
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let db = db(ctx)?;
+        let (kind, id) = actor(ctx)?;
+        let mut identities = vec![(kind.to_string(), id)];
+        if ctx.is_lead() {
+            for kind in ["agent", "session"] {
+                let lead = (kind.to_string(), crate::lead::SESSION_ID.to_string());
+                if !identities.contains(&lead) {
+                    identities.push(lead);
+                }
+            }
+        }
+        let now = now_rfc3339();
+        let mut result = None;
+        for (kind, id) in &identities {
+            let attempt = db.unsend_message(event_id, thread_id, (kind, id), &now);
+            let denied = matches!(
+                attempt,
+                Err(crate::coordination::unsend::UnsendError::NotAllowed)
+            );
+            result = Some(attempt);
+            if !denied {
+                break;
+            }
+        }
+        match result.expect("at least one identity") {
+            Ok(unsent) => {
+                crate::coordination::unsend::announce(&unsent);
+                Ok(ToolResult::success(json!({
+                    "event_id": unsent.event.event_id,
+                    "thread_id": unsent.event.thread_id,
+                    "unsent": unsent.event.payload["unsent"],
+                })))
+            }
+            Err(error) => Err(ToolError::msg(error.to_string())),
+        }
     }
 }
 
@@ -1979,22 +2526,20 @@ impl Tool for DeclineTask {
 pub struct GroupThread;
 
 /// The board identity a group call speaks as. Group threads belong to agents
-/// and Mission Control; a plain session has no place in one.
+/// and Lead; a plain session has no place in one.
 fn group_agent(ctx: &ToolContext) -> Result<String, ToolError> {
-    if ctx.is_mission_control() {
-        return Ok(crate::mission_control::SESSION_ID.to_string());
+    if ctx.is_lead() {
+        return Ok(crate::lead::SESSION_ID.to_string());
     }
     match actor(ctx)? {
         ("agent", id) => Ok(id),
-        ("session", id) if id == crate::mission_control::SESSION_ID => Ok(id),
-        _ => Err(ToolError::msg(
-            "group threads are for agents and Mission Control",
-        )),
+        ("session", id) if id == crate::lead::SESSION_ID => Ok(id),
+        _ => Err(ToolError::msg("group threads are for agents and Lead")),
     }
 }
 
 fn known_group_agent(db: &Store, id: &str) -> bool {
-    id == crate::mission_control::SESSION_ID || db.get_agent(id).ok().flatten().is_some()
+    id == crate::lead::SESSION_ID || db.get_agent(id).ok().flatten().is_some()
 }
 
 fn require_group(
@@ -2010,7 +2555,7 @@ fn require_group_member(
     group: &crate::coordination::GroupSummary,
     agent_id: &str,
 ) -> Result<(), ToolError> {
-    if agent_id == crate::mission_control::SESSION_ID
+    if agent_id == crate::lead::SESSION_ID
         || group
             .members
             .iter()
@@ -2024,13 +2569,23 @@ fn require_group_member(
     )))
 }
 
+/// An address as the envelopes write it (`agent:snippet`, `human:local`) in
+/// the bare form the tools take (`snippet`, `human`).
+pub(crate) fn bare_address(raw: &str) -> &str {
+    let raw = raw.trim();
+    if raw == "human" || raw.starts_with("human:") {
+        return "human";
+    }
+    raw.strip_prefix("agent:").map(str::trim).unwrap_or(raw)
+}
+
 fn string_list(arguments: &Value, key: &str) -> Vec<String> {
     arguments
         .get(key)
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter_map(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter_map(|v| v.as_str().map(bare_address).map(str::to_string))
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -2082,6 +2637,9 @@ fn strip_leading_mentions(mut s: &str) -> &str {
     }
 }
 
+const GROUP_POST_MAX_CHARS: usize = 2500;
+const GROUP_POST_MAX_QUOTED_CHARS: usize = 6000;
+
 fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
     const ACK_PREFIXES: &[&str] = &[
         "thank you",
@@ -2111,21 +2669,24 @@ fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
         .filter(|l| !l.trim_start().starts_with('>'))
         .map(|l| l.chars().count())
         .sum();
-    if unquoted > 700 || trimmed.chars().count() > 3000 {
+    if unquoted > GROUP_POST_MAX_CHARS || trimmed.chars().count() > GROUP_POST_MAX_QUOTED_CHARS {
         return Err(
-            "Too long for one post. Send several short posts, one point each: only your first after the user's post reaches the room, later ones wake only whom they name. Long material goes in a file shared with share_artifact (path, to: the group).",
+            "Too long for one post. Put long material in a file shared with present.share (path, to: the group) and post the gist.",
         );
     }
-    let stripped = strip_leading_mentions(trimmed).trim_end();
-    if stripped.chars().count() <= 80 && !stripped.contains('?') {
+    let stripped = strip_leading_mentions(trimmed);
+    if !stripped.contains('?') {
         let lower = stripped.to_ascii_lowercase();
-        for prefix in ACK_PREFIXES {
-            if let Some(after) = lower.strip_prefix(prefix)
-                && after
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            {
+        let separator = |c: char| !c.is_alphanumeric() && c != '_';
+        let mut rest = lower.as_str();
+        // Acknowledgement-only posts belong in reactions. A substantive next
+        // clause ("On it. I'll check the logs.") belongs in the original chat.
+        while let Some(after) = ACK_PREFIXES.iter().find_map(|ack| {
+            rest.strip_prefix(ack)
+                .filter(|s| s.chars().next().is_none_or(separator))
+        }) {
+            rest = after.trim_start_matches(separator);
+            if rest.is_empty() {
                 return Err(
                     "That only acknowledges. React to the post instead: reaction \"check\" with in_reply_to.",
                 );
@@ -2140,7 +2701,7 @@ impl Tool for GroupThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "group_thread".into(),
-            description: "Group threads: several agents and the human taking turns like colleagues. A post wakes whom it names (mention or name in text); one naming nobody goes to the lead, then to all with any replies. An agent's first post after the human's reaches the other agents mid-turn (stop, or one line on what you're still doing); later ones only whom they name, so post points separately. Mention `human` only if the user must act: it pings their phone. Actions: create {title, members, lead?}, list, read {thread_id, after_sequence?, limit?}, post {thread_id, body, mentions?, in_reply_to?, choices?, reaction? (with in_reply_to, no body)}, set_lead {thread_id, agent}, add_member {thread_id, agent}. An aside to the human is a normal DM whose body starts 'From the <title> group: '.".into(),
+            description: "Group threads: several agents and the human taking turns like colleagues. A post wakes whom it names (mention or name in text); one naming nobody goes to the lead, then to all with any replies. An agent's first post after the human's reaches the other agents mid-turn; later ones reach only whom they name. Mentioning `human` pings the user's phone. Actions: create {title, members, lead?}, list, read {thread_id, after_sequence?, limit?}, post {thread_id, body, mentions?, in_reply_to?, choices?, reaction? (with in_reply_to, no body)}, set_lead {thread_id, agent}, add_member {thread_id, agent}. An aside to the human is a normal DM whose body starts 'From the <title> group: '.".into(),
             input_schema: schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "list", "read", "post", "set_lead", "add_member"]},
@@ -2149,7 +2710,7 @@ impl Tool for GroupThread {
                     "lead": {"type": "string"},
                     "agent": {"type": "string"},
                     "thread_id": {"type": "string"},
-                    "body": {"type": "string"},
+                    "body": {"type": "string", "description": POST_BODY},
                     "mentions": {"type": "array", "items": {"type": "string"}},
                     "in_reply_to": {"type": "string"},
                     "choices": {"type": "array", "items": {"type": "string"}},
@@ -2193,7 +2754,7 @@ impl Tool for GroupThread {
                 let lead = arguments
                     .get("lead")
                     .and_then(Value::as_str)
-                    .map(str::trim)
+                    .map(bare_address)
                     .filter(|l| !l.is_empty());
                 if let Some(lead) = lead
                     && !deduped.iter().any(|m| m == lead)
@@ -2215,9 +2776,9 @@ impl Tool for GroupThread {
             }
             "list" => {
                 let groups = db
-                    .list_groups()
+                    .list_groups(false)
                     .map_err(|e| ToolError::msg(format!("list groups: {e}")))?;
-                let groups: Vec<_> = if agent_id == crate::mission_control::SESSION_ID {
+                let groups: Vec<_> = if agent_id == crate::lead::SESSION_ID {
                     groups
                 } else {
                     groups
@@ -2247,9 +2808,10 @@ impl Tool for GroupThread {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 200) as u32;
-                let events = db
+                let mut events = db
                     .events_for_thread(thread_id, after, limit)
                     .map_err(|e| ToolError::msg(format!("read group: {e}")))?;
+                events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
                 Ok(ToolResult::success(json!(events)))
             }
             "post" => {
@@ -2294,6 +2856,7 @@ impl Tool for GroupThread {
                     .filter(|b| !b.is_empty())
                     .ok_or_else(|| ToolError::msg("`body` is required"))?;
                 check_group_post_chatter(body).map_err(ToolError::msg)?;
+                check_body_newlines(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
                 let extra = choices.map(|c| json!({ "choices": c }));
@@ -2323,7 +2886,7 @@ impl Tool for GroupThread {
                 let agent = arguments
                     .get("agent")
                     .and_then(Value::as_str)
-                    .map(str::trim)
+                    .map(bare_address)
                     .filter(|a| !a.is_empty())
                     .ok_or_else(|| ToolError::msg("`agent` is required"))?;
                 let group = require_group(&db, thread_id)?;
@@ -2342,7 +2905,7 @@ impl Tool for GroupThread {
                 let agent = arguments
                     .get("agent")
                     .and_then(Value::as_str)
-                    .map(str::trim)
+                    .map(bare_address)
                     .filter(|a| !a.is_empty())
                     .ok_or_else(|| ToolError::msg("`agent` is required"))?;
                 let group = require_group(&db, thread_id)?;
@@ -2367,38 +2930,64 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-/// Mirror a freshly presented artifact into the origin chat of the
-/// InProgress task this session works — human-delivery only, so no agent is
-/// woken by the card.
+/// A freshly presented artifact is offered to the desk managing its session,
+/// which decides whether and how the user sees it.
 pub(crate) fn mirror_origin_artifact(
     ctx: &ToolContext,
     session: &str,
     artifact: &crate::artifacts::Artifact,
 ) {
     let Ok(db) = db(ctx) else { return };
-    let Ok(tasks) = db.tasks_worked_in(session, Some(&crate::coordination::TaskStatus::InProgress))
-    else {
-        return;
-    };
-    let Some(task) = tasks.into_iter().find(|t| {
-        t.origin_thread
-            .as_deref()
-            .is_some_and(|thread| !thread.trim().is_empty())
-            && t.reporting_session.as_deref() == Some(session)
-    }) else {
-        return;
-    };
+    mirror_artifact_to_desk(&db, session, artifact);
+}
+
+/// An agent-managed session's artifact is offered to its desk, which shares it
+/// with the user itself.
+fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifacts::Artifact) {
     let Some(card) = artifact_payload(session, artifact) else {
         return;
     };
-    let body = format!("Artifact: {}", artifact.title);
-    if let Err(error) =
-        crate::coordination::origin::post_origin_event(&db, &task, "artifact", card, &body, false)
-    {
-        eprintln!(
-            "[origin] artifact mirror failed for task {}: {error}",
-            task.id
-        );
+    let version = artifact.latest().map(|v| v.n).unwrap_or_default();
+    let label = crate::coordination::origin::session_label(db, session);
+    let body = crate::envelope::Envelope::new("session_artifact")
+        .attr("session", session)
+        .attr("title", &label)
+        .attr("artifact_id", &artifact.id)
+        .attr("version", version.to_string())
+        .child("artifact_title", &artifact.title)
+        .child(
+            "note",
+            format!(
+                "a session you manage presented this. To show it to the user, put {} on its own line in your message.send; it renders as a card.",
+                crate::artifacts::markdown_link(session, &artifact.title, &artifact.id, version)
+            ),
+        )
+        .render();
+    let mut extra = serde_json::Map::new();
+    extra.insert("kind".into(), json!("status"));
+    extra.insert("auto".into(), json!("session_artifact"));
+    extra.insert("artifact".into(), card);
+    crate::coordination::origin::tell_managing_desk(
+        db,
+        session,
+        &format!("desk-artifact:{session}:{}:{version}", artifact.id),
+        &body,
+        extra,
+    );
+}
+
+/// The session an artifact is read from: the caller's own, or one it manages.
+fn artifact_source(ctx: &ToolContext, own: &str, named: Option<&str>) -> Result<String, ToolError> {
+    let Some(named) = named.map(str::trim).filter(|s| !s.is_empty() && *s != own) else {
+        return Ok(own.to_string());
+    };
+    let db = db(ctx)?;
+    let manager = crate::coordination::origin::managing_desk(&db, named);
+    match (manager, ctx.agent_id()) {
+        (Some(desk), Some(me)) if desk == me => Ok(named.to_string()),
+        _ => Err(ToolError::msg(format!(
+            "session `{named}` is not one you manage; share only your own artifacts or a managed session's"
+        ))),
     }
 }
 
@@ -2431,7 +3020,27 @@ pub(crate) fn artifact_payload(
     }))
 }
 
+fn artifact_download_readable(secret: &str, link: &Value) -> bool {
+    let Some(url) = link.as_str().and_then(|url| url.strip_prefix("/a/")) else {
+        return false;
+    };
+    let mut parts = url.splitn(3, '/');
+    let expiry = parts
+        .next()
+        .and_then(|p| p.parse::<i64>().ok())
+        .unwrap_or(0);
+    let sig = parts.next().unwrap_or_default();
+    let Ok(rest) = urlencoding::decode(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    crate::artifacts::resolve_signed(secret, expiry, sig, &rest)
+        .is_some_and(|p| p.is_file() && std::fs::File::open(p).is_ok())
+}
+
 fn artifact_signing_secret() -> String {
+    if let Some(token) = crate::serve::live_artifact_signing_token() {
+        return token;
+    }
     let home = crate::config::snippet_home();
     if let Ok(bytes) = std::fs::read(home.join("serve.json"))
         && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -2460,6 +3069,220 @@ struct ShareArtifactArgs {
     to: String,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+/// A `canvas:<id>` (optionally `/<frame>[/<el>][@rev]`) reference: its canvas id
+/// and the link to paste.
+fn canvas_share_ref(raw: &str) -> Result<(String, String), ToolError> {
+    let raw = raw.trim();
+    if let Ok(link) = crate::canvas::links::parse_canvas_ref(raw) {
+        return Ok((link.canvas_id, raw.to_string()));
+    }
+    let id = raw.trim_start_matches("canvas:");
+    if crate::canvas::links::is_safe_component(id) {
+        return Ok((id.to_string(), format!("canvas:{id}")));
+    }
+    Err(ToolError::msg(format!(
+        "`{raw}` is not a canvas link; use canvas:<id> or canvas:<id>/<frame>"
+    )))
+}
+
+/// Share a canvas by link: the post carries the ready-to-paste `canvas:` link
+/// and a `canvas` card instead of a file artifact.
+fn share_canvas(
+    ctx: &ToolContext,
+    session: &str,
+    target: &str,
+    canvas_id: &str,
+    link: &str,
+    title: Option<&str>,
+    note: Option<&str>,
+) -> Result<ToolResult, ToolError> {
+    let label = title.unwrap_or(canvas_id);
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    let body = match note {
+        Some(n) if n.contains(link) => n.to_string(),
+        Some(n) => format!("{n}\n{link}"),
+        None => format!("{label}\n{link}"),
+    };
+    let card = json!({"id": canvas_id, "title": label, "link": link});
+    let db = db(ctx)?;
+    let (sender_kind, sender_id) = actor(ctx)?;
+    let to_user = target == "human" || matches!(target, "channel:chat" | "channel:push");
+    if to_user && let Some(desk) = crate::coordination::origin::managing_desk(&db, session) {
+        let mut extra = serde_json::Map::new();
+        extra.insert("kind".into(), json!("status"));
+        extra.insert("auto".into(), json!("session_canvas"));
+        extra.insert("canvas".into(), card.clone());
+        let envelope = crate::envelope::Envelope::new("session_canvas")
+            .attr("session", session)
+            .attr("canvas", canvas_id)
+            .child("link", link)
+            .child("note", format!("a session you manage shared this canvas. present.share path={link} to=human posts it in your chat."))
+            .render();
+        crate::coordination::origin::tell_managing_desk(
+            &db,
+            session,
+            &format!("desk-canvas:{session}:{link}"),
+            &envelope,
+            extra,
+        );
+        return Ok(ToolResult::success(json!({
+            "to": "desk",
+            "desk": desk,
+            "canvas": card,
+            "link": link,
+            "note": "your desk shares it with the user in its chat",
+        })));
+    }
+    let about_task = session_task(ctx, session).map(|(id, _)| id);
+    let mut extra = crate::coordination::typed::payload_fields(
+        Some("result"),
+        crate::coordination::typed::Urgency::Normal,
+        about_task.as_deref(),
+    );
+    extra.insert("canvas".into(), card.clone());
+    let saved = deliver_share(
+        ctx,
+        &db,
+        session,
+        target,
+        (sender_kind, sender_id.as_str()),
+        &body,
+        about_task.as_deref(),
+        extra,
+        "canvas",
+        &card,
+    )?;
+    Ok(ToolResult::success(json!({
+        "event_id": saved.event_id,
+        "thread_id": saved.thread_id,
+        "to": target,
+        "canvas": card,
+        "link": link,
+    })))
+}
+
+/// Post a share to its target: a group, a channel, the user or an agent.
+#[allow(clippy::too_many_arguments)]
+fn deliver_share(
+    ctx: &ToolContext,
+    db: &Store,
+    session: &str,
+    target: &str,
+    sender: (&str, &str),
+    body: &str,
+    about_task: Option<&str>,
+    mut extra: serde_json::Map<String, Value>,
+    card_key: &str,
+    card: &Value,
+) -> Result<CoordinationEvent, ToolError> {
+    let (sender_kind, sender_id) = sender;
+    let sender_id = sender_id.to_string();
+    let body = body.to_string();
+    let about_task = about_task.map(str::to_string);
+    let mut group_payload = serde_json::Map::new();
+    group_payload.insert(card_key.to_string(), card.clone());
+    Ok(if target.starts_with("group:") {
+        let now = chrono::Utc::now().to_rfc3339();
+        let ev = db
+            .post_group_message_ex(
+                target,
+                (sender_kind, sender_id.as_str()),
+                &body,
+                &[],
+                None,
+                &Uuid::new_v4().to_string(),
+                &now,
+                Some(Value::Object(group_payload)),
+            )
+            .map_err(|e| {
+                ToolError::msg(format!(
+                    "share artifact to group: {e}; `to` must name a group you belong to"
+                ))
+            })?;
+        crate::session::emit_device_event(json!({
+            "kind": "coordination_event",
+            "event": ev.clone(),
+        }));
+        ev
+    } else if let Some(raw_ch) = target.strip_prefix("channel:") {
+        crate::coordination::reach::deliver_channel(
+            db,
+            (sender_kind, &sender_id),
+            raw_ch.trim(),
+            &body,
+            Some(session),
+            ctx.lane_origin().map(|(_, lane)| lane),
+            about_task.as_deref(),
+            extra,
+        )
+        .map_err(ToolError::msg)?
+    } else if target == "human" {
+        extra.insert("channel".into(), json!("chat"));
+        if sender_kind == "agent" && sender_id != crate::lead::SESSION_ID {
+            crate::coordination::reach::apply_outbound_human(db, &sender_id, &body, &mut extra);
+        }
+        let key = Uuid::new_v4().to_string();
+        let ev = db
+            .send_direct_message_typed(
+                (sender_kind, &sender_id),
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                &body,
+                &key,
+                &chrono::Utc::now().to_rfc3339(),
+                Some(session),
+                ctx.lane_origin().map(|(_, lane)| lane),
+                about_task.as_deref(),
+                extra,
+            )
+            .map_err(|e| ToolError::msg(format!("share artifact: {e}")))?;
+        crate::session::emit_device_event(json!({
+            "kind": "coordination_event",
+            "event": ev.clone(),
+        }));
+        ev
+    } else {
+        match db
+            .get_agent(target)
+            .map_err(|e| ToolError::msg(format!("look up agent: {e}")))?
+        {
+            None => {
+                return Err(ToolError::msg(format!(
+                    "unknown target `{target}`; supported targets are `human`, a directory agent id, `channel:chat`, or `channel:push`"
+                )));
+            }
+            Some(agent) if agent.status == crate::coordination::types::AgentStatus::Disabled => {
+                return Err(ToolError::msg(format!("agent `{target}` is disabled")));
+            }
+            Some(_) => {}
+        }
+        let key = Uuid::new_v4().to_string();
+        let ev = db
+            .send_direct_message_typed(
+                (sender_kind, &sender_id),
+                ("agent", target),
+                &body,
+                &key,
+                &chrono::Utc::now().to_rfc3339(),
+                Some(session),
+                ctx.lane_origin().map(|(_, lane)| lane),
+                about_task.as_deref(),
+                extra,
+            )
+            .map_err(|e| ToolError::msg(format!("share artifact: {e}")))?;
+        crate::session::emit_device_event(json!({
+            "kind": "coordination_event",
+            "event": ev.clone(),
+        }));
+        ev
+    })
 }
 
 pub struct ShareArtifactTool;
@@ -2469,14 +3292,17 @@ impl Tool for ShareArtifactTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "share_artifact".into(),
-            description: "Share an artifact (`artifact_id`) or file (`path`, optional `title`) with `human`, agent id, `group:<id>`, or `channel:<id>` (`channel:chat`/`channel:push`).".into(),
+            description: "Share an artifact (`artifact_id`), file (`path`, optional `title`) or canvas (`path` = `canvas:<id>`) with `human`, agent id, `group:<id>`, or `channel:<id>` (`channel:chat`/`channel:push`).".into(),
             input_schema: schema(
                 json!({
                     "artifact_id": {"type": "string"},
                     "path": {"type": "string"},
                     "title": {"type": "string"},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
-                    "note": {"type": "string"}
+                    "note": {"type": "string"},
+                    "session": {"type": "string"},
+                    "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
+                    "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
                 }),
                 &["to"],
             ),
@@ -2501,14 +3327,45 @@ impl Tool for ShareArtifactTool {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target = args.to.trim();
+        let target = bare_address(&args.to);
         if target.is_empty() {
             return Err(ToolError::msg("to must not be empty"));
         }
         let session = ctx
             .durable_session_id()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ToolError::msg("share_artifact requires a durable session"))?;
+            .ok_or_else(|| ToolError::msg("present.share requires a durable session"))?;
+        if args.request_id.is_some() {
+            desk_agent(ctx)?;
+            if artifact_id.is_none_or(|id| id.starts_with("canvas:"))
+                || path.is_some()
+                || args.version.is_none_or(|v| v == 0)
+            {
+                return Err(ToolError::msg(
+                    "request_id requires an existing artifact_id and its exact version",
+                ));
+            }
+        } else if args.version.is_some() {
+            return Err(ToolError::msg("version is used with request_id"));
+        }
+        if let Some(raw) = path.or(artifact_id).filter(|r| r.starts_with("canvas:")) {
+            if artifact_id.is_some() && path.is_some() {
+                return Err(ToolError::msg(
+                    "provide either `artifact_id` or `path`, not both",
+                ));
+            }
+            let (canvas_id, link) = canvas_share_ref(raw)?;
+            return share_canvas(
+                ctx,
+                session,
+                target,
+                &canvas_id,
+                &link,
+                title,
+                args.note.as_deref(),
+            );
+        }
+        let mut shared_from: Option<String> = None;
         let artifact = match (artifact_id, path) {
             (Some(_), Some(_)) => {
                 return Err(ToolError::msg(
@@ -2518,9 +3375,16 @@ impl Tool for ShareArtifactTool {
             (None, None) => {
                 return Err(ToolError::msg("provide `artifact_id` or `path`"));
             }
-            (Some(id), None) => crate::artifacts::get(session, id).ok_or_else(|| {
-                ToolError::msg(format!("unknown artifact `{id}` in session `{session}`"))
-            })?,
+            (Some(id), None) => {
+                let source = artifact_source(ctx, session, args.session.as_deref())?;
+                let artifact = crate::artifacts::get(&source, id).ok_or_else(|| {
+                    ToolError::msg(format!("unknown artifact `{id}` in session `{source}`"))
+                })?;
+                if source != session {
+                    shared_from = Some(source);
+                }
+                artifact
+            }
             (None, Some(raw_path)) => {
                 let resolved = if std::path::Path::new(raw_path).is_absolute() {
                     std::path::PathBuf::from(raw_path)
@@ -2535,8 +3399,14 @@ impl Tool for ShareArtifactTool {
                     .artifact
             }
         };
-        let artifact_payload = artifact_payload(session, &artifact)
-            .ok_or_else(|| ToolError::msg(format!("artifact `{}` has no versions", artifact.id)))?;
+        let mut artifact = artifact;
+        if let Some(version) = args.version {
+            artifact.versions.retain(|v| v.n == version);
+        }
+        let artifact_payload =
+            artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
+                || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
+            )?;
         let body = args
             .note
             .as_deref()
@@ -2547,6 +3417,65 @@ impl Tool for ShareArtifactTool {
 
         let db = db(ctx)?;
         let (sender_kind, sender_id) = actor(ctx)?;
+        if let Some(request) = args.request_id.as_deref() {
+            let secret = artifact_signing_secret();
+            let readable = |link: &Value| artifact_download_readable(&secret, link);
+            if !readable(&artifact_payload["url"]) {
+                return Err(ToolError::msg(
+                    "the exact artifact version is not readable; no new delivery was recorded",
+                ));
+            }
+            let now = now_rfc3339();
+            let mut attempt = 0;
+            let (event, replay, refreshed) = loop {
+                match db.deliver_open_thread_artifact(
+                    request,
+                    &sender_id,
+                    target,
+                    &body,
+                    &artifact_payload,
+                    &now,
+                    readable,
+                ) {
+                    Ok(receipt) => break receipt,
+                    Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) && attempt < 2 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                    }
+                    Err(err) => {
+                        return Err(ToolError::msg(format!(
+                            "artifact delivery not confirmed; the request stays open unless already delivered: {err}"
+                        )));
+                    }
+                }
+            };
+            if !replay || refreshed {
+                if !replay && event.event_type == "direct_message.sent" {
+                    let _ = db.note_agent_last_message(&sender_id, &body, &now, "agent");
+                }
+                crate::session::emit_device_event(
+                    json!({"kind": "coordination_event", "event": event}),
+                );
+            }
+            return Ok(ToolResult::success(json!({
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
+                "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
+            })));
+        }
+        let to_user = target == "human" || matches!(target, "channel:chat" | "channel:push");
+        if to_user && crate::coordination::origin::managing_desk(&db, session).is_some() {
+            mirror_artifact_to_desk(&db, session, &artifact);
+            return Ok(ToolResult::success(json!({
+                "to": "desk",
+                "artifact": artifact_payload,
+                "note": "your desk shares it with the user in its chat",
+            })));
+        }
         let about_task = session_task(ctx, session).map(|(id, _)| id);
         let mut extra = crate::coordination::typed::payload_fields(
             Some("result"),
@@ -2555,104 +3484,18 @@ impl Tool for ShareArtifactTool {
         );
         extra.insert("artifact".into(), artifact_payload.clone());
 
-        let saved = if target.starts_with("group:") {
-            let now = chrono::Utc::now().to_rfc3339();
-            let ev = db
-                .post_group_message_ex(
-                    target,
-                    (sender_kind, sender_id.as_str()),
-                    &body,
-                    &[],
-                    None,
-                    &Uuid::new_v4().to_string(),
-                    &now,
-                    Some(json!({"artifact": artifact_payload})),
-                )
-                .map_err(|e| {
-                    ToolError::msg(format!(
-                        "share artifact to group: {e}; `to` must name a group you belong to"
-                    ))
-                })?;
-            crate::session::emit_device_event(json!({
-                "kind": "coordination_event",
-                "event": ev.clone(),
-            }));
-            ev
-        } else if let Some(raw_ch) = target.strip_prefix("channel:") {
-            crate::coordination::reach::deliver_channel(
-                &db,
-                (sender_kind, &sender_id),
-                raw_ch.trim(),
-                &body,
-                Some(session),
-                ctx.lane_origin().map(|(_, lane)| lane),
-                about_task.as_deref(),
-                extra,
-            )
-            .map_err(ToolError::msg)?
-        } else if target == "human" {
-            extra.insert("channel".into(), json!("chat"));
-            if sender_kind == "agent" && sender_id != crate::mission_control::SESSION_ID {
-                crate::coordination::reach::apply_outbound_human(
-                    &db, &sender_id, &body, &mut extra,
-                );
-            }
-            let key = Uuid::new_v4().to_string();
-            let ev = db
-                .send_direct_message_typed(
-                    (sender_kind, &sender_id),
-                    ("human", crate::coordination::LOCAL_HUMAN_ID),
-                    &body,
-                    &key,
-                    &chrono::Utc::now().to_rfc3339(),
-                    Some(session),
-                    ctx.lane_origin().map(|(_, lane)| lane),
-                    about_task.as_deref(),
-                    extra,
-                )
-                .map_err(|e| ToolError::msg(format!("share artifact: {e}")))?;
-            crate::session::emit_device_event(json!({
-                "kind": "coordination_event",
-                "event": ev.clone(),
-            }));
-            ev
-        } else {
-            match db
-                .get_agent(target)
-                .map_err(|e| ToolError::msg(format!("look up agent: {e}")))?
-            {
-                None => {
-                    return Err(ToolError::msg(format!(
-                        "unknown target `{target}`; supported targets are `human`, a directory agent id, `channel:chat`, or `channel:push`"
-                    )));
-                }
-                Some(agent)
-                    if agent.status == crate::coordination::types::AgentStatus::Disabled =>
-                {
-                    return Err(ToolError::msg(format!("agent `{target}` is disabled")));
-                }
-                Some(_) => {}
-            }
-            let key = Uuid::new_v4().to_string();
-            let ev = db
-                .send_direct_message_typed(
-                    (sender_kind, &sender_id),
-                    ("agent", target),
-                    &body,
-                    &key,
-                    &chrono::Utc::now().to_rfc3339(),
-                    Some(session),
-                    ctx.lane_origin().map(|(_, lane)| lane),
-                    about_task.as_deref(),
-                    extra,
-                )
-                .map_err(|e| ToolError::msg(format!("share artifact: {e}")))?;
-            crate::session::emit_device_event(json!({
-                "kind": "coordination_event",
-                "event": ev.clone(),
-            }));
-            ev
-        };
+        let saved = deliver_share(
+            ctx,
+            &db,
+            session,
+            target,
+            (sender_kind, sender_id.as_str()),
+            &body,
+            about_task.as_deref(),
+            extra,
+            "artifact",
+            &artifact_payload,
+        )?;
 
         Ok(ToolResult::success(json!({
             "event_id": saved.event_id,
@@ -2716,14 +3559,14 @@ fn chat_preview(db: &Store, thread_id: &str) -> (u64, Option<String>, Option<Val
 
 /// Every chat thread the calling actor belongs to: direct conversations
 /// (the human's included), group threads it is a member of, and the rooms of
-/// open tasks it is seated on. Mission Control sees every group and open task.
+/// open tasks it is seated on. Lead sees every group and open task.
 pub struct Chats;
 #[async_trait]
 impl Tool for Chats {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "chats".into(),
-            description: "List your chat threads, most recent first: direct conversations (the human included), your groups, and the rooms of open tasks you sit on. Rows carry thread_id, kind, title, last_sequence, last_at and a `last` preview; direct rows add `peer` and `unread`. Open one with read_chat or post_chat.".into(),
+            description: "List your chat threads, most recent first: direct conversations (the human included), your groups, and the rooms of open tasks you sit on. Rows carry thread_id, kind, title, last_sequence, last_at and a `last` preview; direct rows add `peer` and `unread`. Open one with read_chat.".into(),
             input_schema: schema(
                 json!({"kind": {"type": "string", "enum": ["direct", "group", "task"]}}),
                 &[],
@@ -2750,8 +3593,7 @@ impl Tool for Chats {
         };
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
-        let mission_control =
-            ctx.is_mission_control() || actor_id == crate::mission_control::SESSION_ID;
+        let lead = ctx.is_lead() || actor_id == crate::lead::SESSION_ID;
         let mut rows: Vec<(String, Value)> = Vec::new();
 
         if only.is_none() || only == Some("direct") {
@@ -2784,10 +3626,10 @@ impl Tool for Chats {
 
         if only.is_none() || only == Some("group") {
             for group in db
-                .list_groups()
+                .list_groups(false)
                 .map_err(|e| ToolError::msg(format!("list groups: {e}")))?
             {
-                if !mission_control
+                if !lead
                     && !group
                         .members
                         .iter()
@@ -2803,6 +3645,7 @@ impl Tool for Chats {
                         "thread_id": group.id,
                         "kind": "group",
                         "title": group.title,
+                        "status": group.status,
                         "last_sequence": sequence,
                         "last_at": last_at,
                         "last": last,
@@ -2813,7 +3656,7 @@ impl Tool for Chats {
 
         if only.is_none() || only == Some("task") {
             let tasks = db
-                .list_open_tasks((!mission_control).then_some(actor_id.as_str()))
+                .list_open_tasks((!lead).then_some(actor_id.as_str()))
                 .map_err(|e| ToolError::msg(format!("list tasks: {e}")))?;
             for task in tasks {
                 let (sequence, at, last) = chat_preview(&db, &task.thread_id);
@@ -2842,10 +3685,7 @@ impl Tool for Chats {
 
 #[derive(Deserialize)]
 struct ReadChatArgs {
-    #[serde(default)]
-    thread_id: Option<String>,
-    #[serde(default)]
-    peer: Option<String>,
+    thread_id: String,
     #[serde(default)]
     after_sequence: Option<u64>,
     #[serde(default)]
@@ -2860,117 +3700,12 @@ impl Tool for ReadChat {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_chat".into(),
-            description: "Read one chat thread, oldest first, by `thread_id` or by `peer` (an agent id, or `human` for your conversation with the user). Omit after_sequence for the most recent messages; pass it to page forward.".into(),
+            description: "Read one chat thread (group, task room or direct), oldest first, by `thread_id`; read_agent_thread reads a direct thread by peer. Omit after_sequence for the most recent messages; pass it to page forward.".into(),
             input_schema: schema(
                 json!({
                     "thread_id": {"type": "string"},
-                    "peer": {"type": "string", "description": "agent id, `human` or `local`"},
                     "after_sequence": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100}
-                }),
-                &[],
-            ),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: ReadChatArgs =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let thread_id = args
-            .thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
-        let peer = args
-            .peer
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty());
-        if thread_id.is_some() == peer.is_some() {
-            return Err(ToolError::msg("pass exactly one of `thread_id` or `peer`"));
-        }
-        let (actor_kind, actor_id) = actor(ctx)?;
-        let db = db(ctx)?;
-        let (thread_id, peer_resolved) = match (thread_id, peer) {
-            (Some(thread_id), None) => (thread_id.to_string(), false),
-            (None, Some(peer)) => {
-                let (peer_kind, peer_id) = match peer {
-                    "human" | "local" => ("human", crate::coordination::LOCAL_HUMAN_ID),
-                    agent => ("agent", agent),
-                };
-                (
-                    crate::coordination::direct_thread_id(
-                        (actor_kind, actor_id.as_str()),
-                        (peer_kind, peer_id),
-                    ),
-                    true,
-                )
-            }
-            _ => unreachable!(),
-        };
-        let limit = args.limit.unwrap_or(20).clamp(1, 100);
-        // A peer-named thread that does not exist yet is simply empty; any
-        // other missing thread is an access error, as in read_coordination_thread.
-        let exists = db
-            .thread_exists(&thread_id)
-            .map_err(|e| ToolError::msg(format!("look up thread: {e}")))?;
-        if exists || !peer_resolved {
-            require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
-        }
-        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true)?;
-        page["thread_kind"] = json!(chat_thread_kind(&db, &thread_id).unwrap_or("room"));
-        Ok(ToolResult::success(page))
-    }
-}
-
-#[derive(Deserialize)]
-struct PostChatArgs {
-    thread_id: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    mentions: Vec<String>,
-    #[serde(default)]
-    in_reply_to: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    urgency: Option<String>,
-    #[serde(default)]
-    reaction: Option<String>,
-}
-
-/// Add `thread_id`/`thread_kind` to what the underlying post path returned.
-fn tagged_post(mut result: ToolResult, thread_id: &str, kind: &str) -> ToolResult {
-    if let Some(data) = result.value.get_mut("data").and_then(Value::as_object_mut) {
-        if !data.contains_key("thread_id") {
-            data.insert("thread_id".to_string(), json!(thread_id));
-        }
-        data.insert("thread_kind".to_string(), json!(kind));
-    }
-    result
-}
-
-/// Post to any chat thread by id. Dispatches to the path that owns the kind —
-/// `send_agent_message` for direct threads, `group_thread post` for groups and
-/// `post_task_coordination` for task rooms — so the delivery rules are never
-/// copied here.
-pub struct PostChat;
-#[async_trait]
-impl Tool for PostChat {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "post_chat".into(),
-            description: "Post to any chat thread by thread_id. Direct threads take send_agent_message's fields (a reaction with no body is a reaction); groups take mentions, in_reply_to and reaction; task rooms take mentions as the addressed agents plus kind and urgency.".into(),
-            input_schema: schema(
-                json!({
-                    "thread_id": {"type": "string"},
-                    "body": {"type": "string"},
-                    "mentions": {"type": "array", "items": {"type": "string"}},
-                    "in_reply_to": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"]},
-                    "urgency": {"type": "string", "enum": ["normal","urgent"]},
-                    "reaction": {"type": "string"}
                 }),
                 &["thread_id"],
             ),
@@ -2978,135 +3713,19 @@ impl Tool for PostChat {
     }
 
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: PostChatArgs =
+        let args: ReadChatArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let thread_id = args.thread_id.trim();
+        let thread_id = args.thread_id.trim().to_string();
         if thread_id.is_empty() {
             return Err(ToolError::msg("thread_id must not be empty"));
         }
+        let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
-        let kind = chat_thread_kind(&db, thread_id).ok_or_else(|| {
-            ToolError::msg(format!(
-                "`{thread_id}` is not a chat thread; expected a direct, group or task thread"
-            ))
-        })?;
-        let mentions: Vec<String> = args
-            .mentions
-            .iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .collect();
-        let in_reply_to = args
-            .in_reply_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
-        match kind {
-            "direct" => {
-                if !mentions.is_empty() {
-                    return Err(ToolError::msg(
-                        "mentions are not supported for direct threads",
-                    ));
-                }
-                let (actor_kind, actor_id) = actor(ctx)?;
-                require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), thread_id)?;
-                let participants = db
-                    .list_thread_participants(thread_id)
-                    .map_err(|e| ToolError::msg(format!("look up thread: {e}")))?;
-                if participants.is_empty() {
-                    return Err(ToolError::msg(format!("no thread `{thread_id}`")));
-                }
-                let mut peers = participants
-                    .iter()
-                    .filter(|p| !(p.0 == actor_id && p.1 == actor_kind));
-                let (peer_id, peer_kind) = match (peers.next(), peers.next()) {
-                    (Some(peer), None) => (peer.0.clone(), peer.1.clone()),
-                    _ => {
-                        return Err(ToolError::msg(format!(
-                            "`{thread_id}` does not resolve to one peer for this actor"
-                        )));
-                    }
-                };
-                let recipient = match peer_kind.as_str() {
-                    "agent" => peer_id,
-                    "human" => "human".to_string(),
-                    "session" => format!("session:{peer_id}"),
-                    other => {
-                        return Err(ToolError::msg(format!(
-                            "unsupported peer kind `{other}` in `{thread_id}`"
-                        )));
-                    }
-                };
-                let mut call = json!({
-                    "recipient_agent_id": recipient,
-                    "body": args.body,
-                });
-                for (key, value) in [
-                    ("kind", args.kind.as_ref()),
-                    ("urgency", args.urgency.as_ref()),
-                ] {
-                    if let Some(value) = value {
-                        call[key] = json!(value);
-                    }
-                }
-                if let Some(reply_to) = in_reply_to {
-                    call["reply_to"] = json!(reply_to);
-                }
-                if let Some(reaction) = args.reaction {
-                    call["reaction"] = json!(reaction);
-                }
-                let result = SendAgentMessage.execute(ctx, call).await?;
-                Ok(tagged_post(result, thread_id, "direct"))
-            }
-            "group" => {
-                if args.kind.is_some() || args.urgency.is_some() {
-                    return Err(ToolError::msg(
-                        "kind and urgency are not supported for group threads",
-                    ));
-                }
-                let mut call = json!({
-                    "action": "post",
-                    "thread_id": thread_id,
-                    "body": args.body,
-                    "mentions": mentions,
-                });
-                if let Some(post_id) = in_reply_to {
-                    call["in_reply_to"] = json!(post_id);
-                }
-                if let Some(reaction) = args.reaction {
-                    call["reaction"] = json!(reaction);
-                }
-                let result = GroupThread.execute(ctx, call).await?;
-                Ok(tagged_post(result, thread_id, "group"))
-            }
-            _ => {
-                if in_reply_to.is_some() || args.reaction.is_some() {
-                    return Err(ToolError::msg(
-                        "in_reply_to and reaction are not supported for task rooms",
-                    ));
-                }
-                let task = db
-                    .get_task_by_thread(thread_id)
-                    .map_err(|e| ToolError::msg(format!("look up task: {e}")))?
-                    .ok_or_else(|| ToolError::msg(format!("no task for `{thread_id}`")))?;
-                let mut call = json!({
-                    "task_id": task.id,
-                    "body": args.body,
-                    "to": mentions,
-                });
-                for (key, value) in [
-                    ("kind", args.kind.as_ref()),
-                    ("urgency", args.urgency.as_ref()),
-                ] {
-                    if let Some(value) = value {
-                        call[key] = json!(value);
-                    }
-                }
-                let result = PostTaskCoordination.execute(ctx, call).await?;
-                Ok(tagged_post(result, thread_id, "task"))
-            }
-        }
+        let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
+        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true)?;
+        page["thread_kind"] = json!(chat_thread_kind(&db, &thread_id).unwrap_or("room"));
+        Ok(ToolResult::success(page))
     }
 }
 
@@ -3115,6 +3734,1262 @@ pub(crate) fn stamp_origin(ctx: &ToolContext, mut payload: Value) -> Value {
         payload["origin_session"] = json!(session);
     }
     payload
+}
+
+pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
+    registry.insert(DeskEventList);
+    registry.insert(DeskEventAck);
+    registry.insert(DeskEventNoop);
+    registry.insert(DeskEventDefer);
+    registry.insert(DeskEventCreate);
+    registry.insert(DeskEventHidden);
+    registry.insert(DeskEventRelease);
+    registry.insert(GroupRoleTool);
+    registry.insert(DeskParallelismTool);
+    registry.insert(DeskOverflowTool);
+    registry.insert(DeskGuideTool);
+}
+
+/// Event ids from a comma-separated string or an array of strings.
+pub(crate) fn parse_event_ids(value: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = match value {
+        Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(|s| s.split(','))
+            .map(|p| p.trim().to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
+    ids.retain(|id| !id.is_empty());
+    ids.dedup();
+    ids
+}
+
+fn desk_agent(ctx: &ToolContext) -> Result<String, ToolError> {
+    let session = ctx
+        .durable_session_id()
+        .filter(|s| crate::session::is_inbox_session_id(s))
+        .ok_or_else(|| ToolError::msg("desk events belong to a desk (inbox) session"))?;
+    Ok(ctx
+        .agent_id()
+        .map(str::to_string)
+        .unwrap_or_else(|| session.trim_start_matches("inbox-").to_string()))
+}
+
+fn event_json(e: &crate::coordination::desk_inbox::DeskEvent) -> Value {
+    json!({
+        "id": e.id,
+        "kind": e.kind,
+        "priority": e.priority,
+        "mention": e.is_mention,
+        "thread_id": e.thread_id,
+        "reply_thread": e.reply_thread,
+        "deadline_at": e.deadline_at,
+        "summary": e.summary,
+        "created_at": e.created_at,
+        "updated_at": e.updated_at,
+        "presented": e.presented_at.is_some(),
+    })
+}
+
+fn deadline_from(args: &Value, required: bool) -> Result<Option<String>, ToolError> {
+    if let Some(at) = args
+        .get("deadline")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return crate::coordination::desk_inbox::normalize_ts(at)
+            .map(Some)
+            .map_err(|e| ToolError::msg(e.to_string()));
+    }
+    let seconds = match (
+        args.get("in_seconds").and_then(Value::as_i64),
+        args.get("in_minutes").and_then(Value::as_i64),
+    ) {
+        (Some(s), _) => Some(s),
+        (None, Some(m)) => Some(m.saturating_mul(60)),
+        (None, None) => None,
+    };
+    match seconds {
+        Some(s) if s < 1 => Err(ToolError::msg("in_seconds / in_minutes must be positive")),
+        Some(s) => Ok(Some(
+            (chrono::Utc::now() + chrono::Duration::seconds(s.min(366 * 86_400)))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )),
+        None if required => Err(ToolError::msg(
+            "give deadline (RFC 3339), in_minutes or in_seconds",
+        )),
+        None => Ok(None),
+    }
+}
+
+fn ids_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "event ids, comma-separated (an array of ids also works)"
+    })
+}
+
+fn deadline_props(mut props: Value) -> Value {
+    props["deadline"] = json!({"type": "string", "description": "RFC 3339 time"});
+    props["in_minutes"] = json!({"type": "integer", "minimum": 1});
+    props["in_seconds"] = json!({"type": "integer", "minimum": 1});
+    props
+}
+
+pub struct DeskEventList;
+#[async_trait]
+impl Tool for DeskEventList {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_list".into(),
+            description:
+                "Your open desk events, most pressing first: mentions, then priority, then age."
+                    .into(),
+            input_schema: schema(
+                json!({"limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+                &[],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = desk_agent(ctx)?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 100) as u32;
+        let events = db(ctx)?
+            .list_open_desk_events(&agent, limit)
+            .map_err(|e| ToolError::msg(format!("list events: {e}")))?;
+        Ok(ToolResult::success(json!({
+            "events": events.iter().map(event_json).collect::<Vec<_>>(),
+        })))
+    }
+}
+
+async fn settle_events(
+    ctx: &ToolContext,
+    args: &Value,
+    resolution: &str,
+) -> Result<ToolResult, ToolError> {
+    let agent = desk_agent(ctx)?;
+    let ids = parse_event_ids(
+        args.get("ids")
+            .or_else(|| args.get("id"))
+            .unwrap_or(&Value::Null),
+    );
+    if ids.is_empty() {
+        return Err(ToolError::msg(
+            "ids is required (comma-separated or an array)",
+        ));
+    }
+    let db = db(ctx)?;
+    let now = now_rfc3339();
+    let settled = if resolution == "ack" {
+        db.ack_desk_events(&agent, &ids, &now)
+    } else {
+        db.resolve_desk_events(&agent, &ids, resolution, &now)
+    }
+    .map_err(|e| ToolError::msg(format!("{resolution} events: {e}")))?;
+    let done: Vec<&str> = settled.iter().map(|e| e.id.as_str()).collect();
+    let unknown: Vec<&String> = ids
+        .iter()
+        .filter(|id| !done.contains(&id.as_str()))
+        .collect();
+    Ok(ToolResult::success(json!({
+        "resolution": resolution,
+        "settled": done,
+        "not_open": unknown,
+    })))
+}
+
+pub struct DeskEventAck;
+#[async_trait]
+impl Tool for DeskEventAck {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_ack".into(),
+            description: "Mark desk events handled. re=<id> on any other call does the same once that call succeeds.".into(),
+            input_schema: schema(json!({"ids": ids_schema()}), &["ids"]),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        settle_events(ctx, &args, "ack").await
+    }
+}
+
+pub struct DeskEventNoop;
+#[async_trait]
+impl Tool for DeskEventNoop {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_noop".into(),
+            description: "Close desk events that need nothing from you. A noop on an approval or question still lets the daemon's fallback notice reach the user.".into(),
+            input_schema: schema(json!({"ids": ids_schema()}), &["ids"]),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        settle_events(ctx, &args, "noop").await
+    }
+}
+
+pub struct DeskEventDefer;
+#[async_trait]
+impl Tool for DeskEventDefer {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_defer".into(),
+            description: "Push a desk event back: it stays open and is presented again at the deadline. An event presented 3 times cannot be deferred again, and a second defer past the soft turn limit follows your `desk.overflow` policy instead.".into(),
+            input_schema: schema(deadline_props(json!({"id": {"type": "string"}})), &["id"]),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = desk_agent(ctx)?;
+        let id = args
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::msg("id is required"))?;
+        let deadline = deadline_from(&args, true)?.unwrap_or_default();
+        let db = db(ctx)?;
+        let now = now_rfc3339();
+        let open = db
+            .get_desk_event(&agent, id)
+            .map_err(|e| ToolError::msg(format!("read event: {e}")))?
+            .filter(|e| e.resolved_at.is_none())
+            .ok_or_else(|| ToolError::msg(format!("no open event `{id}`")))?;
+        if let Some(route) = crate::coordination::desk_inbox::overflow_route(&open) {
+            return Err(ToolError::msg(overflow_refusal(route, id)));
+        }
+        let budget_spent = open.attempts >= DEFER_BUDGET;
+        if db.desk_cap_pressure(&agent).unwrap_or(false) {
+            let count = db
+                .note_cap_defer(&agent, id, &now)
+                .map_err(|e| ToolError::msg(format!("count defer: {e}")))?
+                .unwrap_or(0);
+            if count >= OVERFLOW_AFTER_DEFERS {
+                let policy = db
+                    .desk_overflow_policy(&agent)
+                    .map_err(|e| ToolError::msg(format!("read overflow policy: {e}")))?;
+                if policy != "defer" {
+                    return route_overflow(ctx, &db, &agent, &open, &policy, &now).await;
+                }
+            }
+        }
+        if budget_spent {
+            return Err(ToolError::msg(format!(
+                "Not deferred: `{id}` has been presented {} times. Settle it now: answer or delegate it with re={id}, or event.noop it.",
+                open.attempts
+            )));
+        }
+        let event = db
+            .defer_desk_event(&agent, id, &deadline, &now)
+            .map_err(|e| ToolError::msg(format!("defer event: {e}")))?
+            .ok_or_else(|| ToolError::msg(format!("no open event `{id}`")))?;
+        Ok(ToolResult::success(json!({"event": event_json(&event)})))
+    }
+}
+
+const OVERFLOW_AFTER_DEFERS: i64 = 2;
+const DEFER_BUDGET: i64 = 3;
+const HANDOFF_SUMMARY_CHARS: usize = 600;
+
+fn overflow_refusal(route: &str, id: &str) -> String {
+    match route {
+        "delegate" => format!(
+            "Not deferred: overflow policy `delegate` routes `{id}` to work. For a confirmed follow-up to an active task you created, add it with `task.checklist ... re={id}`. Otherwise use `session.create` then `task.start ... re={id}`."
+        ),
+        _ => format!(
+            "Not deferred: overflow policy `answer` requires an answer to `{id}` now. Reply with re={id}, or event.noop if it needs nothing."
+        ),
+    }
+}
+
+/// Routes an event a desk keeps deferring under cap pressure, per its overflow policy.
+async fn route_overflow(
+    ctx: &ToolContext,
+    db: &Store,
+    agent: &str,
+    event: &crate::coordination::desk_inbox::DeskEvent,
+    policy: &str,
+    now: &str,
+) -> Result<ToolResult, ToolError> {
+    if policy == "lead" {
+        let thread = event.reply_thread.as_deref().or(event.thread_id.as_deref());
+        let summary: String = event.summary.chars().take(HANDOFF_SUMMARY_CHARS).collect();
+        let waiting = if event.payload.get("awaits_reply").and_then(Value::as_bool) == Some(true) {
+            " The user is waiting."
+        } else {
+            ""
+        };
+        let place = thread
+            .map(|t| format!(" in [thread](thread:{t})"))
+            .unwrap_or_default();
+        let body = format!(
+            "Overflow handoff from {agent}: its desk hit the turn cap and deferred event `{}` ({}) twice.{waiting} Please answer or route it{place}.\n\n{summary}",
+            event.id, event.kind
+        );
+        SendAgentMessage
+            .execute(
+                ctx,
+                json!({"to": crate::lead::SESSION_ID, "kind": "handoff_note", "body": body}),
+            )
+            .await?;
+        db.resolve_desk_events(agent, std::slice::from_ref(&event.id), "escalated", now)
+            .map_err(|e| ToolError::msg(format!("settle event: {e}")))?;
+        return Ok(ToolResult::success(json!({
+            "routed": "lead",
+            "event_id": event.id,
+            "note": "Handed to Lead with the event context; it is settled on your desk.",
+        })));
+    }
+    let mut kept_because = None;
+    if policy == "delegate" {
+        match delegate_overflow(ctx, db, agent, event, now).await {
+            Ok(result) => return Ok(result),
+            Err(reason) => kept_because = Some(reason),
+        }
+    }
+    let routed = db
+        .route_desk_event(agent, &event.id, policy, now)
+        .map_err(|e| ToolError::msg(format!("route event: {e}")))?
+        .ok_or_else(|| ToolError::msg(format!("no open event `{}`", event.id)))?;
+    let mut out = json!({
+        "routed": policy,
+        "event": event_json(&routed),
+        "note": format!("Not deferred: it returns at the start of your next turn marked overflow={policy}, and further defers are refused. End this turn now."),
+    });
+    if let Some(reason) = kept_because {
+        out["not_started"] = json!(reason);
+    }
+    Ok(ToolResult::success(out))
+}
+
+enum OverflowPlace {
+    Task(Box<crate::coordination::Task>, String),
+    Home(std::path::PathBuf),
+}
+
+fn is_work_session(id: &str) -> bool {
+    !id.trim().is_empty()
+        && !crate::session::is_inbox_session_id(id)
+        && !crate::lead::is_session_id(id)
+}
+
+/// A reviewer or a not-yet-accepted seat does not own the task's session.
+fn works_on(seat: &crate::coordination::TaskAgent, agent: &str) -> bool {
+    seat.agent_id == agent
+        && seat.removed_at.is_none()
+        && seat.status == "active"
+        && seat.role != "reviewer"
+}
+
+/// A task room identifies one job. A matching requester DM links context, not
+/// scope: do not add to an arbitrary ticket just because it came from that DM.
+fn overflow_place(
+    ctx: &ToolContext,
+    db: &Store,
+    agent: &str,
+    event: &crate::coordination::desk_inbox::DeskEvent,
+) -> Result<OverflowPlace, String> {
+    if crate::coordination::desk_inbox::is_relay_kind(&event.kind) {
+        return Err(format!(
+            "a {} stays with you so its user fallback still fires",
+            event.kind
+        ));
+    }
+    if let Some(thread) = event.thread_id.as_deref()
+        && let Some(task) = db.get_task_by_thread(thread).map_err(|e| e.to_string())?
+        && let Some(seat) = db
+            .list_task_agents(&task.id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| works_on(a, agent))
+    {
+        let session = seat
+            .work_session_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| task.reporting_session.clone())
+            .unwrap_or_else(|| task.session_id.clone());
+        if !is_work_session(&session) {
+            return Err("this task room does not have a work session".into());
+        }
+        return Ok(OverflowPlace::Task(Box::new(task), session));
+    }
+    let root = crate::coordination::agents_root(
+        &ctx.lead_root()
+            .unwrap_or_else(|| crate::config::snippet_home().join("lead")),
+    );
+    match crate::coordination::AgentHome::new(root, agent) {
+        Ok(home) if home.root().is_dir() => Ok(OverflowPlace::Home(home.root().to_path_buf())),
+        _ => Err("no task room or agent home to place it in".into()),
+    }
+}
+
+/// Route a task-room commitment to its existing work, or start independent
+/// work in a fresh session in the desk's own home.
+async fn delegate_overflow(
+    ctx: &ToolContext,
+    db: &Store,
+    agent: &str,
+    event: &crate::coordination::desk_inbox::DeskEvent,
+    now: &str,
+) -> Result<ToolResult, String> {
+    let path = match overflow_place(ctx, db, agent, event)? {
+        OverflowPlace::Task(task, session) => {
+            let (checklist, saved) = db
+                .append_overflow_commitment(&task.id, agent, &event.id, now)
+                .map_err(|e| e.to_string())?;
+            if let Some(saved) = saved {
+                crate::session::emit_device_event(json!({
+                    "kind": "coordination_event", "event": saved,
+                }));
+            }
+            return Ok(ToolResult::success(json!({
+                "routed": "delegate",
+                "event_id": event.id,
+                "task_id": task.id,
+                "session_id": session,
+                "link": format!("[{}](task:{})", task.title, task.id),
+                "placed_in": "task session",
+                "checklist_revision": checklist.revision,
+                "note": "Added to the existing task's checklist and acknowledged this event. End this turn now.",
+            })));
+        }
+        OverflowPlace::Home(path) => path,
+    };
+    let headline: String = event
+        .summary
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(event.kind.as_str())
+        .trim()
+        .chars()
+        .take(60)
+        .collect();
+    let summary: String = event.summary.chars().take(HANDOFF_SUMMARY_CHARS).collect();
+    let waiting = if event.payload.get("awaits_reply").and_then(Value::as_bool) == Some(true) {
+        " The user is waiting."
+    } else {
+        ""
+    };
+    let place_note = event
+        .reply_thread
+        .as_deref()
+        .or(event.thread_id.as_deref())
+        .map(|t| format!(" It came from [thread](thread:{t})."))
+        .unwrap_or_default();
+    let description = format!(
+        "Desk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
+        event.id, event.kind
+    );
+    let isolation = if path.join(".git").exists() {
+        "worktree"
+    } else {
+        "folder"
+    };
+    let args = json!({
+        "title": format!("Overflow: {headline}"),
+        "description": description,
+        "verify_mode": "self",
+        "folder": path.display().to_string(),
+        "workspace": isolation,
+        "force_new": true,
+    });
+    let started = crate::mission_tools::StartTask
+        .execute(ctx, args)
+        .await
+        .map_err(|e| format!("task.start failed: {e}"))?;
+    let data = started.value.get("data").cloned().unwrap_or(Value::Null);
+    if let Err(e) = db.ack_desk_events(agent, std::slice::from_ref(&event.id), now) {
+        eprintln!("[desk overflow] ack {} for {agent}: {e}", event.id);
+    }
+    Ok(ToolResult::success(json!({
+        "routed": "delegate",
+        "event_id": event.id,
+        "task_id": data["task_id"],
+        "session_id": data["session_id"],
+        "link": data["link"],
+        "placed_in": "agent home",
+        "note": "Not deferred: started as a task and acked on your desk; its report arrives as an event. End this turn now.",
+    })))
+}
+
+pub struct DeskEventCreate;
+#[async_trait]
+impl Tool for DeskEventCreate {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_create".into(),
+            description: "Open a desk event for yourself: a commitment or follow-up that is presented back to you at its deadline and stays open until you ack it.".into(),
+            input_schema: schema(
+                deadline_props(json!({
+                    "summary": {"type": "string"},
+                    "thread_id": {"type": "string", "description": "the chat it concerns, where the answer goes"},
+                    "priority": {"type": "integer", "minimum": 0, "maximum": 100}
+                })),
+                &["summary"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = desk_agent(ctx)?;
+        let summary = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::msg("summary is required"))?;
+        let deadline = deadline_from(&args, false)?;
+        let thread = args
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let priority = args
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, 100);
+        let event = db(ctx)?
+            .create_self_desk_event(
+                &agent,
+                summary,
+                deadline.as_deref(),
+                thread,
+                priority,
+                &now_rfc3339(),
+            )
+            .map_err(|e| ToolError::msg(format!("create event: {e}")))?;
+        Ok(ToolResult::success(json!({"event": event_json(&event)})))
+    }
+}
+
+const HIDDEN_EVENT_PRIORITY: i64 = 20;
+const ROUND_WAKE_PRIORITY: i64 = 40;
+
+/// A group the caller belongs to (Lead and the group's lead always do).
+fn member_group(
+    db: &Store,
+    args: &Value,
+    caller: &str,
+) -> Result<crate::coordination::GroupSummary, ToolError> {
+    let thread_id = args
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError::msg("thread_id is required"))?;
+    let group = require_group(db, thread_id)?;
+    if group.lead.as_deref() != Some(caller) {
+        require_group_member(&group, caller)?;
+    }
+    Ok(group)
+}
+
+/// A group member that can take desk events: an agent with a desk, not Lead.
+fn desk_member(group: &crate::coordination::GroupSummary, raw: &str) -> Result<String, ToolError> {
+    let id = bare_address(raw).to_string();
+    if id == crate::lead::SESSION_ID {
+        return Err(ToolError::msg(
+            "Lead has no desk inbox; reach it with message.send",
+        ));
+    }
+    if !group
+        .members
+        .iter()
+        .any(|m| m.kind == "agent" && m.id == id)
+    {
+        return Err(ToolError::msg(format!(
+            "`{id}` is not an agent member of `{}`",
+            group.id
+        )));
+    }
+    Ok(id)
+}
+
+fn clipped_title(title: &str) -> String {
+    let title: String = title.chars().take(40).collect();
+    title
+}
+
+pub struct DeskEventHidden;
+#[async_trait]
+impl Tool for DeskEventHidden {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_hidden".into(),
+            description: "Hand a group member a private desk event about that group: it reaches only their desk inbox, never the thread, and wakes them. Use it to steer a peer without posting.".into(),
+            input_schema: schema(
+                deadline_props(json!({
+                    "thread_id": {"type": "string", "description": "the group it concerns"},
+                    "to": {"type": "string", "description": "the agent member it is for"},
+                    "summary": {"type": "string"},
+                    "priority": {"type": "integer", "minimum": 0, "maximum": 100}
+                })),
+                &["thread_id", "to", "summary"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let caller = group_agent(ctx)?;
+        let db = db(ctx)?;
+        let group = member_group(&db, &args, &caller)?;
+        let to = args
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::msg("to is required"))?;
+        let to = desk_member(&group, to)?;
+        if to == caller {
+            return Err(ToolError::msg(
+                "that is you; event.create opens an event for yourself",
+            ));
+        }
+        let summary = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::msg("summary is required"))?;
+        let deadline = deadline_from(&args, false)?;
+        let priority = args
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(HIDDEN_EVENT_PRIORITY)
+            .clamp(0, 100);
+        let event = db
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: to.clone(),
+                    kind: "hidden".into(),
+                    thread_id: Some(group.id.clone()),
+                    reply_thread: Some(group.id.clone()),
+                    priority,
+                    is_mention: true,
+                    summary: format!(
+                        "from {caller} about \"{}\": {summary}",
+                        clipped_title(&group.title)
+                    ),
+                    payload: Some(json!({"from": caller})),
+                    deadline_at: deadline,
+                    wake: true,
+                    ..Default::default()
+                },
+                &now_rfc3339(),
+            )
+            .map_err(|e| ToolError::msg(format!("hidden event: {e}")))?;
+        Ok(ToolResult::success(
+            json!({"to": to, "event": event_json(&event)}),
+        ))
+    }
+}
+
+pub struct DeskEventRelease;
+#[async_trait]
+impl Tool for DeskEventRelease {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_event_release".into(),
+            description: "Release the group round you lead, with your decision. wake_agents are woken to engage; with a decision and nobody named, the other members are woken with it, else they get it as a quiet event. Stops the round's owed-reply nudge. assign=<agent> instead hands the open round to that member: it owes the first visible post and the follow-ups, your owed reply is settled, and a stall comes back to you.".into(),
+            input_schema: schema(
+                json!({
+                    "thread_id": {"type": "string"},
+                    "wake_agents": {"type": "string", "description": "agent members to wake, comma-separated (an array also works)"},
+                    "decision": {"type": "string", "description": "what you decided, passed to the members (with assign: a one-line note to the assignee)"},
+                    "assign": {"type": "string", "description": "agent member to hand the round to; refused if it is rate-limited or paused"}
+                }),
+                &["thread_id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let caller = group_agent(ctx)?;
+        let db = db(ctx)?;
+        let group = member_group(&db, &args, &caller)?;
+        if let Some(to) = args
+            .get("assign")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return assign_round(&db, &group, &caller, to, &args);
+        }
+        let wake: Vec<String> = parse_event_ids(args.get("wake_agents").unwrap_or(&Value::Null))
+            .iter()
+            .map(|raw| desk_member(&group, raw))
+            .collect::<Result<_, _>>()?;
+        let decision = args
+            .get("decision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let now = now_rfc3339();
+        let Some(round) = db
+            .release_group_round(&group.id, &caller, decision, &now)
+            .map_err(|e| ToolError::msg(format!("release round: {e}")))?
+        else {
+            let open = db.open_group_round(&group.id).ok().flatten();
+            return Err(ToolError::msg(match open {
+                Some(round) => format!(
+                    "this round is led by {}; only its lead releases it",
+                    round.lead_agent
+                ),
+                None => "there is no open round in this group to release".to_string(),
+            }));
+        };
+        let title = clipped_title(&group.title);
+        let said = decision.map(|d| format!(": {d}")).unwrap_or_default();
+        let enqueue = |agent: &str, summary: String, priority: i64, mention: bool, wake: bool| {
+            db.enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: agent.to_string(),
+                    kind: "round".into(),
+                    thread_id: Some(group.id.clone()),
+                    reply_thread: Some(group.id.clone()),
+                    priority,
+                    is_mention: mention,
+                    summary,
+                    payload: Some(json!({
+                        "round_id": round.round_id,
+                        "from": caller,
+                        "decision": decision,
+                    })),
+                    wake,
+                    ..Default::default()
+                },
+                &now,
+            )
+            .map(|e| e.id)
+            .map_err(|e| ToolError::msg(format!("round event for {agent}: {e}")))
+        };
+        let mut woken = Vec::new();
+        for agent in wake.iter().filter(|a| **a != caller) {
+            enqueue(
+                agent,
+                format!("{caller} released the round in \"{title}\" and asks you to engage{said}"),
+                ROUND_WAKE_PRIORITY,
+                true,
+                true,
+            )?;
+            woken.push(agent.clone());
+        }
+        let mut told = Vec::new();
+        if decision.is_some() {
+            for member in group.members.iter().filter(|m| m.kind == "agent") {
+                let id = member.id.as_str();
+                if id == caller || id == crate::lead::SESSION_ID || wake.iter().any(|w| w == id) {
+                    continue;
+                }
+                enqueue(
+                    id,
+                    format!("{caller} released the round in \"{title}\"{said}."),
+                    0,
+                    false,
+                    false,
+                )?;
+                told.push(id.to_string());
+            }
+        }
+        Ok(ToolResult::success(json!({
+            "round_id": round.round_id,
+            "decision": round.lead_decision,
+            "woken": woken,
+            "told": told,
+        })))
+    }
+}
+
+/// Whether the agent's desk runs on a profile inside a usage-limit window.
+fn desk_limited(db: &Store, agent_id: &str) -> bool {
+    let profile = db
+        .agent_desk_profile(agent_id)
+        .ok()
+        .flatten()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            crate::session::state_path_for_id(&crate::session::inbox_session_id(agent_id))
+                .and_then(|path| crate::session::read_session_profile(&path))
+        });
+    profile.is_some_and(|p| crate::routing::limited_until(&p).is_some())
+}
+
+fn assign_round(
+    db: &Store,
+    group: &crate::coordination::GroupSummary,
+    caller: &str,
+    raw: &str,
+    args: &Value,
+) -> Result<ToolResult, ToolError> {
+    if args.get("wake_agents").is_some_and(|v| !v.is_null()) {
+        return Err(ToolError::msg(
+            "assign hands the round to one member; drop wake_agents",
+        ));
+    }
+    let to = desk_member(group, raw)?;
+    if to == caller {
+        return Err(ToolError::msg("you already lead this round"));
+    }
+    let now = now_rfc3339();
+    let unavailable = if db.get_agent(&to).ok().flatten().is_none_or(|a| {
+        matches!(
+            a.status,
+            crate::coordination::types::AgentStatus::Paused
+                | crate::coordination::types::AgentStatus::Disabled
+        )
+    }) {
+        Some("is paused or unavailable")
+    } else if desk_limited(db, &to) {
+        Some("is rate-limited")
+    } else {
+        None
+    };
+    if let Some(why) = unavailable {
+        return Err(ToolError::msg(format!(
+            "{to} {why}; answer this round yourself"
+        )));
+    }
+    let note = args
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(round) = db
+        .assign_group_round(&group.id, caller, &to, note, &now)
+        .map_err(|e| ToolError::msg(format!("assign round: {e}")))?
+    else {
+        let open = db.open_group_round(&group.id).ok().flatten();
+        return Err(ToolError::msg(match open {
+            Some(round) => format!(
+                "this round is led by {}; only its lead assigns it",
+                round.lead_agent
+            ),
+            None => "there is no open round in this group to assign".to_string(),
+        }));
+    };
+    Ok(ToolResult::success(json!({
+        "round_id": round.round_id,
+        "assigned_to": round.lead_agent,
+        "assigned_by": round.assigned_by,
+    })))
+}
+
+pub struct GroupRoleTool;
+#[async_trait]
+impl Tool for GroupRoleTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "group_role".into(),
+            description: "Set or clear a one-line scope in a group: what a member owns and answers there, shown to every member on each wake. An unaddressed human post whose words match only your scope comes to you first. You set your own; the group lead and Lead may set anyone's. A blank or missing scope clears it.".into(),
+            input_schema: schema(
+                json!({
+                    "thread_id": {"type": "string"},
+                    "scope": {"type": "string", "description": "one line, e.g. 'client UI: desktop and mobile app'"},
+                    "agent": {"type": "string", "description": "member whose scope to set; defaults to you"}
+                }),
+                &["thread_id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let caller = group_agent(ctx)?;
+        let db = db(ctx)?;
+        let group = member_group(&db, &args, &caller)?;
+        let agent = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(bare_address)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(caller.as_str())
+            .to_string();
+        if agent != caller
+            && caller != crate::lead::SESSION_ID
+            && group.lead.as_deref() != Some(caller.as_str())
+        {
+            return Err(ToolError::msg(
+                "only the group lead or Lead sets another member's scope; set your own",
+            ));
+        }
+        let scope = args.get("scope").and_then(Value::as_str);
+        let role = db
+            .set_group_role(&group.id, &agent, scope, &caller, &now_rfc3339())
+            .map_err(|e| ToolError::msg(format!("group role: {e}")))?;
+        if let Ok(Some(group)) = db.get_group(&group.id) {
+            crate::session::emit_device_event(json!({"kind": "group_changed", "group": group}));
+        }
+        Ok(ToolResult::success(json!({
+            "thread_id": group.id,
+            "agent": agent,
+            "scope": role.map(|r| r.scope),
+        })))
+    }
+}
+
+/// Fallback when no config names the work model's window: the full 6 slots.
+const SLOT_FALLBACK_WINDOW: u64 = 200_000;
+
+/// The profile an agent's work sessions run on and its effective window.
+pub(crate) fn agent_slot_window(db: &Store, agent_id: &str) -> (Option<String>, u64) {
+    let config = std::fs::read_to_string(crate::config::default_config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::config::SnippetConfig>(&raw).ok());
+    let profile = db
+        .agent_profile(agent_id)
+        .ok()
+        .flatten()
+        .or_else(|| config.as_ref().and_then(|c| c.active_setup.clone()));
+    let window = profile_slot_window(config.as_ref(), db, agent_id, profile.as_deref());
+    (profile, window)
+}
+
+/// The effective window an agent gets on `profile`, after its context limit.
+pub(crate) fn profile_slot_window(
+    config: Option<&crate::config::SnippetConfig>,
+    db: &Store,
+    agent_id: &str,
+    profile: Option<&str>,
+) -> u64 {
+    let window = config
+        .map(|c| {
+            profile
+                .and_then(|p| c.setups.as_ref()?.get(p))
+                .unwrap_or(&c.model)
+                .context_window
+        })
+        .filter(|w| *w > 0)
+        .unwrap_or(SLOT_FALLBACK_WINDOW);
+    let limit = db.agent_context_limit(agent_id).ok().flatten();
+    crate::agent_context::effective_context_window(window, limit)
+}
+
+/// `used/cap` for an agent: live work sessions against its cap.
+pub(crate) fn slot_usage(db: &Store, agent_id: &str) -> Result<(u32, u32), ToolError> {
+    let (_, window) = agent_slot_window(db, agent_id);
+    let cap = db
+        .get_desk_parallelism(agent_id, window)
+        .map_err(|e| ToolError::msg(format!("read parallelism: {e}")))?
+        .max_parallel;
+    let active = db
+        .count_active_slots(agent_id)
+        .map_err(|e| ToolError::msg(format!("count slots: {e}")))?;
+    Ok((active, cap))
+}
+
+/// The `session_progress` row a work session or lane counts its rounds in.
+pub(crate) fn progress_key(ctx: &ToolContext) -> Option<String> {
+    let work = |s: &str| {
+        !s.trim().is_empty()
+            && !crate::session::is_inbox_session_id(s)
+            && !crate::lead::is_session_id(s)
+    };
+    if let Some((session, lane)) = ctx.lane_origin() {
+        return work(session).then(|| format!("{session}#{lane}"));
+    }
+    ctx.durable_session_id()
+        .filter(|s| work(s))
+        .map(str::to_string)
+}
+
+pub struct DeskParallelismTool;
+#[async_trait]
+impl Tool for DeskParallelismTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_parallelism".into(),
+            description: "Show how many work sessions you run at once (slots used/cap). max_parallel (1 to 6) pins the cap; auto: true returns to the default scaled by the work model's context window.".into(),
+            input_schema: schema(
+                json!({
+                    "max_parallel": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "auto": {"type": "boolean"}
+                }),
+                &[],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = desk_agent(ctx)?;
+        let db = db(ctx)?;
+        let now = now_rfc3339();
+        let (profile, window) = agent_slot_window(&db, &agent);
+        let auto = args.get("auto").and_then(Value::as_bool).unwrap_or(false);
+        let max = args.get("max_parallel").and_then(Value::as_u64);
+        if auto && max.is_some() {
+            return Err(ToolError::msg("pass max_parallel or auto: true, not both"));
+        }
+        let set = if auto {
+            Some((
+                crate::coordination::slots::auto_parallel_cap(window),
+                "auto",
+            ))
+        } else {
+            max.map(|m| (m.min(u32::MAX as u64) as u32, "manual"))
+        };
+        if let Some((cap, source)) = set {
+            db.set_desk_parallelism(&agent, cap, source, profile.as_deref(), Some(window), &now)
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+        }
+        let p = db
+            .get_desk_parallelism(&agent, window)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        let (used, cap) = slot_usage(&db, &agent)?;
+        Ok(ToolResult::success(json!({
+            "max_parallel": p.max_parallel,
+            "source": p.source,
+            "basis_profile": p.basis_profile.or(profile),
+            "basis_window": p.basis_window,
+            "slots": format!("{used}/{cap}"),
+        })))
+    }
+}
+
+pub struct DeskOverflowTool;
+#[async_trait]
+impl Tool for DeskOverflowTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_overflow".into(),
+            description: "Show or set what happens when you defer the same event twice past the soft turn limit. defer (default): it is deferred as asked. answer: it returns next turn and must be answered. delegate: it starts as a task in its task's session, its thread's work session or your home, else returns next turn for a work session. lead: it is handed to Lead with its context and settled on your desk. Lead passes agent_id.".into(),
+            input_schema: schema(
+                json!({
+                    "policy": {"type": "string", "enum": crate::coordination::desk_inbox::OVERFLOW_POLICIES},
+                    "agent_id": {"type": "string", "description": "Lead only."}
+                }),
+                &[],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let named = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let db = db(ctx)?;
+        let agent = if ctx.is_lead() {
+            let agent = named.ok_or_else(|| {
+                ToolError::msg("pass agent_id: the desk whose policy to show or set")
+            })?;
+            if db
+                .get_agent(agent)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .is_none()
+            {
+                return Err(ToolError::msg(format!("no agent `{agent}`")));
+            }
+            agent.to_string()
+        } else {
+            let own = desk_agent(ctx)?;
+            if named.is_some_and(|n| n != own) {
+                return Err(ToolError::msg(
+                    "only Lead or the user can set another agent's overflow policy",
+                ));
+            }
+            own
+        };
+        if let Some(policy) = args
+            .get("policy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            db.set_desk_overflow_policy(&agent, policy, &now_rfc3339())
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+        }
+        let policy = db
+            .desk_overflow_policy(&agent)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        Ok(ToolResult::success(json!({
+            "agent_id": agent,
+            "policy": policy,
+            "options": crate::coordination::desk_inbox::OVERFLOW_POLICIES,
+        })))
+    }
+}
+
+pub struct DeskGuideTool;
+#[async_trait]
+impl Tool for DeskGuideTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_guide".into(),
+            description:
+                "The desk handbook, one topic at a time. Without topic it lists the topics.".into(),
+            input_schema: schema(json!({"topic": {"type": "string"}}), &[]),
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let topics = crate::prompts::desk_guide_topics();
+        let Some(topic) = args
+            .get("topic")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return Ok(ToolResult::success(json!({
+                "topics": topics,
+                "next": "desk.guide topic=<name>",
+            })));
+        };
+        let section =
+            crate::prompts::desk_guide_section(&topic.to_ascii_lowercase()).ok_or_else(|| {
+                ToolError::msg(format!(
+                    "unknown topic `{topic}`; topics: {}",
+                    topics.join(", ")
+                ))
+            })?;
+        Ok(ToolResult::success(json!({
+            "topic": topic.to_ascii_lowercase(),
+            "guide": section,
+        })))
+    }
+}
+
+#[derive(Deserialize)]
+struct ProgressReportArgs {
+    summary: String,
+    finding: Option<PlanFinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanFinding {
+    proof: FindingProof,
+    evidence: String,
+    open: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FindingProof {
+    Verified,
+    Unverified,
+}
+
+impl PlanFinding {
+    fn render(&self, summary: &str) -> Result<String, ToolError> {
+        let (summary, evidence, open) = (summary.trim(), self.evidence.trim(), self.open.trim());
+        for (name, text, max) in [
+            ("summary", summary, 200),
+            ("evidence", evidence, 200),
+            ("open", open, 150),
+        ] {
+            if text.is_empty() || text.chars().count() > max {
+                return Err(ToolError::msg(format!(
+                    "a plan finding needs {name} with 1 to {max} characters"
+                )));
+            }
+        }
+        let proof = match self.proof {
+            FindingProof::Verified => "verified",
+            FindingProof::Unverified => "unverified",
+        };
+        Ok(format!(
+            "{summary}\nEvidence ({proof}): {evidence}\nStill open: {open}"
+        ))
+    }
+}
+
+pub struct ProgressReportTool;
+#[async_trait]
+impl Tool for ProgressReportTool {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "progress_report".into(),
+            description: "Quiet board update. Only a plan-changing finding wakes the owning desk; include proof, evidence and what's open. Never posts or completes work. Lanes report quietly.".into(),
+            input_schema: schema(json!({
+                "summary": {"type": "string", "description":"Board delta: what changed and what remains; no recap."},
+                "finding": {
+                    "type":"object",
+                    "properties":{
+                        "proof":{"type":"string","enum":["verified","unverified"]},
+                        "evidence":{"type":"string","description":"What you checked or observed; link the result if useful."},
+                        "open":{"type":"string","description":"What still needs deciding or checking."}
+                    },
+                    "required":["proof","evidence","open"],
+                    "additionalProperties":false
+                }
+            }), &["summary"]),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let args: ProgressReportArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::msg(e.to_string()))?;
+        let lane = ctx.lane_origin().map(|(_, lane)| lane.to_string());
+        let session = ctx
+            .lane_origin()
+            .map(|(session, _)| session.to_string())
+            .or_else(|| ctx.durable_session_id().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ToolError::msg("progress.report needs a work session"))?;
+        if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
+            return crate::review_limits::plan(ctx, id, &args.summary);
+        }
+        if crate::session::is_inbox_session_id(&session) || crate::lead::is_session_id(&session) {
+            return Err(ToolError::msg(
+                "progress.report is for work sessions and lanes",
+            ));
+        }
+        let db = db(ctx)?;
+        if let Some(finding) = args.finding {
+            if lane.is_some() {
+                return Err(ToolError::msg(
+                    "lanes report findings to their parent, not a desk",
+                ));
+            }
+            let body = finding.render(&args.summary)?;
+            let workspace = ctx.workspace_root().display().to_string();
+            let (entry, desk) = db
+                .record_plan_finding(&session, &workspace, &body, &now_rfc3339())
+                .map_err(|e| ToolError::msg(e.to_string()))?;
+            return Ok(ToolResult::success(
+                json!({"board_entry": entry, "agent": desk}),
+            ));
+        }
+        let desk = crate::coordination::origin::managing_desk(&db, &session)
+            .ok_or_else(|| ToolError::msg("no desk manages this session; nothing to report to"))?;
+        let summary = match lane.as_deref() {
+            Some(lane) => format!("lane {lane}: {}", args.summary.trim()),
+            None => args.summary.trim().to_string(),
+        };
+        let key = progress_key(ctx).unwrap_or_else(|| session.clone());
+        let now = now_rfc3339();
+        let (_, task) = crate::progress::working_as(ctx, &session);
+        let workspace = ctx.workspace_root().display().to_string();
+        let entry = db
+            .record_board_entry(
+                &desk,
+                crate::coordination::BoardEntryKind::Progress,
+                &crate::coordination::NewBoardEntry {
+                    session_id: Some(&session),
+                    workspace: Some(&workspace),
+                    summary: &summary,
+                    correlation_id: task.as_deref(),
+                    created_at: &now,
+                },
+            )
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        db.mark_session_progress_reported(&key, &now)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        Ok(ToolResult::success(json!({
+            "board_entry": entry,
+            "agent": desk,
+        })))
+    }
 }
 
 #[cfg(test)]
@@ -3131,6 +5006,17 @@ mod tests {
 
     fn migrate(root: &std::path::Path) -> Store {
         Store::open(root.join("snippet.db")).unwrap()
+    }
+
+    #[test]
+    fn envelope_addresses_resolve_to_the_bare_forms_the_tools_take() {
+        assert_eq!(bare_address(" agent:snippet "), "snippet");
+        assert_eq!(bare_address("snippet"), "snippet");
+        assert_eq!(bare_address("human:local"), "human");
+        assert_eq!(bare_address("human"), "human");
+        assert_eq!(bare_address("session:abc/def"), "session:abc/def");
+        assert_eq!(bare_address("task:t1"), "task:t1");
+        assert_eq!(bare_address("group:g1"), "group:g1");
     }
 
     /// A session cannot read or post in a room it has no place in, such as
@@ -3170,13 +5056,13 @@ mod tests {
                 .is_err()
         );
 
-        // The task's own session and Mission Control are let in.
+        // The task's own session and Lead are let in.
         let worker = context(dir.path(), "work-1");
         PostCoordinationMessage
             .execute(&worker, json!({"thread_id": room, "body": "progress"}))
             .await
             .unwrap();
-        let mc = context(dir.path(), "mc").with_agent_id("mission-control");
+        let mc = context(dir.path(), "mc").with_agent_id("lead");
         ReadCoordinationThread
             .execute(&mc, json!({"thread_id": room}))
             .await
@@ -3304,7 +5190,7 @@ mod tests {
     async fn post_message_is_attributed_to_the_session_not_the_model() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
 
         let result = PostCoordinationMessage
             .execute(&ctx, json!({"thread_id":"system","body":"starting"}))
@@ -3321,7 +5207,7 @@ mod tests {
         // Identity came from the session, not from caller arguments. This session
         // has no agent bound, so it posts as the session — not as an "agent",
         // which is exactly the conflation this split removes.
-        assert_eq!(events[0].actor_id, "mission-control");
+        assert_eq!(events[0].actor_id, "lead");
         assert_eq!(events[0].actor_kind, "session");
     }
 
@@ -3359,7 +5245,7 @@ mod tests {
     async fn post_message_is_idempotent_for_a_repeated_key() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
         let args = json!({"thread_id":"system","body":"once","idempotency_key":"k1"});
 
         PostCoordinationMessage
@@ -3384,7 +5270,7 @@ mod tests {
             capabilities: vec!["web_search".into()],
         })
         .unwrap();
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
 
         let result = ListCoordinationAgents
             .execute(&ctx, json!({}))
@@ -3403,7 +5289,7 @@ mod tests {
     async fn read_thread_defaults_to_the_shared_room_most_recent_first() {
         let dir = tempfile::tempdir().unwrap();
         migrate(dir.path());
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
         for body in ["one", "two", "three"] {
             PostCoordinationMessage
                 .execute(
@@ -3437,7 +5323,7 @@ mod tests {
     async fn read_thread_pages_forward_and_back_by_cursor() {
         let dir = tempfile::tempdir().unwrap();
         migrate(dir.path());
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
         for body in ["m1", "m2", "m3", "m4"] {
             PostCoordinationMessage
                 .execute(&ctx, json!({"thread_id": "system", "body": body}))
@@ -3479,7 +5365,7 @@ mod tests {
     async fn read_thread_reports_an_empty_room_without_error() {
         let dir = tempfile::tempdir().unwrap();
         migrate(dir.path());
-        let ctx = context(dir.path(), "mission-control");
+        let ctx = context(dir.path(), "lead");
         let read = ReadCoordinationThread
             .execute(&ctx, json!({}))
             .await
@@ -3640,7 +5526,7 @@ mod tests {
             .with_durable_session_id("sess-1")
             .with_agent_id("agent-a");
 
-        let res = MessageMissionControl
+        let res = MessageLead
             .execute(
                 &ctx_a,
                 json!({"task_id": "t1", "message": "Need clarification on auth"}),
@@ -3651,7 +5537,7 @@ mod tests {
 
         let t = db.get_task("t1").unwrap().unwrap();
         assert_eq!(t.notifications.len(), 1);
-        assert_eq!(t.notifications[0].target, "mission_control");
+        assert_eq!(t.notifications[0].target, "lead");
         assert!(
             t.notifications[0]
                 .message
@@ -3692,7 +5578,7 @@ mod tests {
     async fn send_agent_message_schema_and_reply_reaction_behavior() {
         let def = SendAgentMessage.definition();
         assert!(def.description.contains(
-            "reply_to quotes the message you answer; reaction acknowledges one without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking)."
+            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it."
         ));
         let props = &def.input_schema["properties"];
         assert_eq!(props["reply_to"]["type"], "string");
@@ -3717,10 +5603,7 @@ mod tests {
         let ctx = context(dir.path(), "s-sender").with_agent_id("sender");
 
         let first = SendAgentMessage
-            .execute(
-                &ctx,
-                json!({"recipient_agent_id": "peer", "body": "can you verify?"}),
-            )
+            .execute(&ctx, json!({"to": "peer", "body": "can you verify?"}))
             .await
             .unwrap();
         let target_id = first.value["data"]["event_id"]
@@ -3730,16 +5613,13 @@ mod tests {
 
         assert!(
             SendAgentMessage
-                .execute(
-                    &ctx,
-                    json!({"recipient_agent_id": "peer", "reaction": "eyes"})
-                )
+                .execute(&ctx, json!({"to": "peer", "reaction": "eyes"}))
                 .await
                 .is_err()
         );
         assert!(
             SendAgentMessage
-                .execute(&ctx, json!({"recipient_agent_id": "peer", "body": ""}))
+                .execute(&ctx, json!({"to": "peer", "body": ""}))
                 .await
                 .is_err()
         );
@@ -3748,7 +5628,7 @@ mod tests {
             .execute(
                 &ctx,
                 json!({
-                    "recipient_agent_id": "peer",
+                    "to": "peer",
                     "reply_to": target_id,
                     "reaction": "eyes",
                     "body": "ignored text",
@@ -3761,7 +5641,7 @@ mod tests {
             .execute(
                 &ctx,
                 json!({
-                    "recipient_agent_id": "peer",
+                    "to": "peer",
                     "reply_to": target_id,
                     "body": "all set",
                 }),
@@ -3777,7 +5657,49 @@ mod tests {
         assert_eq!(events[1].payload["reaction"], "eyes");
         assert_eq!(events[1].payload["reply_to"], target_id);
         assert_eq!(events[2].payload["body"], "all set");
-        assert_eq!(events[2].payload["reply_to"], target_id);
+        assert!(events[2].payload.get("reply_to").is_none());
+
+        let human = crate::coordination::LOCAL_HUMAN_ID;
+        let thread = crate::coordination::direct_thread_id(("agent", "sender"), ("human", human));
+        let said = db
+            .send_direct_message_typed(
+                ("human", human),
+                ("agent", "sender"),
+                "do it",
+                "k-human",
+                &now_rfc3339(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let said_id = said.event_id.clone();
+        for (session, quote, quoted) in [
+            ("s-sender", said_id.as_str(), false),
+            ("inbox-sender", said_id.as_str(), true),
+            ("inbox-sender", "human", false),
+            ("inbox-sender", target_id.as_str(), false),
+        ] {
+            let ctx = context(dir.path(), session).with_agent_id("sender");
+            SendAgentMessage
+                .execute(
+                    &ctx,
+                    json!({"to": "human", "reply_to": quote, "body": "on it"}),
+                )
+                .await
+                .unwrap();
+            let last = db
+                .direct_thread_events(&thread, 0, 50)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                last.payload.get("reply_to").is_some(),
+                quoted,
+                "{session} {quote}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3817,7 +5739,7 @@ mod tests {
             .execute(
                 &outsider_ctx,
                 json!({
-                    "recipient_agent_id": "b",
+                    "to": "b",
                     "forward": orig.event_id,
                     "body": "leak",
                 }),
@@ -3831,7 +5753,7 @@ mod tests {
             .execute(
                 &a_ctx,
                 json!({
-                    "recipient_agent_id": "b",
+                    "to": "b",
                     "forward": orig.event_id,
                     "body": "please check",
                 }),
@@ -3851,11 +5773,7 @@ mod tests {
             .take(1500)
             .collect();
         assert_eq!(expected_clipped.chars().count(), 1500);
-        let expected_body = format!(
-            "[forwarded from human:local in {}, 2026-01-01T00:00:00Z]\n{expected_clipped}\n[/forwarded]\nplease check",
-            orig.thread_id
-        );
-        assert_eq!(fwd.payload["body"], expected_body);
+        assert_eq!(fwd.payload["body"], "please check");
         assert_eq!(
             fwd.payload["forwarded_from"],
             json!({
@@ -3863,6 +5781,8 @@ mod tests {
                 "thread_id": orig.thread_id,
                 "actor_kind": "human",
                 "actor_id": "local",
+                "created_at": "2026-01-01T00:00:00Z",
+                "text": expected_clipped,
             })
         );
         assert!(fwd.payload.get("about_thread").is_none());
@@ -3890,7 +5810,7 @@ mod tests {
             .execute(
                 &a_ctx,
                 json!({
-                    "recipient_agent_id": "task:t-fwd",
+                    "to": "task:t-fwd",
                     "forward": orig.event_id,
                     "body": "on your task",
                 }),
@@ -3939,7 +5859,7 @@ mod tests {
             .execute(
                 &a_ctx,
                 json!({
-                    "recipient_agent_id": "task:t-fwd",
+                    "to": "task:t-fwd",
                     "forward": room_post.event_id,
                     "body": "from room",
                 }),
@@ -3953,6 +5873,71 @@ mod tests {
             task_events[1].payload["forwarded_from"]["event_id"],
             room_post.event_id
         );
+    }
+
+    #[tokio::test]
+    async fn forwarding_a_long_message_keeps_its_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b"] {
+            db.create_agent(&Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        }
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
+        let body = format!("{}\n\n{marker}", "x".repeat(1600));
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let at = "2026-01-01T00:00:00Z";
+
+        let direct = db
+            .send_direct_message_typed(
+                human,
+                ("agent", "a"),
+                &body,
+                "k-direct",
+                at,
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let group = db
+            .create_group("G", human, &["a".into(), "b".into()], Some("a"), at)
+            .unwrap();
+        let group = db
+            .post_group_message(&group.id, ("agent", "b"), &body, &[], None, "k-group", at)
+            .unwrap();
+
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        for source in [&direct, &group] {
+            for (to, peer) in [("b", ("agent", "b")), ("human", human)] {
+                SendAgentMessage
+                    .execute(&ctx, json!({"to": to, "forward": source.event_id}))
+                    .await
+                    .unwrap();
+                let thread = crate::coordination::direct_thread_id(("agent", "a"), peer);
+                let sent = db
+                    .recent_direct_thread_events(&thread, 1)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let quote = &sent.payload["forwarded_from"];
+                assert_eq!(quote["event_id"], source.event_id);
+                let text = quote["text"].as_str().unwrap();
+                assert_eq!(text, format!("{} {marker}", "x".repeat(1500)));
+                assert_eq!(
+                    json!(crate::attachments::parse(text)),
+                    source.payload["attachments"]
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -4066,6 +6051,204 @@ mod tests {
             .to_string();
         assert!(bad_chan.contains("supported targets"), "{bad_chan}");
 
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn apk_request_survives_worker_done_and_failed_send_then_delivers_once_to_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let owner = format!("desk-{}", Uuid::new_v4());
+        db.create_agent(&Agent {
+            id: owner.clone(),
+            display_name: owner.clone(),
+            handle: owner.clone(),
+            kind: AgentKind::Worker,
+            status: AgentStatus::Active,
+            capabilities: vec![],
+        })
+        .unwrap();
+        let session = format!("inbox-{owner}");
+        let ctx = context(dir.path(), &session).with_agent_id(&owner);
+        let now = "2026-12-18T00:00:00Z";
+        let group = db
+            .create_group(
+                "Release chat",
+                ("human", "human"),
+                &[owner.clone()],
+                None,
+                now,
+            )
+            .unwrap();
+        let origin = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Send the Android APK",
+                &[],
+                None,
+                "human-request",
+                now,
+            )
+            .unwrap();
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                VALUES('inbox-event',?1,?2,?3,1)",
+                rusqlite::params![origin.event_id, owner, group.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let tracked = OpenThreadTrack.execute(&ctx, json!({
+            "title":"Send the Android APK", "message_id":origin.event_id, "require_artifact_delivery":true,
+        })).await.unwrap();
+        assert_eq!(tracked.value["status"], "success", "{:?}", tracked.value);
+        let request = tracked.value["data"]["id"].as_str().unwrap();
+        let task = crate::coordination::Task::dispatched_to(
+            "release".into(),
+            "worker".into(),
+            "Build the APK".into(),
+            "Android only".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            &owner,
+            now.into(),
+        );
+        db.create_task(&task).unwrap();
+        db.link_open_thread_task(request, &owner, 1, &task.id, true, now)
+            .unwrap()
+            .unwrap();
+        db.move_task(&task.id, TaskStatus::Done, "Build succeeded", now)
+            .unwrap();
+        assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
+        let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
+        assert_eq!(open.state, "open");
+        assert!(
+            db.update_open_thread(
+                request,
+                &owner,
+                open.version,
+                Some("done"),
+                None,
+                None,
+                Some("worker done"),
+                &owner,
+                "incorrect-close",
+                now
+            )
+            .is_err()
+        );
+
+        let apk = dir.path().join("test.apk");
+        std::fs::write(&apk, "test fixture, not an actual build").unwrap();
+        let built =
+            crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
+        let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
+            "request_id":request, "note":"The APK is ready."});
+        // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let selection = OpenThreadUpdate.execute(&ctx, json!({
+            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_version":built.version
+        })).await.unwrap();
+        assert_eq!(selection.value["status"], "success", "{}", selection.value);
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, "a real but different deliverable").unwrap();
+        let other = crate::artifacts::present(&session, &other, Some("Notes"), None, None).unwrap();
+        let mut wrong_file = send.clone();
+        wrong_file["artifact_id"] = json!(other.artifact.id);
+        wrong_file["version"] = json!(other.version);
+        assert!(ShareArtifactTool.execute(&ctx, wrong_file).await.is_err());
+        std::fs::write(&apk, "another real APK version").unwrap();
+        let later = crate::artifacts::present(
+            &session,
+            &apk,
+            Some("Android APK"),
+            Some(&built.artifact.id),
+            None,
+        )
+        .unwrap();
+        assert_ne!(built.version, later.version);
+        let mut wrong_existing_version = send.clone();
+        wrong_existing_version["version"] = json!(later.version);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_existing_version)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
+        let mut wrong_chat = send.clone();
+        wrong_chat["to"] = json!("human");
+        assert!(ShareArtifactTool.execute(&ctx, wrong_chat).await.is_err());
+        let mut wrong_version = send.clone();
+        wrong_version["version"] = json!(999);
+        assert!(
+            ShareArtifactTool
+                .execute(&ctx, wrong_version)
+                .await
+                .is_err()
+        );
+
+        // Inject a failure after the chat event has been appended inside the transaction.
+        db.with_connection(|c| c.execute_batch(
+            "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads WHEN NEW.settled_via='artifact_delivery'
+             BEGIN SELECT RAISE(ABORT,'test delivery transaction failure'); END;"
+        )).unwrap();
+        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        assert_eq!(
+            db.list_open_threads(Some(&owner), None).unwrap()[0].state,
+            "open"
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_delivery"))
+            .unwrap();
+
+        let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        let replay = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        assert_eq!(replay.value["data"]["link_refreshed"], false);
+        assert_eq!(first.value["data"]["request_closed"], true);
+        assert_eq!(replay.value["data"]["replayed"], true);
+        assert_eq!(
+            first.value["data"]["event_id"],
+            replay.value["data"]["event_id"]
+        );
+        // Synthetic expiry: the original card no longer resolves, but the
+        // exact selected file is still present. A retry repairs the same card.
+        let event_id = first.value["data"]["event_id"].as_str().unwrap();
+        db.with_connection(|c| c.execute(
+            "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+            [event_id],
+        )).unwrap();
+        let repaired = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(repaired.value["data"]["replayed"], true);
+        assert_eq!(repaired.value["data"]["link_refreshed"], true);
+        assert_eq!(repaired.value["data"]["event_id"], event_id);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &repaired.value["data"]["artifact"]["url"]
+        ));
+        let events = db.events_for_thread(&group.id, 0, 20).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].payload["artifact"]["url"],
+            repaired.value["data"]["artifact"]["url"]
+        );
+        assert_eq!(events[1].payload["artifact"]["version"], built.version);
+        assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
+        let done = db
+            .list_open_threads(Some(&owner), Some("done"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            done.settled_link.as_deref(),
+            first.value["data"]["event_id"].as_str()
+        );
         crate::artifacts::delete_session(&session);
     }
 
@@ -4300,7 +6483,7 @@ mod tests {
     /// `read_chat` resolves `peer: "human"` to the actor's own human thread,
     /// reads a group by id, and refuses a task room the actor is not on.
     #[tokio::test]
-    async fn read_chat_resolves_peer_and_thread_with_access_checks() {
+    async fn read_chat_reads_threads_by_id_with_access_checks() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
         for id in ["w", "other"] {
@@ -4354,15 +6537,14 @@ mod tests {
             .unwrap();
 
         let ctx = context(dir.path(), "s-w").with_agent_id("w");
-        let human = ReadChat
-            .execute(&ctx, json!({"peer": "human"}))
-            .await
-            .unwrap();
         let human_thread = crate::coordination::direct_thread_id(
             ("agent", "w"),
             ("human", crate::coordination::LOCAL_HUMAN_ID),
         );
-        assert_eq!(human.value["data"]["thread_id"], human_thread);
+        let human = ReadChat
+            .execute(&ctx, json!({"thread_id": human_thread}))
+            .await
+            .unwrap();
         assert_eq!(human.value["data"]["thread_kind"], "direct");
         let bodies: Vec<&str> = human.value["data"]["messages"]
             .as_array()
@@ -4371,19 +6553,6 @@ mod tests {
             .map(|m| m["body"].as_str().unwrap())
             .collect();
         assert_eq!(bodies, ["hello human", "yo agent"]);
-
-        // `local` resolves the same way, and an empty peer thread is empty.
-        let local = ReadChat
-            .execute(&ctx, json!({"peer": "local"}))
-            .await
-            .unwrap();
-        assert_eq!(local.value["data"]["thread_id"], human_thread);
-        let empty = ReadChat
-            .execute(&ctx, json!({"peer": "other"}))
-            .await
-            .unwrap();
-        assert_eq!(empty.value["data"]["messages"].as_array().unwrap().len(), 0);
-        assert_eq!(empty.value["data"]["thread_kind"], "direct");
 
         let group_page = ReadChat
             .execute(&ctx, json!({"thread_id": group.id}))
@@ -4405,7 +6574,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mc = context(dir.path(), "mc").with_agent_id("mission-control");
+        let mc = context(dir.path(), "mc").with_agent_id("lead");
         ReadChat
             .execute(&mc, json!({"thread_id": room}))
             .await
@@ -4485,7 +6654,7 @@ mod tests {
         })
         .unwrap();
         let after_auto = ReadChat
-            .execute(&ctx, json!({"peer": "human"}))
+            .execute(&ctx, json!({"thread_id": human_thread}))
             .await
             .unwrap();
         let bodies_after: Vec<&str> = after_auto.value["data"]["messages"]
@@ -4497,216 +6666,17 @@ mod tests {
         assert_eq!(bodies_after, ["hello human", "yo agent"]);
     }
 
-    /// `post_chat` produces the same event `post_task_coordination` and
-    /// `group_thread post` would for the same thread.
-    #[tokio::test]
-    async fn post_chat_uses_the_same_paths_as_the_kind_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = migrate(dir.path());
-        for id in ["w", "other", "b"] {
-            db.create_agent(&chat_agent(id)).unwrap();
-        }
-        db.create_task(&crate::coordination::Task::filed_by_human(
-            "t1".into(),
-            "Shared".into(),
-            "work".into(),
-            "work-1".into(),
-            0,
-            "2026-01-01T00:00:00Z".into(),
-        ))
-        .unwrap();
-        for agent in ["w", "other"] {
-            db.add_task_agent_full("t1", agent, "implementer", None, "", "active", CHAT_T0)
-                .unwrap();
-        }
-        let group = db
-            .create_group(
-                "build",
-                ("agent", "w"),
-                &["w".into(), "b".into()],
-                None,
-                "2026-01-01T00:00:01Z",
-            )
-            .unwrap();
-        let ctx = context(dir.path(), "s-w").with_agent_id("w");
-
-        let via_chat = PostChat
-            .execute(
-                &ctx,
-                json!({
-                    "thread_id": "task:t1",
-                    "body": "status update",
-                    "mentions": ["other"],
-                    "kind": "status",
-                }),
-            )
-            .await
-            .unwrap();
-        let via_task = PostTaskCoordination
-            .execute(
-                &ctx,
-                json!({
-                    "task_id": "t1",
-                    "body": "status update",
-                    "to": ["other"],
-                    "kind": "status",
-                }),
-            )
-            .await
-            .unwrap();
-        let chat_event = &via_chat.value["data"]["event"];
-        let task_event = &via_task.value["data"]["event"];
-        assert_eq!(chat_event["thread_id"], task_event["thread_id"]);
-        assert_eq!(chat_event["actor_id"], task_event["actor_id"]);
-        assert_eq!(chat_event["payload"]["body"], task_event["payload"]["body"]);
-        assert_eq!(chat_event["payload"]["kind"], task_event["payload"]["kind"]);
-        assert_eq!(chat_event["payload"]["to"], task_event["payload"]["to"]);
-        assert_eq!(via_chat.value["data"]["thread_kind"], "task");
-        assert_eq!(via_chat.value["data"]["thread_id"], "task:t1");
-
-        let via_chat = PostChat
-            .execute(
-                &ctx,
-                json!({
-                    "thread_id": group.id,
-                    "body": "group reply",
-                    "mentions": ["b"],
-                }),
-            )
-            .await
-            .unwrap();
-        let via_group = GroupThread
-            .execute(
-                &ctx,
-                json!({
-                    "action": "post",
-                    "thread_id": group.id,
-                    "body": "group reply",
-                    "mentions": ["b"],
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            via_chat.value["data"]["payload"]["body"],
-            via_group.value["data"]["payload"]["body"]
-        );
-        assert_eq!(
-            via_chat.value["data"]["payload"]["mentions"],
-            via_group.value["data"]["payload"]["mentions"]
-        );
-        assert_eq!(
-            via_chat.value["data"]["actor_id"],
-            via_group.value["data"]["actor_id"]
-        );
-        assert_eq!(via_chat.value["data"]["thread_kind"], "group");
-
-        // A direct thread resolves its one peer and posts through send_agent_message.
-        db.send_direct_message(
-            ("agent", "w"),
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            "earlier",
-            "k9",
-            CHAT_T0,
-        )
-        .unwrap();
-        let human_thread = crate::coordination::direct_thread_id(
-            ("agent", "w"),
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-        );
-        let direct = PostChat
-            .execute(
-                &ctx,
-                json!({"thread_id": human_thread, "body": "back to you"}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(direct.value["data"]["thread_kind"], "direct");
-        assert_eq!(direct.value["data"]["to"], "human:local");
-        let events = db.direct_thread_events(&human_thread, 0, 10).unwrap();
-        assert_eq!(events.last().unwrap().payload["body"], "back to you");
-
-        // `post_chat` refuses a non-member on direct, group and task threads.
-        let outsider = context(dir.path(), "s-b").with_agent_id("b");
-        assert!(
-            PostChat
-                .execute(
-                    &outsider,
-                    json!({"thread_id": human_thread, "body": "intrude dm"})
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            PostChat
-                .execute(
-                    &outsider,
-                    json!({"thread_id": "task:t1", "body": "intrude task"})
-                )
-                .await
-                .is_err()
-        );
-        let foreign_group = db
-            .create_group(
-                "only-other",
-                ("agent", "other"),
-                &["other".into()],
-                None,
-                "2026-01-01T00:00:02Z",
-            )
-            .unwrap();
-        assert!(
-            PostChat
-                .execute(
-                    &ctx,
-                    json!({"thread_id": foreign_group.id, "body": "intrude group"})
-                )
-                .await
-                .is_err()
-        );
-    }
-
-    /// `read_agent_thread` with `peer_agent_id: "human"` reads the same thread
-    /// `read_chat` with `peer: "human"` does.
-    #[tokio::test]
-    async fn read_agent_thread_and_read_chat_agree_on_the_human_thread() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = migrate(dir.path());
-        db.create_agent(&chat_agent("w")).unwrap();
-        db.send_direct_message(
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            ("agent", "w"),
-            "a question for you",
-            "k1",
-            CHAT_T0,
-        )
-        .unwrap();
-        let ctx = context(dir.path(), "s-w").with_agent_id("w");
-        let via_agent = ReadAgentThread
-            .execute(&ctx, json!({"peer_agent_id": "human"}))
-            .await
-            .unwrap();
-        let via_chat = ReadChat
-            .execute(&ctx, json!({"peer": "human"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            via_agent.value["data"]["thread_id"],
-            via_chat.value["data"]["thread_id"]
-        );
-        assert_eq!(
-            via_agent.value["data"]["messages"],
-            via_chat.value["data"]["messages"]
-        );
-        assert_eq!(via_agent.value["data"]["peer"], "human");
-    }
-
     #[tokio::test]
     async fn share_artifact_from_path_creates_and_shares_and_is_available_on_desks() {
+        let desk_registry = crate::session::coordination_tool_registry(None);
+        assert!(
+            desk_registry.contains("share_artifact"),
+            "desk tool registry must include share_artifact for CLI access"
+        );
         let (desk_defs, _) = crate::lanes::role_tool_definitions("desk", None).unwrap();
         assert!(
-            desk_defs.iter().any(|d| d.name == "share_artifact"),
-            "desk tool definitions must include share_artifact"
+            !desk_defs.iter().any(|d| d.name == "share_artifact"),
+            "desk advertised tool definitions must hide share_artifact"
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -4801,6 +6771,64 @@ mod tests {
         assert_eq!(events[1].payload["artifact"], *abs_art);
 
         crate::artifacts::delete_session(&session);
+    }
+
+    #[test]
+    fn chat_bodies_reject_literal_newline_escapes_only_when_single_line() {
+        assert!(check_body_newlines("Done.\n\n- one\n- two").is_ok());
+        let err = check_body_newlines("Done.\\n\\n- one\\n- two")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("real line breaks") && err.contains("heredoc"));
+        assert!(check_body_newlines("Line one.\\r\\nLine two.").is_err());
+        assert!(check_body_newlines("Split on `\\n` before parsing.").is_ok());
+        assert!(check_body_newlines("Split on `\\n` then\\nship.").is_err());
+        assert!(check_body_newlines("Mixed:\nreal line, plus a stray \\n escape.").is_ok());
+    }
+
+    #[tokio::test]
+    async fn group_thread_post_accepts_long_lines_but_rejects_literal_newline_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        db.create_agent(&chat_agent("lead")).unwrap();
+        let group = db
+            .create_group(
+                "escapes",
+                ("agent", "lead"),
+                &["lead".into()],
+                Some("lead"),
+                CHAT_T0,
+            )
+            .unwrap();
+        let ctx = context(dir.path(), "s-lead").with_agent_id("lead");
+        let err = GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "post", "thread_id": group.id, "body": "Cut ready.\\n\\n- render done"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("real line breaks"));
+        for body in [
+            "word ".repeat(200),
+            format!("Intro\n{}", "word ".repeat(40)),
+        ] {
+            GroupThread
+                .execute(
+                    &ctx,
+                    json!({"action": "post", "thread_id": group.id, "body": body}),
+                )
+                .await
+                .unwrap();
+        }
+        GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "post", "thread_id": group.id, "body": "Cut ready.\n\n- render done"}),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -4942,16 +6970,14 @@ mod tests {
         assert!(check_group_post_chatter("Ok, which draft should we send?").is_ok());
         assert!(check_group_post_chatter("Okayama office confirmed the booking.").is_ok());
         assert!(check_group_post_chatter("Copyright check passed.").is_ok());
-        assert!(check_group_post_chatter(&"a".repeat(700)).is_ok());
-        let draft = format!("Draft for you:\n> {}", "word ".repeat(400));
+        assert!(check_group_post_chatter(&"a".repeat(2500)).is_ok());
+        let draft = format!("Draft for you:\n> {}", "word ".repeat(1000));
         assert!(check_group_post_chatter(&draft).is_ok());
-        let too_long = "a".repeat(701);
-        assert!(
-            check_group_post_chatter(&too_long)
-                .unwrap_err()
-                .starts_with("Too long for one post. Send several short posts")
-        );
-        assert!(check_group_post_chatter(&format!("> {}", "a".repeat(3000))).is_err());
+        let too_long = "a".repeat(2501);
+        let err = check_group_post_chatter(&too_long).unwrap_err();
+        assert!(err.starts_with("Too long for one post."), "{err}");
+        assert!(!err.contains("several short posts"), "{err}");
+        assert!(check_group_post_chatter(&format!("> {}", "a".repeat(6000))).is_err());
 
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
@@ -4967,7 +6993,8 @@ mod tests {
                 json!({
                     "action": "post",
                     "thread_id": group.id,
-                    "body": "Build passed; ready to tag?",
+                    // An acknowledgement with a useful next step, through the real group post path.
+                    "body": "On it. I’ll check what happens when the app resumes.",
                 }),
             )
             .await
@@ -4989,13 +7016,28 @@ mod tests {
             .to_string();
         assert!(ack_err.contains("React to the post instead"), "{ack_err}");
 
+        let update = "The debug tunnel is back.\n\n[Open the debug tunnel](https://example.com)";
+        let posted = GroupThread
+            .execute(
+                &ctx,
+                json!({
+                    "action": "post",
+                    "thread_id": group.id,
+                    "body": update,
+                    "in_reply_to": &seed_id,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.value["data"]["payload"]["body"], update);
+
         let len_err = GroupThread
             .execute(
                 &ctx,
                 json!({
                     "action": "post",
                     "thread_id": group.id,
-                    "body": "x".repeat(1501),
+                    "body": "x".repeat(2501),
                 }),
             )
             .await
@@ -5016,5 +7058,783 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod group_round_tool_tests {
+    use super::*;
+    use crate::coordination::types::{Agent, AgentKind, AgentStatus};
+
+    fn agent(id: &str) -> Agent {
+        Agent {
+            id: id.into(),
+            display_name: id.into(),
+            handle: id.into(),
+            kind: AgentKind::Worker,
+            status: AgentStatus::Active,
+            capabilities: vec![],
+        }
+    }
+
+    fn desk(root: &std::path::Path, id: &str) -> ToolContext {
+        ToolContext::new(root)
+            .unwrap()
+            .with_durable_session_id(format!("inbox-{id}"))
+            .with_store_path(root.join("snippet.db"))
+            .with_agent_id(id)
+    }
+
+    fn setup(root: &std::path::Path) -> (Store, String) {
+        let db = Store::open(root.join("snippet.db")).unwrap();
+        for id in ["a", "b", "c", "outsider"] {
+            db.create_agent(&agent(id)).unwrap();
+        }
+        let group = db
+            .create_group(
+                "ops",
+                ("human", "human"),
+                &["a".into(), "b".into(), "c".into()],
+                Some("a"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        (db, group.id)
+    }
+
+    fn board_count(db: &Store, thread: &str) -> usize {
+        db.events_for_thread(thread, 0, 200).unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn hidden_events_reach_only_the_target_desk_and_never_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        let before = board_count(&db, &group);
+        let out = DeskEventHidden
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "to": "b", "summary": "take the CI question", "in_minutes": 5}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.value["data"]["to"], "b");
+        assert_eq!(
+            board_count(&db, &group),
+            before,
+            "a hidden event writes no board event"
+        );
+        let open = db.list_open_desk_events("b", 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, "hidden");
+        assert_eq!(open[0].thread_id.as_deref(), Some(group.as_str()));
+        assert_eq!(open[0].reply_thread.as_deref(), Some(group.as_str()));
+        assert!(open[0].wake && open[0].deadline_at.is_some());
+        assert!(open[0].summary.contains("from a"), "{}", open[0].summary);
+        assert!(db.list_open_desk_events("c", 10).unwrap().is_empty());
+
+        let err = DeskEventHidden
+            .execute(
+                &desk(dir.path(), "outsider"),
+                json!({"thread_id": group, "to": "b", "summary": "x"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a member"), "{err}");
+        let err = DeskEventHidden
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "to": "outsider", "summary": "x"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an agent member"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn release_wakes_named_agents_and_passes_the_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        db.post_group_message(
+            &group,
+            ("human", "human"),
+            "what ships today?",
+            &[],
+            None,
+            "k1",
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
+        let round = db.open_group_round(&group).unwrap().unwrap();
+        assert_eq!(round.lead_agent, "a");
+
+        let err = DeskEventRelease
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "decision": "ship"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("led by a"), "{err}");
+
+        let out = DeskEventRelease
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "wake_agents": "b", "decision": "ship the API today"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.value["data"]["woken"], json!(["b"]));
+        assert_eq!(out.value["data"]["told"], json!(["c"]));
+        assert_eq!(out.value["data"]["decision"], "ship the API today");
+        let b = db.list_open_desk_events("b", 10).unwrap();
+        assert_eq!(b.len(), 1);
+        assert!(b[0].wake && b[0].is_mention && b[0].priority >= 40);
+        assert_eq!(b[0].payload["decision"], "ship the API today");
+        let c = db.list_open_desk_events("c", 10).unwrap();
+        assert_eq!(c.len(), 1);
+        assert!(
+            !c[0].wake,
+            "with someone named, peers get the decision quietly"
+        );
+        assert!(c[0].summary.contains("ship the API today"));
+        assert!(db.open_group_round(&group).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn assign_hands_the_round_to_an_available_member_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        db.post_group_message(
+            &group,
+            ("human", "human"),
+            "client tab bug",
+            &[],
+            None,
+            "k1",
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
+        let run = |who: &str, args: Value| {
+            let ctx = desk(dir.path(), who);
+            async move { DeskEventRelease.execute(&ctx, args).await }
+        };
+
+        let err = run("a", json!({"thread_id": group, "assign": "outsider"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an agent member"), "{err}");
+        let err = run("a", json!({"thread_id": group, "assign": "a"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already lead"), "{err}");
+        let err = run(
+            "a",
+            json!({"thread_id": group, "assign": "b", "wake_agents": "c"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("drop wake_agents"), "{err}");
+        let err = run("b", json!({"thread_id": group, "assign": "c"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("led by a"), "{err}");
+
+        let profile = format!("limited-{}", uuid::Uuid::new_v4().simple());
+        db.set_agent_desk_profile("c", Some(&profile)).unwrap();
+        crate::routing::mark_limited(&profile, chrono::Utc::now().timestamp() + 600);
+        let err = run("a", json!({"thread_id": group, "assign": "c"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rate-limited"), "{err}");
+        assert_eq!(
+            db.open_group_round(&group).unwrap().unwrap().lead_agent,
+            "a",
+            "a refused assignment leaves the round"
+        );
+
+        let out = run(
+            "a",
+            json!({"thread_id": group, "assign": "b", "decision": "client UI"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value["data"]["assigned_to"], "b");
+        assert_eq!(out.value["data"]["assigned_by"], "a");
+        let round = db.open_group_round(&group).unwrap().unwrap();
+        assert_eq!(
+            (round.lead_agent.as_str(), round.status.as_str()),
+            ("b", "open"),
+            "assigning keeps the round open"
+        );
+        let b = db.list_open_desk_events("b", 10).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].payload["awaits_reply"], true);
+    }
+
+    #[tokio::test]
+    async fn members_set_their_own_scope_and_the_lead_sets_anyones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, group) = setup(dir.path());
+        GroupRoleTool
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "scope": "client UI"}),
+            )
+            .await
+            .unwrap();
+        let err = GroupRoleTool
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "agent": "c", "scope": "docs"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only the group lead"), "{err}");
+        GroupRoleTool
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "agent": "c", "scope": "docs"}),
+            )
+            .await
+            .unwrap();
+        let err = GroupRoleTool
+            .execute(
+                &desk(dir.path(), "a"),
+                json!({"thread_id": group, "agent": "outsider", "scope": "x"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an agent in this group"), "{err}");
+        assert!(
+            GroupRoleTool
+                .execute(
+                    &desk(dir.path(), "outsider"),
+                    json!({"thread_id": group, "scope": "x"})
+                )
+                .await
+                .is_err()
+        );
+        let err = GroupRoleTool
+            .execute(
+                &desk(dir.path(), "b"),
+                json!({"thread_id": group, "scope": "a\nb"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("one line"), "{err}");
+        let roles = db.get_group(&group).unwrap().unwrap().roles;
+        let pairs: Vec<(&str, &str, &str)> = roles
+            .iter()
+            .map(|r| (r.agent_id.as_str(), r.scope.as_str(), r.set_by.as_str()))
+            .collect();
+        assert_eq!(pairs, [("b", "client UI", "b"), ("c", "docs", "a")]);
+        GroupRoleTool
+            .execute(&desk(dir.path(), "b"), json!({"thread_id": group}))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_group(&group).unwrap().unwrap().roles.len(),
+            1,
+            "no scope clears yours"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeat_defers_under_cap_pressure_follow_the_overflow_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        let ctx = desk(dir.path(), "a").with_lead_root(dir.path().join("lead"));
+        let now = now_rfc3339();
+        let open = |summary: &str| {
+            db.create_self_desk_event("a", summary, None, Some("dm:a"), 0, &now)
+                .unwrap()
+                .id
+        };
+        let defer = |id: String| {
+            let ctx = ctx.clone();
+            async move {
+                DeskEventDefer
+                    .execute(&ctx, json!({"id": id, "in_minutes": 5}))
+                    .await
+            }
+        };
+
+        let out = DeskOverflowTool.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(out.value["data"]["policy"], "defer");
+        assert!(
+            DeskOverflowTool
+                .execute(&ctx, json!({"policy": "ignore"}))
+                .await
+                .is_err()
+        );
+
+        let calm = open("calm");
+        for _ in 0..3 {
+            defer(calm.clone()).await.unwrap();
+        }
+        assert_eq!(
+            crate::coordination::desk_inbox::cap_defers(
+                &db.get_desk_event("a", &calm).unwrap().unwrap()
+            ),
+            0,
+            "defers without cap pressure are not counted"
+        );
+        let shown = open("shown");
+        for at in 0..3 {
+            db.mark_desk_events_presented(&[shown.clone()], &now)
+                .unwrap();
+            if at < 2 {
+                defer(shown.clone()).await.unwrap();
+            }
+        }
+        assert!(
+            defer(shown.clone()).await.is_err(),
+            "an event shown 3 times is settled, not deferred again"
+        );
+
+        db.set_desk_cap_pressure("a", true, &now).unwrap();
+        let kept = open("kept");
+        for _ in 0..3 {
+            let out = defer(kept.clone()).await.unwrap();
+            assert!(out.value["data"]["event"]["deadline_at"].is_string());
+        }
+
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "answer"}))
+            .await
+            .unwrap();
+        let answer = open("answer me");
+        defer(answer.clone()).await.unwrap();
+        let out = defer(answer.clone()).await.unwrap();
+        assert_eq!(out.value["data"]["routed"], "answer");
+        let routed = db.get_desk_event("a", &answer).unwrap().unwrap();
+        assert!(
+            routed.resolved_at.is_none()
+                && routed.presented_at.is_none()
+                && routed.deadline_at.is_none()
+        );
+        assert_eq!(
+            crate::coordination::desk_inbox::overflow_route(&routed),
+            Some("answer")
+        );
+        db.set_desk_cap_pressure("a", false, &now).unwrap();
+        let err = defer(answer.clone()).await.unwrap_err().to_string();
+        assert!(err.contains("requires an answer"), "{err}");
+
+        db.set_desk_cap_pressure("a", true, &now).unwrap();
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "delegate"}))
+            .await
+            .unwrap();
+        let work = open("needs a session");
+        defer(work.clone()).await.unwrap();
+        let out = defer(work.clone()).await.unwrap();
+        assert_eq!(out.value["data"]["routed"], "delegate");
+        assert!(
+            out.value["data"]["not_started"]
+                .as_str()
+                .is_some_and(|r| r.contains("agent home")),
+            "{out:?}"
+        );
+        let err = defer(work).await.unwrap_err().to_string();
+        assert!(err.contains("task.start"), "{err}");
+
+        db.create_agent(&agent(crate::lead::SESSION_ID)).unwrap();
+        DeskOverflowTool
+            .execute(&ctx, json!({"policy": "lead"}))
+            .await
+            .unwrap();
+        let up = open("route this upstairs");
+        defer(up.clone()).await.unwrap();
+        let out = defer(up.clone()).await.unwrap();
+        assert_eq!(out.value["data"]["routed"], "lead");
+        let settled = db.get_desk_event("a", &up).unwrap().unwrap();
+        assert_eq!(settled.resolution.as_deref(), Some("escalated"));
+        let handed: i64 = db
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM board_events WHERE payload_json LIKE '%Overflow handoff from a%route this upstairs%'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(handed, 1);
+    }
+
+    #[tokio::test]
+    async fn overflow_delegate_starts_a_task_only_where_it_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        std::fs::create_dir_all(dir.path().join("agents").join("a")).unwrap();
+        let ctx = desk(dir.path(), "a").with_lead_root(dir.path().join("lead"));
+        let now = now_rfc3339();
+        db.set_desk_overflow_policy("a", "delegate", &now).unwrap();
+        db.set_desk_cap_pressure("a", true, &now).unwrap();
+        let overflow = |id: String| {
+            let ctx = ctx.clone();
+            async move {
+                for _ in 0..2 {
+                    let out = DeskEventDefer
+                        .execute(&ctx, json!({"id": id, "in_minutes": 5}))
+                        .await
+                        .unwrap();
+                    if out.value["data"]["routed"].is_string() {
+                        return out.value["data"].clone();
+                    }
+                }
+                panic!("not routed");
+            }
+        };
+
+        let home = db
+            .create_self_desk_event("a", "tidy the notes", None, Some("dm:a"), 0, &now)
+            .unwrap();
+        let out = overflow(home.id.clone()).await;
+        assert_eq!(out["placed_in"], "agent home", "{out}");
+        let task = db
+            .get_task(out["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.title, "Overflow: tidy the notes");
+        assert!(task.description.contains(&home.id), "{}", task.description);
+        let roster = db.list_task_agents(&task.id).unwrap();
+        assert_eq!(
+            (roster[0].agent_id.as_str(), roster[0].status.as_str()),
+            ("a", "active")
+        );
+        let settled = db.get_desk_event("a", &home.id).unwrap().unwrap();
+        assert_eq!(settled.resolution.as_deref(), Some("ack"));
+
+        let room = db
+            .create_self_desk_event(
+                "a",
+                "follow up on the task",
+                None,
+                Some(&task.thread_id),
+                0,
+                &now,
+            )
+            .unwrap();
+        let out = overflow(room.id.clone()).await;
+        assert_eq!(out["placed_in"], "task session", "{out}");
+        assert_eq!(out["session_id"], json!(task.session_id));
+        assert_eq!(out["task_id"], json!(task.id));
+        let checklist = db.task_checklist(&task.id).unwrap();
+        assert_eq!(checklist.items[0].text, "follow up on the task");
+        assert_eq!(checklist.items.len(), 1);
+        assert_eq!(
+            db.list_tasks(Some(&task.session_id), None).unwrap().len(),
+            1
+        );
+        let settled = db.get_desk_event("a", &room.id).unwrap().unwrap();
+        assert_eq!(settled.resolution.as_deref(), Some("ack"));
+        assert!(
+            DeskEventDefer
+                .execute(&ctx, json!({"id": room.id, "in_minutes": 5}))
+                .await
+                .is_err()
+        );
+
+        let ambiguous = db
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "task_report".into(),
+                    thread_id: Some(task.thread_id.clone()),
+                    summary: "work is waiting on an answer".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+        let out = overflow(ambiguous.id.clone()).await;
+        assert!(out["task_id"].is_null(), "{out}");
+        assert!(
+            db.get_desk_event("a", &ambiguous.id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert_eq!(db.task_checklist(&task.id).unwrap().items.len(), 1);
+
+        let reviewed = crate::coordination::Task::dispatched_to(
+            "rev-1".into(),
+            "someone-elses-session".into(),
+            "their work".into(),
+            "d".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            "b",
+            now.clone(),
+        );
+        db.create_task(&reviewed).unwrap();
+        db.add_task_agent("rev-1", "a", "reviewer", &now).unwrap();
+        let review = db
+            .create_self_desk_event(
+                "a",
+                "reviewer note",
+                None,
+                Some(&reviewed.thread_id),
+                0,
+                &now,
+            )
+            .unwrap();
+        let out = overflow(review.id.clone()).await;
+        assert_eq!(
+            out["placed_in"], "agent home",
+            "a reviewer seat is not a place: {out}"
+        );
+
+        let approval = db
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "approval".into(),
+                    thread_id: Some("dm:a".into()),
+                    summary: "approve rm -rf build".into(),
+                    source_ref: Some("approval:x".into()),
+                    wake: true,
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+        let out = overflow(approval.id.clone()).await;
+        assert!(out["task_id"].is_null(), "{out}");
+        assert!(
+            out["not_started"].as_str().unwrap().contains("fallback"),
+            "{out}"
+        );
+        let kept = db.get_desk_event("a", &approval.id).unwrap().unwrap();
+        assert!(kept.resolved_at.is_none());
+        assert_eq!(
+            crate::coordination::desk_inbox::overflow_route(&kept),
+            Some("delegate")
+        );
+    }
+
+    #[tokio::test]
+    async fn desk_guide_lists_topics_and_returns_one_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = desk(dir.path(), "a");
+        let out = DeskGuideTool.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(
+            out.value["data"]["topics"],
+            json!([
+                "loop",
+                "threads",
+                "drafting",
+                "orchestration",
+                "parallelism",
+                "learning"
+            ])
+        );
+        let out = DeskGuideTool
+            .execute(&ctx, json!({"topic": "Threads"}))
+            .await
+            .unwrap();
+        let guide = out.value["data"]["guide"].as_str().unwrap();
+        assert!(guide.starts_with("## threads"), "{guide}");
+        assert!(!guide.contains("## drafting"), "{guide}");
+        let err = DeskGuideTool
+            .execute(&ctx, json!({"topic": "bogus"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loop, threads"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn parallelism_and_slot_usage_on_the_desk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        let ctx = desk(dir.path(), "a");
+        let out = DeskParallelismTool
+            .execute(&ctx, json!({"max_parallel": 1}))
+            .await
+            .unwrap();
+        assert_eq!(out.value["data"]["max_parallel"], 1);
+        assert_eq!(out.value["data"]["source"], "manual");
+        assert_eq!(out.value["data"]["slots"], "0/1");
+        assert!(
+            DeskParallelismTool
+                .execute(&ctx, json!({"max_parallel": 1, "auto": true}))
+                .await
+                .is_err()
+        );
+
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, workspace_key, workspace, status, created_at, updated_at, agent_id, kind, managed_by)
+                 VALUES ('busy', 'wk', '/tmp/wk', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'a', 'conversation', 'agent')",
+                [],
+            )
+        })
+        .unwrap();
+        let out = DeskParallelismTool.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(out.value["data"]["slots"], "1/1");
+        let state = crate::progress::desk_state_render(&db, "a");
+        assert!(state.is_empty() || state.contains("slots: 1/1"), "{state}");
+
+        let out = DeskParallelismTool
+            .execute(&ctx, json!({"auto": true}))
+            .await
+            .unwrap();
+        assert_eq!(out.value["data"]["source"], "auto");
+        assert!(out.value["data"]["max_parallel"].as_u64().unwrap() >= 2);
+        let state = crate::progress::desk_state_render(&db, "a");
+        assert!(state.contains("slots: 1/"), "{state}");
+    }
+
+    #[tokio::test]
+    async fn progress_report_lands_on_the_board_and_never_wakes_the_desk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        db.import_session(
+            "work-1",
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        db.set_session_managed_by("work-1", "agent").unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("work-1")
+            .with_store_path(dir.path().join("snippet.db"));
+        for _ in 0..3 {
+            db.record_session_tool_round("work-1", None, &chrono::Utc::now().to_rfc3339())
+                .unwrap();
+        }
+        let desk_id = crate::coordination::SNIPPET_AGENT_ID;
+        for summary in ["parser done", "tests pass"] {
+            let out = ProgressReportTool
+                .execute(&ctx, json!({"summary": summary, "wake": true}))
+                .await
+                .unwrap();
+            assert_eq!(out.value["data"]["agent"], desk_id);
+        }
+        assert!(
+            db.list_open_desk_events(desk_id, 10).unwrap().is_empty(),
+            "a progress report is not a desk event"
+        );
+        let board: Vec<String> = db
+            .read_board(desk_id, &Default::default(), 10)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == "progress")
+            .map(|row| row.summary)
+            .collect();
+        assert_eq!(board, vec!["tests pass", "parser done"]);
+        let (_, since) = db
+            .record_session_tool_round("work-1", None, &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        assert_eq!(since, 1, "the report restarts the nudge count");
+        assert!(
+            ProgressReportTool
+                .execute(&desk(dir.path(), "a"), json!({"summary": "x"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_finding_is_owned_and_receipt_rolls_back_on_enqueue_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        db.import_session(
+            "finding",
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        let context = |session: &str| {
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_durable_session_id(session)
+                .with_store_path(dir.path().join("snippet.db"))
+        };
+        let ctx = context("finding");
+        let args = json!({
+            "summary": "The retry loses data",
+            "finding": {"proof":"unverified","evidence":"One restart trace","open":"Reproduce before choosing a fix"},
+            "to": "lead",
+        });
+        let report = ProgressReportTool;
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "human-owned session"
+        );
+        db.set_session_managed_by("finding", "agent").unwrap();
+        assert!(
+            report.execute(&ctx, args.clone()).await.is_err(),
+            "legacy implicit owner"
+        );
+        db.set_session_role("finding", "standard", Some("a"))
+            .unwrap();
+        assert!(
+            report
+                .execute(
+                    &context("finding/lanes/l1").with_lane_origin("finding", "l1"),
+                    args.clone()
+                )
+                .await
+                .is_err(),
+            "a lane cannot use its parent's owning desk"
+        );
+        let mut invalid = args.clone();
+        invalid["finding"]["open"] = json!("");
+        assert!(
+            report.execute(&ctx, invalid).await.is_err(),
+            "say what remains open"
+        );
+        db.with_connection(|c| {
+            c.execute_batch(
+            "CREATE TRIGGER fail_finding BEFORE INSERT ON desk_inbox WHEN NEW.kind='plan_finding'
+             BEGIN SELECT RAISE(ABORT,'injected wake write failure'); END;"
+        )
+        })
+        .unwrap();
+        assert!(report.execute(&ctx, args.clone()).await.is_err());
+        assert!(
+            db.read_board("a", &Default::default(), 5)
+                .unwrap()
+                .is_empty()
+        );
+        db.with_connection(|c| c.execute_batch("DROP TRIGGER fail_finding"))
+            .unwrap();
+        let first = report.execute(&ctx, args.clone()).await.unwrap();
+        let now = now_rfc3339();
+        assert_eq!(first.value["data"]["agent"], "a");
+        let pending = db.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].reply_thread.is_none(), "do not invent an origin");
+        assert!(
+            db.list_open_desk_events(crate::lead::SESSION_ID, 10)
+                .unwrap()
+                .is_empty()
+        );
+        db.ack_desk_events("a", &[pending[0].id.clone()], &now)
+            .unwrap();
+        assert_eq!(report.execute(&ctx, args).await.unwrap().value, first.value);
+        assert!(db.list_open_desk_events("a", 10).unwrap().is_empty());
+        assert_eq!(db.read_board("a", &Default::default(), 5).unwrap().len(), 1);
     }
 }

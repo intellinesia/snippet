@@ -1,8 +1,8 @@
 //! Working-tree checkpoints via a private "shadow" git repository.
 //!
 //! The agent mutates the live workspace directly (file tools AND bash), so a
-//! plain undo is hard. We keep a dedicated git dir in the OS temp dir (keyed by
-//! the workspace path) whose work-tree IS the workspace, and snapshot the whole
+//! plain undo is hard. We keep a dedicated git dir under `scratch::shadow_root()`
+//! (keyed by the workspace path) whose work-tree IS the workspace, and snapshot the whole
 //! tree to a hidden commit before each turn. Restoring resets the work-tree to a
 //! snapshot. The user's own `.git` (history, branch, index) is never touched —
 //! git ignores the nested `.git`, and `.snippet/` is excluded — so this coexists
@@ -13,20 +13,19 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The shadow git-dir lives in the OS temp dir (not inside the project), keyed by a
-/// stable hash of the workspace path so the same workspace always maps to the same
-/// shadow across turns/restarts. The work-tree is still the workspace. Tradeoff:
-/// temp is cleared on reboot, so checkpoints are session/boot-scoped (fine — they
-/// exist for in-run `/rewind`, not durable history).
+/// The shadow git-dir lives under `scratch::shadow_root()` (not inside the project),
+/// keyed by a stable hash of the workspace path so the same workspace always maps to
+/// the same shadow across turns and restarts. The scratch sweep removes it once its
+/// workspace is gone or it has sat idle past `scratch::SHADOW_IDLE_TTL`.
 pub fn shadow_dir(workspace: &Path) -> PathBuf {
     let canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     canon.hash(&mut h);
     let id = format!("{:016x}", h.finish());
-    std::env::temp_dir()
-        .join("snippet-shadows")
-        .join(format!("{id}.git"))
+    crate::scratch::shadow_root().join(format!("{id}.git"))
 }
+
+const OWNER_FILE: &str = "snippet-workspace";
 
 /// Run a git command against the shadow repo (its own git-dir, work-tree = the
 /// workspace).
@@ -50,9 +49,16 @@ fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+fn is_valid_oid(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Files changed, lines added and removed between checkpoint `from` and `to`, or
 /// the current working tree when `to` is None.
 pub fn shortstat(workspace: &Path, from: &str, to: Option<&str>) -> Option<(u64, u64, u64)> {
+    if !is_valid_oid(from) || to.is_some_and(|t| !is_valid_oid(t)) {
+        return None;
+    }
     let mut args = vec!["diff", "--shortstat", from];
     if let Some(to) = to {
         args.push(to);
@@ -112,8 +118,7 @@ fn ensure_init(workspace: &Path) -> Result<(), String> {
             set_private(parent);
         }
         git(workspace, &["init", "-q"])?;
-        // The shadow holds a full copy of the workspace tree and lives in the
-        // shared OS temp dir — keep it unreadable to other local users.
+        // The shadow holds a full copy of the workspace tree; keep it unreadable to other local users.
         set_private(&shadow);
         // git already skips the nested `.git`; also keep snippet's scratch/shadow out.
         let exclude = shadow.join("info").join("exclude");
@@ -127,7 +132,85 @@ fn ensure_init(workspace: &Path) -> Result<(), String> {
     let _ = git(workspace, &["config", "gc.pruneExpire", "now"]);
     let _ = git(workspace, &["config", "gc.reflogExpire", "now"]);
     let _ = git(workspace, &["config", "gc.reflogExpireUnreachable", "now"]);
+    let canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let _ = std::fs::write(
+        shadow.join(OWNER_FILE),
+        canon.as_os_str().as_encoded_bytes(),
+    );
     Ok(())
+}
+
+fn ensure_room() -> Result<(), String> {
+    crate::scratch::ensure_room(
+        &crate::scratch::shadow_root(),
+        0,
+        crate::scratch::MIN_FREE_BYTES,
+        crate::scratch::SHADOW_DIR_ENV,
+    )
+    .map_err(|e| format!("checkpoint storage low: {e}"))
+}
+
+fn last_activity(shadow: &Path, meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    [
+        "index",
+        "HEAD",
+        "packed-refs",
+        OWNER_FILE,
+        "refs/heads",
+        "refs/snapshots",
+    ]
+    .iter()
+    .filter_map(|p| {
+        std::fs::metadata(shadow.join(p))
+            .and_then(|m| m.modified())
+            .ok()
+    })
+    .chain(meta.modified().ok())
+    .max()
+}
+
+/// Remove shadow repos under `root` whose work is finished: the recorded workspace no
+/// longer exists, the root is the pre-`~/.snippet` legacy location (nothing writes there
+/// any more), or nothing has touched it for `SHADOW_IDLE_TTL`. Anything active within
+/// `ORPHAN_GRACE` is kept, and a known workspace's shadow lock is held while deleting.
+pub fn sweep_shadows(root: &Path, now: std::time::SystemTime, legacy: bool) -> usize {
+    use crate::scratch::{ORPHAN_GRACE, SHADOW_IDLE_TTL};
+    let mut removed = 0;
+    for (shadow, meta) in crate::scratch::shadow_candidates(root) {
+        let idle = |shadow: &Path, meta: &std::fs::Metadata| {
+            last_activity(shadow, meta)
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or_default()
+        };
+        let owner = std::fs::read_to_string(shadow.join(OWNER_FILE))
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let ttl = match &owner {
+            _ if legacy => ORPHAN_GRACE,
+            Some(ws) if !ws.exists() => ORPHAN_GRACE,
+            _ => SHADOW_IDLE_TTL,
+        };
+        if idle(&shadow, &meta) <= ttl {
+            continue;
+        }
+        let lock = owner.as_deref().map(shadow_lock);
+        let _guard = match &lock {
+            Some(lock) => match lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            },
+            None => None,
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&shadow) else {
+            continue;
+        };
+        if idle(&shadow, &meta) > ttl && std::fs::remove_dir_all(&shadow).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Snapshot with a diagnostic error so callers can record why checkpoint creation
@@ -141,11 +224,14 @@ pub fn snapshot_diagnostic(workspace: &Path, label: &str) -> Result<String, Stri
 fn shadow_lock(workspace: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     type Locks = std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<Locks>> = std::sync::OnceLock::new();
+    let key = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
     LOCKS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(workspace.to_path_buf())
+        .entry(key)
         .or_default()
         .clone()
 }
@@ -154,6 +240,7 @@ fn snapshot_unlocked(workspace: &Path, label: &str) -> Result<String, String> {
     if !git_available() {
         return Err("git is not available".to_string());
     }
+    ensure_room()?;
     ensure_init(workspace).map_err(|e| format!("initialize shadow repo: {e}"))?;
     let tree = write_tree_unlocked(workspace)?;
     // Standalone commit (no parent chain) so a dropped snapshot becomes
@@ -234,6 +321,7 @@ pub fn tree_snapshot(workspace: &Path) -> Result<String, String> {
     }
     let lock = shadow_lock(workspace);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_room()?;
     ensure_init(workspace).map_err(|e| format!("initialize shadow repo: {e}"))?;
     write_tree_unlocked(workspace)
 }
@@ -419,5 +507,97 @@ mod numstat_tests {
         );
         assert_eq!((total, add, del), (3, 6, 4));
         assert!(summarize_numstat(vec![], 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn fake_shadow(root: &Path, id: &str, owner: Option<&Path>) -> PathBuf {
+        let shadow = root.join(format!("{id}.git"));
+        std::fs::create_dir_all(shadow.join("refs/snapshots")).unwrap();
+        std::fs::write(shadow.join("index"), "x").unwrap();
+        if let Some(owner) = owner {
+            std::fs::write(
+                shadow.join(OWNER_FILE),
+                owner.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+        }
+        shadow
+    }
+
+    #[test]
+    fn snapshot_records_its_workspace_owner() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        tree_snapshot(dir.path()).unwrap();
+        let shadow = shadow_dir(dir.path());
+        assert!(shadow.starts_with(crate::scratch::shadow_root()));
+        let owner = std::fs::read_to_string(shadow.join(OWNER_FILE)).unwrap();
+        assert_eq!(
+            Path::new(&owner),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(shadow);
+    }
+
+    #[test]
+    fn sweep_removes_finished_and_idle_shadows_only() {
+        let root = tempfile::tempdir().unwrap();
+        let live_ws = tempfile::tempdir().unwrap();
+        let gone_ws = root.path().join("deleted-workspace");
+        let live = fake_shadow(root.path(), "aaaaaaaaaaaaaaaa", Some(live_ws.path()));
+        let gone = fake_shadow(root.path(), "bbbbbbbbbbbbbbbb", Some(&gone_ws));
+        let unowned = fake_shadow(root.path(), "cccccccccccccccc", None);
+        let foreign = root.path().join("not-a-shadow.git");
+        std::fs::create_dir(&foreign).unwrap();
+        let link = root.path().join("dddddddddddddddd.git");
+        std::os::unix::fs::symlink(&live, &link).unwrap();
+        let now = SystemTime::now();
+
+        assert_eq!(sweep_shadows(root.path(), now, false), 0);
+
+        assert_eq!(sweep_shadows(root.path(), now + 2 * HOUR, false), 1);
+        assert!(!gone.exists());
+        assert!(live.exists() && unowned.exists());
+
+        let later = now + crate::scratch::SHADOW_IDLE_TTL + HOUR;
+        assert_eq!(sweep_shadows(root.path(), later, false), 2);
+        assert!(!live.exists() && !unowned.exists());
+        assert!(foreign.exists() && link.symlink_metadata().is_ok());
+        assert!(live_ws.path().exists());
+    }
+
+    #[test]
+    fn sweep_skips_a_shadow_whose_workspace_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let gone_ws = root.path().join("held-workspace");
+        let shadow = fake_shadow(root.path(), "eeeeeeeeeeeeeeee", Some(&gone_ws));
+        let lock = shadow_lock(&gone_ws);
+        let guard = lock.lock().unwrap();
+        let later = SystemTime::now() + 2 * HOUR;
+        assert_eq!(sweep_shadows(root.path(), later, false), 0);
+        assert!(shadow.exists());
+        drop(guard);
+        assert_eq!(sweep_shadows(root.path(), later, false), 1);
+    }
+
+    #[test]
+    fn legacy_root_shadows_go_after_the_grace_period() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let shadow = fake_shadow(root.path(), "ffffffffffffffff", Some(ws.path()));
+        let now = SystemTime::now();
+        assert_eq!(sweep_shadows(root.path(), now, true), 0);
+        assert_eq!(sweep_shadows(root.path(), now + 2 * HOUR, true), 1);
+        assert!(!shadow.exists());
     }
 }

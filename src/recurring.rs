@@ -1,4 +1,4 @@
-//! Durable recurring jobs that poke Mission Control or any conversation session.
+//! Durable recurring jobs that poke Lead or any conversation session.
 //!
 //! **Detection:** jobs live in the device SQLite database, alongside every other
 //! durable record. The serve tick loop is the only reader. It claims due jobs and
@@ -16,7 +16,77 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{HarnessEvent, HarnessState, HarnessStatus, StatusWhy};
 use crate::store::Store;
+
+/// A run is the turn that accepted this daemon envelope, not an arbitrary
+/// transcript message written since the scheduler woke up.
+pub(crate) fn active_attempt(events: &[HarnessEvent]) -> Option<(i64, usize)> {
+    for (i, event) in events.iter().enumerate().rev() {
+        let HarnessEvent::UserInput { text } = event else {
+            continue;
+        };
+        // Answering ask_user appends a decision followed by a UserInput.
+        // This resumes the same request rather than starting a new one.
+        if i > 0
+            && matches!(&events[i - 1],
+                HarnessEvent::Decision { request, outcome, .. }
+                    if request == "question" && outcome != "outdated")
+        {
+            continue;
+        }
+        if crate::envelope::is(text, "daemon_restart") {
+            continue;
+        }
+        if !crate::envelope::is(text, "scheduled_run") {
+            return None;
+        }
+        let id = crate::envelope::attr(text, "id")?.parse().ok()?;
+        return Some((id, i + 1));
+    }
+    None
+}
+
+pub(crate) fn settled_attempt(state: &HarnessState) -> Option<(i64, &'static str, String)> {
+    // A title change, notice, approval prompt or tool update cannot settle a run.
+    if !state.transitions.iter().any(|change| {
+        matches!(
+            change.from,
+            HarnessStatus::Running | HarnessStatus::WaitingForInput
+        ) && change.to.is_parked()
+    }) {
+        return None;
+    }
+    let (id, start) = active_attempt(&state.events)?;
+    let status = match (state.status, state.why.as_ref()) {
+        (HarnessStatus::Failed, _) => "failed",
+        (HarnessStatus::Idle, Some(StatusWhy::Reported | StatusWhy::TurnEnd)) => "completed",
+        (HarnessStatus::Idle, Some(StatusWhy::WaitingOn { .. } | StatusWhy::Limit { .. })) => {
+            "blocked"
+        }
+        (
+            HarnessStatus::Idle,
+            Some(StatusWhy::Interrupted | StatusWhy::Restarted | StatusWhy::Stale),
+        ) => "interrupted",
+        _ => return None,
+    };
+    let summary = state.events[start..]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            HarnessEvent::ToolResult { tool_name, result } if tool_name == "terminate_loop" => {
+                result.get("summary").and_then(serde_json::Value::as_str)
+            }
+            HarnessEvent::AssistantText { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some((id, status, summary))
+}
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
@@ -176,7 +246,7 @@ fn display_days(mask: u8) -> String {
     }
 }
 
-/// The user's offset from Mission Control's settings, else the server's.
+/// The user's offset from Lead's settings, else the server's.
 pub fn user_offset() -> chrono::FixedOffset {
     crate::mission_autonomy::offset_or_local(crate::mission_autonomy::user_offset_minutes())
 }
@@ -264,7 +334,7 @@ fn next_time_after(from: u64, hour: u8, minute: u8, days: u8, offset: chrono::Fi
 pub struct RecurringJob {
     pub id: String,
     pub title: String,
-    /// Target conversation: `mission-control` or any session id.
+    /// Target conversation: `lead` or any session id.
     pub session_id: String,
     pub prompt: String,
     /// Optional markdown/plan file, read at fire time (relative to the session
@@ -428,11 +498,8 @@ impl RecurringJob {
         Ok(body)
     }
 
-    /// Goal text for this fire: a formatted scheduled-run header (job,
-    /// schedule, fire time), the instruction, and a closing directive telling
-    /// the agent to report what happened via `complete_goal` — so the chat
-    /// shows what was scheduled, what was asked, and how the run went, not a
-    /// bare prompt dump.
+    /// The scheduled brief and its closing guidance. The final reply is
+    /// recorded as the outcome and may be routed to a configured audience.
     pub fn render_goal(&self, workspace: Option<&Path>) -> Result<String, String> {
         let body = self.render_body(workspace)?;
         let job_label = if self.title.trim().is_empty() {
@@ -441,7 +508,7 @@ impl RecurringJob {
             self.title.trim()
         };
         let mut out = String::new();
-        out.push_str(&format!("**Scheduled run — {job_label}**\n\n"));
+        out.push_str(&format!("**Scheduled run: {job_label}**\n\n"));
         out.push_str(&format!("- Schedule: {}\n", self.schedule.display()));
         out.push_str(&format!("- Fired: {}\n", fmt_local_time(epoch_secs())));
         out.push_str("\n---\n\n");
@@ -455,7 +522,21 @@ impl RecurringJob {
         }
         let playbook = self.playbook_topic();
         out.push_str(&format!("\n\n---\n\nThis job runs again, and each run should go better than the last. Before you start, read its playbook in project memory (`playbooks/{playbook}`) if it exists, and follow it. Before you finish, update that playbook: what worked and should stay the approach, what went wrong and what to do instead next time (situation → approach → why), and any entry this run proved wrong. Keep it short: a proven rule replaces the run notes that led to it."));
-        out.push_str("\n\nWhen the work is done, or genuinely blocked after you tried it (a failed tool call alone is not a blocker), call `complete_goal` with a short summary saying **what this run was**, **what you did**, **how it went**, and **what the next run will do better** — that summary is surfaced to the user as the run's outcome.");
+        out.push_str("\n\nWhen done, or genuinely blocked after trying (one failed call isn't a blocker), give the outcome, how it went, and anything important still open. Keep next-run lessons in the playbook, not the outcome. The daemon records and routes this reply; don't post the same summary again.");
+        if self.report_group.is_some() {
+            out.push_str(" The recorded outcome also goes to the configured group.");
+        }
+        use crate::agent_wakes::ReportTo;
+        match (
+            self.wake.as_ref().map(|wake| wake.report.to),
+            self.report_group.is_some(),
+        ) {
+            (Some(ReportTo::User), true) => out.push_str(" The summary is used in both a phone notification and group chat: one or two lines on what changed and any action needed; leave out private details."),
+            (Some(ReportTo::User), false) => out.push_str(" Write a phone notification preview: one or two lines on what changed and any action needed; leave out private details."),
+            (Some(ReportTo::Group), _) | (_, true) => out.push_str(" Write this for the group chat: what the room needs to know or do, not a run log."),
+            (Some(ReportTo::TaskRoom), false) => out.push_str(" Write a task-room update: what changed, supporting evidence and the next action if needed."),
+            _ => {}
+        }
         Ok(out)
     }
 
@@ -689,6 +770,19 @@ pub fn has_queued(root: &Path) -> bool {
 /// After a successful delivery: clear queue, stamp last_run, advance schedule
 /// from `now` (skip missed intervals). A `Once` schedule is disabled instead —
 /// it has fired its one shot and stays visible in the UI as done.
+fn next_for_job(job: &RecurringJob, now: u64) -> u64 {
+    if let Some(off) = job
+        .wake
+        .as_ref()
+        .and_then(|w| w.utc_offset_minutes)
+        .and_then(|m| chrono::FixedOffset::east_opt(m * 60))
+    {
+        job.schedule.next_after_in(now, off)
+    } else {
+        job.schedule.next_after(now)
+    }
+}
+
 pub fn mark_fired(root: &Path, id: &str, now: u64) -> Result<RecurringJob, String> {
     update_job(root, id, |job| {
         job.queued = false;
@@ -697,7 +791,7 @@ pub fn mark_fired(root: &Path, id: &str, now: u64) -> Result<RecurringJob, Strin
         if matches!(job.schedule, Schedule::Once { .. }) {
             job.enabled = false;
         } else {
-            job.next_run_at = job.schedule.next_after(now);
+            job.next_run_at = next_for_job(job, now);
         }
     })
 }
@@ -715,9 +809,13 @@ pub fn mark_error(root: &Path, id: &str, error: &str) -> Result<RecurringJob, St
     let now = epoch_secs();
     update_job(root, id, |job| {
         job.last_error = Some(error.to_string());
-        // Still advance so a persistent failure doesn't tight-loop.
         job.queued = false;
-        job.next_run_at = job.schedule.next_after(now);
+        if matches!(job.schedule, Schedule::Once { .. }) {
+            // Don't tight-loop a failed one-shot wake every tick.
+            job.enabled = false;
+        } else {
+            job.next_run_at = next_for_job(job, now);
+        }
     })
 }
 
@@ -805,7 +903,7 @@ mod tests {
         let job = create_job(
             root.path(),
             "Nightly review",
-            "mission-control",
+            "lead",
             "Review the inbox",
             Schedule::Interval { every_secs: 3600 },
             None,
@@ -824,7 +922,7 @@ mod tests {
         let job = create_job(
             root.path(),
             "One-off",
-            "mission-control",
+            "lead",
             "Say hi at noon",
             Schedule::Once { at: epoch_secs() },
             None,
@@ -847,7 +945,7 @@ mod tests {
         let raw = serde_json::to_string(&RecurringJob {
             id: "x".into(),
             title: "t".into(),
-            session_id: "mission-control".into(),
+            session_id: "lead".into(),
             prompt: "p".into(),
             plan_path: None,
             schedule: Schedule::Interval { every_secs: 3600 },
@@ -876,14 +974,14 @@ mod tests {
         let job = create_job(
             root.path(),
             "Check CI",
-            "mission-control",
+            "lead",
             "summarize CI",
             Schedule::parse("every 1h").unwrap(),
             None,
         )
         .unwrap();
         assert!(job.enabled);
-        assert_eq!(job.session_id, "mission-control");
+        assert_eq!(job.session_id, "lead");
         assert!(!job.queued);
         // First run is immediate: due on the next tick, not a full interval out.
         assert!(job.next_run_at <= job.created_at);
@@ -992,7 +1090,7 @@ mod tests {
         let job = RecurringJob {
             id: "abc".into(),
             title: "Ping".into(),
-            session_id: "mission-control".into(),
+            session_id: "lead".into(),
             prompt: "say hello".into(),
             plan_path: None,
             schedule: Schedule::Interval { every_secs: 300 },
@@ -1010,13 +1108,13 @@ mod tests {
         };
         let msg = job.render_goal(None).unwrap();
         // Formatted header, then the instruction, then the outcome directive.
-        assert!(msg.starts_with("**Scheduled run — Ping**"));
+        assert!(msg.starts_with("**Scheduled run: Ping**"));
         assert!(msg.contains("say hello"));
         assert!(msg.contains("Schedule: every 5m"));
         assert!(msg.contains("Fired: "));
-        assert!(msg.contains("complete_goal"));
+        assert!(!msg.contains("complete_goal"));
         assert!(msg.contains("how it went"));
-        assert!(!msg.contains("[recurring_job]"));
+        assert!(!msg.contains("<recurring_job"));
     }
 
     #[test]
@@ -1127,6 +1225,124 @@ mod tests {
         assert_eq!(
             sat.next_after_in(from + 5400, ist),
             from + 5400 + 7 * 86_400
+        );
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    fn input(text: &str) -> HarnessEvent {
+        HarnessEvent::UserInput { text: text.into() }
+    }
+
+    fn attempt() -> HarnessState {
+        let prompt = crate::envelope::Envelope::new("scheduled_run")
+            .attr("id", "42")
+            .child("body", "Run the scheduled check.")
+            .render();
+        let mut state = HarnessState {
+            events: vec![input("earlier manual task"), input(&prompt)],
+            ..Default::default()
+        };
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        state
+    }
+
+    #[test]
+    fn approval_does_not_settle_the_attempt_but_the_resumed_turn_does() {
+        let mut state = attempt();
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::WaitingForInput,
+            Some(StatusWhy::Approval),
+        );
+        assert!(settled_attempt(&state).is_none());
+        assert_eq!(active_attempt(&state.events).map(|(id, _)| id), Some(42));
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        state.events.push(HarnessEvent::AssistantText {
+            text: "The check passed.".into(),
+            quiet: false,
+        });
+        crate::harness::transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        assert_eq!(
+            settled_attempt(&state),
+            Some((42, "completed", "The check passed.".into()))
+        );
+    }
+
+    #[test]
+    fn unrelated_request_cannot_settle_an_earlier_attempt() {
+        let mut state = attempt();
+        state.events.push(input("new manual task"));
+        crate::harness::transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        assert!(settled_attempt(&state).is_none());
+    }
+
+    #[test]
+    fn outcome_cannot_be_claimed_by_the_wrong_session_or_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store_at(root.path()).unwrap();
+        let id = store
+            .insert_recurring_run("job", None, "scheduled", 100)
+            .unwrap();
+        let other = store
+            .insert_recurring_run("job", None, "scheduled", 101)
+            .unwrap();
+        store
+            .settle_recurring_attempt(id, "unrelated", "completed", Some("wrong"), 110)
+            .unwrap();
+        assert_eq!(
+            store.recurring_attempt_outcome(id).unwrap(),
+            Some(("running".into(), None))
+        );
+        store
+            .settle_recurring_attempt(id, "scheduled", "completed", Some("right"), 120)
+            .unwrap();
+        store
+            .settle_recurring_attempt(id, "scheduled", "failed", Some("later turn"), 130)
+            .unwrap();
+        assert_eq!(
+            store.recurring_attempt_outcome(id).unwrap(),
+            Some(("completed".into(), Some("right".into())))
+        );
+        assert_eq!(
+            store.recurring_attempt_outcome(other).unwrap(),
+            Some(("running".into(), None))
+        );
+    }
+
+    #[test]
+    fn question_answer_keeps_the_same_attempt_and_an_interrupt_is_not_success() {
+        let mut state = attempt();
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::WaitingForInput,
+            Some(StatusWhy::Question),
+        );
+        state.events.push(HarnessEvent::Decision {
+            request: "question".into(),
+            request_id: "q".into(),
+            outcome: "answered".into(),
+            answer: Some("yes".into()),
+            tool_name: None,
+            summary: None,
+            by: "human".into(),
+            via: "app".into(),
+            at: 123,
+            rule: None,
+        });
+        state.events.push(input("yes"));
+        crate::harness::transition(&mut state, HarnessStatus::Running, None);
+        crate::harness::transition(
+            &mut state,
+            HarnessStatus::Idle,
+            Some(StatusWhy::Interrupted),
+        );
+        assert_eq!(
+            settled_attempt(&state),
+            Some((42, "interrupted", String::new()))
         );
     }
 }

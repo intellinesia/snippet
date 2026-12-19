@@ -26,24 +26,29 @@ pub fn ledger_block(store: &Store, task: &Task, full: bool) -> String {
             } else {
                 String::new()
             };
-            format!(
-                "{}{}{}{log}",
-                state.render(full),
-                memory_line(task),
-                goal_part(store, task, full)
-            )
+            format!("{}{}{log}", state.render(full), memory_line(task),)
         }
         _ => String::new(),
     }
 }
 
-fn goal_part(store: &Store, task: &Task, full: bool) -> String {
-    let block = crate::coordination::goals::goal_block(store, task, full);
-    if block.is_empty() {
-        block
-    } else {
-        format!("\n{}", block.trim_end())
-    }
+/// Also used on a turn transfer: the incoming worker needs the current scope,
+/// not a change notice that was addressed to a previous assignment.
+pub(crate) fn checklist_block(store: &Store, task: &Task) -> String {
+    store
+        .task_checklist(&task.id)
+        .ok()
+        .filter(|list| !list.untouched())
+        .map(|list| {
+            format!(
+                "\n{}",
+                crate::envelope::Envelope::new("task_checklist")
+                    .attr("task_id", &task.id)
+                    .child("items", list.brief())
+                    .render()
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn memory_line(task: &Task) -> String {
@@ -75,17 +80,17 @@ pub fn dispatch_ledger(
         });
     }
     crate::members::open_first_turn(store, task, workspace, now);
+    let checklist = checklist_block(store, task);
     let Ok(Some(mut state)) = store.task_state(&task.id) else {
-        return String::new();
+        return checklist;
     };
     if state.brief.trim() == scope.trim() {
         state.brief.clear();
     }
     format!(
-        "{}{}{}{}",
+        "{}{}{}{checklist}",
         state.render(true),
         memory_line(task),
-        goal_part(store, task, true),
         crate::progress::ledger_log(store, &task.id),
     )
 }
@@ -176,7 +181,7 @@ pub fn content_warnings(
 /// Ledger fields for the task HTTP API. Additive: a client that predates the
 /// ledger ignores them. Reads without creating a ledger.
 pub fn api_fields(store: &Store, task: &Task) -> serde_json::Map<String, Value> {
-    let state = store.peek_task_state(&task.id).ok().flatten();
+    let mut state = store.peek_task_state(&task.id).ok().flatten();
     let mut out = serde_json::Map::new();
     let mode = state.as_ref().map(|s| s.effective_mode().as_str());
     out.insert(
@@ -197,13 +202,18 @@ pub fn api_fields(store: &Store, task: &Task) -> serde_json::Map<String, Value> 
             "waived": (!s.waiver.is_empty()).then(|| s.waiver.clone()),
         }))),
     );
-    out.insert("goal_id".into(), json!(task.goal_id));
-    let goal_title = task
-        .goal_id
-        .as_deref()
-        .and_then(|id| store.get_goal(id).ok().flatten())
-        .map(|g| g.title);
-    out.insert("goal_title".into(), json!(goal_title));
+    if let Some(state) = state.as_mut().filter(|s| !s.checklist.untouched()) {
+        let list = std::mem::take(&mut state.checklist);
+        let active = list.items.iter().filter(|i| !i.removed);
+        use crate::coordination::checklist::ChecklistStatus::*;
+        out.insert("checklist_summary".into(),json!({
+            "total":active.clone().count(),
+            "done":active.clone().filter(|i|i.status==Done).count(),
+            "blocked":active.clone().filter(|i|i.status==Blocked).count(),
+            "current_text":active.clone().find(|i|i.status==InProgress).map(|i| &i.text),
+        }));
+        out.insert("checklist".into(), json!(list));
+    }
     out.insert("ledger".into(), json!(state));
     out
 }
@@ -380,13 +390,13 @@ pub fn post_state_event(
     }
 }
 
-fn is_mission_control(ctx: &ToolContext) -> bool {
-    ctx.agent_id() == Some(crate::mission_control::SESSION_ID)
+fn is_lead(ctx: &ToolContext) -> bool {
+    ctx.agent_id() == Some(crate::lead::SESSION_ID)
 }
 
 fn author_of(ctx: &ToolContext) -> String {
-    if is_mission_control(ctx) {
-        return crate::mission_control::SESSION_ID.to_string();
+    if is_lead(ctx) {
+        return crate::lead::SESSION_ID.to_string();
     }
     crate::coordination_tools::speaks_as(ctx)
         .map(|(_, id)| id)
@@ -394,7 +404,7 @@ fn author_of(ctx: &ToolContext) -> String {
 }
 
 /// The task a call is about: the one named, or the task in progress in this
-/// session. Mission Control may name any task; a worker only its own.
+/// session. Lead may name any task; a worker only its own.
 fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<Task, ToolError> {
     let session = ctx
         .durable_session_id()
@@ -412,7 +422,7 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
         .get_task(&id)
         .map_err(|e| ToolError::msg(format!("load task: {e}")))?
         .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-    if !is_mission_control(ctx) {
+    if !is_lead(ctx) {
         let seated = session.is_some_and(|s| {
             store
                 .member_by_session(s)
@@ -430,7 +440,7 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
             });
         if !mine {
             return Err(ToolError::msg(
-                "that task is not yours; only the session doing it or Mission Control may use its ledger",
+                "that task is not yours; only the session doing it or Lead may use its ledger",
             ));
         }
     }
@@ -455,13 +465,13 @@ impl Tool for UpdateTaskState {
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in progress in this session."},
                 "expected_version":{"type":"integer"},
-                "patch":{"type":"object","description":"Any of: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
+                "patch":{"type":"object","description":"Ticket record, not chat. Update only what changed: brief, deliverables [..], add_decisions [..], add_changed_files [..], open_questions [..] (replaces), current_step, audience, definition_of_good.","additionalProperties":false}
             },"required":["patch","expected_version"]}),
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: UpdateStateArgs = serde_json::from_value(arguments)
-            .map_err(|e| ToolError::msg(format!("update_task_state arguments: {e}")))?;
+            .map_err(|e| ToolError::msg(format!("task.update arguments: {e}")))?;
         let patch: StatePatch = serde_json::from_value(args.patch)
             .map_err(|e| ToolError::msg(format!("patch: {e}")))?;
         let store = ctx

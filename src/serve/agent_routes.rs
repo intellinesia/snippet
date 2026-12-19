@@ -37,11 +37,12 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                 }
             };
             let colors = d.store.agent_colors().unwrap_or_default();
-            let shapes = d.store.agent_shapes().unwrap_or_default();
+            let characters = d.store.agent_characters().unwrap_or_default();
             let nicknames = d.store.agent_nicknames().unwrap_or_default();
             let profiles = d.store.agent_profiles().unwrap_or_default();
             let desk_models = d.store.agent_desk_profiles().unwrap_or_default();
             let context_limits = d.store.agent_context_limits().unwrap_or_default();
+            let overflow = d.store.desk_overflow_policies().unwrap_or_default();
             let mut last_messages = d.store.agent_last_messages().unwrap_or_default();
             let desks = d.desk_profiles().await;
             let mut grouped: HashMap<String, serde_json::Map<String, serde_json::Value>> =
@@ -52,6 +53,13 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                     .or_default()
                     .insert(status, count.into());
             }
+            let loose_counts: HashMap<String, (i64, i64)> = d
+                .store
+                .open_thread_state_counts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(owner, open, asked)| (owner, (open, asked)))
+                .collect();
             let agents = agents
                 .into_iter()
                 .map(|agent| {
@@ -67,9 +75,11 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                         if let Some(color) = colors.get(&agent.id) {
                             object.insert("color".into(), color.clone().into());
                         }
-                        if let Some(shape) = shapes.get(&agent.id) {
-                            object.insert("shape".into(), shape.clone().into());
-                        }
+                        let character = resolve_agent_character(
+                            &agent.id,
+                            characters.get(&agent.id).map(String::as_str),
+                        );
+                        object.insert("character".into(), character.into());
                         if let Some(nickname) = nicknames.get(&agent.id) {
                             object.insert("nickname".into(), nickname.clone().into());
                         }
@@ -98,13 +108,35 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                             "max_context_tokens".into(),
                             context_limits.get(&agent.id).copied().into(),
                         );
-                        let (presence, needs_you) =
-                            super::agent_now::agent_presence_and_needs(&d.store, &agent.id);
+                        object.insert(
+                            "overflow".into(),
+                            overflow
+                                .get(&agent.id)
+                                .map(String::as_str)
+                                .unwrap_or(crate::coordination::desk_inbox::DEFAULT_OVERFLOW_POLICY)
+                                .into(),
+                        );
+                        let (presence, needs_you_items) =
+                            super::agent_now::agent_presence_and_items(&d.store, &agent.id);
                         object.insert(
                             "presence".into(),
                             serde_json::to_value(presence).unwrap_or(serde_json::Value::Null),
                         );
-                        object.insert("needs_you".into(), needs_you.into());
+                        object.insert("needs_you".into(), needs_you_items.len().into());
+                        let open_ask = needs_you_items
+                            .iter()
+                            .find_map(|item| item.legacy_desk_ask());
+                        object.insert("needs_you_items".into(), serde_json::json!(needs_you_items));
+                        let (loose_open, loose_asked) =
+                            loose_counts.get(&agent.id).copied().unwrap_or((0, 0));
+                        object.insert(
+                            "loose_ends".into(),
+                            serde_json::json!({"open": loose_open, "asked": loose_asked}),
+                        );
+                        object.insert(
+                            "open_ask".into(),
+                            open_ask.unwrap_or(serde_json::Value::Null),
+                        );
                     }
                     value
                 })
@@ -159,7 +191,7 @@ pub(crate) async fn agent_board(
             None => {
                 return api_error(
                     StatusCode::BAD_REQUEST,
-                    format!("unknown kind `{raw}` — use dispatched, reported, noted, or progress"),
+                    format!("unknown kind `{raw}`; use dispatched, reported, noted, or progress"),
                 );
             }
         },
@@ -313,7 +345,7 @@ pub(crate) async fn record_notice(d: &Daemon, session_id: &str, event: HarnessEv
     if let Some(text) = crate::harness::notice_text(&event) {
         let _ = d.store.append_conversation_messages(
             session_id,
-            &[crate::llm::HarnessMessage::User { content: text }],
+            &[crate::llm::HarnessMessage::user(text)],
             &now,
         );
     }
@@ -345,32 +377,27 @@ pub(crate) async fn record_agent_message(
     .await;
 }
 
-/// Note on Mission Control's transcript that work was dispatched on its behalf.
+/// Note on Lead's transcript that work was dispatched on its behalf.
 ///
-/// The user can file a task directly, which bypasses Mission Control entirely —
+/// The user can file a task directly, which bypasses Lead entirely —
 /// so without this the coordinator's record would show the task appearing from
 /// nowhere. It is a NOTICE, never a wake: the work is already routed to a worker
-/// and will report back on its own, so waking Mission Control would spend a turn
+/// and will report back on its own, so waking Lead would spend a turn
 /// on something that needs no decision.
 pub(crate) async fn record_dispatch_notice(d: &Daemon, task: &crate::coordination::Task) {
-    // Mission Control dispatching through its own tool already has the tool call
-    // and result in its transcript. Recording a notice too would tell it twice,
-    // so this is for dispatches made AROUND it — the case where its record would
-    // otherwise show work appearing from nowhere.
-    if task.created_by_id == crate::mission_control::SESSION_ID {
+    // Only record tasks created directly by the user on the board. Lead's own
+    // dispatches are already in its transcript, and desk-started tasks belong
+    // to their owning desk rather than Lead.
+    if task.created_by_kind != "human" {
         return;
     }
     let target = crate::session::state_path_for_id(&task.session_id)
         .map(|path| crate::session::session_id_for_state_path(&path))
         .unwrap_or_else(|| task.session_id.clone());
-    let by = if task.created_by_kind == "human" {
-        "You".to_string()
-    } else {
-        format!("{}:{}", task.created_by_kind, task.created_by_id)
-    };
+    let by = "You".to_string();
     record_notice(
         d,
-        crate::mission_control::SESSION_ID,
+        crate::lead::SESSION_ID,
         HarnessEvent::TaskDispatched {
             task_id: task.id.clone(),
             title: task.title.clone(),
@@ -396,6 +423,8 @@ pub(crate) struct AgentReq {
     pub(crate) profile: Option<String>,
     #[serde(default)]
     pub(crate) nickname: Option<String>,
+    #[serde(default)]
+    pub(crate) character: Option<String>,
 }
 fn default_agent_kind() -> crate::coordination::types::AgentKind {
     crate::coordination::types::AgentKind::Worker
@@ -419,6 +448,10 @@ pub(crate) async fn create_agent(State(d): State<Shared>, Json(req): Json<AgentR
     {
         return api_error(StatusCode::BAD_REQUEST, error.to_string());
     }
+    let character = match normalize_agent_character(req.character.as_deref()) {
+        Ok(character) => character,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
     let req_nickname = req.nickname.as_deref().map(|n| n.trim().to_string());
     let agent = crate::coordination::types::Agent {
         id: req.id,
@@ -429,7 +462,7 @@ pub(crate) async fn create_agent(State(d): State<Shared>, Json(req): Json<AgentR
         capabilities: req.capabilities,
     };
     let home = match crate::coordination::AgentHome::new(
-        crate::coordination::agents_root(&d.mission_control_root),
+        crate::coordination::agents_root(&d.lead_root),
         &agent.id,
     ) {
         Ok(home) => home,
@@ -455,9 +488,18 @@ pub(crate) async fn create_agent(State(d): State<Shared>, Json(req): Json<AgentR
             if let Some(n) = nickname.as_deref() {
                 let _ = d.store.set_agent_nickname(&agent.id, Some(n));
             }
+            if let Some(ch) = character.as_deref() {
+                let _ = d.store.set_agent_character(&agent.id, Some(ch));
+            }
             let mut body = serde_json::to_value(&agent).unwrap_or_default();
-            if let (Some(object), Some(name)) = (body.as_object_mut(), profile) {
-                object.insert("profile".into(), name.into());
+            if let Some(object) = body.as_object_mut() {
+                if let Some(name) = profile {
+                    object.insert("profile".into(), name.into());
+                }
+                object.insert(
+                    "character".into(),
+                    resolve_agent_character(&agent.id, character.as_deref()).into(),
+                );
             }
             (StatusCode::CREATED, Json(body)).into_response()
         }
@@ -541,39 +583,73 @@ pub(crate) async fn set_agent_color(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct AgentShapeReq {
-    pub(crate) shape: Option<String>,
+const MAX_EXPLICIT_CHARACTER: u8 = 46;
+
+pub(crate) fn normalize_agent_character(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let valid = trimmed.len() == 2
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && matches!(trimmed.parse::<u8>(), Ok(1..=MAX_EXPLICIT_CHARACTER));
+    if valid {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err("character must be 01..46")
+    }
 }
 
-pub(crate) const AGENT_SHAPES: [&str; 7] =
-    ["mochi", "bunny", "cat", "bear", "ghost", "cloud", "onigiri"];
+pub(crate) fn default_agent_character(agent_id: &str) -> String {
+    match agent_id {
+        "lead" => "14".to_string(),
+        "snippet" => "01".to_string(),
+        _ => {
+            // Stable FNV-1a hash so defaults do not drift across Rust versions or restarts.
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in agent_id.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            // 01 and 14 stay reserved so no agent defaults to Snippet's or
+            // Lead's look.
+            let pool: Vec<u64> = (1..=36).filter(|n| *n != 1 && *n != 14).collect();
+            format!("{:02}", pool[(h % pool.len() as u64) as usize])
+        }
+    }
+}
 
-/// POST /agents/{id}/shape — the agent's mascot shape (one of `AGENT_SHAPES`), or null to
-/// go back to the default.
-pub(crate) async fn set_agent_shape(
+pub(crate) fn resolve_agent_character(agent_id: &str, stored: Option<&str>) -> String {
+    stored
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_agent_character(agent_id))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentCharacterReq {
+    pub(crate) character: Option<String>,
+}
+
+/// POST /agents/{id}/character — the agent's character ("01".."36"), or null to
+/// fall back to the deterministic default.
+pub(crate) async fn set_agent_character(
     State(d): State<Shared>,
     axum::extract::Path(agent_id): axum::extract::Path<String>,
-    Json(req): Json<AgentShapeReq>,
+    Json(req): Json<AgentCharacterReq>,
 ) -> Response {
-    let shape = req
-        .shape
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    if let Some(s) = &shape
-        && !AGENT_SHAPES.contains(&s.as_str())
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("shape must be one of: {}", AGENT_SHAPES.join(", ")),
-        );
-    }
-    match d.store.set_agent_shape(&agent_id, shape.as_deref()) {
-        Ok(true) => Json(serde_json::json!({ "id": agent_id, "shape": shape })).into_response(),
+    let character = match normalize_agent_character(req.character.as_deref()) {
+        Ok(character) => character,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+    match d.store.set_agent_character(&agent_id, character.as_deref()) {
+        Ok(true) => {
+            Json(serde_json::json!({ "id": agent_id, "character": character })).into_response()
+        }
         Ok(false) => api_error(StatusCode::NOT_FOUND, "no such agent"),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("set agent shape: {error}"),
+            format!("set agent character: {error}"),
         ),
     }
 }
@@ -632,7 +708,7 @@ pub(crate) async fn set_agent_profile(
     }
     match d.store.set_agent_profile(&agent_id, profile.as_deref()) {
         Ok(true) => {
-            d.follow_agent_profile(&agent_id);
+            d.follow_agent_profile(&agent_id, false);
             Json(serde_json::json!({ "id": agent_id, "profile": profile })).into_response()
         }
         Ok(false) => api_error(StatusCode::NOT_FOUND, "no such agent"),
@@ -665,7 +741,7 @@ pub(crate) async fn set_agent_desk_profile(
         .set_agent_desk_profile(&agent_id, profile.as_deref())
     {
         Ok(true) => {
-            d.follow_agent_profile(&agent_id);
+            d.follow_agent_profile(&agent_id, true);
             Json(serde_json::json!({ "id": agent_id, "desk_model": profile })).into_response()
         }
         Ok(false) => api_error(StatusCode::NOT_FOUND, "no such agent"),
@@ -699,6 +775,48 @@ pub(crate) async fn set_agent_context(
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("set agent context: {error}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentOverflowReq {
+    pub(crate) policy: String,
+}
+
+/// POST /agents/{id}/overflow — what the desk does with a second defer past the soft turn limit.
+pub(crate) async fn set_agent_overflow(
+    State(d): State<Shared>,
+    axum::extract::Path(agent_id): axum::extract::Path<String>,
+    Json(req): Json<AgentOverflowReq>,
+) -> Response {
+    match d.store.get_agent(&agent_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "no such agent"),
+        Err(error) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {error}"));
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Err(error) = d
+        .store
+        .set_desk_overflow_policy(&agent_id, req.policy.trim(), &now)
+    {
+        return match error {
+            crate::store::StoreError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, msg),
+            other => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("set overflow: {other}"),
+            ),
+        };
+    }
+    match d.store.desk_overflow_policy(&agent_id) {
+        Ok(policy) => {
+            Json(serde_json::json!({ "id": agent_id, "overflow": policy })).into_response()
+        }
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read overflow: {error}"),
         ),
     }
 }
@@ -805,7 +923,7 @@ pub(crate) async fn release_agent_session(
     }
 }
 
-/// DELETE /agents/{id} — remove an agent and its home. Mission Control stays,
+/// DELETE /agents/{id} — remove an agent and its home. Lead stays,
 /// and an agent still on an unfinished task is refused with those tasks named.
 pub(crate) async fn delete_agent(
     State(d): State<Shared>,
@@ -815,7 +933,7 @@ pub(crate) async fn delete_agent(
     match d.store.delete_agent(&agent_id) {
         Ok(AgentRemoval::Removed) => {
             if let Ok(home) = crate::coordination::AgentHome::new(
-                crate::coordination::agents_root(&d.mission_control_root),
+                crate::coordination::agents_root(&d.lead_root),
                 &agent_id,
             ) {
                 let _ = std::fs::remove_dir_all(home.root());
@@ -823,9 +941,7 @@ pub(crate) async fn delete_agent(
             Json(serde_json::json!({ "deleted": true })).into_response()
         }
         Ok(AgentRemoval::NotFound) => api_error(StatusCode::NOT_FOUND, "no such agent"),
-        Ok(AgentRemoval::MissionControl) => {
-            api_error(StatusCode::BAD_REQUEST, "Mission Control can't be deleted")
-        }
+        Ok(AgentRemoval::Lead) => api_error(StatusCode::BAD_REQUEST, "Lead can't be deleted"),
         Ok(AgentRemoval::OnOpenTasks(titles)) => {
             let shown: Vec<String> = titles.iter().take(3).cloned().collect();
             let more = titles.len().saturating_sub(shown.len());
@@ -890,5 +1006,20 @@ pub(crate) async fn notification_replay(Query(q): Query<NotificationReplayQuery>
     match result {
         Ok(page) => Json(page).into_response(),
         Err(error) => api_error(StatusCode::SERVICE_UNAVAILABLE, error),
+    }
+}
+
+#[cfg(test)]
+mod default_character_tests {
+    use super::default_agent_character;
+
+    #[test]
+    fn snippet_is_rook_and_reserved_looks_are_not_handed_out() {
+        assert_eq!(default_agent_character("snippet"), "01");
+        assert_eq!(default_agent_character("lead"), "14");
+        for i in 0..500 {
+            let c = default_agent_character(&format!("agent-{i}"));
+            assert!(c != "01" && c != "14", "agent-{i} got {c}");
+        }
     }
 }

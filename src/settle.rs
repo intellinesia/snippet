@@ -25,10 +25,10 @@ pub fn idle_secs(now: i64, last_active: i64) -> i64 {
     (now - last_active).max(0)
 }
 
-/// Mission Control and agent desks are conversations the user keeps coming back
+/// Lead and agent desks are conversations the user keeps coming back
 /// to; they are never offered a cold resume.
 pub fn never_cold(id: &str) -> bool {
-    crate::mission_control::is_session_id(id) || crate::session::is_inbox_session_id(id)
+    crate::lead::is_session_id(id) || crate::session::is_inbox_session_id(id)
 }
 
 pub fn cache_state(idle: i64, ttl: i64) -> &'static str {
@@ -107,7 +107,6 @@ pub struct SettleFacts {
     pub settled: bool,
     pub keep_awake: bool,
     pub live_busy: bool,
-    pub has_goal: bool,
     pub has_open_task: bool,
     pub has_lanes_or_watches: bool,
     pub has_queued_input: bool,
@@ -117,11 +116,8 @@ pub struct SettleFacts {
 /// Why a session must not be settled, or `None` when it may.
 pub fn refusal(f: &SettleFacts) -> Option<String> {
     let no = |why: &str| Some(format!("not settled: {why}"));
-    if crate::mission_control::is_session_id(&f.id)
-        || f.role == "mission_control"
-        || f.kind == "mission_control"
-    {
-        return no("it is the Mission Control session");
+    if crate::lead::is_session_id(&f.id) || f.role == "lead" || f.kind == "lead" {
+        return no("it is the Lead session");
     }
     if crate::session::is_inbox_session_id(&f.id) || f.kind == "inbox" {
         return no("it is an agent inbox");
@@ -131,9 +127,6 @@ pub fn refusal(f: &SettleFacts) -> Option<String> {
     }
     if f.live_busy || matches!(f.status.as_str(), "running" | "waiting_for_input") {
         return no("it is running or waiting for the user (question or approval pending)");
-    }
-    if f.has_goal {
-        return no("it has an ongoing goal");
     }
     if f.has_open_task {
         return no("a task assigned to it is not finished");
@@ -176,7 +169,7 @@ pub const STUCK_LANE_SECS: i64 = 6 * 3600;
 /// A lane younger than this is never judged by its parent's records.
 const LANE_GRACE_SECS: i64 = 600;
 
-/// Mark lane sessions that nothing will ever finish as `interrupted`: running
+/// Park lane sessions that nothing will ever finish as idle (stale): running
 /// for over `STUCK_LANE_SECS` without activity, running while the parent's own
 /// record says the lane has ended (an aborted lane never writes its row), or
 /// running while an idle or completed parent has no record of it. Nothing is
@@ -217,11 +210,16 @@ pub fn sweep_stuck_lanes(store: &Store, now: i64) -> Vec<String> {
             continue;
         }
         if store
-            .set_session_status(&row.id, "interrupted")
+            .park_session_row(
+                &row.id,
+                &crate::harness::StatusWhy::Stale,
+                Some("running"),
+                None,
+            )
             .unwrap_or(false)
         {
             eprintln!(
-                "settle: lane session {} was running with nothing behind it (idle {idle}s); marked interrupted",
+                "settle: lane session {} was running with nothing behind it (idle {idle}s); marked idle",
                 row.id
             );
             fixed.push(row.id);
@@ -273,14 +271,13 @@ mod tests {
     fn eligibility_rules() {
         assert!(refusal(&facts()).is_none());
         let cases: Vec<Box<dyn Fn(&mut SettleFacts)>> = vec![
-            Box::new(|f| f.id = crate::mission_control::SESSION_ID.into()),
-            Box::new(|f| f.role = "mission_control".into()),
+            Box::new(|f| f.id = crate::lead::SESSION_ID.into()),
+            Box::new(|f| f.role = "lead".into()),
             Box::new(|f| f.kind = "inbox".into()),
             Box::new(|f| f.id = "inbox-agent".into()),
             Box::new(|f| f.live_busy = true),
             Box::new(|f| f.status = "running".into()),
             Box::new(|f| f.status = "waiting_for_input".into()),
-            Box::new(|f| f.has_goal = true),
             Box::new(|f| f.has_open_task = true),
             Box::new(|f| f.has_lanes_or_watches = true),
             Box::new(|f| f.has_queued_input = true),
@@ -330,6 +327,11 @@ mod tests {
             resume_mode: "ask".into(),
             last_changes: None,
             total_changes: None,
+            user_seen_at: None,
+            finished_at: None,
+            result_summary: None,
+            pending_handoff: None,
+            managed_by: "human".into(),
         }
     }
 
@@ -387,10 +389,10 @@ mod tests {
             ]
         );
         let status = |id: &str| db.get_session_row(id).unwrap().unwrap().status;
-        assert_eq!(status("p/lanes/lane-1"), "interrupted");
+        assert_eq!(status("p/lanes/lane-1"), "idle");
         assert_eq!(
             status("q/lanes/lane-1"),
-            "interrupted",
+            "idle",
             "the parent's record says cancelled"
         );
         assert_eq!(status("q/lanes/lane-2"), "running");
@@ -615,8 +617,8 @@ mod tests {
     }
 
     #[test]
-    fn mission_control_and_desks_are_never_cold() {
-        assert!(never_cold(crate::mission_control::SESSION_ID));
+    fn lead_and_desks_are_never_cold() {
+        assert!(never_cold(crate::lead::SESSION_ID));
         assert!(never_cold("inbox-snippet"));
         assert!(!never_cold("snippet-mobile-8f8d298804"));
     }

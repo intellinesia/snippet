@@ -8,7 +8,6 @@ impl CodingHarness {
         window_text: &str,
     ) -> Result<String, ToolError> {
         const MAX_TURNS: usize = 6;
-        const BUDGET_CHARS: usize = 9_000;
         const MAX_READS: usize = 2;
 
         let repos = if self.config.memory_enabled && self.context.lane_origin().is_none() {
@@ -27,54 +26,42 @@ impl CodingHarness {
         let mut held = false;
         let mut saved: Vec<String> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
-        let mut over_budget_table: Option<String> = None;
         let mut feedback = String::new();
         let mut result: Option<String> = None;
 
         for _turn in 1..=MAX_TURNS {
-            let user = if let Some(table) = &over_budget_table {
+            let memory = if memory_open {
                 format!(
-                    "Compress this context summary to fit the ~2.5k-token budget. Cut the oldest, lowest-value \
-                     detail; keep the complete user_requests list, exact values and next steps. Return the FULL summary via write_table.\n\n\
-                     CURRENT SUMMARY:\n{table}\n\n{feedback}"
+                    "MEMORY INDEXES:\n{}\nOPENED TOPIC FILES:\n{}\n",
+                    clip(&render_indexes(&repos), 6_000),
+                    // Read a bounded set of entries, rather than re-sending every
+                    // opened file on every compaction turn.
+                    clip(&opened, 9_000),
+                )
+            } else if !saved.is_empty() {
+                format!(
+                    "ALREADY SAVED TO MEMORY (point to these, do not resave):\n{}\n\n",
+                    clip(&saved.join("\n"), 2_000),
                 )
             } else {
-                let memory = if memory_open {
-                    let opened = if opened.is_empty() {
-                        String::new()
-                    } else {
-                        format!("OPENED TOPIC FILES:\n{opened}\n")
-                    };
-                    format!("MEMORY INDEXES:\n{}\n{opened}\n", render_indexes(&repos))
-                } else if !saved.is_empty() {
-                    format!(
-                        "ALREADY SAVED TO MEMORY (point to these, do not resave):\n{}\n\n",
-                        saved.join("\n")
-                    )
-                } else {
-                    String::new()
-                };
-                let ask = if memory_open && reads < MAX_READS {
-                    "Open the topic files you will change with read_memory if you need their entries, or call update_memory with what lasts and write_table with every required section."
-                } else if memory_open {
-                    "Call update_memory with what lasts, and write_table with every required section."
-                } else {
-                    "Call write_table once, with every required section filled."
-                };
-                format!(
-                    "{memory}Conversation to compact:\n{window_text}\n\n{ask}{}",
-                    if feedback.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n\n{feedback}")
-                    }
-                )
+                String::new()
             };
+            let ask = if memory_open && reads < MAX_READS {
+                "Open topic files you will change if needed, then update_memory and write_table."
+            } else if memory_open {
+                "Call update_memory with what lasts, and write_table."
+            } else {
+                "Call write_table once, with every required section filled."
+            };
+            // Keep the long history prefix stable across tool follow-ups; memory
+            // feedback changes near the end and can reuse the provider cache.
+            let user =
+                format!("Conversation to compact:\n{window_text}\n\n{memory}{ask}\n{feedback}");
             let messages = vec![
                 HarnessMessage::System {
                     content: SUMMARIZER_SYSTEM.to_string(),
                 },
-                HarnessMessage::User { content: user },
+                HarnessMessage::user(user),
             ];
             let mut tools = summarizer_tools();
             if memory_open {
@@ -164,26 +151,8 @@ impl CodingHarness {
                 }
             }
 
-            if sections
-                .get("user_requests")
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-                && let Some(pos) = window_text.find("CHRONOLOGICAL USER REQUESTS TO PRESERVE")
-            {
-                let rest = &window_text[pos..];
-                if let Some(start) = rest.find('\n') {
-                    let candidate = &rest[start + 1..];
-                    let end = candidate.find("\n\n").unwrap_or(candidate.len());
-                    let req_text = candidate[..end].trim();
-                    if !req_text.is_empty() {
-                        sections.insert("user_requests", req_text.to_string());
-                    }
-                }
-            }
-
             let missing = required_missing(&sections);
             if !missing.is_empty() {
-                over_budget_table = None;
                 feedback = format!(
                     "Required section(s) empty: {}. Fill them from the conversation.",
                     missing.join(", ")
@@ -191,14 +160,7 @@ impl CodingHarness {
                 continue;
             }
 
-            let assembled = assemble_sections(&sections);
-            if assembled.chars().count() > BUDGET_CHARS {
-                let over = assembled.chars().count() - BUDGET_CHARS;
-                over_budget_table = Some(assembled);
-                feedback = format!("Currently ~{over} chars over budget.");
-                continue;
-            }
-            result = Some(assembled);
+            result = Some(assemble_sections(&sections));
             break;
         }
 
@@ -213,10 +175,6 @@ impl CodingHarness {
 
         if let Some(table) = result {
             return Ok(table);
-        }
-        if let Some(table) = over_budget_table {
-            return Ok(table.chars().take(BUDGET_CHARS).collect::<String>()
-                + "\n…[trimmed to the summary budget]");
         }
         Err(ToolError::msg("summarizer did not produce a valid table"))
     }
@@ -243,15 +201,9 @@ impl CodingHarness {
             .session_id()
             .map(|id| format!("snippet://session/{id}"))
             .unwrap_or_else(|| "snippet://session".to_string());
-        let goal_active = state
-            .goal
-            .as_ref()
-            .is_some_and(|g| g.status == GoalStatus::Active);
-        let definitions = self.definitions_for(true, goal_active);
+        let definitions = self.definitions_for(true, false);
         let mut messages = state.messages.clone();
-        messages.push(HarnessMessage::User {
-            content: reflection_instruction(&repos, &since),
-        });
+        messages.push(HarnessMessage::user(reflection_instruction(&repos, &since)));
         let mut touched: Vec<String> = Vec::new();
         let mut reads = 0;
         let mut retries = 0;
@@ -273,9 +225,7 @@ impl CodingHarness {
                     content: reply,
                     tool_calls: Vec::new(),
                 });
-                messages.push(HarnessMessage::User {
-                    content: reflection_opened(&repos, &files),
-                });
+                messages.push(HarnessMessage::user(reflection_opened(&repos, &files)));
                 continue;
             }
             let Some(changes) = parse_reflection(&reply) else {
@@ -294,9 +244,7 @@ impl CodingHarness {
                     content: reply,
                     tool_calls: Vec::new(),
                 });
-                messages.push(HarnessMessage::User {
-                    content: reflection_held(&repos, &unseen),
-                });
+                messages.push(HarnessMessage::user(reflection_held(&repos, &unseen)));
                 continue;
             }
             let (applied, errors) = apply_changes(&repos, &changes, &source);
@@ -317,9 +265,7 @@ impl CodingHarness {
                 content: reply,
                 tool_calls: Vec::new(),
             });
-            messages.push(HarnessMessage::User {
-                content: reflection_retry(&applied, &errors),
-            });
+            messages.push(HarnessMessage::user(reflection_retry(&applied, &errors)));
         }
         if touched.is_empty() {
             self.memory_log("memory reflection: nothing changed");
@@ -396,23 +342,29 @@ pub(super) const REFLECTION_READS: usize = 2;
 
 pub(super) fn reflection_instruction(repos: &[crate::memory::MemoryRepo], since: &str) -> String {
     let scope = if since.is_empty() {
-        String::new()
+        ""
     } else {
-        format!(
-            "\n\nCover everything since memory was last curated: from the user's message that begins \"{since}\" to now, including requests too small to have been reflected on."
-        )
+        "\n\nCover everything since memory was last curated: from the user's message in `since` to now, including requests too small to have been reflected on."
     };
-    format!(
-        "{REFLECTION_INSTRUCTION}{scope}\n\nMemory now, by each repo's MEMORY.md and index:\n{}",
-        render_indexes(repos)
-    )
+    crate::envelope::Envelope::new("reflection")
+        .child("note", format!("{REFLECTION_INSTRUCTION}{scope}"))
+        .child("since", since)
+        .child_with(
+            "memory",
+            &[("by", "each repo's MEMORY.md and index")],
+            render_indexes(repos),
+        )
+        .render()
 }
 
 pub(super) fn reflection_opened(repos: &[crate::memory::MemoryRepo], files: &[Value]) -> String {
-    format!(
-        "[reflection] The files you asked for:\n{}\nNow reply with only the {{\"changes\": [...]}} object.",
-        read_topic_files(repos, files)
-    )
+    crate::envelope::Envelope::new("reflection")
+        .child("files", read_topic_files(repos, files))
+        .child(
+            "note",
+            "Now reply with only the {\"changes\": [...]} object.",
+        )
+        .render()
 }
 
 pub(super) fn opened_names(files: &[Value]) -> String {
@@ -495,10 +447,13 @@ pub(super) fn unseen_files(
 }
 
 pub(super) fn reflection_held(repos: &[crate::memory::MemoryRepo], files: &[Value]) -> String {
-    format!(
-        "[reflection] Some changes go to files whose entries you hadn't seen, so nothing was applied yet. Here they are:\n{}\nSend the complete {{\"changes\": [...]}} again: replace or remove the entries these files already have where your new ones change or contradict them, and add only what's new.",
-        read_topic_files(repos, files)
-    )
+    crate::envelope::Envelope::new("reflection")
+        .child("files", read_topic_files(repos, files))
+        .child(
+            "note",
+            "Some changes go to files whose entries you hadn't seen, so nothing was applied yet; they are in files. Send the complete {\"changes\": [...]} again: replace or remove the entries these files already have where your new ones change or contradict them, and add only what's new.",
+        )
+        .render()
 }
 
 /// The files a reflection reply asks to open first, from `{"read": [...]}`.
@@ -515,19 +470,23 @@ pub(super) fn parse_reflection_read(text: &str) -> Option<Vec<Value>> {
 }
 
 pub(super) fn reflection_retry(applied: &[(String, String)], errors: &[String]) -> String {
-    format!(
-        "[reflection] Already applied (do not resend):\n{}\n\nRejected; fix these and resend only them as the same JSON, or send {{\"changes\": []}} to drop them:\n{}",
-        if applied.is_empty() {
-            "(nothing)".to_string()
-        } else {
-            applied
-                .iter()
-                .map(|(_, l)| l.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        },
-        errors.join("\n")
-    )
+    let applied = if applied.is_empty() {
+        "(nothing)".to_string()
+    } else {
+        applied
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    crate::envelope::Envelope::new("reflection")
+        .child("applied", applied)
+        .child("rejected", errors.join("\n"))
+        .child(
+            "note",
+            "Already applied (do not resend); rejected: fix those and resend only them as the same JSON, or send {\"changes\": []} to drop them.",
+        )
+        .render()
 }
 
 /// The `{"changes": [...]}` object in a reflection reply, fenced or bare.

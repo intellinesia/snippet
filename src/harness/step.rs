@@ -2,12 +2,6 @@ use super::*;
 
 pub(super) const MODEL_ACTIVITY_TEXT: &str = "Thinking";
 
-#[cfg(test)]
-#[test]
-fn model_activity_is_human_readable() {
-    assert_eq!(MODEL_ACTIVITY_TEXT, "Thinking");
-}
-
 /// What the model's output resolved to once inline markup was salvaged and
 /// phantom calls dropped.
 struct ParsedTurn {
@@ -20,7 +14,7 @@ fn voice_turn(messages: &[HarnessMessage]) -> bool {
         .iter()
         .rev()
         .find_map(|m| match m {
-            HarnessMessage::User { content } => Some(content.contains("<ambient_turn")),
+            HarnessMessage::User { content, .. } => Some(content.contains("<ambient_turn")),
             _ => None,
         })
         .unwrap_or(false)
@@ -38,26 +32,33 @@ impl CodingHarness {
         vars: &mut LoopVars,
         conversation_mode: bool,
         sink: Option<&StreamHandle>,
-        approval_rx: &mut mpsc::UnboundedReceiver<ApprovalDecision>,
+        approval_rx: &mut mpsc::UnboundedReceiver<(ApprovalDecision, Option<DecisionSource>)>,
     ) -> StepResult {
-        let goal_active = state
-            .goal
-            .as_ref()
-            .is_some_and(|g| g.status == GoalStatus::Active);
-        let definitions = self.definitions_for(conversation_mode, goal_active);
+        let current_mode = self.tool_mode();
+        let definitions = self.definitions_for(conversation_mode, false);
 
         if let Some(end) = unproductive_stop(state, vars) {
             return end;
         }
 
+        if vars.last_tool_mode.is_some_and(|prev| prev != current_mode) {
+            state.messages.push(HarnessMessage::System {
+                content: crate::code_mode::runner::switch_notice(current_mode, &definitions),
+            });
+        }
+        vars.last_tool_mode = Some(current_mode);
+
         // This turn counts against the current request's soft turn budget.
         vars.turns_this_request = vars.turns_this_request.saturating_add(1);
+        if vars.turns_this_request == 1 {
+            self.note_turn_start();
+        }
 
         // Keep the lane snapshot current so the live context shows what's still
         // running (the orchestrator must know what it's waiting on).
         state.lanes = lanes.records().to_vec();
 
-        let request_messages = self.build_request(state, vars, model).await;
+        let mut request_messages = self.build_request(state, vars, model).await;
 
         self.lane_progress("model", MODEL_ACTIVITY_TEXT);
         self.presence("thinking", "");
@@ -69,7 +70,7 @@ impl CodingHarness {
         }
 
         let mut output = match self
-            .call_model(model, state, &request_messages, &definitions, sink)
+            .call_model(model, state, &mut request_messages, &definitions, sink)
             .await
         {
             Ok(output) => output,
@@ -138,8 +139,28 @@ impl CodingHarness {
             Ok(stats) => stats,
             Err(end) => return end,
         };
-        let plan_open = state.plan.iter().any(|s| s.status != PlanStatus::Done);
-        apply_turn_guards(vars, &stats, conversation_mode, plan_open);
+        apply_turn_guards(vars, &stats, conversation_mode, false);
+
+        if let Some(nudge) = self.note_tool_round() {
+            state.messages.push(HarnessMessage::user(nudge));
+        }
+        if self
+            .session_id()
+            .is_some_and(|id| crate::session::is_inbox_session_id(&id))
+        {
+            if vars.turns_this_request == 20 {
+                state.messages.push(HarnessMessage::user("<system-reminder>Desk turn soft limit reached (20 rounds). You have at most 5 more rounds to finish acking, delegating, or replying. Batch remaining calls together immediately and end your turn to free the desk.</system-reminder>".to_string()));
+            } else if vars.turns_this_request >= 25 {
+                return StepResult::TurnEnded {
+                    kind: TurnEndKind::Complete,
+                    final_text: Some(
+                        "Desk turn cap reached (25 rounds). Ending turn until the next event."
+                            .to_string(),
+                    ),
+                    closing: None,
+                };
+            }
+        }
 
         // Every call this iteration was a successful delegation → the wait takes
         // effect NOW: end the turn so the agent goes idle and the lane reports
@@ -188,29 +209,6 @@ impl CodingHarness {
         request_messages
     }
 
-    /// Re-read the cached prefix an idle conversation's next turn will send:
-    /// the same history and tools, nothing persisted.
-    pub(super) async fn keep_warm(
-        &self,
-        model: &mut dyn AgentModel,
-        state: &HarnessState,
-    ) -> crate::keep_warm::Outcome {
-        use crate::keep_warm::Outcome;
-        if let Err(reason) = model.keep_warm_support() {
-            return Outcome::Unsupported(reason);
-        }
-        if state.messages.len() < 2 {
-            return Outcome::Skipped("nothing cached yet".into());
-        }
-        let definitions = self.definitions_for(true, false);
-        let mut messages = state.messages.clone();
-        self.inline_images(&mut messages, model.supports_images());
-        match model.keep_warm(&messages, &definitions).await {
-            Ok(usage) => Outcome::Warmed(usage),
-            Err(error) => Outcome::Failed(error.to_string()),
-        }
-    }
-
     /// Call the model. An unsupported reasoning tier is degraded one step and
     /// retried (pinned on the model for the rest of the session); any other
     /// failure becomes a `ModelError` with a concise message.
@@ -218,10 +216,11 @@ impl CodingHarness {
         &self,
         model: &mut dyn AgentModel,
         state: &mut HarnessState,
-        request_messages: &[HarnessMessage],
+        request_messages: &mut Vec<HarnessMessage>,
         definitions: &[NativeToolDefinition],
         sink: Option<&StreamHandle>,
     ) -> Result<crate::llm::ModelOutput, StepResult> {
+        let mut compacted = false;
         let voice = sink.is_some_and(crate::llm::StreamBuffer::has_tool_tap)
             && voice_turn(request_messages);
         loop {
@@ -269,6 +268,24 @@ impl CodingHarness {
                 Err(error) => error,
             };
             let raw = error.to_string();
+            let overflow = crate::llm::context_overflow(error.provider_code(), &raw);
+            if overflow && !compacted {
+                compacted = true;
+                let before = estimate_prompt_tokens(&state.messages);
+                if self
+                    .compact_history_agentic(model, state, true)
+                    .await
+                    .is_ok()
+                    && estimate_prompt_tokens(&state.messages) < before
+                {
+                    *request_messages = state.messages.clone();
+                    self.inline_images(request_messages, model.supports_images());
+                    if let Some(sink) = sink {
+                        StreamBuffer::clear(sink);
+                    }
+                    continue;
+                }
+            }
             if crate::llm::is_effort_rejection(&raw)
                 && let Some(current) = model.swap_reasoning_effort(None)
             {
@@ -276,7 +293,7 @@ impl CodingHarness {
                 model.swap_reasoning_effort(next.map(str::to_string));
                 state.events.push(HarnessEvent::SystemDecision {
                     step: format!(
-                        "reasoning effort `{current}` rejected by the model — retrying at `{}`",
+                        "reasoning effort `{current}` rejected by the model; retrying at `{}`",
                         next.unwrap_or("provider default")
                     ),
                     reasoning: raw
@@ -298,9 +315,16 @@ impl CodingHarness {
             } else {
                 line.to_string()
             };
+            let class = crate::routing::classify(
+                error.http_status(),
+                error.provider_code(),
+                error.retryable(),
+                &raw,
+            );
             return Err(StepResult::ModelError {
-                retryable: error.retryable(),
+                retryable: !overflow && error.retryable(),
                 message,
+                class,
             });
         }
     }
@@ -320,7 +344,7 @@ impl CodingHarness {
         let mut progress_text = None;
 
         if let Some(text) = output.content_text.as_deref() {
-            if looks_like_inline_tool_submission(text) {
+            if calls.is_empty() && looks_like_inline_tool_submission(text) {
                 let inline = extract_inline_tool_submissions(text);
                 let residual = inline.residual_text.clone().unwrap_or_default();
                 // Only adopt recovered calls when the markup dominated the message
@@ -417,7 +441,7 @@ impl CodingHarness {
         if conversation_mode
             && empty_reply
             && vars.empty_reply_reprompts < 2
-            && empty_turn_needs_reply(&state.events, self.context.is_mission_control())
+            && empty_turn_needs_reply(&state.events, self.context.is_lead())
         {
             vars.empty_reply_reprompts += 1;
             vars.pending_signals.push(RuntimeSignal::EmptyResponse);

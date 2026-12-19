@@ -25,16 +25,12 @@ mod fork_tests {
         }))
         .expect("sample state");
         s.messages = vec![
-            HarnessMessage::User {
-                content: "hi".into(),
-            },
+            HarnessMessage::user("hi".into()),
             HarnessMessage::Assistant {
                 content: "hello".into(),
                 tool_calls: Vec::new(),
             },
-            HarnessMessage::User {
-                content: "again".into(),
-            },
+            HarnessMessage::user("again".into()),
         ];
         s.events = vec![
             HarnessEvent::UserInput { text: "hi".into() },
@@ -451,16 +447,6 @@ mod resolve_session_path_tests {
         assert_eq!(bare, ws, "got {}", bare.display());
     }
 
-    #[test]
-    fn the_full_id_resolves_to_itself() {
-        let root = tempfile::tempdir().unwrap();
-        let ws = root.path().join("ws-2");
-        fs::create_dir_all(&ws).unwrap();
-
-        let resolved = resolve_session_path(root.path(), "ws-2").expect("resolves");
-        assert!(resolved.ends_with("ws-2"), "got {}", resolved.display());
-    }
-
     /// A saved conversation is not a directory, so the completion must not touch
     /// it. Regression guard: completing every id would rewrite this path.
     #[test]
@@ -515,7 +501,7 @@ mod conversation_name_tests {
             "default"
         );
         assert_eq!(conversation_name_from_id("inbox-snippet"), "default");
-        assert_eq!(conversation_name_from_id("mission-control"), "default");
+        assert_eq!(conversation_name_from_id("lead"), "default");
     }
 }
 
@@ -523,34 +509,30 @@ mod conversation_name_tests {
 mod routable_target_tests {
     use crate::session::is_routable_target;
 
-    /// An ordinary project session is the only thing work routes to.
     #[test]
-    fn a_project_session_is_routable() {
-        assert!(is_routable_target("snippet-service-61c2d836aee8dc5b"));
-        assert!(is_routable_target(
-            "wacht-480461c289235d72/conversations/e000736e-da39-4bd0-a307-52f52fc71241"
-        ));
-    }
-
-    #[test]
-    fn an_agent_inbox_is_not_routable() {
-        assert!(!is_routable_target("inbox-snippet"));
-        assert!(!is_routable_target("inbox-rust-pr-reviewer"));
-    }
-
-    /// Mission Control coordinates; routing work to itself is a loop.
-    #[test]
-    fn mission_control_is_not_routable() {
-        assert!(!is_routable_target("mission-control"));
-        assert!(!is_routable_target("mission-control/session.json"));
-    }
-
-    /// The two exclusions must not swallow a workspace that merely starts with
-    /// the same letters — `inboxing-app-1234` is a real project folder.
-    #[test]
-    fn a_folder_named_like_an_inbox_stays_routable() {
-        assert!(is_routable_target("inboxing-app-1234abcd"));
-        assert!(is_routable_target("mission-control-ui-5678ef90"));
+    fn only_project_sessions_are_routable_targets() {
+        for project in [
+            "snippet-service-61c2d836aee8dc5b",
+            "wacht-480461c289235d72/conversations/e000736e-da39-4bd0-a307-52f52fc71241",
+            "inboxing-app-1234abcd",
+            "lead-ui-5678ef90",
+        ] {
+            assert!(
+                is_routable_target(project),
+                "{project} should accept routed work"
+            );
+        }
+        for internal in [
+            "inbox-snippet",
+            "inbox-rust-pr-reviewer",
+            "lead",
+            "lead/session.json",
+        ] {
+            assert!(
+                !is_routable_target(internal),
+                "{internal} must not accept routed work"
+            );
+        }
     }
 }
 
@@ -581,45 +563,31 @@ mod working_agents_tests {
             vec![],
             HandoffMode::Resume,
             "agent",
-            crate::mission_control::SESSION_ID,
+            crate::lead::SESSION_ID,
             now.into(),
         );
         task.profile = None;
         task
     }
 
-    /// A plain project session is nobody's — `sessions.agent_id` is NULL — yet an
-    /// agent dispatched into it is exactly who the session list must name. This
-    /// is the case the badge missed: it read the session's own binding, which
-    /// dispatch never writes.
+    /// A project session need not bind an agent directly. Name the agent
+    /// dispatched into it, and stop naming them when their task becomes terminal.
     #[test]
-    fn a_dispatched_agent_is_reported_for_its_target_session() {
+    fn a_dispatched_worker_is_reported_until_the_task_is_terminal() {
         let db = Store::open_in_memory().unwrap();
         db.create_agent(&worker("snippet")).unwrap();
         let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
         db.create_task(&task).unwrap();
         db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
             .unwrap();
-
-        let map = session_task_contexts(&db).workers;
         assert_eq!(
-            map.get("proj-1").map(String::as_str),
+            session_task_contexts(&db)
+                .workers
+                .get("proj-1")
+                .map(String::as_str),
             Some("snippet"),
-            "the dispatched agent must be reported for the target session"
+            "report the dispatched agent under its target session id"
         );
-    }
-
-    /// Finished work is not someone working. A terminal task must drop out, or
-    /// every session an agent ever touched would keep claiming a worker.
-    #[test]
-    fn a_finished_task_stops_reporting_a_worker() {
-        let db = Store::open_in_memory().unwrap();
-        db.create_agent(&worker("snippet")).unwrap();
-        let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
-        db.create_task(&task).unwrap();
-        db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
-            .unwrap();
-        assert!(session_task_contexts(&db).workers.contains_key("proj-1"));
 
         for terminal in [TaskStatus::Done, TaskStatus::Failed, TaskStatus::Cancelled] {
             db.update_task_in("t1", "2026-01-02T00:00:00Z", |t| {
@@ -631,26 +599,6 @@ mod working_agents_tests {
                 "a {terminal:?} task must not report a worker"
             );
         }
-    }
-
-    /// The task row matches its session key.
-    #[test]
-    fn a_target_matches_its_session() {
-        let db = Store::open_in_memory().unwrap();
-        db.create_agent(&worker("snippet")).unwrap();
-        let task = dispatched("t1", "proj-1", "2026-01-01T00:00:00Z");
-        db.create_task(&task).unwrap();
-        db.add_task_agent("t1", "snippet", "implementer", "2026-01-01T00:00:00Z")
-            .unwrap();
-
-        assert_eq!(
-            session_task_contexts(&db)
-                .workers
-                .get("proj-1")
-                .map(String::as_str),
-            Some("snippet"),
-            "a target must key to the canonical session id"
-        );
     }
 
     /// A task with no target cannot be delivered, so it must not claim a worker.
@@ -669,12 +617,11 @@ mod working_agents_tests {
 
 #[cfg(test)]
 mod inbox_tool_tests {
-    /// An inbox files work through Mission Control; it never writes or delegates.
+    /// An inbox files work through Lead; it never writes or delegates.
     #[test]
     fn an_inbox_cannot_write_delegate_or_report() {
         let tools = crate::session::coordination_tool_registry(None);
         for name in [
-            "change_files",
             "write_file",
             "edit_file",
             "delegate_task",
@@ -683,6 +630,390 @@ mod inbox_tool_tests {
             assert!(!tools.contains(name), "{name} must not reach an inbox");
         }
         assert!(tools.contains("bash"));
+        assert!(tools.contains("change_files"));
         assert!(tools.contains("send_agent_message"));
+    }
+}
+
+#[cfg(test)]
+mod session_row_d2_tests {
+    use super::super::*;
+    use crate::conversations::SessionExtras;
+    use crate::harness::{HarnessEvent, HarnessState, PlanStatus, PlanStep};
+    use crate::lanes::{LaneRecord, LaneStatus};
+    use crate::store::Store;
+
+    fn step(text: &str, status: PlanStatus) -> PlanStep {
+        PlanStep {
+            step: text.to_string(),
+            status,
+        }
+    }
+
+    fn lane(
+        id: &str,
+        title: &str,
+        status: LaneStatus,
+        agent: Option<&str>,
+        activity: Option<&str>,
+    ) -> LaneRecord {
+        LaneRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            status,
+            handoff: None,
+            summary: None,
+            report: None,
+            structured: None,
+            error: None,
+            started_at: "2026-11-16T00:00:00Z".to_string(),
+            finished_at: None,
+            activity: activity.map(str::to_string),
+            activity_kind: None,
+            activity_at: None,
+            activity_log: Vec::new(),
+            read_only: false,
+            agent: agent.map(str::to_string),
+            profile: None,
+            transcript: None,
+            paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compute_session_plan_tracks_when_current_step_started() {
+        let e_old = (
+            vec![
+                step("Step 1", PlanStatus::InProgress),
+                step("Step 2", PlanStatus::Pending),
+            ],
+            Some(100),
+        );
+        let e_mid = (
+            vec![
+                step("Step 1", PlanStatus::Done),
+                step("Step 2", PlanStatus::InProgress),
+            ],
+            Some(200),
+        );
+        let e_new = (
+            vec![
+                step("Step 1", PlanStatus::Done),
+                step("Step 2", PlanStatus::InProgress),
+                step("Step 3", PlanStatus::Pending),
+            ],
+            Some(300),
+        );
+        // Descending order (latest first).
+        let plan = compute_session_plan(&[e_new, e_mid, e_old]).unwrap();
+        assert_eq!(plan.done, 1);
+        assert_eq!(plan.total, 3);
+        assert_eq!(plan.current.as_deref(), Some("Step 2"));
+        assert_eq!(plan.step_started_at, Some(200));
+
+        assert_eq!(compute_session_plan(&[]), None);
+        assert_eq!(compute_session_plan(&[(Vec::new(), Some(100))]), None);
+    }
+
+    #[test]
+    fn all_device_sessions_with_populates_plan_lanes_and_next_wake_at() {
+        let store = Store::open_in_memory().unwrap();
+        let mut state = HarnessState::blank("/tmp/proj", Some("Build D2".into()));
+        state.lanes = vec![
+            lane(
+                "l1",
+                "First",
+                LaneStatus::Running,
+                Some("reviewer"),
+                Some("Reading diffs"),
+            ),
+            lane("l2", "Done", LaneStatus::Completed, None, Some("Finished")),
+            lane(
+                "l3",
+                "Second",
+                LaneStatus::Running,
+                None,
+                Some("Running tests"),
+            ),
+            lane("l4", "Third", LaneStatus::Running, Some("coder"), None),
+            lane("l5", "Fourth", LaneStatus::Running, None, Some("Extra")),
+        ];
+        store
+            .import_session("s1", "wk1", &state, &SessionExtras::default())
+            .unwrap();
+        store
+            .append_conversation_events(
+                "s1",
+                &[HarnessEvent::PlanUpdated {
+                    steps: vec![
+                        step("A", PlanStatus::Done),
+                        step("B", PlanStatus::InProgress),
+                        step("C", PlanStatus::Pending),
+                    ],
+                    explanation: None,
+                }],
+                "2026-11-16T01:00:00Z",
+            )
+            .unwrap();
+        store
+            .append_conversation_events(
+                "s1",
+                &[HarnessEvent::PlanUpdated {
+                    steps: vec![
+                        step("A", PlanStatus::Done),
+                        step("B", PlanStatus::InProgress),
+                        step("C", PlanStatus::Pending),
+                        step("D", PlanStatus::Pending),
+                    ],
+                    explanation: None,
+                }],
+                "2026-11-16T01:05:00Z",
+            )
+            .unwrap();
+        store
+            .schedule_followup(
+                "s1",
+                None,
+                "2026-11-16T03:00:00Z",
+                "later",
+                "2026-11-16T01:00:00Z",
+            )
+            .unwrap();
+        store
+            .schedule_followup(
+                "s1",
+                None,
+                "2026-11-16T02:00:00Z",
+                "sooner",
+                "2026-11-16T01:00:00Z",
+            )
+            .unwrap();
+        let delivered = store
+            .schedule_followup(
+                "s1",
+                None,
+                "2026-11-16T01:30:00Z",
+                "old",
+                "2026-11-16T01:00:00Z",
+            )
+            .unwrap();
+        let at = "2026-11-16T01:31:00Z";
+        store
+            .attempt_followup(&delivered.id, at, || Ok(()))
+            .unwrap();
+        let text = crate::envelope::Envelope::new("wake")
+            .attr("wake_id", &delivered.id)
+            .render();
+        store
+            .append_conversation_events(
+                "s1",
+                &[crate::harness::HarnessEvent::UserInput { text }],
+                at,
+            )
+            .unwrap();
+
+        let empty = HarnessState::blank("/tmp/proj", Some("Empty".into()));
+        store
+            .import_session("s2", "wk1", &empty, &SessionExtras::default())
+            .unwrap();
+
+        let sessions = all_device_sessions_with(Some(&store));
+        let s1 = sessions.iter().find(|s| s.id == "s1").unwrap();
+        let plan = s1.plan.as_ref().unwrap();
+        assert_eq!(plan.done, 1);
+        assert_eq!(plan.total, 4);
+        assert_eq!(plan.current.as_deref(), Some("B"));
+        assert_eq!(
+            plan.step_started_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-16T01:00:00Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+
+        let lanes = s1.lanes.as_ref().unwrap();
+        assert_eq!(lanes.running, 4);
+        assert_eq!(lanes.items.len(), 3);
+        assert_eq!(lanes.items[0].id, "l1");
+        assert_eq!(lanes.items[0].agent.as_deref(), Some("reviewer"));
+        assert_eq!(lanes.items[0].activity.as_deref(), Some("Reading diffs"));
+        assert_eq!(lanes.items[1].id, "l3");
+        assert_eq!(lanes.items[2].id, "l4");
+
+        assert_eq!(
+            s1.next_wake_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-16T02:00:00Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+
+        let s2 = sessions.iter().find(|s| s.id == "s2").unwrap();
+        assert!(s2.plan.is_none());
+        assert!(s2.lanes.is_none());
+        assert!(s2.next_wake_at.is_none());
+        assert!(s2.pr.is_none());
+    }
+}
+
+#[cfg(test)]
+mod owner_and_came_back_tests {
+    use crate::conversations::SessionRow;
+    use crate::harness::HarnessEvent;
+    use crate::session::*;
+    use crate::store::Store;
+
+    fn session_row(id: &str, status: &str, agent_id: Option<&str>) -> SessionRow {
+        SessionRow {
+            id: id.into(),
+            workspace_key: "wk".into(),
+            workspace: "/tmp/ws".into(),
+            title: Some("Test".into()),
+            status: status.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_active: Some(10),
+            profile: None,
+            role: if id == crate::lead::SESSION_ID {
+                "lead".into()
+            } else {
+                "standard".into()
+            },
+            agent_id: agent_id.map(str::to_string),
+            kind: if is_inbox_session_id(id) {
+                "inbox".into()
+            } else {
+                "conversation".into()
+            },
+            settled_at: None,
+            keep_awake: false,
+            resume_mode: "ask".into(),
+            last_changes: None,
+            total_changes: None,
+            user_seen_at: None,
+            finished_at: None,
+            result_summary: None,
+            pending_handoff: None,
+            managed_by: "human".into(),
+        }
+    }
+
+    #[test]
+    fn owner_rule_covers_default_bound_seated_mc_and_desks() {
+        let db = Store::open_in_memory().unwrap();
+        db.create_conversation(&session_row("plain", "idle", None), &[], "[]")
+            .unwrap();
+        db.create_conversation(&session_row("spec", "idle", Some("rook")), &[], "[]")
+            .unwrap();
+        db.set_session_role("spec", "standard", Some("rook"))
+            .unwrap();
+        db.create_conversation(
+            &session_row(crate::lead::SESSION_ID, "idle", None),
+            &[],
+            "[]",
+        )
+        .unwrap();
+        db.set_session_role(crate::lead::SESSION_ID, "lead", None)
+            .unwrap();
+        db.create_conversation(&session_row("inbox-scout", "idle", None), &[], "[]")
+            .unwrap();
+
+        // Seated collaborator session with no stored agent_id inherits seated agent.
+        db.create_conversation(&session_row("seat-1", "idle", None), &[], "[]")
+            .unwrap();
+        let task = crate::coordination::Task::dispatched_to(
+            "t-seat".into(),
+            "plain".into(),
+            "Task".into(),
+            "scope".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "human",
+            "human",
+            "2026-01-01T00:00:00Z".into(),
+        );
+        db.create_task(&task).unwrap();
+        db.create_agent(&crate::coordination::types::Agent {
+            id: "auditor".into(),
+            display_name: "Auditor".into(),
+            handle: "auditor".into(),
+            kind: crate::coordination::types::AgentKind::Worker,
+            status: crate::coordination::types::AgentStatus::Active,
+            capabilities: vec![],
+        })
+        .unwrap();
+        db.add_task_agent("t-seat", "auditor", "reviewer", "2026-01-01T00:00:00Z")
+            .unwrap();
+        db.set_member_session("t-seat", "auditor", "seat-1")
+            .unwrap();
+
+        let by_id: std::collections::HashMap<String, SessionInfo> = all_device_sessions_in(&db)
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        assert_eq!(by_id["plain"].owner_agent_id, "snippet");
+        assert_eq!(by_id["spec"].owner_agent_id, "rook");
+        assert_eq!(by_id[crate::lead::SESSION_ID].owner_agent_id, "lead");
+        assert_eq!(by_id["inbox-scout"].owner_agent_id, "scout");
+        assert_eq!(by_id["seat-1"].owner_agent_id, "auditor");
+    }
+
+    #[test]
+    fn came_back_set_by_finish_and_cleared_by_seen() {
+        let db = Store::open_in_memory().unwrap();
+        db.create_conversation(&session_row("s1", "idle", None), &[], "[]")
+            .unwrap();
+        db.append_conversation_events(
+            "s1",
+            &[HarnessEvent::AssistantText {
+                text: format!("\n  {}\nsecond line", "x".repeat(250)),
+                quiet: false,
+            }],
+            "t1",
+        )
+        .unwrap();
+
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        emit_device_event_with_store(
+            serde_json::json!({ "kind": "idle", "session": "s1" }),
+            Some(&db),
+            &tx,
+        );
+
+        let list = all_device_sessions_in(&db);
+        let info = list.iter().find(|s| s.id == "s1").unwrap();
+        assert!(info.finished_at.is_some());
+        assert_eq!(info.result_summary.as_deref().unwrap().chars().count(), 200);
+        assert!(info.came_back);
+
+        // Waiting or running never shows as came back.
+        assert!(!compute_came_back(
+            "s1",
+            "waiting_for_input",
+            info.finished_at,
+            None
+        ));
+        assert!(!compute_came_back("s1", "running", info.finished_at, None));
+        assert!(!compute_came_back(
+            crate::lead::SESSION_ID,
+            "idle",
+            info.finished_at,
+            None
+        ));
+        assert!(!compute_came_back(
+            "inbox-rook",
+            "idle",
+            info.finished_at,
+            None
+        ));
+
+        // Seen at or after finished_at clears came_back.
+        db.set_session_user_seen("s1", info.finished_at.unwrap())
+            .unwrap();
+        let list = all_device_sessions_in(&db);
+        let info = list.iter().find(|s| s.id == "s1").unwrap();
+        assert!(!info.came_back);
     }
 }

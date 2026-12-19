@@ -33,6 +33,104 @@ pub fn direct_thread_id(a: (&str, &str), b: (&str, &str)) -> String {
     format!("direct:{}", ends.join("|"))
 }
 
+/// Transactional writer for a tagged attention DM. It preserves the board
+/// event, the human delivery row and the sender copy, but deliberately does
+/// not touch `awaiting_reply` or any older owed-reply state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_attention_direct_tx(
+    tx: &rusqlite::Transaction<'_>,
+    sender: (&str, &str),
+    recipient: (&str, &str),
+    thread_id: &str,
+    body: &str,
+    event_id: &str,
+    idempotency_key: &str,
+    created_at: &str,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<CoordinationEvent, rusqlite::Error> {
+    let title = format!("{} ↔ {}", recipient.1, actor_ref(sender.0, sender.1));
+    tx.execute(
+        "INSERT OR IGNORE INTO board_threads (id, scope, subject_id, title, created_at)
+         VALUES (?1, 'direct', ?2, ?3, ?4)",
+        params![thread_id, thread_id, title, created_at],
+    )?;
+    for (kind, id) in [sender, recipient] {
+        tx.execute(
+            "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
+             VALUES (?1, ?2, ?3)",
+            params![thread_id, id, kind],
+        )?;
+    }
+
+    let recipient_ref = actor_ref(recipient.0, recipient.1);
+    let mut payload = serde_json::json!({
+        "body": body,
+        "recipient": recipient_ref,
+    });
+    if let Some(dst) = payload.as_object_mut() {
+        dst.extend(extra);
+    }
+    let event = CoordinationEvent {
+        event_id: event_id.to_string(),
+        thread_id: thread_id.to_string(),
+        partition_key: format!("thread:{thread_id}"),
+        sequence: 0,
+        event_type: "direct_message.sent".into(),
+        actor_kind: sender.0.to_string(),
+        actor_id: sender.1.to_string(),
+        payload_version: 1,
+        payload,
+        causation_id: None,
+        correlation_id: None,
+        idempotency_key: idempotency_key.to_string(),
+        created_at: created_at.to_string(),
+    };
+    let saved = super::events::append_event_tx(tx, &event)?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO message_deliveries
+         (event_id, recipient_kind, recipient_id, recipient, queued_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            saved.event_id,
+            recipient.0,
+            recipient.1,
+            recipient_ref,
+            created_at
+        ],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO message_deliveries
+         (event_id, recipient_kind, recipient_id, recipient, queued_at, delivered_at, read_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+        params![
+            saved.event_id,
+            sender.0,
+            sender.1,
+            actor_ref(sender.0, sender.1),
+            created_at
+        ],
+    )?;
+
+    if sender.0 == "agent" && recipient.0 == "human" {
+        let text = super::last_message::snippet_text(&envelope_text(body));
+        if !text.is_empty() {
+            let at_ms = chrono::DateTime::parse_from_rfc3339(created_at)
+                .map(|at| at.timestamp_millis())
+                .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis());
+            tx.execute(
+                "INSERT INTO agent_last_dm (agent_id, text, at_ms, from_side)
+                 VALUES (?1, ?2, ?3, 'agent')
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                    text = excluded.text, at_ms = excluded.at_ms, from_side = excluded.from_side
+                 WHERE excluded.at_ms >= agent_last_dm.at_ms",
+                params![sender.1, text, at_ms],
+            )?;
+        }
+    }
+    Ok(saved)
+}
+
 /// Narrows an inbox read to one kind of arrival.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxKind {
@@ -65,8 +163,10 @@ pub struct OwedReply {
     pub event_id: String,
     pub recipient: String,
     pub sender: String,
+    pub sender_kind: String,
     pub thread_id: String,
     pub since: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,7 +200,7 @@ pub struct InboxEntry {
     pub created_at: String,
 }
 
-/// The text a person reads, with any `[envelope]` stripped.
+/// The text a person reads, with any envelope stripped.
 pub(super) fn envelope_text(body: &str) -> String {
     parse_envelope(body).3
 }
@@ -108,47 +208,21 @@ pub(super) fn envelope_text(body: &str) -> String {
 /// Splits an envelope into its name, task, title and the text a person reads.
 fn parse_envelope(body: &str) -> (Option<String>, Option<String>, Option<String>, String) {
     let body = body.trim();
-    let Some((first, rest)) = body.split_once('\n') else {
+    let Some(name) = crate::envelope::kind(body) else {
         return (None, None, None, body.to_string());
     };
-    let name = first.strip_prefix('[').and_then(|f| f.strip_suffix(']'));
-    let Some(name) =
-        name.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-    else {
-        return (None, None, None, body.to_string());
-    };
-    let (mut task_id, mut title) = (None, None);
-    let mut lines = rest.lines().peekable();
-    let mut text = String::new();
-    while let Some(line) = lines.peek().copied() {
-        let Some((key, value)) = line.split_once(':') else {
-            break;
-        };
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
-            break;
-        }
-        lines.next();
-        match key {
-            "task_id" => task_id = Some(value.trim().to_string()),
-            "title" => title = Some(value.trim().to_string()),
-            "briefing" => break,
-            "scope" => {
-                text.push_str(value.trim());
-                text.push('\n');
-                break;
-            }
-            _ => {}
-        }
-    }
-    text.push_str(&lines.collect::<Vec<_>>().join("\n"));
-    let closing = format!("[/{name}]");
-    let text = text
-        .split(closing.as_str())
-        .next()
+    let text = ["scope", "briefing", "body", "summary", "note"]
+        .iter()
+        .find_map(|c| crate::envelope::child(body, c))
         .unwrap_or_default()
         .trim()
         .to_string();
-    (Some(name.to_string()), task_id, title, text)
+    (
+        Some(name.to_string()),
+        crate::envelope::attr(body, "task_id"),
+        crate::envelope::attr(body, "title"),
+        text,
+    )
 }
 
 /// One message awaiting delivery to one recipient.
@@ -282,10 +356,48 @@ impl Store {
         body: &str,
         created_at: &str,
     ) -> Result<CoordinationEvent, StoreError> {
+        self.send_task_notice_inner(sender, session_id, task_id, notice, body, created_at, None)
+    }
+
+    pub(crate) fn send_task_brief(
+        &self,
+        sender: (&str, &str),
+        session_id: &str,
+        task_id: &str,
+        attempt: i64,
+        body: &str,
+        created_at: &str,
+    ) -> Result<CoordinationEvent, StoreError> {
+        self.send_task_notice_inner(
+            sender,
+            session_id,
+            task_id,
+            "task_brief",
+            body,
+            created_at,
+            Some(attempt),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_task_notice_inner(
+        &self,
+        sender: (&str, &str),
+        session_id: &str,
+        task_id: &str,
+        notice: &str,
+        body: &str,
+        created_at: &str,
+        attempt: Option<i64>,
+    ) -> Result<CoordinationEvent, StoreError> {
         let mut extra = serde_json::Map::new();
         extra.insert("notice".into(), serde_json::json!(notice));
         extra.insert("notice_task".into(), serde_json::json!(task_id));
-        let key = format!("{notice}:{task_id}:{session_id}:{created_at}");
+        let mut key = format!("{notice}:{task_id}:{session_id}:{created_at}");
+        if let Some(attempt) = attempt {
+            extra.insert("notice_attempt".into(), serde_json::json!(attempt));
+            key = format!("{key}:{attempt}");
+        }
         self.send_direct_with_payload(
             sender,
             ("session", session_id),
@@ -470,27 +582,31 @@ impl Store {
                     owes_reply
                 ],
             )?;
-            if is_reaction {
-                if sender.0 == "human"
+            let settles = if is_reaction {
+                sender.0 == "human"
                     && reaction.is_some_and(settles_question)
                     && !is_removed_reaction(&saved.payload)
-                    && let Some(target_id) = saved.payload.get("reply_to").and_then(|v| v.as_str())
-                {
-                    conn.execute(
-                        "UPDATE message_deliveries SET awaiting_reply = NULL
-                         WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id = ?2
-                           AND EXISTS (
-                               SELECT 1 FROM board_events
-                               WHERE event_id = ?2 AND thread_id = ?3 AND actor_kind = 'agent')",
-                        params![sender_ref, target_id, saved.thread_id],
-                    )?;
-                }
-            } else if !is_system {
+            } else {
+                !is_system
+                    && !super::unsend::is_unsent(&saved.payload)
+                    && matches!(saved.payload["kind"].as_str(), None | Some("result"))
+                    && saved.payload["body"].as_str().is_some_and(|body| !body.trim().is_empty())
+            };
+            // A reply is evidence only for the event it targets. A new topic, a
+            // status update or an acknowledgement does not answer older questions.
+            let quoted_target = saved.payload["reply_to"].as_str();
+            let relayed_target = (saved.payload["auto"].as_str() == Some("answer"))
+                .then(|| saved.payload["answer_to"].as_str())
+                .flatten();
+            if settles && let Some(target_id) = quoted_target.or(relayed_target) {
                 conn.execute(
                     "UPDATE message_deliveries SET awaiting_reply = NULL
-                     WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id IN (
-                         SELECT event_id FROM board_events WHERE thread_id = ?2 AND actor_id = ?3 AND actor_kind = ?4)",
-                    params![sender_ref, saved.thread_id, recipient.1, recipient.0],
+                     WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id = ?2
+                       AND EXISTS (SELECT 1 FROM board_events
+                           WHERE event_id = ?2 AND thread_id = ?3 AND actor_id = ?4 AND actor_kind = ?5
+                             AND sequence < ?6 AND json_extract(payload_json, '$.unsent') IS NULL
+                             AND (?7 OR json_extract(payload_json, '$.auto') = 'ask'))",
+                    params![sender_ref, target_id, saved.thread_id, recipient.1, recipient.0, saved.sequence, quoted_target.is_some()],
                 )?;
             }
             conn.execute(
@@ -511,27 +627,90 @@ impl Store {
         Ok(saved)
     }
 
+    /// The newest still-owed question a desk asked directly of the human.
+    pub fn latest_open_desk_question(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        Ok(self
+            .open_desk_questions(agent_id, Some(1))?
+            .into_iter()
+            .next())
+    }
+
+    /// The exact direct questions this desk still needs the human to answer.
+    pub(crate) fn open_desk_questions(
+        &self,
+        agent_id: &str,
+        limit: Option<i64>,
+    ) -> Result<Vec<CoordinationEvent>, StoreError> {
+        let human = ("human", super::LOCAL_HUMAN_ID);
+        let thread = direct_thread_id(("agent", agent_id), human);
+        self.with_read_connection(|c| {
+            let mut q = c.prepare(&format!(
+                "SELECT {EVENT_COLUMNS_QUALIFIED}
+                 FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
+                 WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
+                   AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
+                   AND json_extract(e.payload_json, '$.kind')='question'
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
+                   AND json_extract(e.payload_json, '$.auto') IS NULL
+                   AND json_extract(e.payload_json, '$.attention_post') IS NULL
+                   AND json_extract(e.payload_json, '$.open_threads') IS NULL
+                 ORDER BY e.sequence DESC LIMIT ?4"
+            ))?;
+            q.query_map(
+                params![
+                    thread,
+                    agent_id,
+                    actor_ref(human.0, human.1),
+                    limit.unwrap_or(-1)
+                ],
+                event_from_row,
+            )?
+            .collect()
+        })
+    }
+
     /// Questions and blockers still unanswered past `cutoff` and eligible for a nag:
-    /// (event_id, recipient agent, sender id, thread, queued_at). Marks nothing.
+    /// Includes the original message and participants. Marks nothing.
     pub fn owed_replies(
         &self,
         cutoff: &str,
         renag_before: &str,
     ) -> Result<Vec<OwedReply>, StoreError> {
+        self.eligible_replies(cutoff, renag_before, "9999")
+    }
+
+    pub fn due_replies(&self, cutoff: &str, now: &str) -> Result<Vec<OwedReply>, StoreError> {
+        self.eligible_replies(cutoff, cutoff, now)
+    }
+
+    fn eligible_replies(
+        &self,
+        cutoff: &str,
+        renag_before: &str,
+        now: &str,
+    ) -> Result<Vec<OwedReply>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT d.event_id, d.recipient_id, e.actor_id, e.thread_id, d.awaiting_reply
+                "SELECT d.event_id, d.recipient_id, e.actor_id, e.actor_kind, e.thread_id, d.awaiting_reply,
+                        COALESCE(e.payload_json->>'body', '')
                  FROM message_deliveries d JOIN board_events e ON e.event_id = d.event_id
-                 WHERE d.awaiting_reply IS NOT NULL AND d.awaiting_reply < ?1 AND d.recipient_kind = 'agent'
+                 JOIN due_rows r ON r.subject=d.event_id AND r.owner=d.recipient_id
+                 WHERE r.kind='owed_reply' AND r.done_at IS NULL AND r.due_at <= ?3
+                   AND d.awaiting_reply IS NOT NULL AND d.awaiting_reply < ?1 AND d.recipient_kind = 'agent'
                    AND d.nag_count < 2 AND (d.nagged_at IS NULL OR d.nagged_at < ?2)",
             )?;
-            let rows = stmt.query_map(params![cutoff, renag_before], |row| {
+            let rows = stmt.query_map(params![cutoff, renag_before, now], |row| {
                 Ok(OwedReply {
                     event_id: row.get(0)?,
                     recipient: row.get(1)?,
                     sender: row.get(2)?,
-                    thread_id: row.get(3)?,
-                    since: row.get(4)?,
+                    sender_kind: row.get(3)?,
+                    thread_id: row.get(4)?,
+                    since: row.get(5)?,
+                    body: row.get(6)?,
                 })
             })?;
             rows.collect()
@@ -576,6 +755,7 @@ impl Store {
                      OR (e.event_type = 'message.posted' AND EXISTS (
                             SELECT 1 FROM json_each(e.payload_json, '$.to') j
                             WHERE j.value = ?1)))
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
                    AND (?2 IS NULL OR e.rowid < ?2)
                    AND (?3 IS NULL OR json_extract(e.payload_json, '$.body') LIKE ?3 ESCAPE '\\')
                    AND (?4 IS NULL
@@ -664,7 +844,7 @@ impl Store {
                   AND d.recipient_kind = p.actor_kind
                   AND d.recipient_id = p.actor_id
                  WHERE (d.event_id IS NULL
-                        OR (d.delivered_at IS NULL
+                        OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
                             AND d.attempts < ?2
                             AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
                    AND NOT EXISTS (
@@ -871,14 +1051,13 @@ impl Store {
     }
 
     /// Mark one event read for every agent recipient, the first time only.
-    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<(), StoreError> {
+    pub fn mark_direct_read_event(&self, event_id: &str, at: &str) -> Result<usize, StoreError> {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE message_deliveries SET read_at = ?1
                  WHERE event_id = ?2 AND recipient_kind = 'agent' AND read_at IS NULL",
                 params![at, event_id],
-            )?;
-            Ok(())
+            )
         })
     }
 
@@ -939,6 +1118,28 @@ impl Store {
             ))?;
             let rows = stmt.query_map(params![thread_id, after_sequence, limit], event_from_row)?;
             rows.collect()
+        })
+    }
+
+    /// The newest `limit` messages of a direct thread below `before_sequence`,
+    /// oldest first; `None` reads from the newest message.
+    pub fn direct_thread_events_before(
+        &self,
+        thread_id: &str,
+        before_sequence: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<CoordinationEvent>, StoreError> {
+        let before = before_sequence.map_or(i64::MAX, |s| s as i64);
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS} FROM board_events
+                 WHERE thread_id = ?1 AND sequence < ?2
+                 ORDER BY sequence DESC LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![thread_id, before, limit], event_from_row)?;
+            let mut events: Vec<CoordinationEvent> = rows.collect::<Result<_, _>>()?;
+            events.reverse();
+            Ok(events)
         })
     }
 
@@ -1675,6 +1876,12 @@ mod tests {
                 .unwrap()
         );
 
+        let mut reply = serde_json::Map::new();
+        crate::coordination::typed::apply_reply_and_reaction(
+            &mut reply,
+            Some(&question.event_id),
+            None,
+        );
         db.send_direct_message_typed(
             ("agent", "a"),
             ("human", LOCAL_HUMAN_ID),
@@ -1684,7 +1891,7 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
+            reply,
         )
         .unwrap();
         assert!(

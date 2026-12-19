@@ -23,58 +23,144 @@ pub fn state_from_scalar(
     messages: Vec<HarnessMessage>,
     events: Vec<HarnessEvent>,
 ) -> Result<HarnessState, String> {
-    let mut state: HarnessState =
+    let raw: Value =
         serde_json::from_str(scalar).map_err(|e| format!("deserialize session scalar: {e}"))?;
+    let legacy = match raw.get("status").and_then(Value::as_str) {
+        Some("completed") => Some(StatusWhy::Reported),
+        Some("interrupted") => Some(StatusWhy::Interrupted),
+        _ => None,
+    };
+    let mut state: HarnessState =
+        serde_json::from_value(raw).map_err(|e| format!("deserialize session scalar: {e}"))?;
+    if state.why.is_none() {
+        state.why = legacy;
+    }
     state.messages = messages;
     state.events = events;
     state.history_rewritten = false;
     Ok(state)
 }
 
-pub fn serialize_state(state: &HarnessState) -> Result<Vec<u8>, String> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    // `to_vec_named` encodes structs as field-name → value maps. The positional
-    // `to_vec` is NOT safe here: `HarnessState`'s `skip_serializing_if` fields
-    // drop array elements when empty, which shifts every later field and breaks
-    // the round-trip on read.
-    let raw_bytes = rmp_serde::to_vec_named(state)
-        .map_err(|e| format!("failed to serialize state to MessagePack: {e}"))?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(&raw_bytes)
-        .map_err(|e| format!("failed to compress state with Gzip: {e}"))?;
-    let compressed_bytes = encoder
-        .finish()
-        .map_err(|e| format!("failed to finalize Gzip compression: {e}"))?;
-    Ok(compressed_bytes)
+/// Why a session left `running`; the status it implies is fixed per variant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatusWhy {
+    Question,
+    Approval,
+    Vault,
+    TurnEnd,
+    Reported,
+    Interrupted,
+    Limit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<i64>,
+    },
+    Restarted,
+    Stale,
+    WaitingOn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+    },
+    Billing,
+    Auth,
+    Fatal,
+    GaveUp,
+    ProcessExited,
 }
 
-pub fn deserialize_state(bytes: &[u8]) -> Result<HarnessState, String> {
-    use flate2::read::GzDecoder;
-    use std::io::Read;
-
-    // Try parsing as compressed MessagePack first
-    let mut decoder = GzDecoder::new(bytes);
-    let mut decompressed_bytes = Vec::new();
-    if decoder.read_to_end(&mut decompressed_bytes).is_ok()
-        && let Ok(state) = rmp_serde::from_slice::<HarnessState>(&decompressed_bytes)
-    {
-        let mut state = state;
-        normalize_state_title(&mut state);
-        return Ok(state);
+impl StatusWhy {
+    pub fn status(&self) -> HarnessStatus {
+        match self {
+            Self::Question | Self::Approval | Self::Vault => HarnessStatus::WaitingForInput,
+            Self::TurnEnd
+            | Self::Reported
+            | Self::Interrupted
+            | Self::Limit { .. }
+            | Self::Restarted
+            | Self::Stale
+            | Self::WaitingOn { .. } => HarnessStatus::Idle,
+            Self::Billing | Self::Auth | Self::Fatal | Self::GaveUp | Self::ProcessExited => {
+                HarnessStatus::Failed
+            }
+        }
     }
+}
 
-    // Fallback: try parsing as legacy JSON
-    if let Ok(mut state) = serde_json::from_slice::<HarnessState>(bytes) {
-        normalize_state_title(&mut state);
-        return Ok(state);
+/// One status change, written to `session_transitions` on the next save.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusChange {
+    pub from: HarnessStatus,
+    pub to: HarnessStatus,
+    pub why: Option<StatusWhy>,
+    pub at: String,
+}
+
+impl HarnessStatus {
+    /// Not running and not waiting on anyone: ready for the next input.
+    pub fn is_parked(self) -> bool {
+        matches!(self, HarnessStatus::Idle | HarnessStatus::Failed)
     }
+}
 
-    Err(
-        "failed to deserialize state: not a valid compressed MessagePack or legacy JSON"
-            .to_string(),
-    )
+/// Complete a turn unless the session has already declared an intentional wait
+/// during that turn. The wait is the more specific terminal state.
+pub fn transition_turn_end(state: &mut HarnessState) -> bool {
+    if matches!(state.why, Some(StatusWhy::WaitingOn { .. })) {
+        return false;
+    }
+    transition(state, HarnessStatus::Idle, Some(StatusWhy::TurnEnd))
+}
+
+/// The only writer of `HarnessState::status`. `why` must belong to `to`
+/// (none for `running`); a mismatch is a bug and is dropped from the record.
+pub fn transition(state: &mut HarnessState, to: HarnessStatus, why: Option<StatusWhy>) -> bool {
+    let valid = match (&why, to) {
+        (None, HarnessStatus::Running) => true,
+        (Some(w), to) => w.status() == to,
+        (None, _) => false,
+    };
+    debug_assert!(valid, "status {to:?} with why {why:?}");
+    let why = if valid { why } else { None };
+    if state.status == to && state.why == why {
+        return false;
+    }
+    state.transitions.push(StatusChange {
+        from: state.status,
+        to,
+        why: why.clone(),
+        at: Utc::now().to_rfc3339(),
+    });
+    state.status = to;
+    state.why = why;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_on_transition_records_subject_and_deadline() {
+        let mut state = HarnessState::blank("/tmp", None);
+        assert!(transition(
+            &mut state,
+            HarnessStatus::Idle,
+            Some(StatusWhy::WaitingOn {
+                on: Some("review".into()),
+                until: Some("2026-01-01T01:00:00Z".into()),
+            })
+        ));
+        assert_eq!(state.status, HarnessStatus::Idle);
+        assert!(matches!(
+            state.why,
+            Some(StatusWhy::WaitingOn {
+                on: Some(ref on),
+                until: Some(ref until),
+            }) if on == "review" && until == "2026-01-01T01:00:00Z"
+        ));
+        let change = state.transitions.last().unwrap();
+        assert_eq!(change.to, HarnessStatus::Idle);
+    }
 }

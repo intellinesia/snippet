@@ -100,8 +100,8 @@ pub(crate) struct App {
     pub(crate) update_notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Daemon-backed side-pane panels (agents, tasks, jobs, usage, vault).
     pub(crate) boards: super::boards::Boards,
-    /// Mission Control was asked for; opened on the next tick.
-    pub(crate) pending_mission_control: bool,
+    /// Lead was asked for; opened on the next tick.
+    pub(crate) pending_lead: bool,
     /// A panel action waiting for y (delete a job or a secret).
     pub(crate) board_confirm: Option<super::boards::Confirm>,
     /// The vault panel's add prompt, while open.
@@ -368,7 +368,7 @@ impl App {
             models_fetch_status: String::new(),
             update_notice: std::sync::Arc::new(std::sync::Mutex::new(None)),
             boards: Default::default(),
-            pending_mission_control: false,
+            pending_lead: false,
             board_confirm: None,
             vault_input: None,
             usage_range: 0,
@@ -462,9 +462,37 @@ impl App {
             return attach.send(input);
         }
         if let Some(tx) = &self.input_tx {
-            return tx
-                .send(input)
+            let mark_seen = matches!(
+                input,
+                LoopInput::UserMessage(_)
+                    | LoopInput::Answer(_)
+                    | LoopInput::Queue(_)
+                    | LoopInput::SteerQueued(_)
+                    | LoopInput::Approve
+                    | LoopInput::ApproveAll
+                    | LoopInput::ApproveRule
+                    | LoopInput::Deny
+            );
+            let tagged = match input {
+                LoopInput::UserMessage(ref text) | LoopInput::Answer(ref text) => {
+                    let original = text.clone();
+                    input.with_human_direction("tui", original)
+                }
+                LoopInput::Approve
+                | LoopInput::ApproveAll
+                | LoopInput::ApproveRule
+                | LoopInput::Deny
+                | LoopInput::Interrupt => input.with_source("human", "tui"),
+                other => other,
+            };
+            let res = tx
+                .send(tagged)
                 .map_err(|_| "agent loop is no longer accepting input".to_string());
+            if res.is_ok() && mark_seen {
+                let id = crate::session::session_id_for_state_path(&self.active_state_path);
+                crate::session::mark_session_user_seen(&id);
+            }
+            return res;
         }
         Err("no live session".to_string())
     }
@@ -516,7 +544,19 @@ impl App {
                 summary,
                 index,
                 total,
+                ..
             }) => Some((tool_name.clone(), summary.clone(), *index, *total)),
+            _ => None,
+        }
+    }
+
+    /// The label of the allow-rule the pending approval offers, if any.
+    pub(crate) fn pending_rule_label(&self) -> Option<String> {
+        self.pending_approval()?;
+        match self.state.as_ref()?.events.last() {
+            Some(HarnessEvent::ApprovalRequest {
+                rule: Some(rule), ..
+            }) => Some(rule.label.clone()),
             _ => None,
         }
     }
@@ -538,7 +578,7 @@ impl App {
     }
 
     pub(crate) fn scroll_up(&mut self, lines: usize) {
-        self.scroll = (self.scroll + lines).min(self.max_scroll.get());
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll.get());
     }
 
     pub(crate) fn scroll_down(&mut self, lines: usize) {
@@ -706,7 +746,7 @@ impl App {
         self.refresh_daemon_sessions(false).await;
         // Then apply any picker mutation queued by a key handler.
         self.apply_pending_session_op().await;
-        self.apply_pending_mission_control().await;
+        self.apply_pending_lead().await;
         self.poll_boards();
         // A new question set is prepared as soon as it arrives (cursor on the
         // recommended option, recommended multi-choice options ticked), not on
@@ -1001,11 +1041,12 @@ impl App {
         // Change is detected from the state itself, not the file's mtime: a
         // database-backed session has no file to stat, so mtime would never move
         // and the view would freeze on its first paint.
-        let Some(state) = crate::session::read_session_state(&self.active_state_path) else {
+        let Some(mut state) = crate::session::read_session_state(&self.active_state_path) else {
             self.state = None;
             self.last_state_stamp = None;
             return;
         };
+        state.hide_scheduled_wake_queue_entries();
         let stamp = (
             state.updated_at.clone(),
             state.events.len() + state.messages.len(),

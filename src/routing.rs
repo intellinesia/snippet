@@ -11,18 +11,18 @@ use crate::llm::RateLimitSnapshot;
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     Memory,
-    Mission,
+    Lead,
     Inbox,
     Lanes,
 }
 
 impl Route {
-    pub const ALL: [Route; 4] = [Route::Memory, Route::Mission, Route::Inbox, Route::Lanes];
+    pub const ALL: [Route; 4] = [Route::Memory, Route::Lead, Route::Inbox, Route::Lanes];
 
     pub fn key(self) -> &'static str {
         match self {
             Route::Memory => "memory",
-            Route::Mission => "mission",
+            Route::Lead => "lead",
             Route::Inbox => "inbox",
             Route::Lanes => "lanes",
         }
@@ -38,7 +38,7 @@ pub struct RoutingConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mission: Vec<String>,
+    pub lead: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,7 +53,7 @@ impl RoutingConfig {
     pub fn get(&self, route: Route) -> &[String] {
         match route {
             Route::Memory => &self.memory,
-            Route::Mission => &self.mission,
+            Route::Lead => &self.lead,
             Route::Inbox => &self.inbox,
             Route::Lanes => &self.lanes,
         }
@@ -62,7 +62,7 @@ impl RoutingConfig {
     pub fn set(&mut self, route: Route, profiles: Vec<String>) {
         let slot = match route {
             Route::Memory => &mut self.memory,
-            Route::Mission => &mut self.mission,
+            Route::Lead => &mut self.lead,
             Route::Inbox => &mut self.inbox,
             Route::Lanes => &mut self.lanes,
         };
@@ -94,14 +94,20 @@ pub fn candidates(cfg: &SnippetConfig, route: Route) -> Vec<String> {
 
 pub fn next_after(cfg: &SnippetConfig, route: Route, current: &str) -> Option<String> {
     let all = configured(cfg, route);
+    if all.is_empty() {
+        return None;
+    }
     let start = all
         .iter()
         .position(|n| n == current)
         .map(|i| i + 1)
         .unwrap_or(0);
-    all.into_iter()
+    all.iter()
+        .cycle()
         .skip(start)
-        .find(|n| n != current && limited_until(n).is_none())
+        .take(all.len())
+        .find(|n| n.as_str() != current && limited_until(n).is_none())
+        .cloned()
 }
 
 pub fn alternatives(cfg: &SnippetConfig, current: &str) -> Vec<String> {
@@ -173,6 +179,80 @@ pub fn reset_label(at: i64) -> String {
         .unwrap_or_else(|| "soon".to_string())
 }
 
+/// What a failed model request means for the session: a limit pauses it,
+/// billing and auth walls fail it until someone acts, transient errors retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Limit,
+    Billing,
+    Auth,
+    Transient,
+    Fatal,
+}
+
+const BILLING_CODES: &[&str] = &[
+    "insufficient_quota",
+    "credits_required",
+    "model_requires_usage_credits",
+    "billing_hard_limit_reached",
+    "billing_not_active",
+    "payment_required",
+    "billing_error",
+];
+
+const AUTH_CODES: &[&str] = &[
+    "authentication_failed",
+    "authentication_error",
+    "permission_error",
+    "invalid_api_key",
+];
+
+const LIMIT_CODES: &[&str] = &[
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "rate_limit",
+    "resource_exhausted",
+];
+
+pub fn classify(
+    status: Option<u16>,
+    code: Option<&str>,
+    retryable: bool,
+    message: &str,
+) -> ErrorClass {
+    let code = code.map(str::to_ascii_lowercase);
+    let code = code.as_deref();
+    if status == Some(402) || code.is_some_and(|c| BILLING_CODES.contains(&c)) {
+        return ErrorClass::Billing;
+    }
+    if code.is_some_and(|c| AUTH_CODES.contains(&c)) {
+        return ErrorClass::Auth;
+    }
+    match status {
+        Some(429) => ErrorClass::Limit,
+        Some(401 | 403) => ErrorClass::Auth,
+        Some(_) if retryable => ErrorClass::Transient,
+        Some(_) => ErrorClass::Fatal,
+        None if code.is_some_and(|c| LIMIT_CODES.contains(&c)) => ErrorClass::Limit,
+        None if is_limit_error(message) => ErrorClass::Limit,
+        None if retryable => ErrorClass::Transient,
+        None => ErrorClass::Fatal,
+    }
+}
+
+impl ErrorClass {
+    pub fn why(self, resets_at: Option<i64>) -> crate::harness::StatusWhy {
+        use crate::harness::StatusWhy;
+        match self {
+            Self::Limit => StatusWhy::Limit { resets_at },
+            Self::Billing => StatusWhy::Billing,
+            Self::Auth => StatusWhy::Auth,
+            Self::Transient => StatusWhy::GaveUp,
+            Self::Fatal => StatusWhy::Fatal,
+        }
+    }
+}
+
 pub fn is_limit_error(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     if m.contains("context") && !m.contains("rate") && !m.contains("usage") {
@@ -192,8 +272,12 @@ pub fn is_limit_error(message: &str) -> bool {
         || m.starts_with("429")
 }
 
+const SHORT_WINDOW_MINUTES: i64 = 300;
+const UNKNOWN_RESET_SECS: i64 = 300;
+
 pub fn reset_from(snapshot: Option<&RateLimitSnapshot>) -> i64 {
-    let fallback = now() + 3600;
+    // No structured reset: re-probe soon rather than lock the profile for an hour on a short throttle.
+    let fallback = now() + UNKNOWN_RESET_SECS;
     let Some(snap) = snapshot else {
         return fallback;
     };
@@ -207,7 +291,13 @@ pub fn reset_from(snapshot: Option<&RateLimitSnapshot>) -> i64 {
         .filter(|w| w.used_percent >= 95.0)
         .map(|w| w.resets_at)
         .max()
-        .or_else(|| windows.iter().map(|w| w.resets_at).min())
+        .or_else(|| {
+            windows
+                .iter()
+                .filter(|w| w.window_minutes <= SHORT_WINDOW_MINUTES)
+                .map(|w| w.resets_at)
+                .min()
+        })
         .unwrap_or(fallback)
 }
 
@@ -231,5 +321,48 @@ pub fn subscribe() -> Option<mpsc::UnboundedReceiver<LimitHit>> {
 pub fn report(hit: LimitHit) {
     if let Some(tx) = sender().get() {
         let _ = tx.send(hit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorClass, classify};
+
+    #[test]
+    fn classify_reads_status_and_code_before_prose() {
+        assert_eq!(
+            classify(Some(429), Some("credits_required"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(
+            classify(Some(429), Some("insufficient_quota"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(classify(Some(402), None, false, ""), ErrorClass::Billing);
+        assert_eq!(
+            classify(Some(429), Some("rate_limit"), false, ""),
+            ErrorClass::Limit
+        );
+        assert_eq!(
+            classify(Some(403), None, false, "out of credits"),
+            ErrorClass::Auth
+        );
+        assert_eq!(
+            classify(None, Some("billing_error"), false, ""),
+            ErrorClass::Billing
+        );
+        assert_eq!(
+            classify(None, Some("RESOURCE_EXHAUSTED"), true, ""),
+            ErrorClass::Limit
+        );
+        assert_eq!(
+            classify(Some(503), None, true, "rate limit"),
+            ErrorClass::Transient
+        );
+        assert_eq!(classify(Some(400), None, false, ""), ErrorClass::Fatal);
+        assert_eq!(
+            classify(None, None, false, "You've hit your session limit"),
+            ErrorClass::Limit
+        );
     }
 }

@@ -14,48 +14,100 @@ pub(crate) fn notice_text(event: &HarnessEvent) -> Option<String> {
             agent_id,
             body,
             outbound,
-        } if agent_id == "ambient mode" && !*outbound => Some(format!(
-            "[ambient mode] {body}\nContext only: no reply needed. Adjust how you answer to match the mode."
-        )),
+        } if agent_id == "ambient mode" && !*outbound => Some(
+            crate::envelope::Envelope::new("ambient_mode")
+                .child("body", body)
+                .child(
+                    "note",
+                    "Context only: no reply needed.",
+                )
+                .render(),
+        ),
         HarnessEvent::AgentMessage {
             agent_id,
             body,
             outbound,
-        } if agent_id == "voice classifier" && !*outbound => Some(format!(
-            "[heard, voice classifier] {body}\nContext only: the user did not address you. Do not reply or speak; use it to stay informed, and act only if it clearly matters to current work."
-        )),
+        } if agent_id == "voice classifier" && !*outbound => Some(
+            crate::envelope::Envelope::new("heard")
+                .attr("source", "voice classifier")
+                .child("body", body)
+                .child(
+                    "note",
+                    "Context only: the user did not address you, and no reply or speech is expected.",
+                )
+                .render(),
+        ),
         HarnessEvent::AgentMessage {
             agent_id,
             body,
             outbound,
-        } if agent_id == "room digest" && !*outbound => Some(format!(
-            "[room digest] {body}\nContext only: what was said around the user while they were not talking to you. Do not reply or speak. Keep items marked remember the way you keep other remembered notes, with the event ids as source."
-        )),
+        } if agent_id == "room digest" && !*outbound => Some(
+            crate::envelope::Envelope::new("room_digest")
+                .child("body", body)
+                .child(
+                    "note",
+                    "Context only: what was said around the user while they were not talking to you; no reply or speech is expected. Items marked remember carry their event ids as source.",
+                )
+                .render(),
+        ),
         HarnessEvent::AgentMessage {
             agent_id,
             body,
             outbound,
-        } => Some(if *outbound {
-            format!("[sent to {agent_id}]\n{body}")
-        } else {
-            format!("[reply from {agent_id}]\n{body}")
-        }),
+        } => Some(
+            crate::envelope::Envelope::new(if *outbound { "sent_to" } else { "reply_from" })
+                .attr("agent", agent_id)
+                .child("body", body)
+                .render(),
+        ),
         HarnessEvent::TaskDispatched {
             task_id,
             title,
             session_id,
             by,
-        } => Some(format!(
-            "[dispatched by {by}] {title}\ntask {task_id} → session {session_id}\nInformational: this work is already routed to a worker and will report back on its own. \
-             Do not dispatch it again."
-        )),
+        } => Some(
+            crate::envelope::Envelope::new("dispatched_by")
+                .attr("by", by)
+                .attr("title", title)
+                .attr("task_id", task_id)
+                .attr("session_id", session_id)
+                .child(
+                    "note",
+                    "Informational: this work is already routed to a worker and will report back on its own. Do not dispatch it again.",
+                )
+                .render(),
+        ),
         _ => None,
     }
 }
 
+/// A history summary as a provider sends it; content that is already an envelope goes through as is.
+pub(crate) fn summary_envelope(kind: &str, content: &str) -> String {
+    if crate::envelope::kind(content).is_some() {
+        return content.to_string();
+    }
+    crate::envelope::Envelope::new("summary")
+        .attr("kind", kind)
+        .child("body", content)
+        .render()
+}
+
+/// A tool result replayed as plain user text when its call is no longer in the history.
+pub(crate) fn tool_result_envelope(tool: &str, output: &str) -> String {
+    crate::envelope::Envelope::new("tool_result")
+        .attr("tool", tool)
+        .child("output", output)
+        .render()
+}
+
 pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
     let text = item.text.trim().to_string();
-    if !text.is_empty() {
+    if !text.is_empty()
+        && !state
+            .queued_inputs
+            .iter()
+            .any(|queued| queued.id == item.id)
+    {
         state.queued_inputs.push(QueuedInput { id: item.id, text });
     }
 }
@@ -63,6 +115,107 @@ pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
 pub(super) fn take_queued(state: &mut HarnessState, id: &str) -> Option<String> {
     let i = state.queued_inputs.iter().position(|item| item.id == id)?;
     Some(state.queued_inputs.remove(i).text)
+}
+
+/// A timed wake shouldn't be turned into an answer or bypass a tool approval,
+/// including if an attached client tries to steer a queued copy explicitly.
+pub(super) fn take_steerable_queued(state: &mut HarnessState, id: &str) -> Option<String> {
+    let i = state.queued_inputs.iter().position(|item| item.id == id)?;
+    if crate::coordination::followups::wake_id(&state.queued_inputs[i].text).is_some()
+        || checklist_id(&state.queued_inputs[i]).is_some()
+    {
+        return None;
+    }
+    Some(state.queued_inputs.remove(i).text)
+}
+
+impl HarnessState {
+    /// Hide internal scheduled wake staging from the editable chat queue.
+    /// Call on a presentation copy only: the persisted entries arrange delivery.
+    pub(crate) fn hide_scheduled_wake_queue_entries(&mut self) {
+        self.queued_inputs.retain(|item| {
+            checklist_id(item).is_none()
+                && !item.id.strip_prefix("wake:").is_some_and(|id| {
+                    crate::coordination::followups::wake_id(&item.text).as_deref() == Some(id)
+                })
+        });
+    }
+}
+
+fn checklist_id(item: &QueuedInput) -> Option<String> {
+    let id = item.id.strip_prefix("checklist:")?;
+    (crate::coordination::checklist_notice::id(&item.text).as_deref() == Some(id))
+        .then(|| id.to_owned())
+}
+
+impl CodingHarness {
+    fn checklist_pending(&self, id: &str) -> bool {
+        self.store()
+            .zip(self.session_id())
+            .is_some_and(|(store, session)| {
+                store
+                    .checklist_notice_current(&session, id)
+                    .unwrap_or(false)
+            })
+    }
+    /// A live work session can use a changed contract at its next safe step.
+    /// A held question or approval instead leaves it in the ordinary durable queue.
+    pub(super) fn checklist_input(
+        &self,
+        state: &HarnessState,
+        input: LoopInput,
+        safe_to_steer: bool,
+    ) -> Option<LoopInput> {
+        let LoopInput::Queue(item) = &input else {
+            return Some(input);
+        };
+        let Some(id) = checklist_id(item) else {
+            return Some(input);
+        };
+        if !self.checklist_pending(&id) {
+            return None;
+        }
+        if safe_to_steer
+            && state.status == HarnessStatus::Running
+            && state.pending_question.is_none()
+        {
+            if state.events.iter().rev().take(128).any(|event| matches!(event,HarnessEvent::Steer{text}|HarnessEvent::UserInput{text} if crate::coordination::checklist_notice::id(text).as_ref()==Some(&id))) {
+                return None;
+            }
+            return Some(LoopInput::UserMessage(item.text.clone()));
+        }
+        Some(input)
+    }
+
+    /// Recheck the wake at the receiving turn, not when the transport enqueues
+    /// it. Approval waits, restart, cancellation and a stale retry can all
+    /// intervene. Normal queued text and pre-receipt legacy wakes are unchanged.
+    pub(super) fn take_admitted_queued(&self, state: &mut HarnessState) -> Vec<QueuedInput> {
+        use crate::coordination::followups::wake_id;
+
+        let mut seen = std::collections::HashSet::new();
+        std::mem::take(&mut state.queued_inputs)
+            .into_iter()
+            .filter(|item| {
+                if let Some(id) = checklist_id(item) {
+                    return seen.insert(format!("checklist:{id}")) && self.checklist_pending(&id);
+                }
+                let Some(id) = wake_id(&item.text) else {
+                    return true;
+                };
+                if !seen.insert(id.clone()) {
+                    return false;
+                }
+                self.store()
+                    .zip(self.session_id())
+                    .is_some_and(|(store, session)| {
+                        // A transient Store error is retryable: the sender has
+                        // not received a receipt, so it will try again.
+                        store.followup_receivable(&session, &id).unwrap_or(false)
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Insert synthetic error results for assistant tool calls that never received
@@ -211,26 +364,24 @@ pub(super) fn answered_since_last_user(events: &[HarnessEvent]) -> bool {
 }
 
 const SILENT_OK_INPUTS: &[&str] = &[
-    "<ambient_",
-    "<call_ended",
-    "[ambient mode]",
-    "[heard, voice classifier]",
-    "[recording]",
-    "[dispatched by",
-    "[coordination_board_message]",
-    "[task_plan]",
-    "[task_offer]",
-    "[mission_task_report]",
-    "[automated_wake]",
-    "[worker_question]",
-    "[recurring_run_report]",
-    "[agent_wake_report]",
-    "[direct_message]",
-    "[agent_reply]",
+    "ambient_mode",
+    "heard",
+    "recording",
+    "dispatched_by",
+    "coordination_board_message",
+    "task_plan",
+    "task_offer",
+    "mission_task_report",
+    "automated_wake",
+    "worker_question",
+    "recurring_run_report",
+    "agent_wake_report",
+    "direct_message",
+    "agent_reply",
 ];
 
 /// Whether the latest input is an ambient line or a daemon envelope, where
-/// Mission Control ending its turn without text is often the right answer.
+/// Lead ending its turn without text is often the right answer.
 pub(super) fn last_input_allows_silence(events: &[HarnessEvent]) -> bool {
     let Some(text) = events.iter().rev().find_map(|e| match e {
         HarnessEvent::UserInput { text } | HarnessEvent::Steer { text } => Some(text.as_str()),
@@ -243,17 +394,19 @@ pub(super) fn last_input_allows_silence(events: &[HarnessEvent]) -> bool {
         .strip_prefix(steer_message("").trim_end())
         .map(str::trim_start)
         .unwrap_or(text);
-    SILENT_OK_INPUTS.iter().any(|tag| text.starts_with(tag))
+    text.starts_with("<ambient_")
+        || text.starts_with("<call_ended")
+        || crate::envelope::kind(text).is_some_and(|tag| SILENT_OK_INPUTS.contains(&tag))
 }
 
 /// Whether an empty final turn should be re-prompted for a reply. Mission
 /// Control may legitimately stay silent after speaking or on an ambient line or
 /// envelope; every other conversation still owes the user visible text.
-pub(super) fn empty_turn_needs_reply(events: &[HarnessEvent], mission_control: bool) -> bool {
+pub(super) fn empty_turn_needs_reply(events: &[HarnessEvent], lead: bool) -> bool {
     if replied_since_last_user(events) {
         return false;
     }
-    !(mission_control && (answered_since_last_user(events) || last_input_allows_silence(events)))
+    !(lead && (answered_since_last_user(events) || last_input_allows_silence(events)))
 }
 
 /// Record an assistant turn. Near-duplicate *narration* (text accompanying
@@ -264,6 +417,9 @@ pub(super) fn empty_turn_needs_reply(events: &[HarnessEvent], mission_control: b
 /// still persist (empty content when redundant) so pairing stays valid.
 /// A message the user sent while the agent was working, as the model sees it.
 pub(super) fn steer_message(text: &str) -> String {
+    if !text.is_empty() && crate::harness::is_daemon_envelope(text) {
+        return text.to_string();
+    }
     format!("(The user sent this while you were working.)\n{text}")
 }
 

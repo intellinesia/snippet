@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::Shared;
 use crate::coordination::TaskStatus;
 use crate::harness::{HarnessStatus, LoopInput};
+use crate::lead::SESSION_ID;
 use crate::mission_autonomy;
-use crate::mission_control::SESSION_ID;
 
 const TICK: Duration = Duration::from_secs(1);
 const ROUND_EVERY: Duration = Duration::from_secs(5);
@@ -24,8 +24,16 @@ fn spawn_quick_wake(daemon: Shared, w: crate::ambient::QuickWake) {
             );
             return;
         }
-        if mission_control_busy() {
-            return;
+        let mut retries = 0u8;
+        while lead_busy() {
+            if retries >= 6 {
+                return;
+            }
+            retries += 1;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if w.unless_user_speaks && crate::ambient::run_generation() != w.generation {
+                return;
+            }
         }
         let since = chrono::Utc::now().timestamp() - (w.seconds as i64 + 15);
         let recent: Vec<String> = daemon
@@ -66,7 +74,7 @@ fn spawn_quick_wake(daemon: Shared, w: crate::ambient::QuickWake) {
             w.seconds,
             super::ambient_watch::escape(&w.note)
         );
-        deliver_to_mission_control(&daemon, envelope).await;
+        deliver_to_lead(&daemon, envelope).await;
     });
 }
 
@@ -79,7 +87,10 @@ pub async fn autonomy_loop(daemon: Shared) {
         }
         for queued in mission_autonomy::take_answers() {
             daemon
-                .deliver(&queued.session_id, LoopInput::Answer(queued.answer))
+                .deliver(
+                    &queued.session_id,
+                    LoopInput::Answer(queued.answer).with_source(queued.by, "agent"),
+                )
                 .await;
         }
         if last_round.elapsed() < ROUND_EVERY {
@@ -91,14 +102,19 @@ pub async fn autonomy_loop(daemon: Shared) {
             continue;
         }
         mission_autonomy::release_held_pings();
-        if !crate::mission_control::awaiting_user() {
-            wake_for_worker_questions(&daemon).await;
-        }
-        if mission_control_busy() {
+        if lead_busy() {
             continue;
         }
         let now = chrono::Utc::now().timestamp();
-        let tasks = daemon.store.list_tasks(None, None).unwrap_or_default();
+        // Only Lead-created (or human-created) tasks drive Lead's automated
+        // wakes; desk-started tasks belong to their owning desk.
+        let tasks: Vec<_> = daemon
+            .store
+            .list_tasks(None, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.created_by_kind != "agent" || t.created_by_id == crate::lead::SESSION_ID)
+            .collect();
         let digest = board_digest(&tasks);
         let due = mission_autonomy::take_due_followups(now);
         let decision = round_decision(RoundInputs {
@@ -120,18 +136,7 @@ pub async fn autonomy_loop(daemon: Shared) {
         }
         let offers = pending_offers(&daemon, &tasks);
         let waiting = waiting_on(&daemon, &tasks);
-        let goal_lines = goal_attention_lines(&daemon.store);
-        let stalled_goals = super::stall::stalled_goal_lines(&daemon.store, chrono::Utc::now());
-        let envelope = round_envelope(
-            &tasks,
-            &state,
-            &due,
-            &offers,
-            &waiting,
-            &goal_lines,
-            &stalled_goals,
-            now,
-        );
+        let envelope = round_envelope(&tasks, &state, &due, &offers, &waiting, now);
         let summary = round_summary(&tasks, &state, &due);
         let _ = mission_autonomy::update(|s| {
             s.last_round_at = now;
@@ -145,7 +150,7 @@ pub async fn autonomy_loop(daemon: Shared) {
             }
         });
         eprintln!("[autonomy] round fired");
-        deliver_to_mission_control(&daemon, envelope).await;
+        deliver_to_lead(&daemon, envelope).await;
     }
 }
 
@@ -175,10 +180,11 @@ fn round_decision(i: RoundInputs) -> Round {
     if !i.interval_due {
         return Round::NotDue;
     }
-    if i.first || !i.quiet || i.board_changed || i.run_notes {
+    let _ = i.quiet;
+    if i.first || i.board_changed || i.run_notes {
         Round::Fire
     } else {
-        Round::Skip("quiet hours and nothing changed")
+        Round::Skip("nothing changed")
     }
 }
 
@@ -187,7 +193,7 @@ static HEARD_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex
 
 static LAST_RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-pub(super) fn mission_control_inputs() -> u64 {
+pub(super) fn lead_inputs() -> u64 {
     MC_INPUTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -208,19 +214,11 @@ pub(super) fn heard_quiet() -> bool {
 }
 
 pub(super) fn last_resume_matches_inputs() -> bool {
-    LAST_RESUME.load(std::sync::atomic::Ordering::SeqCst) == mission_control_inputs()
+    LAST_RESUME.load(std::sync::atomic::Ordering::SeqCst) == lead_inputs()
 }
 
 pub(super) fn mark_resume_delivered() {
-    LAST_RESUME.store(
-        mission_control_inputs(),
-        std::sync::atomic::Ordering::SeqCst,
-    );
-}
-
-#[allow(dead_code)]
-pub(super) fn resume_unless_heard(daemon: Shared) {
-    super::attention::arm_resume(&daemon, crate::ambient::run_generation(), false);
+    LAST_RESUME.store(lead_inputs(), std::sync::atomic::Ordering::SeqCst);
 }
 
 /// From the speech interrupt hook: resumes only while the cut reply is still unconsumed.
@@ -228,11 +226,11 @@ pub(super) fn resume_after_barge_in(daemon: Shared) {
     super::attention::arm_resume(&daemon, crate::ambient::run_generation(), true);
 }
 
-pub(super) async fn deliver_to_mission_control(daemon: &Shared, text: String) {
+pub(super) async fn deliver_to_lead(daemon: &Shared, text: String) {
     note_input();
     super::attention::delivered(crate::ambient::run_generation());
-    if let Err(error) = super::mission_control::open_mission_control(daemon, None).await {
-        eprintln!("[autonomy] could not open Mission Control: {error}");
+    if let Err(error) = super::lead::open_lead(daemon, None).await {
+        eprintln!("[autonomy] could not open Lead: {error}");
         return;
     }
     daemon
@@ -240,23 +238,21 @@ pub(super) async fn deliver_to_mission_control(daemon: &Shared, text: String) {
         .await;
 }
 
-pub(super) async fn interrupt_mission_control(daemon: &Shared) -> bool {
-    if !mission_control_busy() {
+pub(super) async fn interrupt_lead(daemon: &Shared) -> bool {
+    if !lead_busy() {
         return false;
     }
     daemon.deliver(SESSION_ID, LoopInput::Interrupt).await;
     true
 }
 
-pub(super) fn mission_control_busy() -> bool {
-    crate::session::read_session_meta(&crate::mission_control::session_state_path()).is_some_and(
-        |s| {
-            matches!(
-                s.status,
-                HarnessStatus::Running | HarnessStatus::WaitingForInput
-            )
-        },
-    )
+pub(super) fn lead_busy() -> bool {
+    crate::session::read_session_meta(&crate::lead::session_state_path()).is_some_and(|s| {
+        matches!(
+            s.status,
+            HarnessStatus::Running | HarnessStatus::WaitingForInput
+        )
+    })
 }
 
 fn board_digest(tasks: &[crate::coordination::Task]) -> String {
@@ -296,13 +292,6 @@ fn session_status(id: &str) -> Option<crate::harness::HarnessState> {
     crate::session::state_path_for_id(id).and_then(|p| crate::session::read_session_meta(&p))
 }
 
-fn session_full_state(id: &str) -> Option<crate::harness::HarnessState> {
-    if id.trim().is_empty() {
-        return None;
-    }
-    crate::session::state_path_for_id(id).and_then(|p| crate::session::read_session_state(&p))
-}
-
 pub(super) fn question_text(question: &Value) -> String {
     let mut lines = Vec::new();
     if let Some(context) = question
@@ -337,39 +326,6 @@ pub(super) fn question_text(question: &Value) -> String {
     lines.join("\n")
 }
 
-async fn wake_for_worker_questions(daemon: &Shared) {
-    let tasks = daemon
-        .store
-        .list_tasks(None, Some(&TaskStatus::InProgress))
-        .unwrap_or_default();
-    for task in tasks {
-        let Some(state) = session_status(&task.session_id) else {
-            continue;
-        };
-        if state.status != HarnessStatus::WaitingForInput {
-            continue;
-        }
-        let Some(question) = state.pending_question.as_ref() else {
-            continue;
-        };
-        let mut hasher = DefaultHasher::new();
-        question.to_string().hash(&mut hasher);
-        let key = format!("{}:{:x}", task.session_id, hasher.finish());
-        if !mission_autonomy::remember_question(&key) {
-            continue;
-        }
-        let text = format!(
-            "[worker_question]\ntask_id: {}\ntask: {}\nsession_id: {}\nquestion:\n{}\n[/worker_question]\nWorkflow W5 · worker question: the worker is paused on it. Answer with answer_worker (session_id {}) when the user's request, the task or your brief settles it; otherwise ask the user once with your recommendation. Then stop.",
-            task.id,
-            task.title,
-            task.session_id,
-            question_text(question),
-            task.session_id,
-        );
-        deliver_to_mission_control(daemon, text).await;
-    }
-}
-
 fn pending_offers(
     daemon: &Shared,
     tasks: &[crate::coordination::Task],
@@ -391,9 +347,6 @@ fn pending_offers(
         .collect()
 }
 
-const DORMANT_AFTER_SECS: i64 = 2 * 3600;
-const DORMANT_WINDOW_SECS: i64 = 7 * 86400;
-
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max {
@@ -403,67 +356,39 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-fn waiting_and_dormant(
-    tasks: &[crate::coordination::Task],
-    now: i64,
-) -> (Vec<String>, Vec<String>) {
-    let busy: std::collections::HashSet<&str> = tasks
-        .iter()
-        .filter(|t| !t.status.is_terminal())
-        .map(|t| t.session_id.as_str())
-        .collect();
-    let mut sessions = crate::session::list_routable_sessions();
-    sessions.sort_by_key(|s| -s.last_active);
+/// Only Lead-owned active task sessions that are waiting for input.
+/// Human-managed direct sessions and desk-owned sessions are never surfaced to Lead.
+fn lead_waiting_sessions(tasks: &[crate::coordination::Task], now: i64) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     let mut waiting = Vec::new();
-    let mut dormant = Vec::new();
-    for session in sessions {
-        let idle = now - session.last_active;
-        if idle > DORMANT_WINDOW_SECS {
+    for task in tasks {
+        if task.status.is_terminal() || task.session_id.is_empty() {
             continue;
         }
-        let Some(state) = session_status(&session.id) else {
+        if !seen.insert(task.session_id.as_str()) {
+            continue;
+        }
+        let Some(state) = session_status(&task.session_id) else {
             continue;
         };
-        if state.status == HarnessStatus::WaitingForInput {
-            let question = state
-                .pending_question
-                .as_ref()
-                .map(question_text)
-                .unwrap_or_default();
-            waiting.push(format!(
-                "- {} · {} · waiting {} · asked: {}",
-                session.title,
-                session.id,
-                ago(idle),
-                one_line(&question, 220)
-            ));
+        if state.status != HarnessStatus::WaitingForInput {
             continue;
         }
-        if busy.contains(session.id.as_str())
-            || idle < DORMANT_AFTER_SECS
-            || state.status == HarnessStatus::Running
-        {
-            continue;
-        }
-        if dormant.len() < 8 {
-            let last_said = session_full_state(&session.id).and_then(|full| {
-                full.events.iter().rev().find_map(|event| match event {
-                    crate::harness::HarnessEvent::AssistantText { text, .. } => {
-                        Some(one_line(text, 220))
-                    }
-                    _ => None,
-                })
-            });
-            dormant.push(format!(
-                "- {} · {} · quiet {} · last said: {}",
-                session.title,
-                session.id,
-                ago(idle),
-                last_said.unwrap_or_else(|| "(nothing)".to_string())
-            ));
-        }
+        let question = state
+            .pending_question
+            .as_ref()
+            .map(question_text)
+            .unwrap_or_default();
+        let idle = secs_since(&task.updated_at, now);
+        waiting.push(format!(
+            "- {} · {} · waiting {} · asked: {}",
+            task.title,
+            task.session_id,
+            ago(idle),
+            one_line(&question, 220)
+        ));
     }
-    (waiting, dormant)
+    waiting
 }
 
 /// Blocked tasks that are only waiting on unfinished blockers, with the
@@ -490,106 +415,6 @@ fn waiting_on(
         .collect()
 }
 
-/// Open goals with nothing moving them, and goals whose checks all have evidence.
-fn goal_attention_lines(store: &crate::store::Store) -> Vec<String> {
-    let goals = store
-        .list_goals(Some(crate::coordination::GoalStatus::Open))
-        .unwrap_or_default();
-    if goals.is_empty() {
-        return vec!["- none recorded: every outcome the user is still pursuing belongs in create_goal, not as prose in your brief.".to_string()];
-    }
-    goals
-        .iter()
-        .filter_map(|g| goal_attention_line(g, &store.goal_tasks(&g.id).unwrap_or_default()))
-        .collect()
-}
-
-fn goal_attention_line(
-    goal: &crate::coordination::Goal,
-    tasks: &[crate::coordination::Task],
-) -> Option<String> {
-    use crate::coordination::goals::{Attention, attention, progress};
-    let (done, total) = progress(tasks);
-    let drive = goal.drive();
-    let now = chrono::Utc::now().timestamp();
-    let next = if drive.next_step.is_empty() {
-        String::new()
-    } else {
-        format!(" · next: {}", drive.next_step)
-    };
-    let due = if drive.due.is_empty() {
-        String::new()
-    } else {
-        format!(" · due {}", drive.due)
-    };
-    let Some(need) = attention(goal, tasks) else {
-        return drive.due_soon(now).then(|| {
-            format!(
-                "- due soon · {} · {} · {done}/{total} slices done{next}{due}",
-                goal.title, goal.id
-            )
-        });
-    };
-    Some(match need {
-        Attention::Waiting => {
-            let waited = drive
-                .waiting_days(now)
-                .map(|d| format!(" · waiting {d}d"))
-                .unwrap_or_default();
-            let nudged = match drive.days_since_nudge(now) {
-                Some(d) => format!(" · nudged {} times, last {d}d ago", drive.nudges),
-                None => " · not nudged yet".to_string(),
-            };
-            let call = match (drive.nudge_due(now), drive.nudges >= 3) {
-                (true, true) => " · ASK WHETHER TO DROP OR PARK IT",
-                (true, false) => " · NUDGE DUE",
-                _ => "",
-            };
-            format!(
-                "- waiting on the user · {} · {} · {}{waited}{nudged}{due}{call}",
-                goal.title, goal.id, drive.waiting_on
-            )
-        }
-        Attention::ReadyToClose => format!(
-            "- ready to close · {} · {} · every check has evidence, {done}/{total} slices done",
-            goal.title, goal.id
-        ),
-        Attention::Stalled => {
-            let stuck: Vec<&str> = tasks
-                .iter()
-                .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Blocked))
-                .map(|t| t.title.as_str())
-                .collect();
-            let why = if tasks.is_empty() {
-                "no tasks filed".to_string()
-            } else if stuck.is_empty() {
-                format!("{done}/{total} slices done, none running")
-            } else {
-                format!("{done}/{total} done, stuck: {}", stuck.join(", "))
-            };
-            format!(
-                "- stalled · {} · {} · {why}{next}{due}",
-                goal.title, goal.id
-            )
-        }
-    })
-}
-
-/// " · plan 3/5, now: <step>" for a task whose worker has laid out a plan.
-fn plan_progress(task: &crate::coordination::Task) -> String {
-    if task.work_plan.is_empty() {
-        return String::new();
-    }
-    let done = task.work_plan.iter().filter(|s| s.status == "done").count();
-    let now = task
-        .work_plan
-        .iter()
-        .find(|s| s.status == "in_progress")
-        .map(|s| format!(", now: {}", one_line(&s.step, 80)))
-        .unwrap_or_default();
-    format!(" · plan {done}/{}{now}", task.work_plan.len())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn round_envelope(
     tasks: &[crate::coordination::Task],
@@ -597,28 +422,16 @@ fn round_envelope(
     due: &[mission_autonomy::Followup],
     offers: &std::collections::HashMap<String, String>,
     waiting: &std::collections::HashMap<String, Vec<String>>,
-    goal_lines: &[String],
-    stalled_goals: &[String],
     now: i64,
 ) -> String {
     let since = state.last_round_at;
-    let mut out = String::from("[automated_wake]\n");
-    out.push_str(&format!(
-        "time: {}\nlast wake: {}\n",
-        mission_autonomy::user_now(&state.settings)
-            .format("%a %d %b %H:%M (UTC%:z, the user's time)"),
-        if since == 0 {
-            "never (automated wakes were just switched on)".to_string()
-        } else {
-            ago(now - since)
-        }
-    ));
-    if mission_autonomy::in_quiet_hours(&state.settings) {
-        out.push_str("quiet hours: yes — non-urgent pings are held until morning\n");
-    } else if state.day_opened
-        != mission_autonomy::user_now(&state.settings)
-            .format("%Y-%m-%d")
-            .to_string()
+    let mut out = String::new();
+    let quiet_hours = mission_autonomy::in_quiet_hours(&state.settings);
+    if !quiet_hours
+        && state.day_opened
+            != mission_autonomy::user_now(&state.settings)
+                .format("%Y-%m-%d")
+                .to_string()
     {
         out.push_str("\n## Start of the user's day\nYour first wake today. Open their day in a few lines, by speech or ping as well as here: what finished, what's stuck on them, what's out there worth their attention (deadlines, scout and recurring findings, an opening), and the two or three things you'd do today with your pick.\n");
     }
@@ -646,10 +459,7 @@ fn round_envelope(
             let session = session_status(&t.session_id);
             let note = match session.as_ref().map(|s| s.status) {
                 _ if waiting.contains_key(&t.id) => {
-                    format!(
-                        "waiting on {} — starts by itself",
-                        waiting[&t.id].join(", ")
-                    )
+                    format!("waiting on {}; starts by itself", waiting[&t.id].join(", "))
                 }
                 _ if offers.contains_key(&t.id) => {
                     format!(
@@ -662,29 +472,18 @@ fn round_envelope(
                 Some(HarnessStatus::WaitingForInput) => "worker waiting for input".to_string(),
                 _ if t.status == TaskStatus::InProgress && idle > STALL_SECS => {
                     format!(
-                        "no worker activity, last update {} — may be stalled",
+                        "no worker activity, last update {}; may be stalled",
                         ago(idle)
                     )
                 }
                 _ => format!("updated {}", ago(idle)),
             };
-            let progress = plan_progress(t);
-            format!(
-                "- {} · {} · {} · {}{progress}",
-                t.status, t.title, t.id, note
-            )
+            format!("- {} · {} · {} · {}", t.status, t.title, t.id, note)
         })
         .collect();
     out.push_str("\n\n## Open work\n");
     out.push_str(if open.is_empty() { "none" } else { "" });
     out.push_str(&open.join("\n"));
-
-    if !goal_lines.is_empty() {
-        out.push_str("\n\n## Goals needing you\nStalled: file or replan the next step, or take it to the user. Waiting on the user, NUDGE DUE: nudge them (one is enough this wake, the most important), then update_goal nudged. ASK WHETHER TO DROP OR PARK IT: three nudges went unanswered, so ask that instead. Ready to close: confirm with the user, then close_goal.\n");
-        out.push_str(&goal_lines.join("\n"));
-    }
-
-    out.push_str(&super::stall::stalled_goals_section(stalled_goals));
 
     if !due.is_empty() {
         out.push_str("\n\n## Wake-ups due now\n");
@@ -726,25 +525,44 @@ fn round_envelope(
         out.push_str(&finished.join("\n"));
     }
 
-    let (waiting, dormant) = waiting_and_dormant(tasks, now);
+    let waiting = lead_waiting_sessions(tasks, now);
     if !waiting.is_empty() {
-        out.push_str("\n\n## Sessions waiting on the user\n");
+        out.push_str("\n\n## Lead task sessions waiting on input\n");
         out.push_str(&waiting.join("\n"));
-    }
-    if !dormant.is_empty() {
-        out.push_str("\n\n## Recent work that went quiet (no open task)\n");
-        out.push_str(&dormant.join("\n"));
     }
 
     let brief = mission_autonomy::read_brief();
     out.push_str("\n\n## Your brief\n");
-    out.push_str(if brief.trim().is_empty() {
-        "(empty — start one with update_brief: the user's goals, priorities, preferences and open threads)"
-    } else {
-        brief.trim()
-    });
-    out.push_str("\n[/automated_wake]\nWorkflow W4 · wake: move the work, nudge the user or propose the next thing, then stop. Just waiting is right only when every goal has something moving it and no nudge is due; it needs no reply. Running and waiting tasks report on their own: don't inspect them, read their logs or schedule a check for them.");
-    out
+    out.push_str(&crate::prompts::lead_brief_context(&brief, true));
+    crate::envelope::Envelope::new("automated_wake")
+        .attr(
+            "time",
+            mission_autonomy::user_now(&state.settings)
+                .format("%a %d %b %H:%M (UTC%:z, the user's time)")
+                .to_string(),
+        )
+        .attr(
+            "last_wake",
+            if since == 0 {
+                "never (automated wakes were just switched on)".to_string()
+            } else {
+                ago(now - since)
+            },
+        )
+        .attr(
+            "quiet_hours",
+            if quiet_hours {
+                "yes; non-urgent pings are held until morning"
+            } else {
+                ""
+            },
+        )
+        .child("body", out)
+        .child(
+            "instructions",
+            "Lead wake. No reply is expected. Running and waiting tasks report on their own.",
+        )
+        .render()
 }
 
 fn round_summary(
@@ -782,8 +600,8 @@ mod tests {
     }
 
     #[test]
-    fn interval_rounds_fire_on_a_still_board_outside_quiet_hours() {
-        assert_eq!(round_decision(due()), Round::Fire);
+    fn interval_rounds_skip_when_nothing_changed() {
+        assert_eq!(round_decision(due()), Round::Skip("nothing changed"));
     }
 
     #[test]
@@ -792,10 +610,7 @@ mod tests {
             quiet: true,
             ..due()
         };
-        assert_eq!(
-            round_decision(quiet),
-            Round::Skip("quiet hours and nothing changed")
-        );
+        assert_eq!(round_decision(quiet), Round::Skip("nothing changed"));
         assert_eq!(
             round_decision(RoundInputs {
                 board_changed: true,
@@ -833,53 +648,6 @@ mod tests {
                 ..RoundInputs::default()
             }),
             Round::NotDue
-        );
-    }
-
-    #[test]
-    fn goal_lines_name_stalled_and_ready_goals() {
-        use crate::coordination::{Goal, GoalCriterion, Task, VerifyMethod};
-        let mut goal = Goal::new(
-            "g".into(),
-            "Launch".into(),
-            "Live".into(),
-            vec![GoalCriterion {
-                criterion: "ok".into(),
-                method: VerifyMethod::Command,
-                evidence: String::new(),
-                dropped: String::new(),
-            }],
-            "u".into(),
-            "2026-01-01T00:00:00Z".into(),
-        );
-        let task = |id: &str, status| {
-            let mut t = Task::filed_by_human(
-                id.into(),
-                format!("T{id}"),
-                "d".into(),
-                "s".into(),
-                0,
-                "2026-01-01T00:00:00Z".into(),
-            );
-            t.status = status;
-            t
-        };
-        assert_eq!(
-            goal_attention_line(&goal, &[]).unwrap(),
-            "- stalled · Launch · g · no tasks filed"
-        );
-        let line = goal_attention_line(
-            &goal,
-            &[task("a", TaskStatus::Done), task("b", TaskStatus::Failed)],
-        )
-        .unwrap();
-        assert!(line.contains("1/2 done, stuck: Tb"), "{line}");
-        assert!(goal_attention_line(&goal, &[task("a", TaskStatus::InProgress)]).is_none());
-        goal.attach_evidence(&[("1".into(), "ran".into())]);
-        assert!(
-            goal_attention_line(&goal, &[task("a", TaskStatus::Done)])
-                .unwrap()
-                .starts_with("- ready to close · Launch")
         );
     }
 }

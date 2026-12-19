@@ -1,4 +1,4 @@
-//! Schema for the app-level stores: managed sessions, control settings,
+//! Schema for the app-level stores: control settings,
 //! recurring jobs, and the notification journal.
 //!
 //! These used to be JSON files under `~/.snippet`. They live in the same SQLite
@@ -16,25 +16,13 @@ use rusqlite::Connection;
 pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
         r#"
-         -- Managed sessions: the registry the Mission Control UI lists. The
-         -- CONVERSATION of such a session lives in `sessions`, keyed by id;
-         -- this holds the label/workspace/status the UI shows.
-         CREATE TABLE IF NOT EXISTS managed_sessions (
-             id TEXT PRIMARY KEY NOT NULL,
-             label TEXT NOT NULL,
-             workspace TEXT NOT NULL,
-             status TEXT NOT NULL,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL,
-             tags_json TEXT NOT NULL DEFAULT '{}'
-         );
-
          -- Single-row control settings. The CHECK makes a second row impossible,
          -- so a read never has to decide which one wins.
          CREATE TABLE IF NOT EXISTS control_settings (
              id INTEGER PRIMARY KEY CHECK (id = 1),
-             mission_control_session_id TEXT,
-             notification_policy TEXT NOT NULL
+             lead_session_id TEXT,
+             notification_policy TEXT NOT NULL,
+             obligation_chase INTEGER NOT NULL DEFAULT 0
          );
 
          CREATE TABLE IF NOT EXISTS mission_autonomy (
@@ -59,25 +47,30 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              active_theme_id TEXT
          );
 
-         CREATE TABLE IF NOT EXISTS recurring_jobs (
+         -- `once` wakes are spent when last_run_at is set; `every` wakes recur by schedule_json.
+         CREATE TABLE IF NOT EXISTS wakes (
              id TEXT PRIMARY KEY NOT NULL,
-             title TEXT NOT NULL,
+             source TEXT,
+             kind TEXT NOT NULL,
              session_id TEXT NOT NULL,
+             owner TEXT,
+             title TEXT NOT NULL DEFAULT '',
              prompt TEXT NOT NULL,
              plan_path TEXT,
-             schedule_json TEXT NOT NULL,
-             delivery TEXT NOT NULL,
-             enabled INTEGER NOT NULL,
+             schedule_json TEXT,
+             delivery TEXT NOT NULL DEFAULT '',
+             enabled INTEGER NOT NULL DEFAULT 1,
              next_run_at INTEGER NOT NULL,
              last_run_at INTEGER,
              last_error TEXT,
-             queued INTEGER NOT NULL,
+             queued INTEGER NOT NULL DEFAULT 0,
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              wake_json TEXT,
              last_result TEXT,
              report_group TEXT
          );
+         CREATE INDEX IF NOT EXISTS wakes_due ON wakes(kind, next_run_at);
 
          -- Durable notification feed, shared by `/notifications` and its replay alias.
          CREATE TABLE IF NOT EXISTS notification_sources (
@@ -213,11 +206,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS recurring_runs_job ON recurring_runs(job_id, fired_at);
          CREATE INDEX IF NOT EXISTS recurring_runs_owner ON recurring_runs(owner, fired_at);
-         CREATE TABLE IF NOT EXISTS keep_warm (
-             owner TEXT PRIMARY KEY NOT NULL,
-             entry_json TEXT NOT NULL,
-             updated_at INTEGER NOT NULL
-         );
+         DROP TABLE IF EXISTS keep_warm;
          CREATE TABLE IF NOT EXISTS ambient_room (
              device TEXT PRIMARY KEY,
              updated_at INTEGER NOT NULL,

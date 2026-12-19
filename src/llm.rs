@@ -98,6 +98,55 @@ pub(crate) fn humanize_transport_error(error: &reqwest::Error) -> String {
     }
 }
 
+fn code_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+}
+
+/// Provider error code from an already-parsed JSON `error` object, in
+/// preference order `code` → `type` → `status` (Gemini's RESOURCE_EXHAUSTED).
+pub(crate) fn provider_error_code_value(error: &Value) -> Option<String> {
+    ["code", "type", "status"]
+        .iter()
+        .find_map(|key| code_field(error, key))
+}
+
+/// Provider error code from a streaming SSE chunk: the nested `error` /
+/// `response.error` object first, then a top-level `code` string.
+pub(crate) fn sse_error_code(chunk: &Value) -> Option<String> {
+    chunk
+        .pointer("/response/error")
+        .or_else(|| chunk.pointer("/error"))
+        .and_then(provider_error_code_value)
+        .or_else(|| code_field(chunk, "code"))
+}
+
+/// Provider error code out of a raw HTTP error body: `error.code`, then
+/// `error.type`, then `error.status` (Gemini), then top-level `code`/`type`
+/// strings. None when the body is not JSON.
+pub(crate) fn provider_error_code(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    if let Some(err) = v.get("error")
+        && let Some(code) = provider_error_code_value(err)
+    {
+        return Some(code);
+    }
+    code_field(&v, "code").or_else(|| code_field(&v, "type"))
+}
+
+pub(crate) fn context_overflow(code: Option<&str>, message: &str) -> bool {
+    matches!(
+        code,
+        Some("context_length_exceeded" | "context_window_exceeded")
+    ) || message.contains("context_length_exceeded")
+        || message
+            .to_ascii_lowercase()
+            .contains("exceeds the context window of this model")
+}
+
 /// Compose the final user-facing model error. `last_error` is already a friendly
 /// sentence; we only tack on the retry count when we actually retried, so a
 /// first-try failure (e.g. a rate limit surfaced immediately) reads cleanly.
@@ -299,7 +348,7 @@ impl StreamBuffer {
 /// Serialized JSON escapes every string, so file contents, command output and
 /// diffs reached the model as `"fn main() {\n    println!(\"hi\");\n}"` —
 /// harder to read and to copy back exactly. Scalars render as `key: value`;
-/// multi-line or long text renders verbatim between `[key]` and `[/key]`; small
+/// multi-line or long text renders verbatim between `<key>` and `</key>`; small
 /// nested values stay compact JSON.
 /// A harness note (any System message after the first) as the model sees it:
 /// tagged so it can never pass for something the user wrote, and attached to
@@ -383,7 +432,7 @@ fn render_fields(obj: &serde_json::Map<String, Value>, out: &mut String) {
         match value {
             Value::String(s) if s.contains('\n') || s.chars().count() > 200 => {
                 blocks.push_str(&format!(
-                    "[{key}]\n{}\n[/{key}]\n",
+                    "<{key}>\n{}\n</{key}>\n",
                     s.trim_end_matches('\n')
                 ));
             }
@@ -394,7 +443,7 @@ fn render_fields(obj: &serde_json::Map<String, Value>, out: &mut String) {
                     out.push_str(&format!("{key}: {compact}\n"));
                 } else {
                     let pretty = serde_json::to_string_pretty(value).unwrap_or(compact);
-                    blocks.push_str(&format!("[{key}]\n{pretty}\n[/{key}]\n"));
+                    blocks.push_str(&format!("<{key}>\n{pretty}\n</{key}>\n"));
                 }
             }
             other => out.push_str(&format!("{key}: {other}\n")),
@@ -619,22 +668,6 @@ pub trait AgentModel: Send + Sync {
     fn context_settings(&self) -> Option<(u64, u8)> {
         None
     }
-
-    /// Whether a keep-warm request can hold this model's prompt cache for an
-    /// hour; the error says why not.
-    fn keep_warm_support(&self) -> Result<(), String> {
-        Err(crate::keep_warm::NO_HOUR_CACHE.into())
-    }
-
-    /// Re-read the cached prefix of `messages` with the smallest reply, adding
-    /// nothing to the conversation. Returns the call's usage.
-    async fn keep_warm(
-        &mut self,
-        _messages: &[HarnessMessage],
-        _tools: &[NativeToolDefinition],
-    ) -> Result<TokenUsage, ToolError> {
-        Err(ToolError::msg(crate::keep_warm::NO_HOUR_CACHE))
-    }
 }
 
 #[async_trait]
@@ -668,18 +701,6 @@ impl<T: ?Sized + AgentModel + Send> AgentModel for Box<T> {
     fn context_settings(&self) -> Option<(u64, u8)> {
         (**self).context_settings()
     }
-
-    fn keep_warm_support(&self) -> Result<(), String> {
-        (**self).keep_warm_support()
-    }
-
-    async fn keep_warm(
-        &mut self,
-        messages: &[HarnessMessage],
-        tools: &[NativeToolDefinition],
-    ) -> Result<TokenUsage, ToolError> {
-        (**self).keep_warm(messages, tools).await
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -687,6 +708,9 @@ impl<T: ?Sized + AgentModel + Send> AgentModel for Box<T> {
 pub enum HarnessMessage {
     User {
         content: String,
+        /// Request text copied at an authenticated human ingress, not inferred from the model role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_direction: Option<String>,
     },
     Assistant {
         #[serde(default)]
@@ -707,8 +731,35 @@ pub enum HarnessMessage {
     Summary {
         kind: String,
         content: String,
+        /// Bounded attributed text carried forward by the harness, not authored by the summarizer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        human_directions: Vec<String>,
     },
     System {
         content: String,
     },
+}
+
+impl HarnessMessage {
+    pub(crate) fn user(content: String) -> Self {
+        Self::User {
+            content,
+            human_direction: None,
+        }
+    }
+
+    pub(crate) fn directed_user(content: String, human_direction: Option<String>) -> Self {
+        Self::User {
+            content,
+            human_direction,
+        }
+    }
+
+    pub(crate) fn summary(kind: String, content: String) -> Self {
+        Self::Summary {
+            kind,
+            content,
+            human_directions: Vec::new(),
+        }
+    }
 }

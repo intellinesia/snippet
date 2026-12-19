@@ -42,57 +42,10 @@ impl CodingHarness {
                         Err(error) => (tool_error(error), MetaControl::Continue),
                     },
                     _ => (
-                        tool_error(
-                            "cancel_delegated_task requires non-empty `lane_id` and `reason`.",
-                        ),
+                        tool_error("delegate.cancel requires non-empty `lane_id` and `reason`."),
                         MetaControl::Continue,
                     ),
                 }
-            }
-            "update_plan" => match parse_plan(arguments) {
-                Ok(steps) => {
-                    let done = steps
-                        .iter()
-                        .filter(|s| s.status == PlanStatus::Done)
-                        .count();
-                    let total = steps.len();
-                    let explanation = arguments
-                        .get("explanation")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    state.plan = steps.clone();
-                    self.mirror_plan_to_task(&steps);
-                    state
-                        .events
-                        .push(HarnessEvent::PlanUpdated { steps, explanation });
-                    (
-                        json!({"schema_version": 1, "status": "success", "data": {"done": done, "total": total}}),
-                        MetaControl::Continue,
-                    )
-                }
-                Err(message) => (tool_error(&message), MetaControl::Continue),
-            },
-            "set_session_title" => {
-                let title = arguments
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim);
-                let Some(title) = title else {
-                    return (
-                        tool_error("set_session_title requires a `title` string."),
-                        MetaControl::Continue,
-                    );
-                };
-                state.title = (!title.is_empty()).then(|| title.to_string());
-                (
-                    json!({"schema_version": 1, "status": "success", "data": {
-                        "renamed": true,
-                        "title": state.title,
-                    }}),
-                    MetaControl::Continue,
-                )
             }
             "present_file" => {
                 let text = |key: &str| {
@@ -104,7 +57,7 @@ impl CodingHarness {
                 };
                 let Some(path) = text("path") else {
                     return (
-                        tool_error("present_file requires a `path`."),
+                        tool_error("present.show requires a `path`."),
                         MetaControl::Continue,
                     );
                 };
@@ -116,7 +69,7 @@ impl CodingHarness {
                 if !resolved.exists() {
                     return (
                         tool_error(format!(
-                            "present_file: `{path}` does not exist — write it before presenting it."
+                            "present.show: `{path}` does not exist; write it before presenting it."
                         )),
                         MetaControl::Continue,
                     );
@@ -131,7 +84,7 @@ impl CodingHarness {
                 if title.is_some() || artifact_id.is_some() || resolved.is_dir() {
                     let Some(session) = self.session_id() else {
                         return (
-                            tool_error("present_file: artifacts need a saved session."),
+                            tool_error("present.show: artifacts need a saved session."),
                             MetaControl::Continue,
                         );
                     };
@@ -194,7 +147,7 @@ impl CodingHarness {
                             )
                         }
                         Err(error) => (
-                            tool_error(format!("present_file: {error}")),
+                            tool_error(format!("present.show: {error}")),
                             MetaControl::Continue,
                         ),
                     };
@@ -240,43 +193,6 @@ impl CodingHarness {
                     MetaControl::Continue,
                 )
             }
-            "complete_goal" => {
-                let summary = arguments
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                match state.goal.as_mut() {
-                    Some(goal) if goal.status == GoalStatus::Active => {
-                        goal.status = GoalStatus::Complete;
-                        let text = goal.text.clone();
-                        state.events.push(HarnessEvent::SystemDecision {
-                            step: "goal_completed".to_string(),
-                            reasoning: if summary.is_empty() {
-                                text
-                            } else {
-                                summary.clone()
-                            },
-                        });
-                        (
-                            json!({"schema_version": 1, "status": "success", "data": {"completed": true}}),
-                            MetaControl::EndTurn {
-                                kind: TurnEndKind::Complete,
-                                final_text: Some(if summary.is_empty() {
-                                    "Goal complete.".to_string()
-                                } else {
-                                    summary
-                                }),
-                            },
-                        )
-                    }
-                    _ => (
-                        tool_error("complete_goal: there is no active goal to complete."),
-                        MetaControl::Continue,
-                    ),
-                }
-            }
             "ask_user" => match parse_ask_user(arguments) {
                 Ok(rendered) => {
                     let prompt_text = first_question_text(&rendered)
@@ -287,6 +203,7 @@ impl CodingHarness {
                                 .map(str::to_string)
                         })
                         .unwrap_or_else(|| "Waiting for your input.".to_string());
+                    self.record_outdated_question(state, "human", "app");
                     state.events.push(HarnessEvent::UserQuestion {
                         questions: rendered.clone(),
                     });
@@ -320,7 +237,7 @@ impl CodingHarness {
                                             "messaged": true,
                                             "lane_id": lane_id,
                                             "title": title,
-                                            "note": "The lane is still working; it gets this between steps, or straight away if it's waiting on you. Its report still arrives as a [lane_report].",
+                                            "note": "The lane is still working; it gets this between steps, or straight away if it's waiting on you. Its report still arrives as a <lane_report>.",
                                         }
                                     }),
                                     MetaControl::Continue,
@@ -337,6 +254,7 @@ impl CodingHarness {
                                 state.events.push(HarnessEvent::LaneSpawned {
                                     id: lane_id.to_string(),
                                     title: title.clone(),
+                                    retry_of: None,
                                 });
                                 (
                                     json!({
@@ -346,7 +264,7 @@ impl CodingHarness {
                                             "continued": true,
                                             "lane_id": lane_id,
                                             "title": title,
-                                            "note": "Lane resumed with its prior context; its report will arrive as a [lane_report] message.",
+                                            "note": "Lane resumed with its prior context; its report will arrive as a <lane_report> message.",
                                         }
                                     }),
                                     MetaControl::Continue,
@@ -441,7 +359,7 @@ impl CodingHarness {
                         &brief.title,
                         &description,
                         read_only,
-                        brief.agent.clone(),
+                        None,
                         brief.profile.clone(),
                         brief.paths.clone(),
                     ) {
@@ -449,17 +367,15 @@ impl CodingHarness {
                             state.events.push(HarnessEvent::LaneSpawned {
                                 id: id.clone(),
                                 title: brief.title.clone(),
+                                retry_of: None,
                             });
                             let mut data = json!({
                                 "delegated": true,
                                 "lane_id": id,
                                 "title": brief.title,
                                 "access": if read_only { "read_only" } else { "full" },
-                                "note": "Lane runs in the background; its report will arrive as a [lane_report] message. Follow up later by re-calling delegate_task with this lane_id.",
+                                "note": "Lane runs in the background; its report will arrive as a <lane_report> message. Follow up later by re-calling delegate.run with this lane_id.",
                             });
-                            if let Some(ref agent) = brief.agent {
-                                data["agent"] = json!(agent);
-                            }
                             if let Some(ref profile) = brief.profile {
                                 data["profile"] = json!(profile);
                             }
@@ -491,7 +407,7 @@ impl CodingHarness {
                             .filter(|s| !s.is_empty())
                         else {
                             return (
-                                tool_error("monitor add requires a `path`."),
+                                tool_error("process.watch requires a `path`."),
                                 MetaControl::Continue,
                             );
                         };
@@ -525,7 +441,7 @@ impl CodingHarness {
                                             "watch_id": record.id,
                                             "label": record.label,
                                             "path": record.path,
-                                            "note": "Tailing from the current end of file. Appended text arrives as a [file_watch] message (debounced per burst); ending your turn is how you wait for it.",
+                                            "note": "Tailing from the current end of file. Appended text arrives as a <file_watch> message (debounced per burst); ending your turn is how you wait for it.",
                                         }
                                     }),
                                     MetaControl::Continue,
@@ -545,7 +461,7 @@ impl CodingHarness {
                         let Some(key) = key else {
                             return (
                                 tool_error(
-                                    "monitor remove needs a `watch_id`, `path`, or `label`.",
+                                    "process.unwatch needs a `watch_id`, `path`, or `label`.",
                                 ),
                                 MetaControl::Continue,
                             );
@@ -586,7 +502,7 @@ impl CodingHarness {
                     ),
                     other => (
                         tool_error(format!(
-                            "monitor action must be add | remove | list, got `{other}`."
+                            "process watch action must be watch | unwatch | watches, got `{other}`."
                         )),
                         MetaControl::Continue,
                     ),
@@ -599,15 +515,53 @@ impl CodingHarness {
         }
     }
 
+    pub(super) fn seat_role(&self, conversation_mode: bool) -> crate::surface::SeatRole {
+        if !conversation_mode {
+            crate::surface::SeatRole::Lane
+        } else {
+            self.config.seat_role
+        }
+    }
+
+    /// The tool mode in force now: switches apply from the next turn.
+    pub(super) fn tool_mode(&self) -> crate::config::ToolMode {
+        if let Some(mode) = self.config.tool_mode {
+            return mode;
+        }
+        let agent = if self.context.is_lead() {
+            Some(crate::lead::SESSION_ID)
+        } else {
+            self.context.agent_id()
+        };
+        crate::code_mode::mode::resolve(self.session_id().as_deref(), agent).0
+    }
+
+    pub(super) fn internal_tool_schema(&self, name: &str) -> Option<Value> {
+        self.tools
+            .definition_for(name)
+            .or_else(|| meta::definition_for(name))
+            .map(|d| d.input_schema)
+    }
+
     pub(super) fn definitions_for(
         &self,
         conversation_mode: bool,
         goal_active: bool,
     ) -> Vec<crate::llm::NativeToolDefinition> {
+        self.seat_definitions(conversation_mode, goal_active).0
+    }
+
+    /// What the model is shown, and everything its scripts can call.
+    pub(super) fn seat_definitions(
+        &self,
+        conversation_mode: bool,
+        goal_active: bool,
+    ) -> (
+        Vec<crate::llm::NativeToolDefinition>,
+        Vec<crate::llm::NativeToolDefinition>,
+    ) {
         let mut definitions = self.tools.definitions();
         if conversation_mode {
-            // User-facing: meta tools (note/ask_user/delegate); no terminate tool —
-            // a plain reply ends the turn. `complete_goal` is added only while a goal runs.
             definitions.extend(
                 meta::conversation_meta_definitions_for(
                     goal_active,
@@ -617,77 +571,23 @@ impl CodingHarness {
                 .filter(|d| !self.config.hidden_meta.contains(&d.name.as_str())),
             );
         } else {
-            // Headless (lanes / one-shot run): an explicit terminate_loop carries a
-            // structured summary back to the caller.
             definitions.push(meta::terminate_loop_tool());
         }
-        definitions
-    }
-
-    /// Copy this session's plan onto the task it is working, so the board and
-    /// Mission Control see how far along it is. Lanes keep their own plans.
-    fn mirror_plan_to_task(&self, steps: &[PlanStep]) {
-        if self.context.lane_origin().is_some() {
-            return;
+        let (mut shown, mut all) = crate::code_mode::runner::seat_tools(
+            self.seat_role(conversation_mode),
+            definitions,
+            self.tool_mode(),
+        );
+        for custom in self.tools.custom_definitions() {
+            if !all.iter().any(|d| d.name == custom.name) {
+                all.push(custom.clone());
+            }
+            if !shown.iter().any(|d| d.name == custom.name) {
+                shown.push(custom);
+            }
         }
-        let Some(session) = self.context.durable_session_id() else {
-            return;
-        };
-        let Some((task_id, _)) = crate::coordination_tools::session_task(&self.context, session)
-        else {
-            return;
-        };
-        let path = self
-            .context
-            .store_path()
-            .unwrap_or_else(crate::store::default_db_path);
-        let Ok(store) = crate::store::Store::open_cached(path) else {
-            return;
-        };
-        let work: Vec<crate::coordination::WorkStep> = steps
-            .iter()
-            .map(|s| crate::coordination::WorkStep {
-                step: s.step.clone(),
-                status: serde_json::to_value(&s.status)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default(),
-            })
-            .collect();
-        let _ = store.set_task_work_plan(&task_id, &work);
+        (shown, all)
     }
-}
-
-/// Validate an `update_plan` call: 1–12 non-empty steps, at most one in progress.
-pub(super) fn parse_plan(arguments: &Value) -> Result<Vec<PlanStep>, String> {
-    let steps: Vec<PlanStep> = arguments
-        .get("steps")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("update_plan `steps` must be a list of {{step, status}}: {e}"))?
-        .unwrap_or_default();
-    if steps.is_empty() || steps.len() > 12 {
-        return Err("update_plan needs between 1 and 12 steps.".to_string());
-    }
-    if steps.iter().any(|s| s.step.trim().is_empty()) {
-        return Err("every plan step needs text.".to_string());
-    }
-    if steps
-        .iter()
-        .filter(|s| s.status == PlanStatus::InProgress)
-        .count()
-        > 1
-    {
-        return Err("mark at most one step `in_progress`.".to_string());
-    }
-    Ok(steps
-        .into_iter()
-        .map(|s| PlanStep {
-            step: s.step.trim().to_string(),
-            status: s.status,
-        })
-        .collect())
 }
 
 #[cfg(test)]
