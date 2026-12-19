@@ -67,6 +67,7 @@ mod fs;
 mod git;
 mod github_routes;
 mod lifecycle;
+mod link_preview;
 pub mod maintenance;
 mod memory_routes;
 mod references;
@@ -1517,6 +1518,7 @@ pub async fn run_serve(
         .merge(agent_wakes::router())
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
+        .merge(link_preview::router())
         .merge(canvas_routes::router())
         .merge(references::router())
         .merge(github_routes::router())
