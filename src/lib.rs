@@ -84,6 +84,7 @@ pub mod tui;
 pub mod update;
 pub mod usage_ledger;
 pub mod vault;
+mod vault_rules;
 pub mod voiceprint;
 pub mod watches;
 pub mod xai;

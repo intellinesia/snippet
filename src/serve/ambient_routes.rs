@@ -41,6 +41,7 @@ pub(crate) struct SettingsReq {
     enabled: Option<bool>,
     mode: Option<String>,
     watcher: Option<String>,
+    watcher_jev_enabled: Option<bool>,
     watcher_chat_context: Option<bool>,
     typesafe_api_key: Option<String>,
     conversation_timeout_secs: Option<u32>,
@@ -110,13 +111,12 @@ fn valid_voice(v: &str) -> bool {
 }
 
 fn settings_view(d: &Daemon) -> serde_json::Value {
-    let (ambient, watcher_key_set, c_assembly_key_set, c_deepgram_key_set, c_rime_key_set) = {
+    let (ambient, watcher_key_set, watcher_jev_enabled, c_assembly_key_set, c_deepgram_key_set, c_rime_key_set) = {
         let c = d.config.lock().unwrap();
         (
             c.ambient.clone(),
-            c.typesafe_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty()),
+            c.jev_classifier_key().is_some(),
+            c.voice_jev_enabled(),
             has_key(&c.assemblyai_api_key),
             has_key(&c.deepgram_api_key),
             has_key(&c.rime_api_key),
@@ -154,6 +154,7 @@ fn settings_view(d: &Daemon) -> serde_json::Value {
         "expecting": crate::ambient::expectation().map(|e| serde_json::json!({"kind": e.kind, "about": e.about})),
         "watcher": if ambient.watcher == "jev" { "classifier" } else { ambient.watcher.as_str() },
         "watcher_chat_context": ambient.watcher_chat_context,
+        "watcher_jev_enabled": watcher_jev_enabled,
         "assemblyai_key_set": c_assembly_key_set,
         "deepgram_key_set": c_deepgram_key_set,
         "rime_key_set": c_rime_key_set,
@@ -214,6 +215,14 @@ fn patched_ambient(
     }
     if let Some(v) = req.watcher.clone() {
         ambient.watcher = v;
+    }
+    if let Some(v) = req
+        .watcher_jev_enabled
+        .or_else(|| req.typesafe_api_key.as_deref().map(|key| !key.trim().is_empty()))
+    {
+        // Older clients only send a key when the user explicitly changes it
+        // from Voice Settings. An explicit new toggle takes precedence.
+        ambient.watcher_jev_enabled = Some(v);
     }
     if let Some(v) = req.watcher_chat_context {
         ambient.watcher_chat_context = v;
@@ -306,7 +315,11 @@ pub(crate) async fn set_settings(
                 c.rime_api_key = rime;
                 if let Some(key) = req.typesafe_api_key {
                     let key = key.trim().to_string();
-                    c.typesafe_api_key = (!key.is_empty()).then_some(key);
+                    c.write_jev_classifier_key((!key.is_empty()).then_some(key));
+                } else if req.watcher_jev_enabled == Some(false) || req.watcher.as_deref() == Some("off") {
+                    // A downgraded daemon can't honor the consent field. Remove
+                    // its credential path when the user explicitly turns Jev off.
+                    c.retire_legacy_jev_key();
                 }
                 crate::config::save_config(&c, &d.config_path)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))

@@ -62,13 +62,25 @@ pub fn vault_path() -> PathBuf {
 /// text with false-positive redactions (and isn't much of a secret).
 const MIN_SECRET_LEN: usize = 4;
 
-/// True when `path` is the vault file itself — off-limits to agent tools.
+/// The vault and its private policy metadata are off-limits to agent file tools.
 /// (Defense in depth: even if read some other way, the output scrubber redacts
 /// the values, whole or fragmented.)
 pub fn is_protected_path(path: &std::path::Path) -> bool {
     let vault = vault_path();
     let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon(path) == canon(&vault)
+    let target = canon(path);
+    if target == canon(&vault) {
+        return true;
+    }
+    [
+        "vault.lock",
+        "vault-rules.sqlite3",
+        "vault-rules.sqlite3-journal",
+        "vault-rules.sqlite3-wal",
+        "vault-rules.sqlite3-shm",
+    ]
+    .iter()
+    .any(|name| target == canon(&vault.with_file_name(name)))
 }
 
 /// Seed length for partial-value detection: any verbatim fragment of a secret
@@ -147,11 +159,87 @@ fn scrub_partials(text: &str, value: &str, marker: &str) -> String {
 #[derive(Debug, Default, Clone)]
 pub struct Vault {
     secrets: BTreeMap<String, String>,
+    policy_generations: BTreeMap<String, String>,
     /// Snippet's own credentials (the daemon token, provider keys, sign-in
     /// tokens), read from its config files. Scrubbed from everything the model
     /// sees like vault values, but never injected into commands: a script that
     /// needs one reads it from its file at run time.
     harness: Vec<(String, String)>,
+}
+
+// Keep vault.json a flat JSON string map even on downgrade. A version marker
+// and a bounded non-secret generation map live in legal trailing whitespace;
+// older writers and formatters drop it, which invalidates previews, not secrets.
+const POLICY_MARKER: &[u8] = b"\t \t\t ";
+const MAX_POLICY_TRAILER: usize = 1024 * 1024;
+
+fn read_policy_generations(bytes: &[u8]) -> BTreeMap<String, String> {
+    let Some(tail) = bytes
+        .rsplit(|b| *b == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(POLICY_MARKER))
+        .filter(|line| line.len() <= MAX_POLICY_TRAILER && line.len() % 8 == 0)
+    else {
+        return BTreeMap::new();
+    };
+    let data: Option<Vec<u8>> = tail
+        .chunks_exact(8)
+        .map(|chunk| {
+            chunk.iter().try_fold(0, |bits, b| match b {
+                b' ' => Some(bits << 1),
+                b'\t' => Some((bits << 1) | 1),
+                _ => None,
+            })
+        })
+        .collect();
+    let Some(mut generations) = data
+        .as_deref()
+        .and_then(|json| serde_json::from_slice::<BTreeMap<String, String>>(json).ok())
+    else {
+        return BTreeMap::new();
+    };
+    generations.retain(|name, id| Vault::valid_name(name) && uuid::Uuid::parse_str(id).is_ok());
+    generations
+}
+
+fn append_policy_generations(
+    body: &mut Vec<u8>,
+    generations: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if generations.is_empty() {
+        return Ok(());
+    }
+    let data = serde_json::to_vec(generations).map_err(|e| e.to_string())?;
+    if data.len() > MAX_POLICY_TRAILER / 8 {
+        return Err("Too many Vault rule documents.".into());
+    }
+    body.push(b'\n');
+    body.extend_from_slice(POLICY_MARKER);
+    for byte in data {
+        for bit in (0..8).rev() {
+            body.push(if byte & (1 << bit) == 0 { b' ' } else { b'\t' });
+        }
+    }
+    Ok(())
+}
+
+// A stable advisory lock serializes CLI/daemon updates, including lazy metadata
+// migration. Locking vault.json itself would stop working after atomic rename.
+fn lock_vault() -> Result<std::fs::File, String> {
+    let path = vault_path().with_file_name("vault.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
 }
 
 fn harness_files() -> Vec<PathBuf> {
@@ -286,9 +374,12 @@ impl Vault {
         {
             return vault.clone();
         }
-        let secrets = serde_json::from_slice(&bytes).unwrap_or_default();
+        let secrets: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut policy_generations = read_policy_generations(&bytes);
+        policy_generations.retain(|name, _| secrets.contains_key(name));
         let vault = Self {
             secrets,
+            policy_generations,
             harness: harness_secrets(&files),
         };
         *cache = Some((key, vault.clone()));
@@ -324,17 +415,57 @@ impl Vault {
         if value.trim().len() < MIN_SECRET_LEN {
             return Err(format!("value too short (min {MIN_SECRET_LEN} chars)"));
         }
-        self.secrets
+        let lock = lock_vault()?;
+        let mut next = Self::load();
+        let previous = next.policy_generations.remove(name);
+        next.secrets
             .insert(name.to_string(), value.trim().to_string());
-        self.save()
+        next.save()?;
+        *self = next;
+        drop(lock);
+        if let Some(old) = previous {
+            crate::vault_rules::forget_retired(name, &old);
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, name: &str) -> Result<bool, String> {
-        let existed = self.secrets.remove(name).is_some();
-        if existed {
-            self.save()?;
+        let lock = lock_vault()?;
+        let mut next = Self::load();
+        if next.secrets.remove(name).is_none() {
+            return Ok(false);
         }
-        Ok(existed)
+        let previous = next.policy_generations.remove(name);
+        next.save()?;
+        *self = next;
+        drop(lock);
+        if let Some(old) = previous {
+            crate::vault_rules::forget_retired(name, &old);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn policy_generation(&self, name: &str) -> Option<&str> {
+        self.policy_generations.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn ensure_policy_generation(name: &str) -> Result<Option<String>, String> {
+        let _lock = lock_vault()?;
+        let mut fresh = Self::load();
+        if !fresh.secrets.contains_key(name) {
+            return Ok(None);
+        }
+        if let Some(id) = fresh.policy_generation(name) {
+            return Ok(Some(id.to_string()));
+        }
+        // Never fall back to a stable name-only scope for a legacy secret. A
+        // downgraded writer may have changed this name since last opening it.
+        let id = uuid::Uuid::new_v4().to_string();
+        fresh
+            .policy_generations
+            .insert(name.to_string(), id.clone());
+        fresh.save()?;
+        Ok(Some(id))
     }
 
     fn save(&self) -> Result<(), String> {
@@ -342,7 +473,8 @@ impl Vault {
         let path = vault_path();
         let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let body = serde_json::to_string_pretty(&self.secrets).map_err(|e| e.to_string())?;
+        let mut body = serde_json::to_vec_pretty(&self.secrets).map_err(|e| e.to_string())?;
+        append_policy_generations(&mut body, &self.policy_generations)?;
         let tmp = dir.join(format!(
             ".vault.{}.{}.tmp",
             std::process::id(),
@@ -358,7 +490,7 @@ impl Vault {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
             }
-            f.write_all(body.as_bytes())?;
+            f.write_all(&body)?;
             f.sync_all()?;
             Ok(())
         })();
@@ -485,5 +617,43 @@ mod tests {
         assert!(!references_shell_var("echo HELLO", "HELLO"));
         assert!(!references_shell_var("echo $HELLOT", "HELLO"));
         assert!(!references_shell_var("echo $XHELLO", "HELLO"));
+    }
+}
+
+#[cfg(test)]
+mod policy_format_tests {
+    use super::*;
+
+    #[test]
+    fn policy_trailer_is_backward_compatible_and_invalid_data_fails_closed() {
+        let legacy = BTreeMap::from([("EXAMPLE_KEY".to_owned(), "synthetic-value".to_owned())]);
+        let old = serde_json::to_vec_pretty(&legacy).unwrap();
+        assert!(read_policy_generations(&old).is_empty());
+        assert!(read_policy_generations(b"").is_empty());
+
+        let scopes = BTreeMap::from([("EXAMPLE_KEY".to_owned(), uuid::Uuid::new_v4().to_string())]);
+        let mut versioned = old.clone();
+        append_policy_generations(&mut versioned, &scopes).unwrap();
+        assert_eq!(read_policy_generations(&versioned), scopes);
+        assert_eq!(
+            serde_json::from_slice::<BTreeMap<String, String>>(&versioned).unwrap(),
+            legacy
+        );
+
+        versioned.pop();
+        assert!(read_policy_generations(&versioned).is_empty());
+        assert_eq!(
+            serde_json::from_slice::<BTreeMap<String, String>>(&versioned).unwrap(),
+            legacy
+        );
+        versioned.truncate(old.len());
+        versioned.push(b'\n');
+        versioned.extend_from_slice(POLICY_MARKER);
+        versioned.extend_from_slice(b"        "); // decoded byte is not a JSON object
+        assert!(read_policy_generations(&versioned).is_empty());
+        assert_eq!(
+            serde_json::from_slice::<BTreeMap<String, String>>(&versioned).unwrap(),
+            legacy
+        );
     }
 }

@@ -93,6 +93,7 @@ pub mod sidecar;
 mod tool_routes;
 mod transcribe;
 mod tunnel;
+mod vault_rules;
 mod work_recovery;
 pub(crate) use tunnel::find_cloudflared;
 pub mod ws;
@@ -1543,6 +1544,7 @@ pub async fn run_serve(
         )
         .route("/config/manual_approval", post(set_manual_approval))
         .route("/config/voice", post(config_routes::set_voice))
+        .merge(config_routes::classifier_router())
         .route("/config/web_search", post(config_routes::set_web_search))
         .route("/config/routing", post(set_routing))
         .route("/provider/models", post(provider_models))
@@ -1550,6 +1552,7 @@ pub async fn run_serve(
             "/vault",
             get(vault_list).put(vault_set).delete(vault_delete),
         )
+        .merge(vault_rules::router())
         .route("/ambient/events", get(ambient_routes::list))
         .route("/ambient/stream", get(ambient_stream::stream))
         .route("/ambient/lease", post(ambient_routes::lease))

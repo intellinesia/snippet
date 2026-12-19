@@ -191,9 +191,16 @@ pub struct SnippetConfig {
     /// before any table).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exa_api_key: Option<String>,
-    /// TypeSafe key for the ambient voice classifier; local config only.
+    /// Legacy voice-only Jev credential. Never write new keys to this name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typesafe_api_key: Option<String>,
+    /// Shared Jev key. Older binaries ignore this field instead of silently
+    /// treating a Vault-managed key as permission to send Voice context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_jev_api_key: Option<String>,
+    /// Dedicated Gemini Decisions credential, not an agent inference profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_classifier_api_key: Option<String>,
     /// AssemblyAI key for streaming speech recognition (ambient); local config only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assemblyai_api_key: Option<String>,
@@ -327,6 +334,8 @@ impl Default for SnippetConfig {
             model: InferenceProfileConfig::default(),
             exa_api_key: None,
             typesafe_api_key: None,
+            classifier_jev_api_key: None,
+            gemini_classifier_api_key: None,
             assemblyai_api_key: None,
             deepgram_api_key: None,
             rime_api_key: None,
@@ -363,6 +372,10 @@ pub struct AmbientConfig {
     pub mode: String,
     #[serde(default = "default_ambient_watcher")]
     pub watcher: String,
+    /// Voice consent is independent of the shared Jev credential. Missing is
+    /// kept only for configs from before Jev was also available outside Voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_jev_enabled: Option<bool>,
     #[serde(default = "default_watcher_chat_context")]
     pub watcher_chat_context: bool,
     #[serde(default = "default_conversation_timeout")]
@@ -469,6 +482,7 @@ impl Default for AmbientConfig {
             enabled: false,
             mode: default_ambient_mode(),
             watcher: default_ambient_watcher(),
+            watcher_jev_enabled: None,
             watcher_chat_context: true,
             conversation_timeout_secs: default_conversation_timeout(),
             wake_phrases: default_wake_phrases(),
@@ -604,6 +618,46 @@ fn default_voice_max_seconds() -> u32 {
 }
 
 impl SnippetConfig {
+    pub(crate) fn jev_classifier_key(&self) -> Option<&str> {
+        self.classifier_jev_api_key.as_deref()
+            .or(self.typesafe_api_key.as_deref())
+            .filter(|k| !k.trim().is_empty())
+    }
+
+    pub(crate) fn gemini_classifier_key(&self) -> Option<&str> {
+        self.gemini_classifier_api_key.as_deref().filter(|k| !k.trim().is_empty())
+    }
+
+    pub(crate) fn write_jev_classifier_key(&mut self, key: Option<String>) {
+        self.classifier_jev_api_key = key;
+        self.typesafe_api_key = None;
+    }
+
+    pub(crate) fn retire_legacy_jev_key(&mut self) {
+        if let Some(key) = self.typesafe_api_key.take()
+            && self.classifier_jev_api_key.is_none()
+        {
+            self.classifier_jev_api_key = Some(key);
+        }
+    }
+
+    pub(crate) fn voice_jev_enabled(&self) -> bool {
+        self.ambient.watcher_jev_enabled.unwrap_or_else(|| {
+            // Legacy Jev keys were only set through Voice. Preserve an
+            // existing Voice setup but never infer consent from a shared save.
+            self.classifier_jev_api_key.is_none()
+                && self.typesafe_api_key.as_deref().is_some_and(|key| !key.trim().is_empty())
+                && matches!(self.ambient.watcher.as_str(), "classifier" | "jev")
+        })
+    }
+
+    pub(crate) fn voice_jev_key(&self) -> Option<&str> {
+        self.jev_classifier_key().filter(|_| {
+            self.voice_jev_enabled()
+                && matches!(self.ambient.watcher.as_str(), "classifier" | "jev")
+        })
+    }
+
     pub async fn load(path: impl AsRef<Path>) -> Result<Self, ToolError> {
         let path = path.as_ref();
 
