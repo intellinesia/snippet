@@ -7,6 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{Store, StoreError};
+use crate::attachments::clip;
 
 pub const APPROVAL_PRIORITY: i64 = 50;
 const SUMMARY_PART_CHARS: usize = 800;
@@ -137,14 +138,6 @@ pub fn normalize_ts(ts: &str) -> Result<String, StoreError> {
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         })
         .map_err(|_| StoreError::InvalidInput(format!("`{ts}` is not an RFC 3339 timestamp")))
-}
-
-fn clip(text: &str, max: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}…", &text[..cut]),
-        None => text,
-    }
 }
 
 fn new_id() -> String {
@@ -326,7 +319,7 @@ pub(crate) fn enqueue_plan_finding_tx(
             "{count} plan-changing findings from [work session](session:{session}); see the board for all. Latest:"
         )
     };
-    let summary = clip(&format!("{lead}\n{finding}"), SUMMARY_PART_CHARS);
+    let summary = clip(&format!("{lead}\n{finding}"), SUMMARY_PART_CHARS, "…");
     if let Some((id, _)) = pending {
         tx.execute(
             "UPDATE desk_inbox SET summary=?2,payload_json=?3,thread_id=?4,reply_thread=?4,updated_at=?5 WHERE id=?1",
@@ -353,7 +346,7 @@ impl Store {
     ) -> Result<DeskEvent, StoreError> {
         let now = normalize_ts(now)?;
         let deadline = event.deadline_at.as_deref().map(normalize_ts).transpose()?;
-        let part = clip(&event.summary, SUMMARY_PART_CHARS);
+        let part = clip(&event.summary, SUMMARY_PART_CHARS, "…");
         if part.is_empty() {
             return Err(StoreError::InvalidInput("summary must not be empty".into()));
         }
