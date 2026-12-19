@@ -554,8 +554,12 @@ fn group_message_envelope(
             .get("body")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let text = crate::attachments::clip(text, 400);
-        answered.push_str(&format!("- {}: {text}\n", reply.actor_id));
+        let text: String = text.chars().take(400).collect();
+        answered.push_str(&format!(
+            "- {}: {}\n",
+            reply.actor_id,
+            text.replace('\n', " ")
+        ));
     }
     envelope.child("replies_so_far", answered).render()
 }

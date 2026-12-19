@@ -882,6 +882,9 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
             out["removed"] = json!(true);
         }
     }
+    if let Some(forwarded) = event.payload.get("forwarded_from") {
+        out["forwarded_from"] = forwarded.clone();
+    }
     out
 }
 
@@ -1339,7 +1342,7 @@ impl Tool for SendAgentMessage {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS);
+                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS, "");
             }
             extra.insert(
                 "forwarded_from".into(),

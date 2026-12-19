@@ -1229,7 +1229,7 @@ fn devin_prompt_blocks(text: &str, supports_images: bool) -> Vec<Value> {
         .replace_all(text, |caps: &regex::Captures| {
             let path = caps[2].trim().to_string();
             let kind_word = &caps[1];
-            if kind_word == "image" {
+            if kind_word == "image" && !images.contains(&path) {
                 images.push(path.clone());
             }
             format!("[attached {kind_word}: {path}]")
@@ -1260,7 +1260,9 @@ fn user_line_with_attachments(kind: CliKind, text: &str) -> Value {
             let path = caps[2].trim().to_string();
             let kind_word = &caps[1];
             if kind_word == "image" {
-                images.push(path.clone());
+                if !images.contains(&path) {
+                    images.push(path.clone());
+                }
                 if kind == CliKind::Antigravity {
                     return format!("[attached image: {path}; open it with view_file to see it]");
                 }
@@ -5114,6 +5116,26 @@ mod lane_progress_tests {
 #[cfg(test)]
 mod devin_acp_tests {
     use super::*;
+
+    #[test]
+    fn an_image_quoted_twice_is_sent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+            format!(
+                "[attached image — call view_image on this exact path to see it: {}]",
+                path.display()
+            )
+        };
+        let (one, two) = (marker("one.png"), marker("two.png"));
+        let text = format!("<quoted>{one}</quoted>\n<history>1 a: {one}</history>\n{two}");
+        let images = |blocks: &[Value]| blocks.iter().filter(|b| b["type"] == "image").count();
+
+        let line = user_line_with_attachments(CliKind::ClaudeCode, &text);
+        assert_eq!(images(line["message"]["content"].as_array().unwrap()), 2);
+        assert_eq!(images(&devin_prompt_blocks(&text, true)), 2);
+    }
 
     fn test_harness() -> CodingHarness {
         CodingHarness::new(

@@ -159,6 +159,7 @@ fn direct_message_envelope(
                 .and_then(|value| value.as_str())
                 .unwrap_or_default(),
             160,
+            "",
         );
         envelope = envelope.child("quoted", quoted);
     }
@@ -2186,6 +2187,25 @@ fn enqueue_direct_for_desk(
         "session" => format!("session:{}", event.actor_id),
         _ => event.thread_id.clone(),
     };
+    // The sender's own words lead, so a long forward is what the row clips.
+    let text = match event.payload.get("forwarded_from") {
+        Some(forwarded) => {
+            let field = |k: &str| {
+                forwarded
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+            };
+            format!(
+                "{body} (forwarded from {}:{}, event {}) {}",
+                field("actor_kind"),
+                field("actor_id"),
+                field("event_id"),
+                field("text"),
+            )
+        }
+        None => body.to_string(),
+    };
     let mut awaits_reply = false;
     let (kind, priority, summary) = if let Some(reaction) = event
         .payload
@@ -2227,7 +2247,7 @@ fn enqueue_direct_for_desk(
         (
             "dm",
             prio,
-            format!("{sender} [msg:{}]: {body}", event.event_id),
+            format!("{sender} [msg:{}]: {text}", event.event_id),
         )
     };
     let mut payload = serde_json::json!({
@@ -4263,6 +4283,86 @@ mod tests {
             }
             other => panic!("expected the batch on the desk, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_forward_reaches_desks_reads_and_task_sessions_with_its_file() {
+        use crate::tools::Tool;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let mut d = test_daemon();
+        std::sync::Arc::get_mut(&mut d).unwrap().store =
+            crate::store::Store::open_cached(&path).unwrap();
+        for id in ["a", "b"] {
+            d.store.create_agent(&agent(id)).unwrap();
+        }
+        d.store
+            .import_session(
+                "task-session",
+                "wk",
+                &crate::harness::HarnessState::blank("/tmp", None),
+                &Default::default(),
+            )
+            .unwrap();
+        working_task(&d.store, "t1", "task-session");
+        let mut task_rx = fake_session(&d, "task-session").await;
+        let mut desk_rx = fake_session(&d, "inbox-b").await;
+
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
+        let original = human_says(
+            &d.store,
+            &format!("start {}\n\n{marker}", "x".repeat(1600)),
+            "k-long",
+        );
+        let ctx = crate::tools::ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("inbox-a")
+            .with_store_path(path)
+            .with_agent_id("a");
+        for (to, kind, id) in [("b", "agent", "b"), ("task:t1", "session", "task-session")] {
+            crate::coordination_tools::SendAgentMessage
+                .execute(
+                    &ctx,
+                    json!({"to": to, "forward": original.event_id, "body": "please check"}),
+                )
+                .await
+                .unwrap();
+            let thread = crate::coordination::direct_thread_id(("agent", "a"), (kind, id));
+            let event = d
+                .store
+                .recent_direct_thread_events(&thread, 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            super::deliver_direct(
+                &d,
+                &crate::coordination::PendingDirectMessage {
+                    event,
+                    recipient_kind: kind.into(),
+                    recipient_id: id.into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
+        super::present_desk_batches(&d, &after).await;
+        for rx in [&mut desk_rx, &mut task_rx] {
+            let got = format!("{:?}", rx.try_recv().expect("delivered"));
+            assert!(got.contains("please check"), "{got}");
+            assert!(got.contains("start xxx"), "{got}");
+            assert!(got.contains(marker), "{got}");
+        }
+
+        let read = crate::coordination_tools::ReadAgentThread
+            .execute(&ctx, json!({"peer": "b"}))
+            .await
+            .unwrap();
+        let message = &read.value["data"]["messages"][0];
+        assert_eq!(message["body"], "please check");
+        assert_eq!(message["forwarded_from"]["event_id"], original.event_id);
+        let text = message["forwarded_from"]["text"].as_str().unwrap();
+        assert!(text.ends_with(marker), "{text}");
     }
 
     #[tokio::test]

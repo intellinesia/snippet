@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_PER_MESSAGE: usize = 1;
+const CLIP_MAX_MARKERS: usize = 8;
+const MARKER_MAX_BYTES: usize = 1_024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AttachmentInput {
@@ -186,29 +188,39 @@ pub fn with_markers(body: &str, attachments: &[Attachment]) -> String {
     out
 }
 
-/// `text` on one line with at most `max` characters of prose. Markers stay whole
-/// and in place, outside the budget: a cut marker is no longer an attachment.
-pub fn clip(text: &str, max: usize) -> String {
-    fn push(out: &mut String, piece: &str) {
-        if !out.is_empty() && !piece.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(piece);
-    }
-    fn prose(out: &mut String, text: &str, left: &mut usize) {
+/// `text` on one line with at most `max` characters of prose, `ellipsis` marking
+/// a cut. Markers stay whole and in place outside that budget, because a cut
+/// marker is no longer an attachment; past these limits they count as prose.
+pub fn clip(text: &str, max: usize, ellipsis: &str) -> String {
+    fn prose(text: &str, left: &mut usize, ellipsis: &str) -> String {
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let cut: String = flat.chars().take(*left).collect();
-        *left -= cut.chars().count();
-        push(out, &cut);
+        let Some((cut, _)) = flat.char_indices().nth(*left) else {
+            *left -= flat.chars().count();
+            return flat;
+        };
+        *left = 0;
+        let mut kept = &flat[..cut];
+        // An unclosed marker would swallow the next whole one when parsed.
+        if let Some(open) = kept.rfind("[attached ")
+            && !kept[open..].contains(']')
+        {
+            kept = kept[..open].trim_end();
+        }
+        format!("{kept}{ellipsis}")
     }
-    let (mut out, mut left, mut at) = (String::new(), max, 0);
-    for found in MARKER.find_iter(text) {
-        prose(&mut out, &text[at..found.start()], &mut left);
-        push(&mut out, found.as_str());
-        at = found.end();
+    let (mut parts, mut left, mut at) = (Vec::new(), max, 0);
+    let markers = MARKER
+        .find_iter(text)
+        .filter(|m| m.len() <= MARKER_MAX_BYTES)
+        .take(CLIP_MAX_MARKERS);
+    for marker in markers {
+        parts.push(prose(&text[at..marker.start()], &mut left, ellipsis));
+        parts.push(marker.as_str().to_string());
+        at = marker.end();
     }
-    prose(&mut out, &text[at..], &mut left);
-    out
+    parts.push(prose(&text[at..], &mut left, ellipsis));
+    parts.retain(|part| !part.is_empty());
+    parts.join(" ")
 }
 
 pub fn stamp(payload: &mut Value) {
@@ -238,16 +250,38 @@ mod tests {
         let image = "[attached image — call view_image on this exact path to see it: /u/c.png]";
         let long = "é".repeat(1600);
 
-        assert_eq!(clip("one\n\n two", 1500), "one two");
-        assert_eq!(clip(&long, 1500), "é".repeat(1500));
-        assert_eq!(clip(file, 10), file);
+        assert_eq!(clip("one\n\n two", 1500, "…"), "one two");
+        assert_eq!(clip(&long, 1500, ""), "é".repeat(1500));
+        assert_eq!(clip(file, 10, "…"), file);
         assert_eq!(
-            clip(&format!("see\n{image}\nthen {long}\n\n{file}"), 1500),
-            format!("see {image} then {} {file}", "é".repeat(1492))
+            clip(&format!("see\n{image}\nthen {long}\n\n{file}"), 1500, "…"),
+            format!("see {image} then {}… {file}", "é".repeat(1492))
         );
-        let kept = parse(&clip(&format!("{long}\n\n{file}"), 1500));
+        let kept = parse(&clip(&format!("{long}\n\n{file}"), 1500, ""));
         assert_eq!(kept, parse(file));
         assert_eq!(kept[0].name, "Q3 report.pdf");
+    }
+
+    #[test]
+    fn clip_stays_bounded_when_markers_are_huge_or_many() {
+        let file = "[attached file — read it at this exact path: /u/b.pdf]";
+        let huge = format!(
+            "[attached file — read it at this exact path: /{}]",
+            "a".repeat(50_000)
+        );
+        assert_eq!(
+            clip(&format!("see {huge}\n{file}"), 800, "…"),
+            format!("see… {file}")
+        );
+
+        let many: String = (0..500)
+            .map(|i| format!("[attached file — read it at this exact path: /u/{i}.pdf]\n"))
+            .collect();
+        let kept = clip(&many, 100, "…");
+        assert!(kept.len() < 800, "{}", kept.len());
+        let paths: Vec<String> = parse(&kept).into_iter().map(|a| a.path).collect();
+        assert_eq!(paths.len(), CLIP_MAX_MARKERS + 1);
+        assert_eq!(paths[0], "/u/0.pdf");
     }
 
     #[test]
