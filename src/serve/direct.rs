@@ -859,6 +859,12 @@ pub(crate) fn desk_events_envelope(
     if events.iter().any(awaits_user_reply) {
         envelope = envelope.child("note", USER_WAITING_NOTE);
     }
+    if events.iter().any(|e| e.kind == "task_report") {
+        envelope = envelope.child(
+            "note",
+            "A task report is evidence, not a chat draft. If the requester needs an update, use its reply_thread. Lead with what changed, what still matters or what they need to do; use a short labeled link for proof instead of copying the report.",
+        );
+    }
     for (thread, line) in rosters {
         envelope = envelope.child_with("roster", &[("group", thread.as_str())], line);
     }

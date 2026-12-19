@@ -2673,16 +2673,19 @@ fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
             "Too long for one post. Put long material in a file shared with present.share (path, to: the group) and post the gist.",
         );
     }
-    let stripped = strip_leading_mentions(trimmed).trim_end();
-    if stripped.chars().count() <= 80 && !stripped.contains('?') {
+    let stripped = strip_leading_mentions(trimmed);
+    if !stripped.contains('?') {
         let lower = stripped.to_ascii_lowercase();
-        for prefix in ACK_PREFIXES {
-            if let Some(after) = lower.strip_prefix(prefix)
-                && after
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            {
+        let separator = |c: char| !c.is_alphanumeric() && c != '_';
+        let mut rest = lower.as_str();
+        // Acknowledgement-only posts belong in reactions. A substantive next
+        // clause ("On it. I'll check the logs.") belongs in the original chat.
+        while let Some(after) = ACK_PREFIXES.iter().find_map(|ack| {
+            rest.strip_prefix(ack)
+                .filter(|s| s.chars().next().is_none_or(separator))
+        }) {
+            rest = after.trim_start_matches(separator);
+            if rest.is_empty() {
                 return Err(
                     "That only acknowledges. React to the post instead: reaction \"check\" with in_reply_to.",
                 );
@@ -6989,7 +6992,8 @@ mod tests {
                 json!({
                     "action": "post",
                     "thread_id": group.id,
-                    "body": "Build passed; ready to tag?",
+                    // An acknowledgement with a useful next step, through the real group post path.
+                    "body": "On it. I’ll check what happens when the app resumes.",
                 }),
             )
             .await
@@ -7010,6 +7014,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(ack_err.contains("React to the post instead"), "{ack_err}");
+
+        let update = "The debug tunnel is back.\n\n[Open the debug tunnel](https://example.com)";
+        let posted = GroupThread
+            .execute(
+                &ctx,
+                json!({
+                    "action": "post",
+                    "thread_id": group.id,
+                    "body": update,
+                    "in_reply_to": &seed_id,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.value["data"]["payload"]["body"], update);
 
         let len_err = GroupThread
             .execute(
