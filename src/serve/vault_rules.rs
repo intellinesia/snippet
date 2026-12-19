@@ -125,7 +125,11 @@ pub(super) fn doc(d: &Shared, name: &str, policy: Policy) -> Response {
     };
     let live =
         live.map(|s| json!({"provider":s.provider,"agent":s.agent,"repository":s.repository}));
-    Json(json!({"mode":if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
+    let gate = match store::live_control(&store::db_path()) {
+        Ok(g) => g,
+        Err(e) => return error(e),
+    };
+    Json(json!({"vault_live_enabled":gate.enabled,"mode":if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
 }
 pub(super) fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
     let Ok(c) = d.config.lock() else {
@@ -486,6 +490,12 @@ pub(super) fn router() -> axum::Router<Shared> {
         routing::{get as route_get, post},
     };
     axum::Router::new()
+        .route(
+            "/vault/live-approvals",
+            route_get(super::vault_live::get_control)
+                .put(super::vault_live::put_control)
+                .layer(DefaultBodyLimit::max(512)),
+        )
         .route(
             "/vault/rules/live",
             axum::routing::put(super::vault_live::put).layer(DefaultBodyLimit::max(4096)),

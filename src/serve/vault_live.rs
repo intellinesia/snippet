@@ -7,11 +7,30 @@ use crate::{
     vault::Vault,
     vault_rules::{self as store, LiveProvider, LiveScope, Policy},
 };
+use axum::response::IntoResponse;
 use axum::{Json, extract::State, http::StatusCode, response::Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ControlUpdate {
+    enabled: bool,
+    revision: String,
+}
+pub(super) async fn get_control() -> Response {
+    match store::live_control(&store::db_path()) {
+        Ok(g) => Json(g).into_response(),
+        Err(e) => preview::error(e),
+    }
+}
+pub(super) async fn put_control(Json(q): Json<ControlUpdate>) -> Response {
+    match store::set_live_control(&store::db_path(), &q.revision, q.enabled) {
+        Ok(g) => Json(g).into_response(),
+        Err(e) => preview::error(e),
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -318,6 +337,10 @@ const SCOPE: &str = "The agent, session, or repository is outside the saved scop
 const PRIVATE: &str = "The classifier could not safely review this rule.";
 const BUSY: &str = "Classifier busy; review manually.";
 const UNAVAILABLE: &str = "Classifier unavailable; review manually.";
+const PAUSED: &str = "Vault live approvals are paused. Review the request manually.";
+const CONTROL_UNAVAILABLE: &str =
+    "Vault live approvals could not be verified. Review the request manually.";
+const GATE_CHANGED: &str = "Vault live approvals changed during review.";
 const STALE: &str = "The Vault rule changed.";
 const RISK: &str = "The classifier flagged a possible risk. Review the request.";
 const UNCERTAIN: &str = "The classifier could not verify that every condition is met.";
@@ -334,6 +357,9 @@ pub(crate) fn safe_attention_reason(reason: &str) -> bool {
             | PRIVATE
             | BUSY
             | UNAVAILABLE
+            | PAUSED
+            | CONTROL_UNAVAILABLE
+            | GATE_CHANGED
             | STALE
             | RISK
             | UNCERTAIN
@@ -394,8 +420,13 @@ async fn inspect(
     let Ok(Some(grant)) = store::read_live(&path, &scope, &policy.revision) else {
         return Outcome::Manual(ORDINARY);
     };
+    let gate = match store::live_control(&path) {
+        Ok(g) if g.enabled => g,
+        Ok(_) => return Outcome::Manual(PAUSED),
+        Err(_) => return Outcome::Manual(CONTROL_UNAVAILABLE),
+    };
     let audit = |kind| {
-        let _ = store::commit_live(&path, &scope, &policy.revision, &grant, kind);
+        let _ = store::commit_live(&path, &scope, &policy.revision, &grant, &gate, kind);
     };
     let Some(role) =
         session_class(d, ctx, &grant).filter(|_| grant.repository.eq_ignore_ascii_case(req.repo))
@@ -423,6 +454,12 @@ async fn inspect(
     // Do not even share policy metadata if consent was withdrawn while loading.
     if !d.config.lock().is_ok_and(|c| !c.manual_approval) {
         return Outcome::Manual(MANUAL);
+    }
+    match store::live_control(&path) {
+        Ok(current) if current == gate => {}
+        Ok(current) if !current.enabled => return Outcome::Manual(PAUSED),
+        Ok(_) => return Outcome::Manual(GATE_CHANGED),
+        Err(_) => return Outcome::Manual(CONTROL_UNAVAILABLE),
     }
     if Vault::load().policy_generation(req.name) != Some(generation)
         || store::read_live(&path, &scope, &policy.revision)
@@ -459,11 +496,24 @@ async fn inspect(
         if cfg.manual_approval || provider_key(&cfg, grant.provider) != Some(k.as_str()) {
             return None;
         }
-        store::commit_live(&path, &scope, &policy.revision, &grant, "live_scoped_read").ok()?;
+        store::commit_live(
+            &path,
+            &scope,
+            &policy.revision,
+            &grant,
+            &gate,
+            "live_scoped_read",
+        )
+        .ok()?;
         Some(t.to_owned())
     });
     let Some(token) = token else {
-        return Outcome::Manual(ROTATED);
+        return Outcome::Manual(match store::live_control(&path) {
+            Ok(g) if !g.enabled => PAUSED,
+            Ok(g) if g != gate => GATE_CHANGED,
+            Ok(_) => ROTATED,
+            Err(_) => CONTROL_UNAVAILABLE,
+        });
     };
     // A dispatched adapter request never falls through to shell execution, even
     // on transport errors. Never return redirect locations or remote text.
