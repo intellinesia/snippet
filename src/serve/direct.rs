@@ -73,14 +73,16 @@ pub(super) fn with_history(
                 format!("(reacted {r} to {target})")
             }
         } else {
-            prior
-                .payload
-                .get("body")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+            crate::attachments::model_audio(
+                prior
+                    .payload
+                    .get("body")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default(),
+            )
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
         };
         lines.push_str(&format!(
             "{} {}:{}: {}\n",
@@ -150,14 +152,20 @@ fn direct_message_envelope(
         .attr_opt("about_task_title", payload_str("about_task_title"));
     envelope = crate::coordination::typed::envelope_attrs(envelope, &event.payload);
     if let Some(target_id) = payload_str("reply_to")
-        && let Some(target) = history.iter().find(|prior| prior.event_id == target_id)
+        && let Some(target) = history.iter().find(|prior| {
+            prior.event_id == target_id
+                && prior.thread_id == event.thread_id
+                && !crate::coordination::unsend::is_unsent(&prior.payload)
+        })
     {
         let quoted = crate::attachments::clip(
-            target
-                .payload
-                .get("body")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default(),
+            &crate::attachments::model_audio(
+                target
+                    .payload
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            ),
             160,
             "",
         );
@@ -197,7 +205,9 @@ fn direct_message_envelope(
             "{who} wrote directly; this is not a turn in your own conversation. {answer} Recent history only; read.agent has more."
         ),
     );
-    with_history(envelope, history).child("body", body).render()
+    with_history(envelope, history)
+        .child("body", crate::attachments::model_audio(body))
+        .render()
 }
 
 pub(crate) fn envelope_about_thread(text: &str) -> Option<String> {
@@ -933,6 +943,61 @@ pub(crate) fn desk_events_envelope(
         .render()
 }
 
+/// Quotes are resolved at delivery, not stored on a second inbox row. A reply
+/// cannot expose another conversation, a removed message, or a file that just
+/// happened to appear nearby. No audio is read or transcribed here.
+fn desk_events_for_delivery(
+    store: &crate::store::Store,
+    events: &[crate::coordination::desk_inbox::DeskEvent],
+    rosters: &[(String, String)],
+) -> String {
+    let mut projected = events.to_vec();
+    for entry in &mut projected {
+        if entry.kind != "dm" || events.iter().any(|e| e.thread_id != entry.thread_id) {
+            continue;
+        }
+        if let Some(quote) = dm_audio_quote(store, entry) {
+            entry.summary.push_str(&quote);
+        }
+    }
+    desk_events_envelope(&projected, rosters)
+}
+
+fn dm_audio_quote(
+    store: &crate::store::Store,
+    entry: &crate::coordination::desk_inbox::DeskEvent,
+) -> Option<String> {
+    let thread = entry.thread_id.as_deref()?;
+    let id = entry.payload.get("event_id")?.as_str()?;
+    let target_id = entry.payload.get("reply_to")?.as_str()?;
+    let source = store.event_by_id(id).ok()??;
+    if source.thread_id != thread
+        || crate::coordination::unsend::is_unsent(&source.payload)
+        || source.payload.get("reply_to")?.as_str()? != target_id
+    {
+        return None;
+    }
+    let target = store.event_by_id(target_id).ok()??;
+    if target.thread_id != thread
+        || target.sequence >= source.sequence
+        || crate::coordination::unsend::is_unsent(&target.payload)
+    {
+        return None;
+    }
+    let audio = crate::attachments::audio_view(target.payload.get("body")?.as_str()?)?;
+    let text = audio
+        .excerpt()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = text.chars();
+    let mut excerpt: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    Some(format!("\nMessage {id} replies to {target_id}: {excerpt}"))
+}
+
 fn desk_mid_turn(d: &Shared, session_id: &str) -> bool {
     d.store
         .get_session_row(session_id)
@@ -1016,7 +1081,7 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
             let mut envelope = with_aliases(
                 &d.store,
                 &batch.agent_id,
-                desk_events_envelope(&batch.events, &rosters),
+                desk_events_for_delivery(&d.store, &batch.events, &rosters),
             );
             let batch_ids: Vec<&str> = batch
                 .events
@@ -2194,6 +2259,7 @@ fn enqueue_direct_for_desk(
         _ => event.thread_id.clone(),
     };
     // The sender's own words lead, so a long forward is what the row clips.
+    let body = crate::attachments::model_audio(body);
     let text = match event.payload.get("forwarded_from") {
         Some(forwarded) => {
             let field = |k: &str| {
@@ -5818,6 +5884,78 @@ mod tests {
         store.set_agent_nickname("acra", None).unwrap();
         let bare = super::direct_message_envelope(&duke, &[]);
         assert_eq!(super::with_aliases(&store, "snippet", bare.clone()), bare);
+    }
+
+    #[test]
+    fn desk_hears_one_utterance_and_resolves_its_exact_voice_quote_at_delivery() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let human = ("human", "human");
+        let desk = ("agent", "a");
+        let time = "2026-11-26T10:00:00Z";
+        let src = "[attached file — recorded voice note: /tmp/sample.m4a]";
+        let body =
+            format!("{src}\n\n[Audio transcript for /tmp/sample.m4a]\nPlease check the preview.");
+        let note = db
+            .send_direct_message(human, desk, &body, "voice", time)
+            .unwrap();
+        enqueue_direct_for_desk(&db, "a", &note).unwrap();
+        let rows = db.list_open_desk_events("a", 10).unwrap();
+        let text = desk_events_for_delivery(&db, &rows, &[]);
+        assert!(
+            text.contains("Voice note transcript: Please check the preview.")
+                && text.contains("Source of this transcript: [attached file"),
+            "{text}"
+        );
+        assert_eq!(text.matches("Please check the preview.").count(), 1);
+        db.ack_desk_events("a", &[rows[0].id.clone()], "2026-11-26T10:01:00Z")
+            .unwrap();
+
+        let reply = |id: &str, key: &str| {
+            db.send_direct_message_typed(
+                human,
+                desk,
+                "This one?",
+                key,
+                "2026-11-26T10:01:01Z",
+                None,
+                None,
+                None,
+                serde_json::json!({"reply_to":id})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap()
+        };
+        let latest = reply(&note.event_id, "quote");
+        enqueue_direct_for_desk(&db, "a", &latest).unwrap();
+        let rows = db.list_open_desk_events("a", 10).unwrap();
+        let text = desk_events_for_delivery(&db, &rows, &[]);
+        assert!(
+            text.contains(&format!(
+                "replies to {}: Voice note transcript: Please check the preview.",
+                note.event_id
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("/tmp/sample.m4a"),
+            "the quote must not present a second file"
+        );
+        let other = db
+            .send_direct_message(human, ("agent", "b"), &body, "other", time)
+            .unwrap();
+        let mut forged = rows.clone();
+        forged[0].payload["reply_to"] = serde_json::json!(other.event_id);
+        assert!(!desk_events_for_delivery(&db, &forged, &[]).contains("Please check the preview."));
+        db.unsend_message(
+            &note.event_id,
+            Some(&note.thread_id),
+            human,
+            "2026-11-26T10:01:02Z",
+        )
+        .unwrap();
+        assert!(!desk_events_for_delivery(&db, &rows, &[]).contains("Please check the preview."));
     }
 
     #[test]

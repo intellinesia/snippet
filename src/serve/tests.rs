@@ -479,6 +479,7 @@ async fn message_route_round_trips_an_attachment() {
             body: String::new(),
             idempotency_key: None,
             attachments: vec![crate::attachments::AttachmentInput {
+                voice_note: false,
                 path: path.clone(),
                 name: Some("Q3 report.pdf".into()),
             }],
