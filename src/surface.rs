@@ -1071,6 +1071,34 @@ fn op_values(
         .unwrap_or_default()
 }
 
+fn shared_schema_key(key: &str) -> bool {
+    matches!(
+        key,
+        "description"
+            | "title"
+            | "default"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "example"
+            | "examples"
+            | "enum"
+            | "nullable"
+            | "$comment"
+    )
+}
+
+fn typed_schema_branch(schema: &Map<String, Value>, type_name: &str) -> Value {
+    let mut branch = Map::new();
+    branch.insert("type".to_string(), json!(type_name));
+    for (key, value) in schema {
+        if key != "type" && !shared_schema_key(key) {
+            branch.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(branch)
+}
+
 fn merge_property_collision(existing: &mut Value, incoming: &mut Value) {
     let (Some(ex), Some(inc)) = (existing.as_object_mut(), incoming.as_object()) else {
         return;
@@ -1084,15 +1112,34 @@ fn merge_property_collision(existing: &mut Value, incoming: &mut Value) {
     if let (Some(t1), Some(t2)) = (ex_type, inc_type)
         && t1 != t2
     {
+        let existing_branch = typed_schema_branch(ex, &t1);
+        let incoming_branch = typed_schema_branch(inc, &t2);
+        let type_detail_keys: Vec<String> = ex
+            .keys()
+            .filter(|key| *key != "type" && !shared_schema_key(key))
+            .cloned()
+            .collect();
         ex.remove("type");
-        ex.insert("anyOf".to_string(), json!([{ "type": t1 }, { "type": t2 }]));
-    } else if let Some(any_of) = ex.get_mut("anyOf").and_then(Value::as_array_mut)
+        for key in type_detail_keys {
+            ex.remove(&key);
+        }
+        ex.insert(
+            "anyOf".to_string(),
+            json!([existing_branch, incoming_branch]),
+        );
+    } else if ex.get("anyOf").is_some()
         && let Some(t2) = inc.get("type").and_then(Value::as_str)
-        && !any_of
+    {
+        let incoming_branch = typed_schema_branch(inc, t2);
+        let Some(any_of) = ex.get_mut("anyOf").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if !any_of
             .iter()
             .any(|v| v.get("type").and_then(Value::as_str) == Some(t2))
-    {
-        any_of.push(json!({ "type": t2 }));
+        {
+            any_of.push(incoming_branch);
+        }
     }
 }
 
@@ -1254,6 +1301,87 @@ mod tests {
         assert_eq!(id_prop["description"].as_str().unwrap(), long_desc);
         assert!(amb.description.contains("(op: get|drop)"));
         assert!(amb.description.contains("(op: list|delete)"));
+    }
+
+    #[test]
+    fn message_to_collision_preserves_array_items_through_repeated_merges() {
+        let defs = vec![
+            NativeToolDefinition {
+                name: "send_agent_message".into(),
+                description: "Send a message.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": {"type": "string", "description": "one recipient"},
+                    },
+                    "required": ["to"],
+                }),
+            },
+            NativeToolDefinition {
+                name: "post_task_coordination".into(),
+                description: "Post to a task room.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "recipients needing action"
+                        },
+                    },
+                }),
+            },
+        ];
+
+        let adv = advertise(SeatRole::Work, defs);
+        let message = adv.iter().find(|d| d.name == "message").unwrap();
+        let to = &message.input_schema["properties"]["to"];
+        assert!(to.get("type").is_none());
+        assert_eq!(to["description"], json!("one recipient"));
+        assert_eq!(
+            to["anyOf"],
+            json!([
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}}
+            ])
+        );
+
+        let mut merged = to.clone();
+        let mut object_collision = json!({
+            "type": "object",
+            "properties": {"agent": {"type": "string"}},
+            "required": ["agent"]
+        });
+        merge_property_collision(&mut merged, &mut object_collision);
+        assert_eq!(
+            merged["anyOf"],
+            json!([
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+                {
+                    "type": "object",
+                    "properties": {"agent": {"type": "string"}},
+                    "required": ["agent"]
+                }
+            ])
+        );
+
+        let production = advertise(
+            SeatRole::Work,
+            crate::session::work_tool_registry(None, None).definitions(),
+        );
+        let production_to = &production
+            .iter()
+            .find(|d| d.name == "message")
+            .unwrap()
+            .input_schema["properties"]["to"];
+        assert!(
+            production_to["anyOf"].as_array().unwrap().iter().any(
+                |branch| branch["type"] == json!("array")
+                    && branch["items"]["type"] == json!("string")
+            ),
+            "production message schema lost array item details: {production_to}"
+        );
     }
 
     #[test]
