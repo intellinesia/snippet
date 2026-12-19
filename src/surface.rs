@@ -235,6 +235,8 @@ const MESSAGE: Surface = Surface {
             "unsend_message",
             "unsend your post/DM within 30 min; no notice, alerts withdrawn, reads unchanged.",
         ),
+        act("questions", "desk_questions", "your open DM questions, oldest first."),
+        act("withdraw", "withdraw_desk_question", "withdraw a resolved DM ask; never grants consent."),
         act("push", "ping_user", "notify the user's phone."),
     ],
 };
@@ -920,9 +922,12 @@ pub fn advertise(
 ) -> Vec<NativeToolDefinition> {
     if role != SeatRole::Desk
         && let Some(send) = internal.iter_mut().find(|d| d.name == "send_agent_message")
-        && let Some(reply_to) = send.input_schema.pointer_mut("/properties/reply_to")
+        && let Some(props) = send.input_schema.get_mut("properties").and_then(Value::as_object_mut)
     {
-        reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
+        props.remove("question_task");
+        if let Some(reply_to) = props.get_mut("reply_to") {
+            reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
+        }
     }
     let by_name: HashMap<&str, &NativeToolDefinition> =
         internal.iter().map(|d| (d.name.as_str(), d)).collect();
