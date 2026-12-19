@@ -859,10 +859,16 @@ pub(crate) fn desk_events_envelope(
     if events.iter().any(awaits_user_reply) {
         envelope = envelope.child("note", USER_WAITING_NOTE);
     }
+    if events
+        .iter()
+        .any(|e| e.kind == "group" && awaits_user_reply(e))
+    {
+        envelope = envelope.child("reply_style", super::groups::GROUP_REPLY_NOTE);
+    }
     if events.iter().any(|e| e.kind == "task_report") {
         envelope = envelope.child(
             "note",
-            "A task report is evidence, not a chat draft. If the requester needs an update, use its reply_thread. Lead with what changed, what still matters or what they need to do; use a short labeled link for proof instead of copying the report.",
+            "A task report is evidence, not a chat draft. Only update reply_thread if there's news for the requester. Say what's ready or what they need to do, in one message. Link the result by name. If you or another agent already shared the outcome there, don't send it again. Leave implementation and build details on the task unless asked.",
         );
     }
     for (thread, line) in rosters {
@@ -1024,13 +1030,17 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 .map(|e| e.id.as_str())
                 .chain(held_findings.iter().map(String::as_str))
                 .collect();
+            let (direction, context) = super::groups::desk_group_turn(&d.store, &batch.events);
+            if let Some(context) = context {
+                envelope =
+                    crate::envelope::insert_before_child(&envelope, "event", &context.render());
+            }
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
             if !now_state.is_empty() {
                 envelope = format!("{now_state}\n{envelope}");
             }
             let user_waiting = batch.events.iter().any(awaits_user_reply);
-            let direction = super::groups::desk_batch_human_direction(&d.store, &batch.events);
             deliver_by_urgency_with_direction(
                 d,
                 &session,
