@@ -12,6 +12,8 @@ pub struct AttachmentInput {
     pub path: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub voice_note: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct Attachment {
     pub name: String,
     pub kind: String,
     pub mime: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_note: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
 }
@@ -93,6 +97,7 @@ fn describe(path: &str, name: Option<&str>, image_marker: bool) -> Attachment {
         name,
         kind: kind.to_string(),
         mime: mime.to_string(),
+        voice_note: false,
         size: std::fs::metadata(path)
             .ok()
             .filter(|m| m.is_file())
@@ -131,12 +136,23 @@ pub fn marker(attachment: &Attachment) -> String {
             "[attached image — {label}call view_image on this exact path to see it: {}]",
             attachment.path
         )
+    } else if attachment.voice_note && attachment.kind == "audio" {
+        format!(
+            "[attached file — {label}recorded voice note: {}]",
+            attachment.path
+        )
     } else {
         format!(
             "[attached file — {label}read it at this exact path: {}]",
             attachment.path
         )
     }
+}
+
+fn recorded_marker(description: Option<&str>) -> bool {
+    description
+        .and_then(|s| s.rsplit("; ").next())
+        .is_some_and(|s| s.trim().trim_end_matches(':') == "recorded voice note")
 }
 
 pub fn parse(text: &str) -> Vec<Attachment> {
@@ -150,7 +166,10 @@ pub fn parse(text: &str) -> Vec<Attachment> {
                 .get(2)
                 .and_then(|d| d.as_str().split_once("; "))
                 .map(|(name, _)| name);
-            describe(caps[3].trim(), name, &caps[1] == "image")
+            let mut attachment = describe(caps[3].trim(), name, &caps[1] == "image");
+            attachment.voice_note =
+                attachment.kind == "audio" && recorded_marker(caps.get(2).map(|m| m.as_str()));
+            attachment
         })
         .collect()
 }
@@ -169,7 +188,12 @@ pub fn resolve(inputs: &[AttachmentInput]) -> Result<Vec<Attachment>, String> {
             if !Path::new(path).is_file() {
                 return Err(format!("attachment not found: {path}"));
             }
-            Ok(describe(path, input.name.as_deref(), false))
+            let mut file = describe(path, input.name.as_deref(), false);
+            if input.voice_note && file.kind != "audio" {
+                return Err("a recorded voice note must be an audio attachment".into());
+            }
+            file.voice_note = input.voice_note;
+            Ok(file)
         })
         .collect()
 }
@@ -186,6 +210,90 @@ pub fn with_markers(body: &str, attachments: &[Attachment]) -> String {
         out.push_str(&marker(attachment));
     }
     out
+}
+
+// A recording and its matching transcript describe a single attachment.
+// The stored wire format stays unchanged for history, playback and forwarding.
+pub struct AudioView<'a> {
+    caption: &'a str,
+    marker: &'a str,
+    origin: &'static str,
+    transcript: Option<&'a str>,
+    recorded: bool,
+    tail: &'a str,
+}
+
+pub fn audio_view(body: &str) -> Option<AudioView<'_>> {
+    if !body.contains("[attached file") {
+        return None;
+    }
+    let (marker, path, recorded) = body.lines().find_map(|line| {
+        let line = line.trim();
+        let caps = MARKER.captures(line)?;
+        if caps.get(0)?.as_str() != line || &caps[1] != "file" {
+            return None;
+        }
+        let path = caps.get(3)?.as_str().trim();
+        if !mime_for(path).starts_with("audio/") {
+            return None;
+        }
+        let recorded = recorded_marker(caps.get(2).map(|m| m.as_str()));
+        Some((line, path, recorded))
+    })?;
+    let (caption, tail) = body.split_once(marker)?;
+    let tail = tail.trim();
+    let header = format!("[Audio transcript for {path}]");
+    let transcript = tail
+        .split_once('\n')
+        .filter(|(line, _)| line.trim_end_matches('\r') == header)
+        .map(|(_, text)| text.trim());
+    Some(AudioView {
+        caption: caption.trim(),
+        marker,
+        origin: if recorded {
+            "Voice note"
+        } else {
+            "Audio attachment"
+        },
+        transcript,
+        recorded,
+        tail,
+    })
+}
+
+impl AudioView<'_> {
+    pub fn excerpt(&self) -> String {
+        match self.transcript {
+            Some("") | Some("(no speech detected)") => {
+                format!("{}: no speech detected", self.origin)
+            }
+            Some(words) => format!("{} transcript: {words}", self.origin),
+            None => format!("{} (no matching transcript included)", self.origin),
+        }
+    }
+}
+
+pub fn model_audio(body: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some(a) = audio_view(body) else {
+        return Cow::Borrowed(body);
+    };
+    if a.transcript.is_none() && (!a.recorded || !a.tail.is_empty()) {
+        return Cow::Borrowed(body);
+    }
+    let mut out = String::new();
+    if !a.caption.is_empty() {
+        out.push_str(a.caption);
+        out.push_str("\n\n");
+    }
+    out.push_str(&a.excerpt());
+    out.push_str(if a.transcript.is_some() {
+        "\nSource of this transcript: "
+    } else {
+        "\nSource: "
+    });
+    out.push_str(a.marker);
+    Cow::Owned(out)
 }
 
 /// `text` on one line with at most `max` characters of prose, `ellipsis` marking
@@ -285,6 +393,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_matching_transcript_is_spoken_content() {
+        let raw = "[attached file — read it at this exact path: /upload/music.m4a]";
+        let legacy =
+            format!("caption\n{raw}\n\n[Audio transcript for /upload/music.m4a]\nSome words");
+        let shown = model_audio(&legacy);
+        assert!(shown.starts_with(
+            "caption\n\nAudio attachment transcript: Some words\nSource of this transcript:"
+        ));
+        assert_eq!(shown.matches("Some words").count(), 1);
+        assert_eq!(shown.matches(raw).count(), 1);
+        let other = legacy.replace(
+            "transcript for /upload/music",
+            "transcript for /upload/other",
+        );
+        assert_eq!(model_audio(&other), other);
+        let silence = legacy.replace("Some words", "(no speech detected)");
+        assert!(model_audio(&silence).contains("Audio attachment: no speech detected"));
+        let unavailable = format!("{raw}\n\n[Audio transcription unavailable: disabled]");
+        assert_eq!(model_audio(&unavailable), unavailable);
+        let note = "[attached file — recorded voice note: /upload/recorded.m4a]";
+        assert!(model_audio(note).contains("no matching transcript included"));
+    }
+
+    #[test]
     fn send_and_read_round_trip() {
         let dir = std::env::temp_dir().join(format!("attach-rt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -293,6 +425,7 @@ mod tests {
         let input = AttachmentInput {
             path: image.to_string_lossy().into_owned(),
             name: Some("Screen: shot [1].png".into()),
+            voice_note: false,
         };
         let resolved = resolve(&[input.clone()]).unwrap();
         let body = with_markers("look", &resolved);
@@ -315,6 +448,16 @@ mod tests {
         assert_eq!(payload["attachments"][0]["kind"], "audio");
         assert_eq!(payload["attachments"][0]["name"], "note.m4a");
 
+        let recorded: AttachmentInput = serde_json::from_value(serde_json::json!({
+            "path": audio, "name":"take.m4a", "voice_note":true
+        }))
+        .unwrap();
+        let row = with_markers("", &resolve(&[recorded]).unwrap());
+        assert!(row.contains("recorded voice note"), "{row}");
+        let mut sent = serde_json::json!({"body": row});
+        stamp(&mut sent);
+        assert_eq!(sent["attachments"][0]["voice_note"], true);
+        assert!(payload["attachments"][0].get("voice_note").is_none());
         let two = [input.clone(), input];
         assert!(resolve(&two).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

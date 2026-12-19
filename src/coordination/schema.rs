@@ -286,6 +286,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              retry_at TEXT,
              -- Set on a question or blocker until the recipient replies on the thread.
              awaiting_reply TEXT,
+             -- Private receipt for a question withdrawn by its author, never a human answer.
+             question_closure_json TEXT,
              nagged_at TEXT,
              nag_count INTEGER NOT NULL DEFAULT 0,
              -- A group wake closed without reaching the agent (moot or snoozed).
