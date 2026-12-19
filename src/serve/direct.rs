@@ -95,6 +95,12 @@ pub(super) fn with_history(
     )
 }
 
+/// The relay marks a managed worker's attempted human post. It arrived privately at
+/// the desk; neither text in the body nor a public human message marks a relay.
+fn private_worker_suggestion(event: &crate::coordination::types::CoordinationEvent) -> bool {
+    event.actor_kind == "session" && event.payload["for_user"].as_bool() == Some(true)
+}
+
 fn direct_message_envelope(
     event: &crate::coordination::types::CoordinationEvent,
     history: &[crate::coordination::types::CoordinationEvent],
@@ -183,22 +189,28 @@ fn direct_message_envelope(
             },
         );
     }
-    let who = if event.actor_kind == "human" {
-        "The user"
+    if private_worker_suggestion(event) {
+        // The recipient is the desk, not an audience chosen by the worker.
+        envelope = envelope.child("reply_style", crate::prompts::REPORT_REPLY);
     } else {
-        "A colleague"
-    };
-    let answer = if reply_to == "human" {
-        "message.send to `human` replies; plain reply text is not delivered."
-    } else {
-        "message.send to `reply_to` replies; that is where they are reading."
-    };
-    envelope = envelope.child(
-        "note",
-        format!(
-            "{who} wrote directly; this is not a turn in your own conversation. {answer} Recent history only; read.agent has more."
-        ),
-    );
+        let who = if event.actor_kind == "human" {
+            "The user"
+        } else {
+            "A colleague"
+        };
+        let answer = if reply_to == "human" {
+            "message.send to `human` replies; plain reply text is not delivered."
+        } else {
+            "message.send to `reply_to` replies; that is where they are reading."
+        };
+        envelope = envelope.child(
+            "note",
+            format!("{who} wrote directly; this is not a turn in your own conversation. {answer} Recent history only; read.agent has more."),
+        );
+        if event.actor_kind == "human" {
+            envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
+        }
+    }
     with_history(envelope, history).child("body", body).render()
 }
 
@@ -1022,19 +1034,15 @@ pub(crate) fn desk_events_envelope(
     let mut envelope =
         crate::envelope::Envelope::new("desk_events").attr("count", events.len().to_string());
     if events.iter().any(awaits_user_reply) {
-        envelope = envelope.child("note", USER_WAITING_NOTE);
+        envelope = envelope
+            .child("note", USER_WAITING_NOTE)
+            .child("reply_style", crate::prompts::CHAT_REPLY);
     }
     if events
         .iter()
-        .any(|e| e.kind == "group" && awaits_user_reply(e))
+        .any(|e| e.kind == "task_report" || e.payload["worker_suggestion"].as_bool() == Some(true))
     {
-        envelope = envelope.child("reply_style", super::groups::GROUP_REPLY_NOTE);
-    }
-    if events.iter().any(|e| e.kind == "task_report") {
-        envelope = envelope.child(
-            "note",
-            "A task report is evidence, not a chat draft. Only update reply_thread if there's news for the requester. Say what's ready or what they need to do, in one message. Link the result by name. If you or another agent already shared the outcome there, don't send it again. Leave implementation and build details on the task unless asked.",
-        );
+        envelope = envelope.child("note", crate::prompts::REPORT_REPLY);
     }
     for (thread, line) in rosters {
         envelope = envelope.child_with("roster", &[("group", thread.as_str())], line);
@@ -2480,6 +2488,7 @@ fn enqueue_direct_for_desk(
                 field("text"),
             )
         }
+        None if private_worker_suggestion(event) => format!("Private worker update (not delivered): {body}"),
         None => body.to_string(),
     };
     let mut awaits_reply = false;
@@ -2531,6 +2540,8 @@ fn enqueue_direct_for_desk(
         "from": format!("{}:{}", event.actor_kind, event.actor_id),
         "thread_id": event.thread_id,
     });
+    // Always replace this per-message flag when a private DM row is coalesced.
+    payload["worker_suggestion"] = serde_json::json!(private_worker_suggestion(event));
     payload["open_thread_owner"] = serde_json::json!(agent_id);
     if awaits_reply {
         payload["awaits_reply"] = serde_json::json!(true);
@@ -4355,6 +4366,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_attempt_to_message_user_is_private_input_on_the_desk_wake() {
+        use crate::tools::{Tool, ToolContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let store = crate::store::Store::open_cached(&path).unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        let worker = "test-build-worker";
+        store
+            .import_session(
+                worker,
+                "wk",
+                &crate::harness::HarnessState::blank("/tmp", None),
+                &Default::default(),
+            )
+            .unwrap();
+        store
+            .set_session_role(worker, "standard", Some("a"))
+            .unwrap();
+        store.set_session_managed_by(worker, "agent").unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id(worker)
+            .with_store_path(path);
+        // The internal evidence remains available for follow-up questions, not implicitly posted.
+        let evidence =
+            "Healthy after restart. Build unchanged. PID 42. APK not tested on a phone.";
+        crate::coordination_tools::SendAgentMessage
+            .execute(
+                &ctx,
+                json!({"to":"human", "body":evidence, "kind":"result"}),
+            )
+            .await
+            .unwrap();
+        let private = crate::coordination::direct_thread_id(("session", worker), ("agent", "a"));
+        let relay = store
+            .recent_direct_thread_events(&private, 4)
+            .unwrap()
+            .pop()
+            .unwrap();
+        super::enqueue_direct_for_desk(&store, "a", &relay).unwrap();
+        let events = store.list_open_desk_events("a", 10).unwrap();
+        let wake = super::desk_events_envelope(&events, &[]);
+        assert!(
+            wake.contains(crate::prompts::REPORT_REPLY) && wake.contains(evidence),
+            "{wake}"
+        );
+        let public = crate::coordination::direct_thread_id(("human", "local"), ("agent", "a"));
+        assert!(
+            store
+                .recent_direct_thread_events(&public, 4)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Ordinary coordination in the same coalesced thread must not inherit the last
+        // message's relay flag. The next question is for the worker, not a public update.
+        let peer = store
+            .send_direct_message(
+                ("session", worker),
+                ("agent", "a"),
+                "Which fixture?",
+                "ordinary",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        super::enqueue_direct_for_desk(&store, "a", &peer).unwrap();
+        let events = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!super::desk_events_envelope(&events, &[]).contains(crate::prompts::REPORT_REPLY));
+    }
+
+    #[tokio::test]
     async fn plan_finding_waits_for_owning_desk_and_never_posts_to_the_chat() {
         use crate::coordination::desk_inbox::NewDeskEvent;
         use crate::harness::{HarnessState, HarnessStatus};
@@ -5356,8 +5440,23 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ping_res.value["data"]["ping"], "disabled");
+        assert_eq!(ping_res.value["data"]["ping"], "chat");
+        assert_eq!(ping_res.value["data"]["reason"], "disabled");
         assert_eq!(ping_res.value["data"]["used"], json!(["chat"]));
+        let quiet_res = crate::mission_tools::PingUser
+            .execute(
+                &ctx,
+                json!({"title":"Progress","message":"Still working.","kind":"update"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quiet_res.value["data"]["ping"], "not_sent");
+        assert_eq!(quiet_res.value["data"]["used"], json!([]));
+        assert_eq!(quiet_res.value["data"]["held"], json!([]));
+        assert_eq!(
+            quiet_res.value["data"]["note"],
+            "No message or phone notification was sent."
+        );
         while let Ok(ev) = dev_rx.try_recv() {
             assert!(
                 !(ev["kind"] == "ping" && ev["agent"] == agent_id),

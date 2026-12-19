@@ -1064,7 +1064,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Chat: post one result once. Answer first. Let prose wrap. Use a blank line for a separate point, real line breaks for lists, and a labeled link to the result. Keep unrequested build details on the task.";
+pub(crate) const POST_BODY: &str = "Chat: answer the latest ask in your own words. Link or attach the result once. Add a caveat only if it changes what the reader can do or trust. Keep unasked-for proof on the ticket.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
@@ -3031,10 +3031,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            format!(
-                "a session you manage presented this. To show it to the user, put {} on its own line in your message.send; it renders as a card.",
-                crate::artifacts::markdown_link(session, &artifact.title, &artifact.id, version)
-            ),
+            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, bind and share its exact session, id and version with request_id. The card is the delivery; don't announce it again.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -3198,7 +3195,7 @@ fn share_canvas(
             .attr("session", session)
             .attr("canvas", canvas_id)
             .child("link", link)
-            .child("note", format!("a session you manage shared this canvas. present.share path={link} to=human posts it in your chat."))
+            .child("note", "Available in the worker session, not delivered to the requester. If wanted, use present.share with the canvas link in the original chat.")
             .render();
         crate::coordination::origin::tell_managing_desk(
             &db,
@@ -3212,7 +3209,7 @@ fn share_canvas(
             "desk": desk,
             "canvas": card,
             "link": link,
-            "note": "your desk shares it with the user in its chat",
+            "note": "available to your desk, not delivered to the requester",
         })));
     }
     let about_task = session_task(ctx, session).map(|(id, _)| id);
@@ -3366,14 +3363,14 @@ impl Tool for ShareArtifactTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "share_artifact".into(),
-            description: "Share an artifact (`artifact_id`), file (`path`, optional `title`) or canvas (`path` = `canvas:<id>`) with `human`, agent id, `group:<id>`, or `channel:<id>` (`channel:chat`/`channel:push`).".into(),
+            description: "Share a file, artifact or canvas once in the requested chat. The card is delivery.".into(),
             input_schema: schema(
                 json!({
                     "artifact_id": {"type": "string"},
-                    "path": {"type": "string"},
-                    "title": {"type": "string"},
+                    "path": {"type": "string", "description":"File path or canvas:<id>."},
+                    "title": {"type": "string", "description":"Reader-facing card label, e.g. Latest Android APK."},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
-                    "note": {"type": "string"},
+                    "note": {"type": "string", "description":"Optional description. Put any essential caveat in the chat reply."},
                     "session": {"type": "string"},
                     "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
                     "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
@@ -3477,6 +3474,10 @@ impl Tool for ShareArtifactTool {
         if let Some(version) = args.version {
             artifact.versions.retain(|v| v.n == version);
         }
+        // title labels this share, not the underlying artifact or its selected version.
+        if let Some(title) = title {
+            artifact.title = title.to_owned();
+        }
         let artifact_payload =
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
@@ -3547,7 +3548,7 @@ impl Tool for ShareArtifactTool {
             return Ok(ToolResult::success(json!({
                 "to": "desk",
                 "artifact": artifact_payload,
-                "note": "your desk shares it with the user in its chat",
+                "note": "available to your desk, not delivered to the requester",
             })));
         }
         let about_task = session_task(ctx, session).map(|(id, _)| id);
@@ -6291,30 +6292,48 @@ mod tests {
             .is_err()
         );
 
+        let worker = format!("build-{}", Uuid::new_v4());
+        db.import_session(
+            &worker,
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        db.set_session_managed_by(&worker, "agent").unwrap();
+        db.set_session_role(&worker, "standard", Some(&owner))
+            .unwrap();
         let apk = dir.path().join("test.apk");
         std::fs::write(&apk, "test fixture, not an actual build").unwrap();
-        let built =
-            crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
-        let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
-            "request_id":request, "note":"The APK is ready."});
+        let source_title = "Snippet Android main@abc1234 arm64";
+        let built = crate::artifacts::present(&worker, &apk, Some(source_title), None, None).unwrap();
+        mirror_origin_artifact(&context(dir.path(), &worker), &worker, &built.artifact);
+        // The worker notice is private. An actual share in the original group is still owed.
+        let internal = crate::coordination::direct_thread_id(("session", &worker), ("agent", &owner));
+        let notice = db.direct_thread_events(&internal, 0, 10).unwrap();
+        assert_eq!(notice.len(), 1);
+        assert_eq!(notice[0].payload["artifact"]["title"], source_title);
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        let send = json!({"to":group.id, "session":worker, "artifact_id":built.artifact.id,
+            "title":"Latest Android APK", "version":built.version, "request_id":request});
         // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
         assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
         let selection = OpenThreadUpdate.execute(&ctx, json!({
-            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_version":built.version
+            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_session":worker, "artifact_version":built.version
         })).await.unwrap();
         assert_eq!(selection.value["status"], "success", "{}", selection.value);
         let other = dir.path().join("notes.txt");
         std::fs::write(&other, "a real but different deliverable").unwrap();
-        let other = crate::artifacts::present(&session, &other, Some("Notes"), None, None).unwrap();
+        let other = crate::artifacts::present(&worker, &other, Some("Notes"), None, None).unwrap();
         let mut wrong_file = send.clone();
         wrong_file["artifact_id"] = json!(other.artifact.id);
         wrong_file["version"] = json!(other.version);
         assert!(ShareArtifactTool.execute(&ctx, wrong_file).await.is_err());
         std::fs::write(&apk, "another real APK version").unwrap();
         let later = crate::artifacts::present(
-            &session,
+            &worker,
             &apk,
-            Some("Android APK"),
+            Some(source_title),
             Some(&built.artifact.id),
             None,
         )
@@ -6360,7 +6379,13 @@ mod tests {
             .unwrap();
 
         let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
-        let replay = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        let mut retry = send.clone();
+        retry["title"] = json!("A different display label");
+        let replay = ShareArtifactTool.execute(&ctx, retry).await.unwrap();
+        assert_eq!(
+            replay.value["data"]["artifact"]["title"],
+            "Latest Android APK"
+        );
         assert_eq!(replay.value["data"]["link_refreshed"], false);
         assert_eq!(first.value["data"]["request_closed"], true);
         assert_eq!(replay.value["data"]["replayed"], true);
@@ -6391,6 +6416,16 @@ mod tests {
             events[1].payload["artifact"]["url"],
             repaired.value["data"]["artifact"]["url"]
         );
+        assert_eq!(events[1].payload["artifact"]["title"], "Latest Android APK");
+        assert_eq!(events[1].payload["body"], "Latest Android APK");
+        assert_eq!(events[1].payload["artifact"]["session"], worker);
+        assert_eq!(events[1].payload["artifact"]["id"], built.artifact.id);
+        assert_eq!(
+            crate::artifacts::get(&worker, &built.artifact.id)
+                .unwrap()
+                .title,
+            source_title
+        );
         assert_eq!(events[1].payload["artifact"]["version"], built.version);
         assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
         let done = db
@@ -6401,7 +6436,7 @@ mod tests {
             done.settled_link.as_deref(),
             first.value["data"]["event_id"].as_str()
         );
-        crate::artifacts::delete_session(&session);
+        crate::artifacts::delete_session(&worker);
     }
 
     #[tokio::test]

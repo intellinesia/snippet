@@ -106,7 +106,7 @@ impl CodingHarness {
                                 "artifact_id": presented.artifact.id,
                                 "version": presented.version,
                                 "link": crate::artifacts::markdown_link(&session, &presented.artifact.title, &presented.artifact.id, presented.version),
-                                "note": "unchanged since the version the user already has, so nothing new was shown",
+                                "note": "unchanged from the version already presented in this session",
                                 "broken_references": presented.broken,
                             }}),
                             MetaControl::Continue,
@@ -139,8 +139,8 @@ impl CodingHarness {
                                         json!("Some files this page uses can't load from the artifact. Fix each broken reference and present it again with this artifact_id.")
                                     },
                                     "note": match display.as_deref() {
-                                        Some("inline") => "rendered inline in the conversation; present again with this artifact_id to add a version",
-                                        _ => "shown to the user as an artifact; present again with this artifact_id to add a version",
+                                        Some("inline") => "rendered inline in this session; present again with this artifact_id to add a version",
+                                        _ => "presented in this session; present again with this artifact_id to add a version",
                                     },
                                 }}),
                                 MetaControl::Continue,
@@ -164,7 +164,7 @@ impl CodingHarness {
                     return (
                         json!({"schema_version": 1, "status": "success", "data": {
                             "presented": shown,
-                            "note": "already shown to the user this turn",
+                            "note": "already presented in this session this turn",
                         }}),
                         MetaControl::Continue,
                     );
@@ -180,10 +180,10 @@ impl CodingHarness {
                 });
                 let note = if shared >= 10 {
                     format!(
-                        "shown to the user; that's {shared} files this turn. For a batch, write them into one folder and present the folder: it becomes one collection with a download-all"
+                        "presented {shared} files in this session this turn. For a batch, write them into one folder and present the folder: it becomes one collection with a download-all"
                     )
                 } else {
-                    "shown to the user as a file they can open or download; continue your turn as usual".to_string()
+                    "file available in this session".to_string()
                 };
                 (
                     json!({"schema_version": 1, "status": "success", "data": {

@@ -471,10 +471,6 @@ enum GroupWakeKind {
     Peer,
 }
 
-// Delivered on the turn that writes the reply, including to already-running desks.
-// Routing and evidence remain available, but neither is a draft for the group.
-pub(super) const GROUP_REPLY_NOTE: &str = "Reply to the latest message, not the whole rollout. Lead with the answer or a labeled link to the result. Keep one result in one message. A short paragraph is usually enough. Use a blank line for a separate action or material caveat. Keep build details on the task unless asked. Don't repeat the result in a second summary.";
-
 fn group_message_envelope(
     event: &crate::coordination::types::CoordinationEvent,
     title: &str,
@@ -551,7 +547,7 @@ fn group_message_envelope(
         format!("{note} Recent history only; use read.thread for more."),
     );
     if reply_expected && replies.is_empty() && group_human_body(event).is_some() {
-        envelope = envelope.child("reply_style", GROUP_REPLY_NOTE);
+        envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
     }
     envelope = super::direct::with_history(envelope, history).child("body", body);
     let mut answered = String::new();
@@ -589,7 +585,7 @@ fn group_unanswered_envelope(
         .attr("waiting_minutes", waiting_minutes.to_string())
         .child(
             "note",
-            "nobody in the group has answered this post and you lead the group. message.group (op: post, in_reply_to this event) answers it.",
+            "Nobody has answered this group post yet. Use message.group (op: post) with in_reply_to set to this exact event ID. Use reply_stage=answer for the final result, or reply_stage=status or reply_stage=clarification while it is still owed.",
         )
         .child("body", body)
         .render()
@@ -1713,6 +1709,38 @@ mod tests {
         let peer = group_message_envelope(&reply, "t", GroupWakeKind::Peer, &[], &[], &[], None);
         assert!(peer.contains("reply_expected=\"false\""));
         assert!(peer.contains("not asked to answer"));
+    }
+
+    #[test]
+    fn unanswered_group_wake_names_the_exact_post_and_valid_tool_stages() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let group = db
+            .create_group("Build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap();
+        let post = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Check the build",
+                &[],
+                None,
+                "build",
+                T0,
+            )
+            .unwrap();
+        let wake = group_unanswered_envelope(&post, 5);
+        assert_eq!(
+            crate::envelope::attr(&wake, "event_id").as_deref(),
+            Some(post.event_id.as_str())
+        );
+        for instruction in [
+            "in_reply_to set to this exact event ID",
+            "reply_stage=answer",
+            "reply_stage=status",
+            "reply_stage=clarification",
+        ] {
+            assert!(wake.contains(instruction), "{wake}");
+        }
     }
 
     #[test]
