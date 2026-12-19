@@ -546,7 +546,8 @@ fn group_message_envelope(
         "note",
         format!("{note} Recent history only; use read.thread for more."),
     );
-    envelope = super::direct::with_history(envelope, history).child("body", body);
+    envelope = super::direct::with_history(envelope, history)
+        .child("body", crate::attachments::model_audio(body));
     let mut answered = String::new();
     for reply in replies {
         let text = reply
@@ -857,6 +858,7 @@ async fn deliver_group(
             GroupWakeKind::Asked => 25,
             GroupWakeKind::Peer | GroupWakeKind::Optional => 10,
         };
+        let body = crate::attachments::model_audio(body);
         let summary = if let Some(reaction) = event
             .payload
             .get("reaction")
