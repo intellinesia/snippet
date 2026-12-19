@@ -1064,10 +1064,10 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Chat: answer the latest ask in your own words. Link or attach the result once. Add a caveat only if it changes what the reader can do or trust. Keep unasked-for proof on the ticket.";
+pub(crate) const POST_BODY: &str = "Answer the latest ask in your own words. Link the result once; mention material caveats. Keep proof on the ticket.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
-    "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
+    "Exact same-chat message ID for an answer or reaction.";
 pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
 #[async_trait]
 impl Tool for SendAgentMessage {
@@ -1084,7 +1084,7 @@ impl Tool for SendAgentMessage {
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
-                    "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
+                    "forward":{"type":"string","description":"Quote this message ID above the body (1,500 chars; attachments kept)."},
                     "question_task":{"type":"string","description":"Desk question to human only: id of your open task this answer would unblock."},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
@@ -1929,7 +1929,7 @@ impl Tool for PostTaskCoordination {
                 json!({
                     "task_id": {"type": "string", "description": "The task ID on the task board"},
                     "body": {"type": "string", "description": format!("Task-room chat: name the next action or decision and link evidence when useful. {POST_BODY}")},
-                    "to": {"type": "array", "items": {"type": "string"}, "description": "The agents this needs an answer or action from; only they are woken. Everyone on the task can still read it. Omit it to reach whoever holds the turn."},
+                    "to": {"type": "array", "items": {"type": "string"}, "description": "Only these agents wake; all members can read. Omit for the turn holder."},
                     "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"], "description": "optional"},
                     "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"}
                 }),
@@ -2759,6 +2759,7 @@ impl Tool for GroupThread {
                     "body": {"type": "string", "description": POST_BODY},
                     "mentions": {"type": "array", "items": {"type": "string"}},
                     "in_reply_to": {"type": "string"},
+                    "reply_stage": {"type":"string", "enum":["status","clarification","answer"], "description":"Only answer settles the ask. Omit for reactions."},
                     "choices": {"type": "array", "items": {"type": "string"}},
                     "reaction": {"type": "string"},
                     "after_sequence": {"type": "integer"},
@@ -2878,6 +2879,9 @@ impl Tool for GroupThread {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                 {
+                    if arguments.get("reply_stage").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::msg("a reaction cannot include reply_stage"));
+                    }
                     if arguments.get("choices").is_some_and(|v| !v.is_null()) {
                         return Err(ToolError::msg("a reaction cannot include `choices`"));
                     }
@@ -2905,7 +2909,31 @@ impl Tool for GroupThread {
                 check_body_newlines(body)?;
                 let choices = parse_group_choices(&arguments)?;
                 let mentions = string_list(&arguments, "mentions");
-                let extra = choices.map(|c| json!({ "choices": c }));
+                let stage = arguments.get("reply_stage").filter(|v| !v.is_null());
+                let mut extra = serde_json::Map::new();
+                match (in_reply_to, stage.and_then(Value::as_str)) {
+                    (Some(_), Some(s @ ("status" | "clarification" | "answer"))) => {
+                        if s == "answer" && choices.is_some() {
+                            return Err(ToolError::msg(
+                                "a choice question is a clarification, not a final answer",
+                            ));
+                        }
+                        extra.insert("reply_stage".into(), json!(s));
+                    }
+                    (Some(_), None) if choices.is_some() => {
+                        extra.insert("reply_stage".into(), json!("clarification"));
+                    }
+                    (None, None) if stage.is_none() => {}
+                    _ => {
+                        return Err(ToolError::msg(
+                            "For a threaded message pass in_reply_to and reply_stage: status, clarification or answer.",
+                        ));
+                    }
+                }
+                if let Some(c) = choices {
+                    extra.insert("choices".into(), json!(c));
+                }
+                let extra = (!extra.is_empty()).then_some(Value::Object(extra));
                 let event = db
                     .post_group_message_ex(
                         thread_id,
@@ -6365,6 +6393,8 @@ mod tests {
             first.value["data"]["event_id"],
             replay.value["data"]["event_id"]
         );
+        assert!(db.group_post_answered(&origin).unwrap());
+        assert_eq!(db.group_post_replies(&origin.event_id).unwrap().len(), 1);
         // Synthetic expiry: the original card no longer resolves, but the
         // exact selected file is still present. A retry repairs the same card.
         let event_id = first.value["data"]["event_id"].as_str().unwrap();
@@ -7182,6 +7212,7 @@ mod tests {
                     "thread_id": group.id,
                     "body": update,
                     "in_reply_to": &seed_id,
+                    "reply_stage":"answer",
                 }),
             )
             .await

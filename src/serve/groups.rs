@@ -538,7 +538,7 @@ fn group_message_envelope(
     } else if !replies.is_empty() {
         "this post has already been answered (replies below). message.group (op: post) reaches the group; plain text is visible only in this session."
     } else if reply_expected {
-        "this post is waiting on the group. message.group (op: post) with in_reply_to set to the event answers it; plain text is visible only in this session. Other members may be answering the same post."
+        "This post is waiting on the group. Use message.group (op: post) with in_reply_to set to this event. reply_stage=status or clarification leaves it owed; answer delivers the result. Plain text stays in this session."
     } else {
         "a member posted this to the group. message.group (op: post) reaches the group; plain text is visible only in this session. Other members may be answering the same post."
     };
@@ -586,9 +586,9 @@ fn group_unanswered_envelope(
         .attr("waiting_minutes", waiting_minutes.to_string())
         .child(
             "note",
-            "nobody in the group has answered this post and you lead the group. message.group (op: post, in_reply_to this event) answers it.",
+            "Nobody has answered this group post yet. Use message.group (op: post) with in_reply_to set to this exact event ID. Use reply_stage=answer for the final result, or reply_stage=status or reply_stage=clarification while it is still owed.",
         )
-        .child("body", body)
+        .child("body", crate::attachments::model_audio(body))
         .render()
 }
 
@@ -1085,10 +1085,7 @@ async fn check_round_failovers(d: &Shared) {
         let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
             continue;
         };
-        if d.store
-            .has_agent_reply_after(&round.thread_id, post.sequence)
-            .unwrap_or(false)
-        {
+        if d.store.group_post_answered(&post).unwrap_or(false) {
             continue;
         }
         let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;
@@ -1763,6 +1760,38 @@ mod tests {
         );
         assert_eq!(env.matches("Please check the preview.").count(), 1);
         assert_eq!(env.matches(marker).count(), 1);
+    }
+
+    #[test]
+    fn unanswered_group_wake_names_the_exact_post_and_valid_tool_stages() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let group = db
+            .create_group("Build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap();
+        let post = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Check the build",
+                &[],
+                None,
+                "build",
+                T0,
+            )
+            .unwrap();
+        let wake = group_unanswered_envelope(&post, 5);
+        assert_eq!(
+            crate::envelope::attr(&wake, "event_id").as_deref(),
+            Some(post.event_id.as_str())
+        );
+        for instruction in [
+            "in_reply_to set to this exact event ID",
+            "reply_stage=answer",
+            "reply_stage=status",
+            "reply_stage=clarification",
+        ] {
+            assert!(wake.contains(instruction), "{wake}");
+        }
     }
 
     #[test]
