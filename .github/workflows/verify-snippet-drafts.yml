@@ -15,12 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - pr: 343
-            ref: a726ce0df14f60174bde03ff1e7685b25e4b867a
-          - pr: 347
-            ref: e1757a2ca4c84496e77e87be466ae1a57c7f4f81
-          - pr: 348
-            ref: 479d3daf4ca4cddb48e3274e07324e3493031bee
+          - pr: 349
+            ref: e6c86af6cc150fb0de2ee5850afa7833435faf59
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,7 +24,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check against the current main snapshot
-        run: git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff e318332c391da9cfef3da29c6105a38e9d55f231
+        run: git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff 88bc37d6e53ca0d12a275eca36740a8bee9eff18
       - name: Install Linux build deps
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - uses: dtolnay/rust-toolchain@stable
