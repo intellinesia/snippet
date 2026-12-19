@@ -831,7 +831,7 @@ mod tests {
             "Edit cut".into(),
             "Choose cut".into(),
             vec![],
-            crate::coordination::tasks::HandoffMode::Resume,
+            crate::coordination::HandoffMode::Resume,
             "agent",
             "scout",
             at.into(),
