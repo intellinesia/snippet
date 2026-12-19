@@ -278,7 +278,7 @@ pub fn save(store: &Store, agent_id: &str, reach: &Reach) -> Result<(), StoreErr
     })
 }
 
-pub fn decide(reach: &Reach, kind: Kind, quiet: bool, on_call: bool, urgent: bool) -> Decision {
+fn select_policy(reach: &Reach, kind: Kind, quiet: bool, on_call: bool, urgent: bool) -> Decision {
     let mut used = Vec::new();
     let mut held = Vec::new();
     let mut reason: Option<&'static str> = None;
@@ -309,16 +309,72 @@ pub fn decide(reach: &Reach, kind: Kind, quiet: bool, on_call: bool, urgent: boo
         }
     }
 
-    if used.is_empty() {
-        held.retain(|&c| c != Channel::Chat);
-        used.push(Channel::Chat);
-    }
-
     Decision {
         used,
         held,
         reason: reason.unwrap_or("policy"),
     }
+}
+
+pub fn decide(reach: &Reach, kind: Kind, quiet: bool, on_call: bool, urgent: bool) -> Decision {
+    let mut plan = select_policy(reach, kind, quiet, on_call, urgent);
+    if plan.used.is_empty() {
+        plan.held.retain(|&c| c != Channel::Chat);
+        plan.used.push(Channel::Chat);
+    }
+    plan
+}
+
+fn automatic_reach_plan(
+    reach: &Reach,
+    kind: Kind,
+    quiet: bool,
+    on_call: bool,
+    urgent: bool,
+) -> Decision {
+    // Empty policy is a deliberate "don't notify", not a missing delivery.
+    if reach.policy.get(&kind).is_none_or(Vec::is_empty) {
+        return Decision {
+            used: Vec::new(),
+            held: Vec::new(),
+            reason: "silent policy",
+        };
+    }
+    let chat_enabled = reach
+        .channels
+        .get(&Channel::Chat)
+        .is_none_or(|state| state.enabled);
+    let mut plan = select_policy(reach, kind, quiet, on_call, urgent);
+    // TaskRoom and Voice are not implemented here. Only Push can be held and
+    // released by the notification queue; a quiet Chat route must stay quiet.
+    plan.used
+        .retain(|c| *c == Channel::Push || (*c == Channel::Chat && chat_enabled));
+    plan.held.retain(|c| *c == Channel::Push);
+    if plan.used.is_empty() && plan.held.is_empty() {
+        if matches!(kind, Kind::Question | Kind::Blocker)
+            && chat_enabled
+            && (urgent || !(quiet || on_call))
+        {
+            plan.used.push(Channel::Chat);
+            plan.reason = "chat fallback";
+        } else if plan.reason == "policy" {
+            plan.reason = if !chat_enabled
+                && reach
+                    .policy
+                    .get(&kind)
+                    .is_some_and(|c| c.contains(&Channel::Chat))
+            {
+                "disabled"
+            } else if !urgent && quiet {
+                "quiet hours"
+            } else if !urgent && on_call {
+                "on call"
+            } else {
+                "no available route"
+            };
+        }
+    }
+    plan
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,12 +417,13 @@ pub(crate) fn reach_with_key(
 ) -> Decision {
     let cfg = load(store, agent_id);
     let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_in(store);
-    let decision = decide(&cfg, kind, quiet, on_call, urgent);
+    let mut decision = automatic_reach_plan(&cfg, kind, quiet, on_call, urgent);
+    let planned = !(decision.used.is_empty() && decision.held.is_empty());
     let ping_kind = kind.ping_kind(urgent);
     let notify_key = uuid::Uuid::new_v4().to_string();
 
     if decision.held.contains(&Channel::Push) {
-        let _ = crate::mission_autonomy::hold_ping_in(
+        let held = crate::mission_autonomy::hold_ping_in(
             store,
             agent_id,
             title,
@@ -374,10 +431,14 @@ pub(crate) fn reach_with_key(
             ping_kind,
             Some(&notify_key),
         );
+        if held.is_err() {
+            decision.held.clear();
+        }
     }
 
+    let mut stored_channels = Vec::new();
     for &channel in &decision.used {
-        match channel {
+        let sent = match channel {
             Channel::Chat => {
                 let mut extra = payload_extra.clone();
                 extra.insert("channel".into(), json!("chat"));
@@ -410,23 +471,28 @@ pub(crate) fn reach_with_key(
                     key,
                     body,
                     extra,
-                );
+                )
             }
-            Channel::Push => {
-                let _ = crate::mission_autonomy::send_ping_in(
-                    store,
-                    agent_id,
-                    title,
-                    body,
-                    ping_kind,
-                    urgent,
-                    Some(&notify_key),
-                );
-            }
-            Channel::TaskRoom | Channel::Voice => {}
+            Channel::Push => crate::mission_autonomy::send_ping_in(
+                store,
+                agent_id,
+                title,
+                body,
+                ping_kind,
+                urgent,
+                Some(&notify_key),
+            )
+            .is_ok(),
+            Channel::TaskRoom | Channel::Voice => false,
+        };
+        if sent {
+            stored_channels.push(channel);
         }
     }
-
+    decision.used = stored_channels;
+    if planned && decision.used.is_empty() && decision.held.is_empty() {
+        decision.reason = "delivery failed";
+    }
     decision
 }
 
@@ -859,6 +925,177 @@ mod tests {
         assert_eq!(disabled_fallback.used, vec![Channel::Chat]);
         assert!(disabled_fallback.held.is_empty());
         assert_eq!(disabled_fallback.reason, "disabled");
+    }
+
+    // Fresh stores inherit an overnight quiet window. These fixtures are
+    // about an available daytime route or an active call, not the runner clock.
+    fn store_without_quiet_hours() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        crate::mission_autonomy::update_in(&store, |state| {
+            state.settings.quiet_start = None;
+            state.settings.quiet_end = None;
+        })
+        .unwrap();
+        store
+    }
+
+    #[test]
+    fn unwired_question_routes_actually_post_to_chat() {
+        let store = store_without_quiet_hours();
+        assert_eq!(
+            crate::mission_autonomy::quiet_and_call_in(&store),
+            (false, false)
+        );
+        for channel in [Channel::Voice, Channel::TaskRoom] {
+            let mut cfg = Reach::default_for("scout");
+            cfg.channels.get_mut(&channel).unwrap().enabled = true;
+            cfg.channels.get_mut(&channel).unwrap().quiet_hours = false;
+            cfg.policy.insert(Kind::Question, vec![channel]);
+            save(&store, "scout", &cfg).unwrap();
+            let got = reach(
+                &store,
+                "scout",
+                Kind::Question,
+                "Check",
+                "Need a decision",
+                false,
+                None,
+                None,
+            );
+            assert_eq!(got.used, vec![Channel::Chat]);
+            assert_eq!(got.reason, "chat fallback");
+        }
+        let thread = crate::coordination::direct_thread_id(
+            ("agent", "scout"),
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+        );
+        assert_eq!(
+            store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn automatic_reach_does_not_override_silence_quiet_or_disabled_chat() {
+        let mut cfg = Reach::default_for("scout");
+        for kind in Kind::ALL {
+            cfg.policy.insert(kind, Vec::new());
+            let plan = automatic_reach_plan(&cfg, kind, false, false, true);
+            assert!(plan.used.is_empty() && plan.held.is_empty(), "{plan:?}");
+            assert_eq!(plan.reason, "silent policy");
+        }
+        cfg.policy.insert(Kind::Question, vec![Channel::TaskRoom]);
+        for (quiet, call) in [(true, false), (false, true)] {
+            let plan = automatic_reach_plan(&cfg, Kind::Question, quiet, call, false);
+            assert!(plan.used.is_empty() && plan.held.is_empty(), "{plan:?}");
+        }
+        cfg.channels.get_mut(&Channel::Chat).unwrap().quiet_hours = true;
+        cfg.policy.insert(Kind::Question, vec![Channel::Chat]);
+        let plan = automatic_reach_plan(&cfg, Kind::Question, true, false, false);
+        assert!(plan.used.is_empty() && plan.held.is_empty());
+        assert_eq!(plan.reason, "quiet hours");
+        cfg.channels.get_mut(&Channel::Chat).unwrap().enabled = false;
+        for routes in [vec![Channel::TaskRoom], vec![Channel::Chat]] {
+            cfg.policy.insert(Kind::Question, routes);
+            let plan = automatic_reach_plan(&cfg, Kind::Question, false, false, true);
+            assert!(plan.used.is_empty() && plan.held.is_empty(), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_reach_keeps_push_held_without_an_unrequested_chat() {
+        let store = store_without_quiet_hours();
+        crate::mission_autonomy::update_in(&store, |state| {
+            state.user_call = Some(crate::mission_autonomy::UserCall {
+                about: "test".into(),
+                since: 0,
+                until: i64::MAX,
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            crate::mission_autonomy::quiet_and_call_in(&store),
+            (false, true)
+        );
+        let mut cfg = Reach::default_for("scout");
+        cfg.policy
+            .insert(Kind::Blocker, vec![Channel::Push, Channel::TaskRoom]);
+        save(&store, "scout", &cfg).unwrap();
+        let got = reach(
+            &store,
+            "scout",
+            Kind::Blocker,
+            "Question",
+            "Need input",
+            false,
+            None,
+            None,
+        );
+        assert!(got.used.is_empty());
+        assert_eq!(got.held, vec![Channel::Push]);
+        assert_eq!(got.reason, "on call");
+        assert_eq!(
+            crate::mission_autonomy::load_from(&store).held_pings.len(),
+            1
+        );
+        let thread = crate::coordination::direct_thread_id(
+            ("agent", "scout"),
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+        );
+        assert!(
+            store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn status_and_result_only_post_when_chat_is_explicit() {
+        let store = Store::open_in_memory().unwrap();
+        let thread = crate::coordination::direct_thread_id(
+            ("agent", "scout"),
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+        );
+        let send = |kind| {
+            reach(
+                &store,
+                "scout",
+                kind,
+                "Work",
+                "An ordinary update",
+                false,
+                None,
+                None,
+            )
+        };
+        let mut cfg = Reach::default_for("scout");
+        cfg.policy.insert(Kind::Result, vec![Channel::TaskRoom]);
+        save(&store, "scout", &cfg).unwrap();
+        for kind in [Kind::Status, Kind::Result] {
+            let plan = send(kind);
+            assert!(plan.used.is_empty() && plan.held.is_empty(), "{plan:?}");
+        }
+        assert!(
+            store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .is_empty()
+        );
+        for kind in [Kind::Status, Kind::Result] {
+            cfg.policy.insert(kind, vec![Channel::Chat]);
+            save(&store, "scout", &cfg).unwrap();
+            assert_eq!(send(kind).used, vec![Channel::Chat]);
+        }
+        assert_eq!(
+            store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

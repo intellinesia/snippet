@@ -682,7 +682,7 @@ impl Store {
                 payload_version: 1,
                 payload: if event_type == "group_message" {
                     serde_json::json!({"body": body, "artifact": artifact, "from_kind":"agent",
-                        "from_id": owner, "mentions": [], "in_reply_to": origin})
+                        "from_id": owner, "mentions": [], "in_reply_to": origin, "reply_stage": "answer"})
                 } else {
                     serde_json::json!({"body": body, "artifact": artifact,
                         "recipient": super::direct::actor_ref("human", human), "kind":"result",
@@ -700,6 +700,15 @@ impl Store {
                 || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
             {
                 return Err(invalid());
+            }
+            // This is an exact final result, not a new request. Commit its
+            // claim alongside the artifact; retries repair the same card and
+            // a failed/rolled-back share can never silence the original ask.
+            if event_type == "group_message" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO group_replies(post_event_id,agent_id,reply_event_id,claimed_at)
+                     VALUES(?1,?2,?3,?4)", params![origin, owner, saved.event_id, now],
+                )?;
             }
             if replay {
                 if item.settled_link.as_deref() != Some(&saved.event_id) {

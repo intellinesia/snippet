@@ -1489,29 +1489,27 @@ impl Tool for PingUser {
             origin,
             about_task.as_deref(),
         );
-        let outcome = if decision
-            .used
-            .contains(&crate::coordination::reach::Channel::Push)
-        {
-            "sent"
-        } else if decision
-            .held
-            .contains(&crate::coordination::reach::Channel::Push)
-        {
-            "held"
+        use crate::coordination::reach::Channel;
+        let (outcome, note) = if decision.used.contains(&Channel::Push) {
+            ("sent", "Sent to the user's phone.")
+        } else if decision.held.contains(&Channel::Push) && decision.used.contains(&Channel::Chat) {
+            (
+                "held",
+                "Saved in chat. The phone notification is held until quiet time or the call ends.",
+            )
+        } else if decision.held.contains(&Channel::Push) {
+            (
+                "held",
+                "The phone notification is held until quiet time or the call ends.",
+            )
+        } else if decision.used.contains(&Channel::Chat) {
+            ("chat", "Posted in chat. No phone notification was sent.")
         } else {
-            decision.reason
-        };
-        let note = match outcome {
-            "sent" => "Sent to the user's phone.",
-            "held" => "Held until quiet hours or their call end.",
-            "disabled" => {
-                "Push notifications are disabled for this agent; delivered on fallback channels."
-            }
-            _ => "Delivered according to snippet tool reach_policy.",
+            ("not_sent", "No message or phone notification was sent.")
         };
         Ok(ToolResult::success(json!({
             "ping": outcome,
+            "reason": decision.reason,
             "used": decision.used,
             "held": decision.held,
             "note": note,

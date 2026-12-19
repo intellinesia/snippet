@@ -11,7 +11,7 @@ use crate::attachments::clip;
 
 pub const APPROVAL_PRIORITY: i64 = 50;
 const SUMMARY_PART_CHARS: usize = 800;
-const RECENT_PARTS: usize = 4;
+pub(crate) const RECENT_PARTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeskEvent {

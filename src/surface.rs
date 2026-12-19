@@ -213,37 +213,37 @@ const SKILL: Surface = Surface {
 
 const MESSAGE: Surface = Surface {
     name: "message",
-    intro: "Direct, task-room and group messages or push alerts.",
+    intro: "Chat and push alerts.",
     acts: &[
         act(
             "send",
             "send_agent_message",
-            "chat only. For a session reply copy the incoming reply_to as to; reply_to on your post is the exact message event id.",
+            "DM: copy incoming reply_to as to; reply_to is the exact message event id.",
         ),
         act(
             "task",
             "post_task_coordination",
-            "chat in the named task room; to names who must act. A post is not a task verdict.",
+            "Post to the named task room; to names who acts. Not a verdict.",
         ),
         op(
             "group",
             "group_thread",
-            "post chat to the exact group thread; in_reply_to targets the message. Also create groups or manage membership.",
+            "Threaded post: exact in_reply_to and reply_stage (status, clarification, answer).",
         ),
         act(
             "unsend",
             "unsend_message",
-            "unsend your post/DM within 30 min; no notice, alerts withdrawn, reads unchanged.",
+            "Unsend your post within 30 min; no notice.",
         ),
         act("questions", "desk_questions", "your open DM questions, oldest first."),
         act("withdraw", "withdraw_desk_question", "withdraw a resolved DM ask; never grants consent."),
-        act("push", "ping_user", "notify the user's phone."),
+        act("push", "ping_user", "Phone notification."),
     ],
 };
 
 const READ: Surface = Surface {
     name: "read",
-    intro: "Read chats, boards and sessions.",
+    intro: "Read chats and work.",
     acts: &[
         act(
             "chats",
@@ -253,7 +253,7 @@ const READ: Surface = Surface {
         act(
             "thread",
             "read_chat",
-            "group, room or DM by thread_id; read.agent takes a peer.",
+            "Chat by thread_id; read.agent takes a peer.",
         ),
         act(
             "agent",
@@ -269,7 +269,7 @@ const READ: Surface = Surface {
         act(
             "board",
             "read_coordination_board",
-            "agent board: recent progress, reports and notes.",
+            "Recent board entries.",
         ),
         fixed("groups", "group_thread", "list", "your groups."),
         fixed(
@@ -283,7 +283,7 @@ const READ: Surface = Surface {
             "inspect_session",
             "session state and activity.",
         ),
-        act("sessions", "list_sessions", "50 recent sessions; offset=next_offset, full for metadata."),
+        act("sessions", "list_sessions", "Recent sessions; use next_offset to page."),
     ],
 };
 
@@ -295,7 +295,7 @@ const TASK: Surface = Surface {
         act(
             "report",
             "report_mission_task",
-            "report done, blocked or failed on your assigned task id; give evidence, not a chat acknowledgement.",
+            "Report done, blocked or failed on your task, with evidence.",
         ),
         act(
             "ledger",
@@ -310,7 +310,7 @@ const TASK: Surface = Surface {
         act(
             "pass",
             "pass_turn",
-            "pass the turn: done, next, risks.",
+            "Pass the turn with done, next, risks.",
         ),
         act(
             "invite",
@@ -320,7 +320,7 @@ const TASK: Surface = Surface {
         act(
             "review",
             "submit_review",
-            "give your assigned verdict; human review stays with the requester.",
+            "Assigned verdict only; requester gives human verdict.",
         ),
         act(
             "answer",
@@ -345,7 +345,7 @@ const TASK: Surface = Surface {
         act(
             "inspect",
             "inspect_task",
-            "a task's brief, steps, agents, blockers and result.",
+            "Task status, brief and result.",
         ),
         act(
             "list",
@@ -397,7 +397,7 @@ const CODE: Surface = Surface {
 
 const CALLS: Surface = Surface {
     name: "calls",
-    intro: "Direct (default): one call per step, each result visible. Code: script calls tools in one round trip, returning only what you need to save context/quota on chains, loops and large output; can pause for images or decisions. Switch as needed; session mode overrides agent mode.",
+    intro: "Direct (default): one visible result per call. Code: scripts can batch calls and pause for input. Session mode overrides agent mode.",
     acts: &[
         act("list", "calls_list", "recent calls with ids, newest first."),
         act(
@@ -587,13 +587,13 @@ const TASKS: Surface = Surface {
         act(
             "inspect",
             "inspect_task",
-            "a task's brief, steps, agents, blockers and result.",
+            "Task status, brief and result.",
         ),
         act("ledger", "task_ledger", "read a task's shared ledger."),
         act(
             "review",
             "submit_review",
-            "give your assigned verdict; human review stays with the requester.",
+            "Assigned verdict only; requester gives human verdict.",
         ),
         act(
             "report",

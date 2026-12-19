@@ -288,8 +288,8 @@ async fn review_due(
                 .store
                 .modify_task_state(&task.id, &stamp, |s| s.review_escalated = true);
             let body = format!(
-                "\"{}\" has been in review for {age_minutes} minutes with no verdict from Lead.\n\nWorker's report:\n{report}\n\nApprove it or send it back?",
-                task.title
+                "“{}” is still waiting for review. [Open task](task:{}) to approve it or request changes.",
+                task.title, task.id
             );
             crate::coordination::reach::reach(
                 &d.store,

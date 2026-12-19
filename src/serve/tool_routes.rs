@@ -330,6 +330,20 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         };
         exec_args["recovery_event"] = json!(id);
     }
+    if !re_ids.is_empty()
+        && exec_name == "group_thread"
+        && exec_args["action"] == "post"
+        && (matches!(
+            exec_args["reply_stage"].as_str(),
+            Some("status" | "clarification")
+        ) || exec_args["reaction"].is_string()
+            || (exec_args["choices"].is_array() && exec_args["in_reply_to"].is_string()))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Only a final threaded group answer can settle a desk event with re=. Omit re for an interim post or reaction.",
+        );
+    }
     if !re_ids.is_empty() && exec_name.starts_with("loose_") {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -853,6 +867,54 @@ mod tests {
             "SELECT json_extract(question_closure_json,'$.evidence') FROM message_deliveries WHERE event_id=?1 AND recipient_kind='human'",
             [&first.event_id],|r|r.get(0))).unwrap();
         assert_eq!(receipt, format!("message:{}", answer.event_id));
+    }
+
+    #[tokio::test]
+    async fn group_tool_stages_keep_the_exact_question_open_until_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let now = chrono::Utc::now().to_rfc3339();
+        let g = d
+            .store
+            .create_group(
+                "Release",
+                ("human", "human"),
+                &["scout".into()],
+                Some("scout"),
+                &now,
+            )
+            .unwrap();
+        let ask = d
+            .store
+            .post_group_message(
+                &g.id,
+                ("human", "human"),
+                "Release check",
+                &[],
+                None,
+                "ask",
+                &now,
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        for (stage, body) in [
+            ("status", "Checking the release now."),
+            ("clarification", "Production or staging"),
+            ("answer", "Staging is ready."),
+        ] {
+            let response = app.clone().oneshot(Request::post("/api/tools/run?token=secret-token")
+                .header("content-type","application/json")
+                .body(Body::from(json!({"session_id":"inbox-scout","tool":"message.group","arguments":{
+                    "op":"post", "thread_id":g.id,"in_reply_to":ask.event_id,"reply_stage":stage,"body":body
+                }}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value = body_json(response).await;
+            assert_eq!(value["data"]["payload"]["reply_stage"], stage);
+            assert_eq!(
+                d.store.group_post_answered(&ask).unwrap(),
+                stage == "answer"
+            );
+        }
     }
 
     #[tokio::test]
