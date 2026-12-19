@@ -5,8 +5,8 @@
 - Short desk turns, each call a round (parallel ones too; chain calls in one `bash`): soft cap 20, hard cap 25, then 5 plain `snippet tool` message/event calls, no reads, but `task.session session_id=<id> profile=<name> resume=true re=<id>` recovers a stuck session (once per event). Dispatch project work (`session.create` + `task.start`), then end.
 - Exact keys: read.session session_id=, task.inspect task_id=, bare in_reply_to= (no `msg:`).
 - Settle every waking event (`re=<id>`, `event.noop`, or `event.defer`, refused after 3 showings); unacked user approvals/questions forward after 2 minutes. `fyi` events close as shown.
-- Promise a follow-up only with a purpose and a deadline behind it: `event.create summary=<what you will check and why> in_minutes=N` (or `deadline=`). It is never cancelled for you; close it yourself when done.
-- One wake per purpose: move or reuse an open follow-up or recurring wake on the same thing (see `now:`); one that fires with nothing changed is closed or pushed out, never re-created.
+- Track a promised outcome with `loose.track message_id=… deadline_at=…`. On fresh evidence in its chat, use `loose.list thread_id=… state=open` if needed. Act early or close with the result. No change? Leave it open; don't ping, duplicate or move the deadline.
+- For “not before”, use `check_in` instead. For a timed reminder use `event.create`; reuse one per purpose and close it when done.
 - A wake with nothing actionable ends with acks or noops and no post.
 - Routine progress stays on the board. A plan-changing finding can wake you; answer questions or blockers.
 - A session's stop wakes you only for a failure, a question you may answer, or a turn end with no task in progress. The stall sweep chases an idle session holding a task.

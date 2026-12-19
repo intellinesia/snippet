@@ -941,6 +941,78 @@ fn desk_mid_turn(d: &Shared, session_id: &str) -> bool {
         .is_some_and(|row| row.status == "running")
 }
 
+/// Add only evidence-linked follow-ups to a claimed wake; opening a deadline never calls this.
+fn with_early_followups(
+    store: &crate::store::Store,
+    desk: &str,
+    events: &[crate::coordination::desk_inbox::DeskEvent],
+    now: &str,
+    envelope: String,
+) -> String {
+    // A task's reply alias is not a safe audience. Do not surface extra context
+    // if the same turn is handling multiple threads.
+    if events
+        .first()
+        .is_none_or(|first| events.iter().any(|e| e.thread_id != first.thread_id))
+    {
+        return envelope;
+    }
+    let mut hints = crate::envelope::Envelope::new("related_followups");
+    let mut seen = std::collections::HashSet::new();
+    let mut origin_thread = None;
+    for event in events
+        .iter()
+        .filter(|e| {
+            e.wake
+                && e.attempts == 0
+                && matches!(
+                    e.kind.as_str(),
+                    "dm" | "group" | "task_report" | crate::coordination::desk_inbox::PLAN_FINDING
+                )
+        })
+        .take(8)
+    {
+        for hint in store
+            .followups_for_desk_wake(desk, event, now)
+            .unwrap_or_default()
+        {
+            if origin_thread
+                .as_ref()
+                .is_some_and(|t| t != &hint.origin_thread)
+            {
+                return envelope;
+            }
+            origin_thread = Some(hint.origin_thread.clone());
+            if !seen.insert(hint.id.clone()) {
+                continue;
+            }
+            hints = hints.child_with(
+                "followup",
+                &[
+                    ("event", &event.id),
+                    ("id", &hint.id),
+                    ("version", &hint.version.to_string()),
+                    ("deadline", &hint.deadline),
+                    ("linked_task", hint.linked_task.as_deref().unwrap_or("")),
+                ],
+                &hint.title,
+            );
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        if seen.len() == 3 {
+            break;
+        }
+    }
+    if seen.is_empty() {
+        return envelope;
+    }
+    let hints = hints.child("note",
+        "These are not additional events. If the new evidence advances the outcome, take the next authorized step. Close with loose.update only after verifying the result; a linked_task is still in progress, not a completion or review receipt. Keep approvals and required deliveries. Otherwise leave it and its deadline alone. No reminder post.");
+    crate::envelope::insert_before_child(&envelope, "event", &hints.render())
+}
+
 /// A batch for a desk that is mid-turn waits for the turn to end, so what
 /// arrives meanwhile lands as one next turn; a waiting user never waits, and
 /// nothing waits past [`DESK_HOLD_MAX_SECS`].
@@ -1026,6 +1098,8 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 .collect();
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
+            envelope =
+                with_early_followups(&d.store, &batch.agent_id, &batch.events, now, envelope);
             if !now_state.is_empty() {
                 envelope = format!("{now_state}\n{envelope}");
             }
@@ -5667,6 +5741,306 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn exact_evidence_can_close_a_followup_on_an_existing_wake_before_its_deadline() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        use crate::coordination_tools::{OpenThreadTrack, OpenThreadUpdate};
+        use crate::tools::{Tool, ToolContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let db = crate::store::Store::open(&path).unwrap();
+        db.create_agent(&agent("a")).unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(&path)
+            .with_agent_id("a")
+            .with_durable_session_id("inbox-a");
+        let now = chrono::Utc::now().to_rfc3339();
+        let render = |desk: &str, events: &[crate::coordination::desk_inbox::DeskEvent]| {
+            super::with_early_followups(
+                &db,
+                desk,
+                events,
+                &now,
+                super::desk_events_envelope(events, &super::group_rosters(&db, events)),
+            )
+        };
+        let deadline = "2099-01-01T00:00:00Z";
+        let request = human_says(&db, "Check whether the patch landed", "patch-request");
+        super::enqueue_direct_for_desk(&db, "a", &request).unwrap();
+        let tracked = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({
+                    "title":"Check <patch>","message_id":request.event_id,"deadline_at":deadline,
+                }),
+            )
+            .await
+            .unwrap();
+        let id = tracked.value["data"]["id"].as_str().unwrap();
+        let version = tracked.value["data"]["version"].as_i64().unwrap();
+        let intake = db.list_open_desk_events("a", 5).unwrap();
+        db.settle_desk_events_with_provenance(
+            "a",
+            &[intake[0].id.clone()],
+            "task.start",
+            Some("compile"),
+            &now,
+        )
+        .unwrap();
+
+        // A deadline is not a second job, post, or periodic wake. An unquoted new
+        // human message in the very same DM is not evidence about this particular item.
+        assert!(db.due_desk_batches(&now).unwrap().is_empty());
+        let unrelated = human_says(&db, "Change the font", "unrelated");
+        super::enqueue_direct_for_desk(&db, "a", &unrelated).unwrap();
+        let batch = db.due_desk_batches(&now).unwrap().remove(0);
+        assert!(!render("a", &batch.events).contains("<related_followups>"));
+
+        // The exact reply still counts after an unrelated message is coalesced after it.
+        let mut extra = serde_json::Map::new();
+        extra.insert("reply_to".into(), json!(request.event_id));
+        let reply = db
+            .send_direct_message_typed(
+                ("human", "local"),
+                ("agent", "a"),
+                "I verified the patch in production",
+                "verified",
+                &now,
+                None,
+                None,
+                None,
+                extra,
+            )
+            .unwrap();
+        super::enqueue_direct_for_desk(&db, "a", &reply).unwrap();
+        let chatter = human_says(&db, "Thanks", "chatter");
+        super::enqueue_direct_for_desk(&db, "a", &chatter).unwrap();
+        let batch = db.due_desk_batches(&now).unwrap().remove(0);
+        let claimed = db.claim_desk_batch(&batch, &now).unwrap();
+        let shown = render("a", &claimed.events);
+        assert!(
+            shown.contains(id) && shown.contains(deadline) && shown.contains("Check &lt;patch&gt;"),
+            "{shown}"
+        );
+        assert!(!render("another-desk", &claimed.events).contains(id));
+        let report = |task: &str| {
+            db.enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "task_report".into(),
+                    reply_thread: Some("human".into()),
+                    wake: true,
+                    payload: Some(json!({"task_id":task})),
+                    summary: "Passed checks".into(),
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap()
+        };
+        let irrelevant = report("unrelated");
+        assert!(!render("a", &[irrelevant]).contains("<related_followups>"));
+        let other = report("different-task");
+        // A mixed turn can have the right evidence and the wrong audience.
+        assert!(!render("a", &[claimed.events[0].clone(), other]).contains("<related_followups>"));
+        let relevant = report("compile");
+        assert!(render("a", std::slice::from_ref(&relevant)).contains(id));
+        db.mark_desk_events_presented(&[relevant.id.clone()], &now)
+            .unwrap();
+        let repeat = db.get_desk_event("a", &relevant.id).unwrap().unwrap();
+        assert!(!render("a", &[repeat]).contains("<related_followups>"));
+        // Rendering does not write a disposition or spend a deadline attempt.
+        let open = db.list_open_threads(Some("a"), Some("open")).unwrap();
+        assert_eq!((open[0].version, open[0].checks), (version, 0));
+        let completed = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id,"version":version,"state":"done",
+            "reason":format!("Requester confirmed production in {}", reply.event_id)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.value["data"]["state"], "done");
+        assert!(!render("a", &claimed.events).contains("<related_followups>"));
+        assert!(db.due_open_threads(deadline, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn evidence_after_a_deadline_retires_an_outstanding_private_check() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        let db = crate::store::Store::open_in_memory().unwrap();
+        db.create_agent(&agent("a")).unwrap();
+        let start = "2026-01-01T00:00:00Z";
+        let due = "2026-01-02T00:00:00Z";
+        let watchdog = "2026-01-03T00:00:00Z";
+        let origin = human_says(&db, "Check rollout", "rollout");
+        super::enqueue_direct_for_desk(&db, "a", &origin).unwrap();
+        let item = db
+            .track_open_thread_origin_with_deadline(
+                "a",
+                "Check rollout",
+                None,
+                &origin.event_id,
+                "track-rollout",
+                start,
+                Some(due),
+                false,
+            )
+            .unwrap();
+        let source = db.list_open_desk_events("a", 10).unwrap().remove(0);
+        db.settle_desk_events_with_provenance(
+            "a",
+            &[source.id],
+            "task.start",
+            Some("rollout"),
+            start,
+        )
+        .unwrap();
+        let report = db
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "task_report".into(),
+                    summary: "Verified the rollout".into(),
+                    payload: Some(json!({"task_id":"rollout"})),
+                    wake: true,
+                    ..Default::default()
+                },
+                due,
+            )
+            .unwrap();
+        let shown = || {
+            super::with_early_followups(
+                &db,
+                "a",
+                std::slice::from_ref(&report),
+                due,
+                super::desk_events_envelope(std::slice::from_ref(&report), &[]),
+            )
+        };
+        assert!(
+            shown().contains(&item.id),
+            "the scheduled sweep may not have run yet"
+        );
+        let check = NewDeskEvent {
+            agent_id: "a".into(),
+            kind: "loose_end".into(),
+            summary: "Check rollout".into(),
+            payload: Some(json!({"open_thread_id":item.id})),
+            wake: true,
+            ..Default::default()
+        };
+        assert!(
+            db.issue_open_thread_check_with_event(&item.id, item.version, &check, watchdog, due)
+                .unwrap()
+        );
+        let current = db
+            .list_open_threads(Some("a"), Some("open"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(current.phase, "checking");
+        let receipt = current.check_inbox_id.unwrap();
+        assert!(
+            shown().contains(&item.id),
+            "fresh evidence during the watchdog cannot be lost"
+        );
+        db.update_open_thread(
+            &item.id,
+            "a",
+            current.version,
+            Some("done"),
+            None,
+            None,
+            Some("Verified rollout"),
+            "a",
+            "close-rollout",
+            due,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            db.get_desk_event("a", &receipt)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_some()
+        );
+        assert!(db.due_open_threads(watchdog, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finding_for_a_live_linked_task_is_progress_not_a_disposition() {
+        use crate::coordination::desk_inbox::{DeskEvent, NewDeskEvent, PLAN_FINDING};
+        let db = crate::store::Store::open_in_memory().unwrap();
+        db.create_agent(&agent("a")).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let origin = human_says(&db, "Let me know if the patch ships", "patch");
+        super::enqueue_direct_for_desk(&db, "a", &origin).unwrap();
+        let item = db
+            .track_open_thread_origin_with_deadline(
+                "a",
+                "Report on patch",
+                None,
+                &origin.event_id,
+                "track",
+                &now,
+                Some("2099-01-01T00:00:00Z"),
+                false,
+            )
+            .unwrap();
+        working_task(&db, "release", "worker");
+        let item = db
+            .link_open_thread_task(&item.id, "a", item.version, "release", true, &now)
+            .unwrap()
+            .unwrap();
+        let finding = db
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: PLAN_FINDING.into(),
+                    summary: "QA found a regression; release remains in progress".into(),
+                    payload: Some(json!({"task_id":"release"})),
+                    wake: true,
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+        let render = |desk: &str, e: &DeskEvent| {
+            super::with_early_followups(
+                &db,
+                desk,
+                std::slice::from_ref(e),
+                &now,
+                super::desk_events_envelope(std::slice::from_ref(e), &[]),
+            )
+        };
+        let shown = render("a", &finding);
+        assert!(
+            shown.contains(&item.id) && shown.contains("linked_task=\"release\""),
+            "{shown}"
+        );
+        assert!(!render("other", &finding).contains("<related_followups>"));
+        let mut retry = finding.clone();
+        retry.attempts = 1;
+        assert!(!render("a", &retry).contains("<related_followups>"));
+        let mut wrong = finding.clone();
+        wrong.payload = json!({"task_id":"different"});
+        assert!(!render("a", &wrong).contains("<related_followups>"));
+        let stored = db.list_open_threads(Some("a"), Some("tasked")).unwrap();
+        assert_eq!(stored[0].version, item.version);
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE open_threads SET not_before='2098-01-01T00:00:00Z' WHERE id=?1",
+                [&item.id],
+            )
+        })
+        .unwrap();
+        assert!(!render("a", &finding).contains("<related_followups>"));
     }
 
     #[test]

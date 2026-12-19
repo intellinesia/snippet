@@ -85,6 +85,10 @@ pub(super) fn open_thread_sweep_broadcast(
         }
         Err(error) => eprintln!("[open_threads] reconcile failed: {error}"),
     }
+    match store.check_linked_open_thread_deadlines(&stamp, 100) {
+        Ok(items) => items.iter().for_each(|item| item.emit_update()),
+        Err(error) => eprintln!("[open_threads] linked deadline check failed: {error}"),
+    }
     let due = match store.due_open_threads(&stamp, 100) {
         Ok(due) => due,
         Err(error) => {
@@ -92,14 +96,16 @@ pub(super) fn open_thread_sweep_broadcast(
             return Vec::new();
         }
     };
-    for item in due {
+    for mut item in due {
         if item.phase == "checking" {
-            if let Err(error) = store.expire_open_thread_check(
+            match store.expire_open_thread_check(
                 &item.id,
                 item.check_inbox_id.as_deref().unwrap_or(""),
                 &stamp,
             ) {
-                eprintln!("[open_threads] expire {} failed: {error}", item.id);
+                Ok(Some(updated)) => updated.emit_update(),
+                Ok(None) => {}
+                Err(error) => eprintln!("[open_threads] expire {} failed: {error}", item.id),
             }
             continue;
         }
@@ -124,14 +130,19 @@ pub(super) fn open_thread_sweep_broadcast(
         };
         let deadline =
             (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        if let Err(error) = store.issue_open_thread_check_with_event(
+        match store.issue_open_thread_check_with_event(
             &item.id,
             item.version,
             &event,
             &deadline,
             &stamp,
         ) {
-            eprintln!("[open_threads] check {} failed: {error}", item.id);
+            Ok(true) => {
+                item.version += 1;
+                item.emit_update();
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("[open_threads] check {} failed: {error}", item.id),
         }
     }
 
@@ -606,7 +617,105 @@ mod tests {
     }
 
     #[test]
-    fn open_thread_sweep_issues_three_unique_rows_then_queues_without_duplicates() {
+    fn linked_follow_up_deadline_wakes_only_its_owner_once_and_preserves_review() {
+        let store = Store::open_in_memory().unwrap();
+        let at = |ts: &str| DateTime::parse_from_rfc3339(ts).unwrap().to_utc();
+        let now = "2026-12-18T10:00:00Z";
+        let due = "2026-12-18T11:00:00Z";
+        let owner = "studio";
+        let mut task = Task::filed_by_human(
+            "t".into(),
+            "approve the cut".into(),
+            "d".into(),
+            "studio-session".into(),
+            0,
+            now.into(),
+        );
+        task.status = TaskStatus::InReview;
+        store.create_task(&task).unwrap();
+        let tracked = store
+            .track_open_thread_with_deadline(
+                owner,
+                "deliver the approved cut",
+                None,
+                None,
+                None,
+                now,
+                "track",
+                Some(due),
+            )
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&tracked.id, owner, tracked.version, &task.id, true, now)
+            .unwrap()
+            .unwrap();
+        assert!(open_thread_sweep(&store, at("2026-12-18T10:59:59Z")).is_empty());
+        assert!(
+            store.list_open_threads(Some(owner), None).unwrap()[0]
+                .check_inbox_id
+                .is_none()
+        );
+        let mut updates = crate::session::subscribe_device_events();
+        assert!(open_thread_sweep(&store, at(due)).is_empty());
+        let current = store
+            .list_open_threads(Some(owner), None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut received = Vec::new();
+        while let Ok(event) = updates.try_recv() {
+            if event["kind"] == "open_thread" && event["id"] == linked.id {
+                received.push(event);
+            }
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0]["version"], current.version);
+        assert!(received[0].get("title").is_none());
+        let notice = current.check_inbox_id.as_ref().unwrap();
+        let event = store.get_desk_event(owner, notice).unwrap().unwrap();
+        assert!(event.wake);
+        assert_eq!(event.payload["task_id"], task.id);
+        assert_eq!(event.payload["deadline_at"], due);
+        assert!(store.get_desk_event("other", notice).unwrap().is_none());
+        assert_eq!(current.state, "tasked");
+        assert!(
+            store
+                .update_open_thread(
+                    &linked.id,
+                    owner,
+                    current.version,
+                    Some("done"),
+                    None,
+                    None,
+                    Some("time elapsed"),
+                    owner,
+                    "false-done",
+                    due
+                )
+                .is_err()
+        );
+        store
+            .resolve_desk_events(owner, std::slice::from_ref(notice), "noop", due)
+            .unwrap();
+        assert!(open_thread_sweep(&store, at("2026-12-19T12:00:00Z")).is_empty());
+        let after = store
+            .list_open_threads(Some(owner), None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(after.version, current.version);
+        while let Ok(event) = updates.try_recv() {
+            assert!(event["kind"] != "open_thread" || event["id"] != linked.id);
+        }
+        assert_eq!(after.chases, 0);
+        assert_eq!(
+            store.get_task(&task.id).unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+    }
+
+    #[test]
+    fn open_thread_sweep_retries_are_bounded_and_only_legacy_checks_queue_attention() {
         let store = Store::open_in_memory().unwrap();
         let item = store
             .track_open_thread(
@@ -617,6 +726,18 @@ mod tests {
                 None,
                 "2026-12-15T00:00:00Z",
                 "ot-new",
+            )
+            .unwrap();
+        let legacy = store
+            .track_open_thread_with_check(
+                "legacy-desk",
+                "legacy check",
+                None,
+                None,
+                None,
+                "2026-12-15T00:00:00Z",
+                "legacy",
+                Some("2026-12-15T12:00:00Z"),
             )
             .unwrap();
         let mut now = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
@@ -650,8 +771,26 @@ mod tests {
             .into_iter()
             .find(|x| x.id == item.id)
             .unwrap();
-        assert_eq!(current.phase, "queued");
+        assert_eq!(current.phase, "waiting_evidence");
         assert_eq!(current.checks, 3);
+        assert_eq!(current.chases, 0);
+        assert!(
+            store
+                .due_open_threads("2027-01-01T00:00:00Z", 100)
+                .unwrap()
+                .iter()
+                .all(|r| r.id != item.id)
+        );
+        assert_eq!(
+            store
+                .list_open_threads(Some("legacy-desk"), None)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == legacy.id)
+                .unwrap()
+                .phase,
+            "queued"
+        );
     }
 
     #[test]
