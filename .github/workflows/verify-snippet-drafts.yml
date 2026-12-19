@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - pr: 349
-            ref: e6c86af6cc150fb0de2ee5850afa7833435faf59
+            ref: 74c920ee4b02d1ddc6b53b2ba55ad463dd7fd90d
     steps:
       - uses: actions/checkout@v4
         with:
