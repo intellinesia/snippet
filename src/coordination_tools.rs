@@ -16,6 +16,8 @@ struct OpenThreadTrackArgs {
     #[serde(default)]
     check_in: Option<String>,
     #[serde(default)]
+    deadline_at: Option<String>,
+    #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
     detail: Option<String>,
@@ -34,9 +36,9 @@ impl Tool for OpenThreadTrack {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_track".into(),
-            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
+            description: "Track a desk follow-up by message_id or stable request_key. Accept review with only review_id and ids. Settle the source event separately.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Keep a file request open until present.share delivers the exact version here"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"deadline_at":{"type":"string","description":"Owner deadline (RFC3339, 12h default). Act early on evidence."},"check_in":{"type":"string","description":"RFC3339 hold or snooze (max two). No deadline_at."},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Require present.share of exact version here."},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
                 &[],
             ),
         }
@@ -51,10 +53,14 @@ impl Tool for OpenThreadTrack {
         if ctx.lane_origin().is_some() {
             return Ok(ToolResult::error("lanes cannot manage Open Threads"));
         }
+        if a.check_in.is_some() && a.deadline_at.is_some() {
+            return Ok(ToolResult::error("use deadline_at or check_in, not both"));
+        }
         if let Some(review_id) = a.review_id.as_deref() {
             if a.title.is_some()
                 || a.detail.is_some()
                 || a.check_in.is_some()
+                || a.deadline_at.is_some()
                 || a.message_id.is_some()
                 || a.request_key.is_some()
                 || a.require_artifact_delivery
@@ -99,18 +105,30 @@ impl Tool for OpenThreadTrack {
         let now = chrono::Utc::now().to_rfc3339();
         match ctx.store().and_then(|s| {
             if let Some(message_id) = a.message_id.as_deref() {
-                s.track_open_thread_origin_with_delivery(
+                let track = if a.check_in.is_some() {
+                    Store::track_open_thread_origin_with_delivery
+                } else {
+                    Store::track_open_thread_origin_with_deadline
+                };
+                track(
+                    &s,
                     owner,
                     title,
                     a.detail.as_deref(),
                     message_id,
                     &key,
                     &now,
-                    a.check_in.as_deref(),
+                    a.check_in.as_deref().or(a.deadline_at.as_deref()),
                     a.require_artifact_delivery,
                 )
             } else {
-                s.track_open_thread_with_check(
+                let track = if a.check_in.is_some() {
+                    Store::track_open_thread_with_check
+                } else {
+                    Store::track_open_thread_with_deadline
+                };
+                track(
+                    &s,
                     owner,
                     title,
                     a.detail.as_deref(),
@@ -118,11 +136,14 @@ impl Tool for OpenThreadTrack {
                     None,
                     &now,
                     &key,
-                    a.check_in.as_deref(),
+                    a.check_in.as_deref().or(a.deadline_at.as_deref()),
                 )
             }
         }) {
-            Ok(item) => Ok(ToolResult::success(json!(item))),
+            Ok(item) => {
+                item.emit_update();
+                Ok(ToolResult::success(json!(item)))
+            }
             Err(e) => Ok(ToolResult::error(e.to_string())),
         }
     }
@@ -207,9 +228,9 @@ impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_update".into(),
-            description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
+            description: "Use current version. Done needs outcome evidence. Bind the exact file version, then share it.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"with task_id: true only if that task finishing done itself completes this thread; otherwise the link tracks it and you get a check when it finishes"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"Future RFC3339 snooze (max two)."},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"True only if task done fulfills the thread. Otherwise review on task end."},"select_artifact":{"type":"string","description":"Artifact ID to bind."},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Worker artifact session."},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"New desk for open, checkable item with valid origin."}}),
                 &["id", "version"],
             ),
         }
@@ -375,7 +396,10 @@ impl Tool for OpenThreadUpdate {
                 &chrono::Utc::now().to_rfc3339(),
             )
         }) {
-            Ok(Some(item)) => Ok(ToolResult::success(json!(item))),
+            Ok(Some(item)) => {
+                item.emit_update();
+                Ok(ToolResult::success(json!(item)))
+            }
             Ok(None) => Ok(ToolResult::error(
                 "Open Thread not found, not owned, or stale version",
             )),
@@ -993,6 +1017,8 @@ struct SendAgentMessageArgs {
     forward: Option<String>,
     #[serde(default)]
     choices: Option<Vec<String>>,
+    #[serde(default)]
+    question_task: Option<String>,
 }
 
 /// The session id named by the most recent human message in a direct thread.
@@ -1038,7 +1064,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+pub(crate) const POST_BODY: &str = "Chat: answer the latest ask in your own words. Link or attach the result once. Add a caveat only if it changes what the reader can do or trust. Keep unasked-for proof on the ticket.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
@@ -1059,6 +1085,7 @@ impl Tool for SendAgentMessage {
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
                     "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
+                    "question_task":{"type":"string","description":"Desk question to human only: id of your open task this answer would unblock."},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
                 &["to"],
@@ -1289,6 +1316,26 @@ impl Tool for SendAgentMessage {
             crate::coordination::typed::parse(args.kind.as_deref(), args.urgency.as_deref())
                 .map_err(ToolError::msg)?
         };
+        if let Some(task_id) = args.question_task.as_deref() {
+            let owner = question_owner(ctx)?;
+            if kind != Some("question") || to_kind != "human" {
+                return Err(ToolError::msg(
+                    "question_task applies only to a desk question in the human DM",
+                ));
+            }
+            let task = db
+                .get_task(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .filter(|t| {
+                    t.created_by_kind == "agent"
+                        && t.created_by_id == owner
+                        && !t.status.is_terminal()
+                })
+                .ok_or_else(|| {
+                    ToolError::msg("question_task must be an open task created by this desk")
+                })?;
+            about_task = Some(task.id);
+        }
         let mut extra =
             crate::coordination::typed::payload_fields(kind, urgency, about_task.as_deref());
         if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
@@ -2956,10 +3003,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            format!(
-                "a session you manage presented this. To show it to the user, put {} on its own line in your message.send; it renders as a card.",
-                crate::artifacts::markdown_link(session, &artifact.title, &artifact.id, version)
-            ),
+            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, bind and share its exact session, id and version with request_id. The card is the delivery; don't announce it again.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -3123,7 +3167,7 @@ fn share_canvas(
             .attr("session", session)
             .attr("canvas", canvas_id)
             .child("link", link)
-            .child("note", format!("a session you manage shared this canvas. present.share path={link} to=human posts it in your chat."))
+            .child("note", "Available in the worker session, not delivered to the requester. If wanted, use present.share with the canvas link in the original chat.")
             .render();
         crate::coordination::origin::tell_managing_desk(
             &db,
@@ -3137,7 +3181,7 @@ fn share_canvas(
             "desk": desk,
             "canvas": card,
             "link": link,
-            "note": "your desk shares it with the user in its chat",
+            "note": "available to your desk, not delivered to the requester",
         })));
     }
     let about_task = session_task(ctx, session).map(|(id, _)| id);
@@ -3291,14 +3335,14 @@ impl Tool for ShareArtifactTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "share_artifact".into(),
-            description: "Share an artifact (`artifact_id`), file (`path`, optional `title`) or canvas (`path` = `canvas:<id>`) with `human`, agent id, `group:<id>`, or `channel:<id>` (`channel:chat`/`channel:push`).".into(),
+            description: "Share a file, artifact or canvas once in the requested chat. The card is delivery.".into(),
             input_schema: schema(
                 json!({
                     "artifact_id": {"type": "string"},
-                    "path": {"type": "string"},
-                    "title": {"type": "string"},
+                    "path": {"type": "string", "description":"File path or canvas:<id>."},
+                    "title": {"type": "string", "description":"Reader-facing card label, e.g. Latest Android APK."},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
-                    "note": {"type": "string"},
+                    "note": {"type": "string", "description":"Optional description. Put any essential caveat in the chat reply."},
                     "session": {"type": "string"},
                     "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
                     "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
@@ -3402,6 +3446,10 @@ impl Tool for ShareArtifactTool {
         if let Some(version) = args.version {
             artifact.versions.retain(|v| v.n == version);
         }
+        // title labels this share, not the underlying artifact or its selected version.
+        if let Some(title) = title {
+            artifact.title = title.to_owned();
+        }
         let artifact_payload =
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
@@ -3472,7 +3520,7 @@ impl Tool for ShareArtifactTool {
             return Ok(ToolResult::success(json!({
                 "to": "desk",
                 "artifact": artifact_payload,
-                "note": "your desk shares it with the user in its chat",
+                "note": "available to your desk, not delivered to the requester",
             })));
         }
         let about_task = session_task(ctx, session).map(|(id, _)| id);
@@ -3737,6 +3785,8 @@ pub(crate) fn stamp_origin(ctx: &ToolContext, mut payload: Value) -> Value {
 
 pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventList);
+    registry.insert(DeskQuestions);
+    registry.insert(WithdrawDeskQuestion);
     registry.insert(DeskEventAck);
     registry.insert(DeskEventNoop);
     registry.insert(DeskEventDefer);
@@ -3836,6 +3886,80 @@ fn deadline_props(mut props: Value) -> Value {
     props["in_minutes"] = json!({"type": "integer", "minimum": 1});
     props["in_seconds"] = json!({"type": "integer", "minimum": 1});
     props
+}
+
+fn question_owner(ctx: &ToolContext) -> Result<String, ToolError> {
+    let agent = desk_agent(ctx)?;
+    if ctx.lane_origin().is_some()
+        || ctx.durable_session_id() != Some(format!("inbox-{agent}").as_str())
+    {
+        return Err(ToolError::msg(
+            "only the owning desk can manage its questions",
+        ));
+    }
+    Ok(agent)
+}
+
+pub struct DeskQuestions;
+#[async_trait]
+impl Tool for DeskQuestions {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_questions".into(),
+            description:
+                "List your open human DM questions, oldest first. Continue using after_sequence."
+                    .into(),
+            input_schema: schema(
+                json!({"after_sequence":{"type":"integer","minimum":0}}),
+                &[],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let owner = question_owner(ctx)?;
+        let events = db(ctx)?
+            .desk_questions_page(&owner, Some(11), args["after_sequence"].as_i64(), true)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        let next = (events.len() > 10).then(|| events[9].sequence);
+        let questions: Vec<_> = events
+            .iter()
+            .take(10)
+            .map(|q| {
+                json!({"id":q.event_id, "thread_id":q.thread_id,
+            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
+            })
+            .collect();
+        Ok(ToolResult::success(
+            json!({"questions":questions,"next_after_sequence":next}),
+        ))
+    }
+}
+
+pub struct WithdrawDeskQuestion;
+#[async_trait]
+impl Tool for WithdrawDeskQuestion {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition { name: "withdraw_desk_question".into(), description: "Quietly withdraw your exact ordinary DM question only when its answer or a change of scope makes it unnecessary. Read the evidence first. Never substitute this for consent, re-ask, or clear due to age or unrelated activity.".into(),
+            input_schema: schema(json!({"id":{"type":"string"},"evidence":{"type":"string","description":"message:<later human DM id> or task:<exact linked done/cancelled task id>"},"quote":{"type":"string","description":"For a message, quote the words answering or superseding this request, not attachment metadata.","maxLength":240},"reason":{"type":"string","maxLength":240}}), &["id","evidence","reason"]) }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let owner = question_owner(ctx)?;
+        let val = |key: &str| args[key].as_str().unwrap_or("").trim();
+        let status = db(ctx)?
+            .withdraw_desk_question(
+                &owner,
+                val("id"),
+                val("evidence"),
+                val("quote"),
+                val("reason"),
+                &now_rfc3339(),
+            )
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        if status == "withdrawn" {
+            crate::session::emit_device_event(json!({"kind":"agent_attention","agent_id":owner}));
+        }
+        Ok(ToolResult::success(json!({"id":val("id"),"status":status})))
+    }
 }
 
 pub struct DeskEventList;
@@ -6140,30 +6264,48 @@ mod tests {
             .is_err()
         );
 
+        let worker = format!("build-{}", Uuid::new_v4());
+        db.import_session(
+            &worker,
+            "wk",
+            &crate::harness::HarnessState::blank("/tmp", None),
+            &Default::default(),
+        )
+        .unwrap();
+        db.set_session_managed_by(&worker, "agent").unwrap();
+        db.set_session_role(&worker, "standard", Some(&owner))
+            .unwrap();
         let apk = dir.path().join("test.apk");
         std::fs::write(&apk, "test fixture, not an actual build").unwrap();
-        let built =
-            crate::artifacts::present(&session, &apk, Some("Android APK"), None, None).unwrap();
-        let send = json!({"to":group.id, "artifact_id":built.artifact.id, "version":built.version,
-            "request_id":request, "note":"The APK is ready."});
+        let source_title = "Snippet Android main@abc1234 arm64";
+        let built = crate::artifacts::present(&worker, &apk, Some(source_title), None, None).unwrap();
+        mirror_origin_artifact(&context(dir.path(), &worker), &worker, &built.artifact);
+        // The worker notice is private. An actual share in the original group is still owed.
+        let internal = crate::coordination::direct_thread_id(("session", &worker), ("agent", &owner));
+        let notice = db.direct_thread_events(&internal, 0, 10).unwrap();
+        assert_eq!(notice.len(), 1);
+        assert_eq!(notice[0].payload["artifact"]["title"], source_title);
+        assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
+        let send = json!({"to":group.id, "session":worker, "artifact_id":built.artifact.id,
+            "title":"Latest Android APK", "version":built.version, "request_id":request});
         // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
         assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
         let selection = OpenThreadUpdate.execute(&ctx, json!({
-            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_version":built.version
+            "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_session":worker, "artifact_version":built.version
         })).await.unwrap();
         assert_eq!(selection.value["status"], "success", "{}", selection.value);
         let other = dir.path().join("notes.txt");
         std::fs::write(&other, "a real but different deliverable").unwrap();
-        let other = crate::artifacts::present(&session, &other, Some("Notes"), None, None).unwrap();
+        let other = crate::artifacts::present(&worker, &other, Some("Notes"), None, None).unwrap();
         let mut wrong_file = send.clone();
         wrong_file["artifact_id"] = json!(other.artifact.id);
         wrong_file["version"] = json!(other.version);
         assert!(ShareArtifactTool.execute(&ctx, wrong_file).await.is_err());
         std::fs::write(&apk, "another real APK version").unwrap();
         let later = crate::artifacts::present(
-            &session,
+            &worker,
             &apk,
-            Some("Android APK"),
+            Some(source_title),
             Some(&built.artifact.id),
             None,
         )
@@ -6209,7 +6351,13 @@ mod tests {
             .unwrap();
 
         let first = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
-        let replay = ShareArtifactTool.execute(&ctx, send.clone()).await.unwrap();
+        let mut retry = send.clone();
+        retry["title"] = json!("A different display label");
+        let replay = ShareArtifactTool.execute(&ctx, retry).await.unwrap();
+        assert_eq!(
+            replay.value["data"]["artifact"]["title"],
+            "Latest Android APK"
+        );
         assert_eq!(replay.value["data"]["link_refreshed"], false);
         assert_eq!(first.value["data"]["request_closed"], true);
         assert_eq!(replay.value["data"]["replayed"], true);
@@ -6238,6 +6386,16 @@ mod tests {
             events[1].payload["artifact"]["url"],
             repaired.value["data"]["artifact"]["url"]
         );
+        assert_eq!(events[1].payload["artifact"]["title"], "Latest Android APK");
+        assert_eq!(events[1].payload["body"], "Latest Android APK");
+        assert_eq!(events[1].payload["artifact"]["session"], worker);
+        assert_eq!(events[1].payload["artifact"]["id"], built.artifact.id);
+        assert_eq!(
+            crate::artifacts::get(&worker, &built.artifact.id)
+                .unwrap()
+                .title,
+            source_title
+        );
         assert_eq!(events[1].payload["artifact"]["version"], built.version);
         assert_eq!(events[1].payload["in_reply_to"], origin.event_id);
         let done = db
@@ -6248,7 +6406,7 @@ mod tests {
             done.settled_link.as_deref(),
             first.value["data"]["event_id"].as_str()
         );
-        crate::artifacts::delete_session(&session);
+        crate::artifacts::delete_session(&worker);
     }
 
     #[tokio::test]

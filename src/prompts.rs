@@ -11,6 +11,10 @@ pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
+/// Runtime reply guidance also reaches desks and Lead resuming with an older startup prompt.
+pub(crate) const CHAT_REPLY: &str = "Answer the latest message in the reader's terms. Label the primary link. Keep details that change what they can do or trust. Give exact technical details when asked. Otherwise keep verification on the task. Don't repeat an outcome already shared.";
+pub(crate) const REPORT_REPLY: &str = "Worker updates are private input, not chat drafts. If the requester needs news, write fresh from their ask: the answer, decision or result and any limit that matters. Keep the proof on the task unless asked. Check what's already delivered in the original chat. A file shown in a worker session doesn't count.";
+
 pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";
 pub(crate) const TICKET_TEXT: &str = "Issue, not a chat reply: outcome, why, scope and how to verify. Keep exact requirements and links; use sections only when useful.";
 pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";

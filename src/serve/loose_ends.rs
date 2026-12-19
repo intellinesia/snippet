@@ -108,12 +108,7 @@ fn single_item_json(store: &Store, item: &OpenThread) -> Value {
 }
 
 pub(super) fn emit_open_thread_event(item: &OpenThread) {
-    crate::session::emit_device_event(json!({
-        "kind": "open_thread",
-        "id": item.id,
-        "version": item.version,
-        "cycle": item.cycle,
-    }));
+    item.emit_update();
 }
 
 async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Response {

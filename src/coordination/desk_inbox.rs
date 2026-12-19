@@ -335,7 +335,118 @@ pub(crate) fn enqueue_plan_finding_tx(
     Ok(())
 }
 
+/// A reference for a desk that is already working. Never a wake or a settlement receipt.
+pub(crate) struct FollowupHint {
+    pub id: String,
+    pub version: i64,
+    pub deadline: String,
+    pub title: String,
+    pub origin_thread: String,
+    pub linked_task: Option<String>,
+}
+
 impl Store {
+    pub(crate) fn followups_for_desk_wake(
+        &self,
+        desk: &str,
+        event: &DeskEvent,
+        now: &str,
+    ) -> Result<Vec<FollowupHint>, StoreError> {
+        if event.agent_id != desk
+            || !event.wake
+            || event.resolved_at.is_some()
+            || event.attempts > 0
+        {
+            return Ok(vec![]);
+        }
+        let now = normalize_ts(now)?;
+        self.with_read_connection(|c| {
+            // Use durable message references, never text, a routing alias or a room alone.
+            // Check each of the small number of inputs displayed in a coalesced chat row.
+            let origins: Vec<(String, Option<String>, Option<String>)> = match event.kind.as_str() {
+                "dm" | "group" => {
+                    let mut q = c.prepare(
+                        "SELECT o.thread_id,coalesce(json_extract(b.payload_json,'$.reply_to'),
+                           json_extract(b.payload_json,'$.in_reply_to')),b.event_id
+                         FROM (SELECT thread_id,message_id,eligible FROM loose_origins
+                           WHERE inbox_id=?1 AND owner=?2 ORDER BY rowid DESC LIMIT ?3) o
+                         JOIN board_events b ON b.event_id=o.message_id AND b.thread_id=o.thread_id
+                         WHERE o.eligible=1 AND b.actor_kind='human' AND o.thread_id=?4
+                           AND (json_type(b.payload_json,'$.reply_to')='text'
+                                OR json_type(b.payload_json,'$.in_reply_to')='text')")?;
+                    q.query_map(params![event.id, desk, RECENT_PARTS as i64, event.thread_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?.collect::<rusqlite::Result<_>>()?
+                }
+                "task_report" | PLAN_FINDING => {
+                    let Some(task) = event.payload["task_id"].as_str() else { return Ok(vec![]) };
+                    // A task may report to an alias such as `human`; that is not the original
+                    // request. Prefer silence to guessing which message in a mixed batch started it.
+                    let mut q = c.prepare(
+                        "SELECT d.thread_id,d.source_ref FROM desk_inbox d
+                         JOIN board_events b ON b.event_id=d.source_ref AND b.thread_id=d.thread_id
+                         WHERE d.agent_id=?1 AND d.settled_via='task.start' AND d.settled_link=?2
+                           AND d.kind IN ('dm','group') AND b.actor_kind='human'
+                           AND coalesce(json_extract(d.payload_json,'$.count'),1)=1 LIMIT 4")?;
+                    q.query_map(params![desk, task], |r| Ok((r.get(0)?,r.get(1)?,None)))?
+                        .collect::<rusqlite::Result<_>>()?
+                }
+                _ => return Ok(vec![]),
+            };
+            let mut hints = Vec::new();
+            let row = |r: &rusqlite::Row<'_>| Ok((
+                FollowupHint { id:r.get(0)?, version:r.get(1)?, deadline:r.get(2)?, title:r.get(3)?,
+                    origin_thread:r.get(4)?, linked_task:r.get(5)? },
+                r.get::<_,String>(6)?,
+            ));
+            let mut accept = |pair: (FollowupHint,String)| -> rusqlite::Result<()> {
+                let (hint, origin) = pair;
+                if !hints.iter().any(|h: &FollowupHint| h.id == hint.id)
+                    && super::attention::human_origin_problem(c, desk, &origin, &hint.origin_thread)?.is_none() {
+                    hints.push(hint);
+                }
+                Ok(())
+            };
+            // Probe the two exact message indexes first. NOT INDEXED on the outer table
+            // deliberately selects its integer rowid, not a range over a desk's entire chat.
+            let mut query = c.prepare(
+                "SELECT id,version,deadline_at,substr(title,1,120),thread_id,NULL,origin_message FROM open_threads NOT INDEXED
+                 WHERE owner=?1 AND thread_id=?2 AND kind='thread' AND state='open' AND deadline_at IS NOT NULL
+                   AND phase IN ('scheduled','checking','waiting_evidence')
+                   AND (not_before IS NULL OR not_before<=?5)
+                   AND rowid IN (SELECT rowid FROM open_threads WHERE origin_message=?3
+                                 UNION ALL SELECT rowid FROM open_threads WHERE reply_message=?4)
+                 ORDER BY deadline_at,id LIMIT 2")?;
+            // A live linked task may have a useful finding before it is done. Present that
+            // relationship as context, never as a fulfillment or human review receipt.
+            let linked = "SELECT f.id,f.version,f.deadline_at,substr(f.title,1,120),f.thread_id,t.id,f.origin_message
+                 FROM open_threads f JOIN tasks t ON t.id=f.task_id
+                 WHERE f.owner=?1 AND f.kind='thread' AND f.state='tasked' AND f.phase='off'
+                   AND f.deadline_at IS NOT NULL AND f.origin_message IS NOT NULL AND f.thread_id IS NOT NULL
+                   AND (f.not_before IS NULL OR f.not_before<=?2)
+                   AND t.status IN ('todo','in_progress','blocked','in_review')";
+            let chat = is_chat_kind(&event.kind);
+            if !chat && let Some(task) = event.payload["task_id"].as_str() {
+                let mut q=c.prepare(&format!("{linked} AND f.task_id=?3 ORDER BY f.deadline_at,f.id LIMIT 3"))?;
+                for result in q.query_map(params![desk,now,task],row)? { accept(result?)?; }
+            }
+            for (thread, target, reply) in origins {
+                if let Some(reply) = reply.as_deref()
+                    && super::attention::human_origin_problem(c, desk, reply, &thread)?.is_some() {
+                    continue;
+                }
+                for result in query.query_map(params![desk,thread,target,reply,now], row)? {
+                    accept(result?)?;
+                }
+                if chat {
+                    let mut q=c.prepare(&format!("{linked} AND f.origin_message=?3 AND f.thread_id=?4"))?;
+                    for result in q.query_map(params![desk,now,target,thread], row)? { accept(result?)?; }
+                }
+            }
+            Ok(hints)
+        })
+    }
+
     /// Chat kinds with a thread coalesce into that thread's open row; every
     /// other kind is a new ordered row. A relay (approval or question) with a
     /// `source_ref` is enqueued once per ref.

@@ -72,8 +72,11 @@ pub fn reserve(db: &Store, agent: &str, id: i64, name: &str, a: &Value) -> Resul
         {
             return Ok(());
         }
-        "loose_track" if !text("review_id").is_empty() || text("check_in").is_empty() => {
-            return Err("Review follow-ups need a check_in".into());
+        "loose_track"
+            if !text("review_id").is_empty()
+                || (text("check_in").is_empty() == text("deadline_at").is_empty()) =>
+        {
+            return Err("Review follow-ups need either deadline_at or check_in".into());
         }
         "schedule_wake" | "loose_track" => ("review_chases", 3),
         "progress_report" | "bash" | "change_files" | "view_image" | "view_task_board"
@@ -197,8 +200,8 @@ mod tests {
         for _ in 0..3 {
             send(json!({"to":"peer"})).unwrap();
         }
-        for _ in 0..2 {
-            reserve(&db, "a", 100, "loose_track", &json!({"check_in":"later"})).unwrap();
+        for schedule in [json!({"deadline_at":"later"}), json!({"check_in":"later"})] {
+            reserve(&db, "a", 100, "loose_track", &schedule).unwrap();
             reserve(&db, "a", 100, "file_follow_up_task", &json!({})).unwrap();
         }
         let reopened = Store::open(dir.path().join("db")).unwrap();
