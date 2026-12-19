@@ -62,13 +62,24 @@ pub fn vault_path() -> PathBuf {
 /// text with false-positive redactions (and isn't much of a secret).
 const MIN_SECRET_LEN: usize = 4;
 
-/// True when `path` is the vault file itself — off-limits to agent tools.
+/// The vault and its private policy metadata are off-limits to agent file tools.
 /// (Defense in depth: even if read some other way, the output scrubber redacts
 /// the values, whole or fragmented.)
 pub fn is_protected_path(path: &std::path::Path) -> bool {
     let vault = vault_path();
     let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon(path) == canon(&vault)
+    let target = canon(path);
+    if target == canon(&vault) {
+        return true;
+    }
+    [
+        "vault-rules.sqlite3",
+        "vault-rules.sqlite3-journal",
+        "vault-rules.sqlite3-wal",
+        "vault-rules.sqlite3-shm",
+    ]
+    .iter()
+    .any(|name| target == canon(&vault.with_file_name(name)))
 }
 
 /// Seed length for partial-value detection: any verbatim fragment of a secret
@@ -324,12 +335,20 @@ impl Vault {
         if value.trim().len() < MIN_SECRET_LEN {
             return Err(format!("value too short (min {MIN_SECRET_LEN} chars)"));
         }
+        // Preview metadata is never a gate on rotating credentials. For a new
+        // name, however, ensure any old same-name document has been discarded.
+        let cleanup = crate::vault_rules::reset_if_present(name);
+        if !self.secrets.contains_key(name) {
+            cleanup.map_err(|e| e.to_string())?;
+        }
         self.secrets
             .insert(name.to_string(), value.trim().to_string());
         self.save()
     }
 
     pub fn remove(&mut self, name: &str) -> Result<bool, String> {
+        // Even a damaged preview database must not prevent secret revocation.
+        let _ = crate::vault_rules::reset_if_present(name);
         let existed = self.secrets.remove(name).is_some();
         if existed {
             self.save()?;

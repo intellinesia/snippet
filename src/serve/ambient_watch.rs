@@ -303,19 +303,20 @@ fn classifier_questions(with_pending: bool, expecting: bool) -> Value {
     questions
 }
 
+pub(super) const JEV_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+pub(super) fn jev_payload(state: Value, questions: Value) -> Value {
+    json!({"model":"jev-latest","state":state,"questions":questions})
+}
+
 async fn ask_classifier(
     key: &str,
     state: Value,
     with_pending: bool,
     expecting: bool,
 ) -> Result<Verdict, String> {
-    let body = json!({
-        "model": "jev-latest",
-        "state": state,
-        "questions": classifier_questions(with_pending, expecting),
-    });
+    let body = jev_payload(state, classifier_questions(with_pending, expecting));
     let response = classifier_client()
-        .post("https://api.typesafe.ai/v1/systemone")
+        .post(JEV_ENDPOINT)
         .bearer_auth(key)
         .json(&body)
         .send()
