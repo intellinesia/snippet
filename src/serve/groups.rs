@@ -549,7 +549,8 @@ fn group_message_envelope(
     if reply_expected && replies.is_empty() && group_human_body(event).is_some() {
         envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
     }
-    envelope = super::direct::with_history(envelope, history).child("body", body);
+    envelope = super::direct::with_history(envelope, history)
+        .child("body", crate::attachments::model_audio(body));
     let mut answered = String::new();
     for reply in replies {
         let text = reply
@@ -932,6 +933,7 @@ async fn deliver_group(
             GroupWakeKind::Asked => 25,
             GroupWakeKind::Peer | GroupWakeKind::Optional => 10,
         };
+        let body = crate::attachments::model_audio(body);
         let summary = if let Some(reaction) = event
             .payload
             .get("reaction")
@@ -1712,6 +1714,55 @@ mod tests {
         let peer = group_message_envelope(&reply, "t", GroupWakeKind::Peer, &[], &[], &[], None);
         assert!(peer.contains("reply_expected=\"false\""));
         assert!(peer.contains("not asked to answer"));
+    }
+
+    #[test]
+    fn a_recorded_group_post_keeps_the_main_reply_guide_and_matching_transcript() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let group = db
+            .create_group(
+                "Release chat",
+                ("human", "human"),
+                &["desk".into()],
+                None,
+                T0,
+            )
+            .unwrap();
+        let marker = "[attached file — Take; recorded voice note: /uploads/note.m4a]";
+        let note = format!(
+            "{marker}\n\n[Audio transcript for /uploads/note.m4a]\nPlease check the preview."
+        );
+        let post = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                &note,
+                &[],
+                None,
+                "recorded",
+                T0,
+            )
+            .unwrap();
+        assert_eq!(post.payload["attachments"][0]["voice_note"], true);
+        let env = group_message_envelope(
+            &post,
+            "Release chat",
+            GroupWakeKind::Asked,
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        assert!(
+            crate::envelope::child(&env, "reply_style").is_some(),
+            "{env}"
+        );
+        assert!(
+            env.contains("Voice note transcript: Please check the preview."),
+            "{env}"
+        );
+        assert_eq!(env.matches("Please check the preview.").count(), 1);
+        assert_eq!(env.matches(marker).count(), 1);
     }
 
     #[test]

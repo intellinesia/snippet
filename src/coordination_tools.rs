@@ -895,7 +895,7 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
         "from": event.actor_id,
         "kind": event.actor_kind,
         "at": event.created_at,
-        "body": event.payload.get("body").and_then(|v| v.as_str()).unwrap_or_default(),
+        "body": crate::attachments::model_audio(event.payload.get("body").and_then(|v| v.as_str()).unwrap_or_default()),
     });
     if let Some(reply_to) = event.payload.get("reply_to").and_then(|v| v.as_str()) {
         out["reply_to"] = json!(reply_to);

@@ -479,6 +479,7 @@ async fn message_route_round_trips_an_attachment() {
             body: String::new(),
             idempotency_key: None,
             attachments: vec![crate::attachments::AttachmentInput {
+                voice_note: false,
                 path: path.clone(),
                 name: Some("Q3 report.pdf".into()),
             }],
@@ -503,6 +504,52 @@ async fn message_route_round_trips_an_attachment() {
         }])
     );
     std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn message_route_preserves_recorded_identity_without_relabeling_uploads() {
+    let d = authed_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("same.m4a");
+    std::fs::write(&audio, b"synthetic fixture, no audio decoding").unwrap();
+    for voice_note in [true, false] {
+        let attachments = if voice_note {
+            serde_json::json!([{"path":audio,"name":"Take","voice_note":true}])
+        } else {
+            serde_json::json!([{"path":audio,"name":"Take"}])
+        };
+        let req = serde_json::from_value(
+            serde_json::json!({"body":"","to":[],"attachments":attachments}),
+        )
+        .unwrap();
+        let posted = coordination::post_message(
+            State(d.clone()),
+            axum::extract::Path("recorded-attach".to_string()),
+            Json(req),
+        )
+        .await;
+        assert!(posted.status().is_success());
+    }
+    let events = d.store.events_for_thread("recorded-attach", 0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload["attachments"][0]["voice_note"], true);
+    assert!(
+        events[0].payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("Take; recorded voice note: ")
+    );
+    assert!(
+        events[1].payload["attachments"][0]
+            .get("voice_note")
+            .is_none()
+    );
+    assert!(
+        events[1].payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("Take; read it at this exact path: ")
+    );
 }
 
 #[tokio::test]
