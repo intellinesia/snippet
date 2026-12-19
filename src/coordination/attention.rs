@@ -864,6 +864,7 @@ mod tests {
     use crate::coordination::desk_inbox::NewDeskEvent;
     use crate::coordination::loose_ends::{DecideError, DecideOutcome, OpenThreadDecision};
     use crate::coordination::types::{Agent, AgentKind, AgentStatus};
+    use crate::coordination::{HandoffMode, Task, TaskStatus};
     use crate::mission_autonomy::{AutonomyState, save_to};
 
     fn at(raw: &str) -> DateTime<Utc> {
@@ -1579,6 +1580,153 @@ mod tests {
         );
     }
 
+    /// `ended` is how the linked task finished; `None` means its row is gone.
+    fn assert_returned_thread_is_asked_again(ended: Option<TaskStatus>, finish_before_link: bool) {
+        let store = Store::open_in_memory().unwrap();
+        let created = "2026-12-15T10:00:00Z";
+        let settings = settings(&["acra"]);
+        let item = queued_dm_item(&store, "acra", "returned", "item-1", created, created);
+        let first_at = at("2026-12-15T12:00:00Z");
+        let second_at = first_at + Duration::hours(73);
+        for ask_at in [first_at, second_at] {
+            assert_eq!(
+                store
+                    .dispatch_open_thread_attention(ask_at, &settings, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        store
+            .with_connection(|c| {
+                c.execute("UPDATE open_threads SET checks=3 WHERE id=?1", [&item.id])
+            })
+            .unwrap();
+        let asked = refresh(&store, &item.id);
+        assert_eq!((asked.state.as_str(), asked.chases), ("asked", 2));
+
+        let linked_at = stamp(second_at + Duration::hours(1));
+        store
+            .create_task(&Task::dispatched_to(
+                "linked".into(),
+                "session-1".into(),
+                "t".into(),
+                "d".into(),
+                vec![],
+                HandoffMode::Resume,
+                "agent",
+                "acra",
+                linked_at.clone(),
+            ))
+            .unwrap();
+        let end_task = || match &ended {
+            Some(status) => {
+                store
+                    .move_task("linked", status.clone(), "ended", &linked_at)
+                    .unwrap();
+            }
+            None => {
+                store
+                    .with_connection(|c| c.execute("DELETE FROM tasks WHERE id='linked'", []))
+                    .unwrap();
+            }
+        };
+        if finish_before_link {
+            end_task();
+        }
+        store
+            .link_open_thread_task(&item.id, "acra", asked.version, "linked", false, &linked_at)
+            .unwrap()
+            .unwrap();
+        if !finish_before_link {
+            end_task();
+            assert_eq!(
+                store.reconcile_open_thread_tasks(&linked_at, 100).unwrap(),
+                1
+            );
+        }
+
+        let returned = refresh(&store, &item.id);
+        assert_eq!(
+            (returned.state.as_str(), returned.phase.as_str()),
+            ("open", "scheduled")
+        );
+        assert_eq!(returned.cycle, asked.cycle + 1);
+        assert_eq!(returned.checks, 3, "a return must not refill the checks");
+        assert_eq!(returned.chases, 0);
+        assert!(returned.asked_message.is_none());
+        assert!(returned.asked_at.is_none());
+        assert!(returned.chase_due_at.is_none());
+
+        let due = store.due_open_threads(&linked_at, 10).unwrap().remove(0);
+        let deadline = second_at + Duration::hours(25);
+        let check = NewDeskEvent {
+            agent_id: "acra".into(),
+            kind: "loose_end".into(),
+            payload: Some(json!({"open_thread_id": item.id})),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .issue_open_thread_check_with_event(
+                    &item.id,
+                    due.version,
+                    &check,
+                    &stamp(deadline),
+                    &linked_at,
+                )
+                .unwrap()
+        );
+        let checking = refresh(&store, &item.id);
+        let expired = store
+            .expire_open_thread_check(
+                &item.id,
+                checking.check_inbox_id.as_deref().unwrap(),
+                &stamp(deadline),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.phase, "queued");
+
+        let posts = store
+            .dispatch_open_thread_attention(deadline, &settings, false)
+            .unwrap();
+        assert_eq!(
+            posts.len(),
+            1,
+            "a returned thread must reach the user again"
+        );
+        let asked_again = refresh(&store, &item.id);
+        assert_eq!(
+            (asked_again.state.as_str(), asked_again.chases),
+            ("asked", 1)
+        );
+        assert_eq!(
+            asked_again.asked_message.as_deref(),
+            Some(posts[0].event.event_id.as_str())
+        );
+        assert_eq!(store.open_thread_needs_you_count("acra").unwrap(), 1);
+    }
+
+    #[test]
+    fn thread_returned_at_link_time_keeps_checks_and_is_asked_again() {
+        for status in [TaskStatus::Done, TaskStatus::Failed, TaskStatus::Cancelled] {
+            assert_returned_thread_is_asked_again(Some(status), true);
+        }
+    }
+
+    #[test]
+    fn thread_returned_by_reconcile_keeps_checks_and_is_asked_again() {
+        for ended in [
+            Some(TaskStatus::Done),
+            Some(TaskStatus::Failed),
+            Some(TaskStatus::Cancelled),
+            None,
+        ] {
+            assert_returned_thread_is_asked_again(ended, false);
+        }
+    }
+
     fn enqueue_human_desk(
         store: &Store,
         owner: &str,
@@ -1697,7 +1845,7 @@ mod tests {
             after.reply_message.as_deref(),
             Some(reply.event_id.as_str())
         );
-        assert_eq!(after.next_check_at, "2026-12-16T12:20:00Z");
+        assert_eq!(after.next_check_at, "2026-12-16T00:20:00Z");
         assert!(after.asked_message.is_none());
         assert_eq!(store.open_thread_needs_you_count("acra").unwrap(), 0);
         assert_eq!(
