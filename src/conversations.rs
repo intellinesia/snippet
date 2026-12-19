@@ -2215,6 +2215,19 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn vault_attention_exposes_only_bounded_review_reasons() {
+    let mut req = serde_json::json!({"kind":"approval_request","tool_name":"bash","summary":"⚠ uses vault secret(s) [TEST] — inspect","reason":"The classifier flagged a possible risk. Review the request."});
+    let mut out = serde_json::json!({});
+    attention_detail(&mut out, &req);
+    assert_eq!(out["reason"], req["reason"]);
+    req["reason"] = "user supplied details".into();
+    let mut out = serde_json::json!({});
+    attention_detail(&mut out, &req);
+    assert!(out.get("reason").is_none());
+}
+
 fn clip(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= max {
@@ -2273,6 +2286,16 @@ fn attention_detail(attention: &mut serde_json::Value, payload: &serde_json::Val
         attention["tool"] = payload["tool_name"].clone();
         if let Some(summary) = payload["summary"].as_str() {
             attention["text"] = clip(summary, 400).into();
+            // Only the Vault gate generates this prefix for a bash approval.
+            // Never copy model-supplied free-form reasons into notifications.
+            if payload["tool_name"] == "bash"
+                && summary.starts_with("⚠ uses vault secret(s) [")
+                && let Some(reason) = payload["reason"]
+                    .as_str()
+                    .filter(|r| crate::serve::vault_live::safe_attention_reason(r))
+            {
+                attention["reason"] = reason.into();
+            }
         }
         return;
     }

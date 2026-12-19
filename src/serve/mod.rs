@@ -93,6 +93,7 @@ pub mod sidecar;
 mod tool_routes;
 mod transcribe;
 mod tunnel;
+pub(crate) mod vault_live;
 mod vault_rules;
 mod work_recovery;
 pub(crate) use tunnel::find_cloudflared;

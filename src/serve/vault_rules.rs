@@ -1,5 +1,4 @@
-//! Paired-client preview API. Intentionally has no reference to approval
-//! decisions, session input, shell commands or credential injection.
+//! Paired-client rule authoring and preview API. Live use is separate.
 use super::{Shared, api_error};
 use crate::vault_rules::{self as store, Intent, Policy};
 use axum::{
@@ -50,7 +49,7 @@ pub(super) struct Preview {
     share_rule_text: bool,
 }
 
-fn error(e: store::Error) -> Response {
+pub(super) fn error(e: store::Error) -> Response {
     use store::Error::*;
     let code = match e {
         Stale => StatusCode::CONFLICT,
@@ -59,7 +58,7 @@ fn error(e: store::Error) -> Response {
     };
     api_error(code, e)
 }
-fn valid_secret(name: &str) -> Result<crate::vault::Vault, Response> {
+pub(super) fn valid_secret(name: &str) -> Result<crate::vault::Vault, Response> {
     if name.len() > 256 || !crate::vault::Vault::valid_name(name) {
         return Err(api_error(StatusCode::BAD_REQUEST, "Invalid secret name."));
     }
@@ -69,13 +68,13 @@ fn valid_secret(name: &str) -> Result<crate::vault::Vault, Response> {
     }
     Ok(vault)
 }
-struct Binding {
-    generation: String,
-    scope: String,
+pub(super) struct Binding {
+    pub(super) generation: String,
+    pub(super) scope: String,
 }
 
 impl Binding {
-    fn for_secret(vault: &crate::vault::Vault, name: &str) -> Result<Self, Response> {
+    pub(super) fn for_secret(vault: &crate::vault::Vault, name: &str) -> Result<Self, Response> {
         let generation = match vault.policy_generation(name) {
             Some(generation) => generation.to_owned(),
             None => crate::vault::Vault::ensure_policy_generation(name)
@@ -86,7 +85,7 @@ impl Binding {
         Ok(Self { generation, scope })
     }
 
-    fn still_current(&self, name: &str) -> bool {
+    pub(super) fn still_current(&self, name: &str) -> bool {
         crate::vault::Vault::load().policy_generation(name) == Some(self.generation.as_str())
     }
 }
@@ -113,16 +112,22 @@ fn key(d: &Shared, p: Provider) -> Option<String> {
     let config = d.config.lock().ok()?;
     configured_key(&config, p, env_on(flag)).map(str::to_owned)
 }
-fn doc(d: &Shared, name: &str, policy: Policy) -> Value {
+pub(super) fn doc(d: &Shared, name: &str, policy: Policy) -> Response {
     let mut providers = vec!["local"];
     for p in [Provider::Jev, Provider::Google] {
         if key(d, p).is_some() {
             providers.push(p.id());
         }
     }
-    json!({"mode":store::MODE,"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers})
+    let (live, live_providers) = match super::vault_live::settings_fields(d, name, &policy) {
+        Ok(v) => v,
+        Err(e) => return error(e),
+    };
+    let live =
+        live.map(|s| json!({"provider":s.provider,"agent":s.agent,"repository":s.repository}));
+    Json(json!({"mode":if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
 }
-fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
+pub(super) fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
     let Ok(c) = d.config.lock() else {
         return false;
     };
@@ -142,7 +147,7 @@ pub(super) async fn get(State(d): State<Shared>, Query(q): Query<Lookup>) -> Res
         Err(e) => return e,
     };
     match store::read(&store::db_path(), &binding.scope) {
-        Ok(v) if binding.still_current(&q.name) => Json(doc(&d, &q.name, v)).into_response(),
+        Ok(v) if binding.still_current(&q.name) => doc(&d, &q.name, v),
         Ok(_) => error(store::Error::Stale),
         Err(e) => error(e),
     }
@@ -167,7 +172,7 @@ pub(super) async fn put(State(d): State<Shared>, Json(q): Json<Save>) -> Respons
         Err(e) => return e,
     };
     match store::write(&store::db_path(), &binding.scope, &q.revision, q.rules) {
-        Ok(v) if binding.still_current(&q.name) => Json(doc(&d, &q.name, v)).into_response(),
+        Ok(v) if binding.still_current(&q.name) => doc(&d, &q.name, v),
         Ok(_) => error(store::Error::Stale),
         Err(e) => error(e),
     }
@@ -308,7 +313,7 @@ pub(super) async fn preview(State(d): State<Shared>, Json(q): Json<Preview>) -> 
         return if local_match(&pol.rules, q.intent) {
             done(
                 true,
-                "The example exactly matches the only rule. Live requests still ask.",
+                "The example exactly matches the only rule. This preview does not approve a request.",
             )
         } else {
             done(
@@ -351,7 +356,7 @@ pub(super) async fn preview(State(d): State<Shared>, Json(q): Json<Preview>) -> 
     match classify(q.provider, &pol.rules, q.intent, &k).await {
         Some(true) => done(
             true,
-            "The classifier found a clear match for this example. Live requests still ask.",
+            "The classifier found a clear match for this example. This preview does not approve a request.",
         ),
         Some(false) => done(
             false,
@@ -481,6 +486,10 @@ pub(super) fn router() -> axum::Router<Shared> {
         routing::{get as route_get, post},
     };
     axum::Router::new()
+        .route(
+            "/vault/rules/live",
+            axum::routing::put(super::vault_live::put).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/vault/rules",
             route_get(get)

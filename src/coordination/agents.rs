@@ -39,6 +39,28 @@ pub(crate) fn decode_enum<T: serde::de::DeserializeOwned>(
 }
 
 impl Store {
+    /// Mint an incarnation only on an owner's scope enrollment. Runtime checks
+    /// are read only, honor pause/drain, and never recreate a deleted identity.
+    pub(crate) fn vault_worker_instance(
+        &self,
+        id: &str,
+        enroll: bool,
+    ) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension;
+        self.with_connection(|conn|{
+            let tx=conn.unchecked_transaction()?;
+            if enroll{
+                tx.execute("INSERT OR IGNORE INTO vault_worker_instances(agent_id,instance)
+                    SELECT id,?2 FROM agents WHERE id=?1 AND kind='worker' AND status='active'",
+                    params![id,uuid::Uuid::new_v4().to_string()])?;
+            }
+            let instance=tx.query_row("SELECT i.instance FROM vault_worker_instances i
+                 JOIN agents a ON a.id=i.agent_id WHERE a.id=? AND a.kind='worker' AND a.status='active'",
+                 [id],|r|r.get(0)).optional()?;
+            tx.commit()?;
+            Ok(instance)
+        })
+    }
     pub fn create_agent(&self, agent: &Agent) -> Result<(), StoreError> {
         let capabilities = serde_json::to_string(&agent.capabilities).unwrap();
         let timestamp = now();

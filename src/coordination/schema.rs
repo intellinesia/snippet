@@ -87,6 +87,15 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
 
 
+         CREATE TABLE IF NOT EXISTS vault_worker_instances (
+             agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+             instance TEXT NOT NULL
+         );
+         -- Keep grants from surviving deletion even in an older client with
+         -- foreign keys disabled; upserts of the same identity are unchanged.
+         CREATE TRIGGER IF NOT EXISTS retire_vault_worker AFTER DELETE ON agents
+         BEGIN DELETE FROM vault_worker_instances WHERE agent_id=OLD.id; END;
+
          CREATE TABLE IF NOT EXISTS board_threads (
              id TEXT PRIMARY KEY NOT NULL,
              scope TEXT NOT NULL,
