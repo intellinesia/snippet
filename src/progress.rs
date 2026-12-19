@@ -392,7 +392,10 @@ pub fn desk_state_render_excluding(
         .desk_work_sessions(agent_id, DESK_STATE_SESSIONS)
         .unwrap_or_default();
     let recent = recent_active_sessions(db, agent_id);
-    if events.is_empty() && sessions.is_empty() && recent.is_empty() {
+    let asks = db
+        .desk_questions_page(agent_id, Some(3), None, true)
+        .unwrap_or_default();
+    if events.is_empty() && sessions.is_empty() && recent.is_empty() && asks.is_empty() {
         return String::new();
     }
     let mut lines = vec!["now:".to_string()];
@@ -401,6 +404,23 @@ pub fn desk_state_render_excluding(
         lines.push(format!("  slots: {used}/{cap}{hint}"));
     }
     lines.extend(model_line(db, agent_id));
+    if !asks.is_empty() {
+        lines.push("  your open DM questions (message.questions for all):".into());
+        for q in asks.iter().take(2) {
+            let body = q.payload["body"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!(
+                "  - {}: {}",
+                q.event_id,
+                body.chars().take(72).collect::<String>()
+            ));
+        }
+        lines.push("  If new evidence answers one or makes it moot, use message.withdraw. Otherwise leave it open; age is not an answer.".into());
+    }
     if events.is_empty() {
         if exclude_event_ids.is_empty() {
             lines.push("  events: none open".to_string());

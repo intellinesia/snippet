@@ -17,6 +17,31 @@ use serde::{Deserialize, Serialize};
 use super::types::CoordinationEvent;
 use super::{Store, StoreError};
 
+// Only ordinary questions from this desk to the local human. Session relays,
+// approvals and explicitly tracked Open Threads have their own lifecycles.
+const DESK_QUESTION: &str = "e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
+    AND e.event_type='direct_message.sent'
+    AND json_extract(e.payload_json, '$.kind')='question'
+    AND json_extract(e.payload_json, '$.unsent') IS NULL
+    AND json_extract(e.payload_json, '$.auto') IS NULL
+    AND COALESCE(json_extract(e.payload_json, '$.system'),0)=0
+    AND json_extract(e.payload_json, '$.attention_post') IS NULL
+    AND json_extract(e.payload_json, '$.open_threads') IS NULL";
+
+/// Ignore attachment metadata and empty STT results. A caption or actual
+/// transcript supplies words; the fact that a file arrived does not.
+fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().map(str::trim).filter(|&line| {
+        !line.is_empty()
+            && line != "(no speech detected)"
+            && !((line.starts_with("[attached file")
+                || line.starts_with("[attached image")
+                || line.starts_with("[Audio transcript for ")
+                || line.starts_with("[Audio transcription unavailable:"))
+                && line.ends_with(']'))
+    })
+}
+
 /// A participant reference in its canonical wire form: `kind:id`.
 pub fn actor_ref(kind: &str, id: &str) -> String {
     format!("{kind}:{id}")
@@ -590,7 +615,7 @@ impl Store {
                 !is_system
                     && !super::unsend::is_unsent(&saved.payload)
                     && matches!(saved.payload["kind"].as_str(), None | Some("result"))
-                    && saved.payload["body"].as_str().is_some_and(|body| !body.trim().is_empty())
+                    && saved.payload["body"].as_str().is_some_and(|body| if sender.0 == "human" { answer_lines(body).next().is_some() } else { !body.trim().is_empty() })
             };
             // A reply is evidence only for the event it targets. A new topic, a
             // status update or an acknowledgement does not answer older questions.
@@ -627,6 +652,69 @@ impl Store {
         Ok(saved)
     }
 
+    /// Quietly withdraw one of the calling desk's own questions. The original
+    /// chat event stays immutable and this never answers an approval or wakes a session.
+    pub(crate) fn withdraw_desk_question(
+        &self,
+        owner: &str,
+        question: &str,
+        evidence: &str,
+        quote: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<&'static str, StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > 240 {
+            return Err(StoreError::InvalidInput(
+                "give a brief reason (1-240 characters)".into(),
+            ));
+        }
+        let human = ("human", super::LOCAL_HUMAN_ID);
+        let peer = actor_ref(human.0, human.1);
+        let thread = direct_thread_id(("agent", owner), human);
+        let outcome = self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let target: Option<(i64, Option<String>, String, bool)> = tx.query_row(
+                &format!("SELECT e.sequence,json_extract(e.payload_json,'$.about_task'),e.created_at,
+                          d.awaiting_reply IS NOT NULL FROM board_events e JOIN message_deliveries d
+                          ON d.event_id=e.event_id WHERE {DESK_QUESTION} AND d.recipient=?3 AND e.event_id=?4"),
+                params![thread, owner, peer, question], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+            ).optional()?;
+            let Some((seq, task, asked_at, open)) = target else {return Ok("not_yours")};
+            if !open { return Ok("already_closed"); }
+            let grounded: bool = if let Some(msg) = evidence.strip_prefix("message:") {
+                // A substantive later human message in the original conversation.
+                // A reply explicitly about another message isn't evidence for this ask.
+                tx.query_row("SELECT json_extract(payload_json,'$.body') FROM board_events WHERE event_id=?1 AND thread_id=?2
+                    AND sequence>?3 AND event_type='direct_message.sent' AND actor_kind='human' AND actor_id=?4
+                    AND json_extract(payload_json,'$.recipient')=?5 AND json_extract(payload_json,'$.unsent') IS NULL
+                    AND json_extract(payload_json,'$.reaction') IS NULL AND json_extract(payload_json,'$.auto') IS NULL
+                    AND COALESCE(json_extract(payload_json,'$.system'),0)=0
+                    AND COALESCE(json_extract(payload_json,'$.kind'),'result') IN ('result','note')
+                    AND COALESCE(json_extract(payload_json,'$.reply_to'),?6)=?6",
+                    params![msg,thread,seq,human.1,actor_ref("agent",owner),question], |r|r.get::<_,String>(0))
+                    .optional()?.is_some_and(|body| !quote.trim().is_empty() && quote.chars().count()<=240
+                        && answer_lines(&body).any(|line| line.contains(quote.trim())))
+            } else if let Some(id) = evidence.strip_prefix("task:").filter(|id| Some(*id)==task.as_deref()) {
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status IN ('done','cancelled')
+                              AND julianday(COALESCE(completed_at,updated_at))>=julianday(?2))",
+                    params![id,asked_at], |r|r.get(0))?
+            } else { false };
+            if !grounded { return Ok("unsupported"); }
+            tx.execute("UPDATE message_deliveries SET awaiting_reply=NULL,
+                       question_closure_json=json_object('by',?3,'at',?4,'reason',?5,'evidence',?6,'quote',NULLIF(?7,''))
+                       WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
+                       params![question,peer,owner,now,reason,evidence,quote])?;
+            tx.commit()?;
+            Ok("withdrawn")
+        })?;
+        match outcome {
+            "withdrawn" | "already_closed" => Ok(outcome),
+            "not_yours" => Err(StoreError::InvalidInput("not your ordinary direct question".into())),
+            _ => Err(StoreError::InvalidInput("keep this question open: quote the relevant words from a later human message in its DM, or cite its own subsequently completed/cancelled linked task".into())),
+        }
+    }
+
     /// The newest still-owed question a desk asked directly of the human.
     pub fn latest_open_desk_question(
         &self,
@@ -644,27 +732,34 @@ impl Store {
         agent_id: &str,
         limit: Option<i64>,
     ) -> Result<Vec<CoordinationEvent>, StoreError> {
+        self.desk_questions_page(agent_id, limit, None, false)
+    }
+
+    pub(crate) fn desk_questions_page(
+        &self,
+        agent_id: &str,
+        limit: Option<i64>,
+        after: Option<i64>,
+        oldest_first: bool,
+    ) -> Result<Vec<CoordinationEvent>, StoreError> {
         let human = ("human", super::LOCAL_HUMAN_ID);
         let thread = direct_thread_id(("agent", agent_id), human);
+        let direction = if oldest_first { "ASC" } else { "DESC" };
         self.with_read_connection(|c| {
             let mut q = c.prepare(&format!(
                 "SELECT {EVENT_COLUMNS_QUALIFIED}
                  FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
-                 WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
-                   AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
-                   AND json_extract(e.payload_json, '$.kind')='question'
-                   AND json_extract(e.payload_json, '$.unsent') IS NULL
-                   AND json_extract(e.payload_json, '$.auto') IS NULL
-                   AND json_extract(e.payload_json, '$.attention_post') IS NULL
-                   AND json_extract(e.payload_json, '$.open_threads') IS NULL
-                 ORDER BY e.sequence DESC LIMIT ?4"
+                 WHERE {DESK_QUESTION} AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
+                   AND (?5 IS NULL OR e.sequence > ?5)
+                 ORDER BY e.sequence {direction} LIMIT ?4"
             ))?;
             q.query_map(
                 params![
                     thread,
                     agent_id,
                     actor_ref(human.0, human.1),
-                    limit.unwrap_or(-1)
+                    limit.unwrap_or(-1),
+                    after
                 ],
                 event_from_row,
             )?
@@ -1230,6 +1325,65 @@ mod tests {
             status: AgentStatus::Active,
             capabilities: vec![],
         }
+    }
+
+    #[test]
+    fn withdrawn_question_requires_its_exact_linked_task_to_be_finished() {
+        use super::super::{Task, TaskStatus};
+        use crate::coordination::tasks::HandoffMode;
+        let db = Store::open_in_memory().unwrap();
+        let at = "2026-01-01T00:00:00Z";
+        for id in ["linked", "unrelated"] {
+            let task = Task::dispatched_to(
+                id.into(),
+                format!("session-{id}"),
+                "Pick a format".into(),
+                "Determine the format".into(),
+                vec![],
+                HandoffMode::Resume,
+                "agent",
+                "scout",
+                at.into(),
+            );
+            db.create_task(&task).unwrap();
+        }
+        let q = db
+            .send_direct_message_typed(
+                ("agent", "scout"),
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                "Which format?",
+                "ask",
+                at,
+                None,
+                None,
+                Some("linked"),
+                serde_json::Map::from_iter([("kind".into(), serde_json::json!("question"))]),
+            )
+            .unwrap();
+        let later = "2026-01-01T00:01:00Z";
+        db.move_task(
+            "unrelated",
+            TaskStatus::Cancelled,
+            "no longer needed",
+            later,
+        )
+        .unwrap();
+        let withdraw = |evidence: &str| {
+            db.withdraw_desk_question(
+                "scout",
+                &q.event_id,
+                evidence,
+                "",
+                "Cancelled scope no longer needs a format",
+                later,
+            )
+        };
+        assert!(withdraw("task:unrelated").is_err());
+        assert!(withdraw("task:linked").is_err());
+        db.move_task("linked", TaskStatus::Cancelled, "no longer needed", later)
+            .unwrap();
+        assert_eq!(withdraw("task:linked").unwrap(), "withdrawn");
+        assert!(db.latest_open_desk_question("scout").unwrap().is_none());
     }
 
     #[test]

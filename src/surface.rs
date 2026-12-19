@@ -235,6 +235,8 @@ const MESSAGE: Surface = Surface {
             "unsend_message",
             "unsend your post/DM within 30 min; no notice, alerts withdrawn, reads unchanged.",
         ),
+        act("questions", "desk_questions", "your open DM questions, oldest first."),
+        act("withdraw", "withdraw_desk_question", "withdraw a resolved DM ask; never grants consent."),
         act("push", "ping_user", "notify the user's phone."),
     ],
 };
