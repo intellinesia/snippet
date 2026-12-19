@@ -152,15 +152,14 @@ fn direct_message_envelope(
     if let Some(target_id) = payload_str("reply_to")
         && let Some(target) = history.iter().find(|prior| prior.event_id == target_id)
     {
-        let quoted: String = target
-            .payload
-            .get("body")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .replace(['\r', '\n'], " ")
-            .chars()
-            .take(160)
-            .collect();
+        let quoted = crate::attachments::clip(
+            target
+                .payload
+                .get("body")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default(),
+            160,
+        );
         envelope = envelope.child("quoted", quoted);
     }
     if let Some(ff) = event.payload.get("forwarded_from") {
@@ -3293,6 +3292,14 @@ mod tests {
         assert_eq!(
             crate::envelope::child(&env, "quoted").expect("quoted"),
             "x".repeat(160)
+        );
+
+        let marker = "[attached file — read it at this exact path: /u/report.pdf]";
+        prior.payload["body"] = json!(format!("{long_body}\n\n{marker}"));
+        let env = direct_message_envelope(&reply, std::slice::from_ref(&prior));
+        assert_eq!(
+            crate::envelope::child(&env, "quoted").expect("quoted"),
+            format!("{} {marker}", "x".repeat(160))
         );
 
         let env_missing = direct_message_envelope(&reply, &[]);

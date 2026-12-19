@@ -186,6 +186,31 @@ pub fn with_markers(body: &str, attachments: &[Attachment]) -> String {
     out
 }
 
+/// `text` on one line with at most `max` characters of prose. Markers stay whole
+/// and in place, outside the budget: a cut marker is no longer an attachment.
+pub fn clip(text: &str, max: usize) -> String {
+    fn push(out: &mut String, piece: &str) {
+        if !out.is_empty() && !piece.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    }
+    fn prose(out: &mut String, text: &str, left: &mut usize) {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = flat.chars().take(*left).collect();
+        *left -= cut.chars().count();
+        push(out, &cut);
+    }
+    let (mut out, mut left, mut at) = (String::new(), max, 0);
+    for found in MARKER.find_iter(text) {
+        prose(&mut out, &text[at..found.start()], &mut left);
+        push(&mut out, found.as_str());
+        at = found.end();
+    }
+    prose(&mut out, &text[at..], &mut left);
+    out
+}
+
 pub fn stamp(payload: &mut Value) {
     let Some(map) = payload.as_object_mut() else {
         return;
@@ -206,6 +231,24 @@ pub fn stamp(payload: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_bounds_prose_and_keeps_markers_whole() {
+        let file = "[attached file — Q3 report.pdf; read it at this exact path: /u/a  b.pdf]";
+        let image = "[attached image — call view_image on this exact path to see it: /u/c.png]";
+        let long = "é".repeat(1600);
+
+        assert_eq!(clip("one\n\n two", 1500), "one two");
+        assert_eq!(clip(&long, 1500), "é".repeat(1500));
+        assert_eq!(clip(file, 10), file);
+        assert_eq!(
+            clip(&format!("see\n{image}\nthen {long}\n\n{file}"), 1500),
+            format!("see {image} then {} {file}", "é".repeat(1492))
+        );
+        let kept = parse(&clip(&format!("{long}\n\n{file}"), 1500));
+        assert_eq!(kept, parse(file));
+        assert_eq!(kept[0].name, "Q3 report.pdf");
+    }
 
     #[test]
     fn send_and_read_round_trip() {

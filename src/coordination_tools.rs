@@ -1036,6 +1036,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 pub struct SendAgentMessage;
 
 pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
 pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
@@ -1054,7 +1055,7 @@ impl Tool for SendAgentMessage {
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
-                    "forward":{"type":"string","description":"event id of a chat message to quote under your body as context"},
+                    "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
                 &["to"],
@@ -1338,14 +1339,7 @@ impl Tool for SendAgentMessage {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                let clipped: String = orig_body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(1500)
-                    .collect();
-                forwarded_text = clipped;
+                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS);
             }
             extra.insert(
                 "forwarded_from".into(),
@@ -5872,6 +5866,71 @@ mod tests {
             task_events[1].payload["forwarded_from"]["event_id"],
             room_post.event_id
         );
+    }
+
+    #[tokio::test]
+    async fn forwarding_a_long_message_keeps_its_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b"] {
+            db.create_agent(&Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        }
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
+        let body = format!("{}\n\n{marker}", "x".repeat(1600));
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let at = "2026-01-01T00:00:00Z";
+
+        let direct = db
+            .send_direct_message_typed(
+                human,
+                ("agent", "a"),
+                &body,
+                "k-direct",
+                at,
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let group = db
+            .create_group("G", human, &["a".into(), "b".into()], Some("a"), at)
+            .unwrap();
+        let group = db
+            .post_group_message(&group.id, ("agent", "b"), &body, &[], None, "k-group", at)
+            .unwrap();
+
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        for source in [&direct, &group] {
+            for (to, peer) in [("b", ("agent", "b")), ("human", human)] {
+                SendAgentMessage
+                    .execute(&ctx, json!({"to": to, "forward": source.event_id}))
+                    .await
+                    .unwrap();
+                let thread = crate::coordination::direct_thread_id(("agent", "a"), peer);
+                let sent = db
+                    .recent_direct_thread_events(&thread, 1)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let quote = &sent.payload["forwarded_from"];
+                assert_eq!(quote["event_id"], source.event_id);
+                let text = quote["text"].as_str().unwrap();
+                assert_eq!(text, format!("{} {marker}", "x".repeat(1500)));
+                assert_eq!(
+                    json!(crate::attachments::parse(text)),
+                    source.payload["attachments"]
+                );
+            }
+        }
     }
 
     #[tokio::test]
