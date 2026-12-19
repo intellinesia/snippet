@@ -16,6 +16,8 @@ struct OpenThreadTrackArgs {
     #[serde(default)]
     check_in: Option<String>,
     #[serde(default)]
+    deadline_at: Option<String>,
+    #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
     detail: Option<String>,
@@ -34,9 +36,9 @@ impl Tool for OpenThreadTrack {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_track".into(),
-            description: "Track an item as an Open Thread owned by your desk. Originless items require a stable request_key and remain desk-only. Use message_id for origin binding, or review_id plus ids to accept offered daily-review candidates. re= coupling is deferred to PR2.".into(),
+            description: "Track a desk follow-up by message_id or stable request_key. Accept review with only review_id and ids. Settle the source event separately.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"check_in":{"type":"string","description":"optional future RFC3339 first check"},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Keep a file request open until present.share delivers the exact version here"},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"deadline_at":{"type":"string","description":"Owner deadline (RFC3339, 12h default). Act early on evidence."},"check_in":{"type":"string","description":"RFC3339 hold or snooze (max two). No deadline_at."},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Require present.share of exact version here."},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
                 &[],
             ),
         }
@@ -51,10 +53,14 @@ impl Tool for OpenThreadTrack {
         if ctx.lane_origin().is_some() {
             return Ok(ToolResult::error("lanes cannot manage Open Threads"));
         }
+        if a.check_in.is_some() && a.deadline_at.is_some() {
+            return Ok(ToolResult::error("use deadline_at or check_in, not both"));
+        }
         if let Some(review_id) = a.review_id.as_deref() {
             if a.title.is_some()
                 || a.detail.is_some()
                 || a.check_in.is_some()
+                || a.deadline_at.is_some()
                 || a.message_id.is_some()
                 || a.request_key.is_some()
                 || a.require_artifact_delivery
@@ -99,18 +105,30 @@ impl Tool for OpenThreadTrack {
         let now = chrono::Utc::now().to_rfc3339();
         match ctx.store().and_then(|s| {
             if let Some(message_id) = a.message_id.as_deref() {
-                s.track_open_thread_origin_with_delivery(
+                let track = if a.check_in.is_some() {
+                    Store::track_open_thread_origin_with_delivery
+                } else {
+                    Store::track_open_thread_origin_with_deadline
+                };
+                track(
+                    &s,
                     owner,
                     title,
                     a.detail.as_deref(),
                     message_id,
                     &key,
                     &now,
-                    a.check_in.as_deref(),
+                    a.check_in.as_deref().or(a.deadline_at.as_deref()),
                     a.require_artifact_delivery,
                 )
             } else {
-                s.track_open_thread_with_check(
+                let track = if a.check_in.is_some() {
+                    Store::track_open_thread_with_check
+                } else {
+                    Store::track_open_thread_with_deadline
+                };
+                track(
+                    &s,
                     owner,
                     title,
                     a.detail.as_deref(),
@@ -118,11 +136,14 @@ impl Tool for OpenThreadTrack {
                     None,
                     &now,
                     &key,
-                    a.check_in.as_deref(),
+                    a.check_in.as_deref().or(a.deadline_at.as_deref()),
                 )
             }
         }) {
-            Ok(item) => Ok(ToolResult::success(json!(item))),
+            Ok(item) => {
+                item.emit_update();
+                Ok(ToolResult::success(json!(item)))
+            }
             Err(e) => Ok(ToolResult::error(e.to_string())),
         }
     }
@@ -207,9 +228,9 @@ impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_update".into(),
-            description: "Edit an Open Thread by current version: complete, snooze, link a task, or pass to a desk. Select the exact artifact and version before sharing.".into(),
+            description: "Use current version. Done needs outcome evidence. Bind the exact file version, then share it.".into(),
             input_schema: schema(
-                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"future RFC3339 check time; max two snoozes"},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"with task_id: true only if that task finishing done itself completes this thread; otherwise the link tracks it and you get a check when it finishes"},"select_artifact":{"type":"string","description":"Existing artifact id to bind as the requested deliverable"},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Source session if the artifact belongs to your worker"},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"agent id to pass this Open Thread to; only from an open, checkable phase with a valid origin"}}),
+                json!({"id":{"type":"string"},"version":{"type":"integer"},"request_key":{"type":"string"},"state":{"type":"string","enum":["done"]},"check_in":{"type":"string","description":"Future RFC3339 snooze (max two)."},"task_id":{"type":"string"},"fulfills":{"type":"boolean","description":"True only if task done fulfills the thread. Otherwise review on task end."},"select_artifact":{"type":"string","description":"Artifact ID to bind."},"artifact_version":{"type":"integer","minimum":1},"artifact_session":{"type":"string","description":"Worker artifact session."},"title":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"},"owner":{"type":"string","description":"New desk for open, checkable item with valid origin."}}),
                 &["id", "version"],
             ),
         }
@@ -375,7 +396,10 @@ impl Tool for OpenThreadUpdate {
                 &chrono::Utc::now().to_rfc3339(),
             )
         }) {
-            Ok(Some(item)) => Ok(ToolResult::success(json!(item))),
+            Ok(Some(item)) => {
+                item.emit_update();
+                Ok(ToolResult::success(json!(item)))
+            }
             Ok(None) => Ok(ToolResult::error(
                 "Open Thread not found, not owned, or stale version",
             )),

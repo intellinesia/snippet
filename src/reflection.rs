@@ -686,7 +686,7 @@ fn review_note(home: &std::path::Path, reads: usize) -> String {
         .filter(|s| s.len() <= 120)
         .unwrap_or("your agent home");
     format!(
-        "Review only. Compare the last plan with outcomes and identify missed moves. Drill into read.board, read.session or tasks only as needed, up to {reads} reads. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with check_in or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Do not start work. Stop after planning and steering."
+        "Review only. Compare the last plan with outcomes and identify missed moves. Drill into read.board, read.session or tasks only as needed, up to {reads} reads. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with deadline_at or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Do not start work. Stop after planning and steering."
     )
 }
 

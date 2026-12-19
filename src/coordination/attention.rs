@@ -1596,11 +1596,26 @@ mod tests {
     }
 
     /// `ended` is how the linked task finished; `None` means its row is gone.
-    fn assert_returned_thread_is_asked_again(ended: Option<TaskStatus>, finish_before_link: bool) {
+    fn assert_returned_thread_disposition(
+        ended: Option<TaskStatus>,
+        finish_before_link: bool,
+        legacy: bool,
+    ) {
         let store = Store::open_in_memory().unwrap();
         let created = "2026-12-15T10:00:00Z";
         let settings = settings(&["acra"]);
         let item = queued_dm_item(&store, "acra", "returned", "item-1", created, created);
+        if legacy {
+            // Simulate a migrated row with no user-facing deadline.
+            store
+                .with_connection(|c| {
+                    c.execute(
+                        "UPDATE open_threads SET deadline_at=NULL WHERE id=?1",
+                        [&item.id],
+                    )
+                })
+                .unwrap();
+        }
         let first_at = at("2026-12-15T12:00:00Z");
         let second_at = first_at + Duration::hours(73);
         for ask_at in [first_at, second_at] {
@@ -1701,11 +1716,22 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(expired.phase, "queued");
-
         let posts = store
             .dispatch_open_thread_attention(deadline, &settings, false)
             .unwrap();
+        if !legacy {
+            assert_eq!(
+                (expired.state.as_str(), expired.phase.as_str()),
+                ("open", "waiting_evidence")
+            );
+            assert!(
+                posts.is_empty(),
+                "elapsed time must not ask the user to decide again"
+            );
+            assert_eq!(store.open_thread_needs_you_count("acra").unwrap(), 0);
+            return;
+        }
+        assert_eq!(expired.phase, "queued");
         assert_eq!(
             posts.len(),
             1,
@@ -1724,21 +1750,25 @@ mod tests {
     }
 
     #[test]
-    fn thread_returned_at_link_time_keeps_checks_and_is_asked_again() {
+    fn thread_returned_at_link_time_keeps_its_budget_and_deadline_policy() {
         for status in [TaskStatus::Done, TaskStatus::Failed, TaskStatus::Cancelled] {
-            assert_returned_thread_is_asked_again(Some(status), true);
+            for legacy in [true, false] {
+                assert_returned_thread_disposition(Some(status.clone()), true, legacy);
+            }
         }
     }
 
     #[test]
-    fn thread_returned_by_reconcile_keeps_checks_and_is_asked_again() {
+    fn thread_returned_by_reconcile_keeps_its_budget_and_deadline_policy() {
         for ended in [
             Some(TaskStatus::Done),
             Some(TaskStatus::Failed),
             Some(TaskStatus::Cancelled),
             None,
         ] {
-            assert_returned_thread_is_asked_again(ended, false);
+            for legacy in [true, false] {
+                assert_returned_thread_disposition(ended.clone(), false, legacy);
+            }
         }
     }
 
@@ -1860,7 +1890,8 @@ mod tests {
             after.reply_message.as_deref(),
             Some(reply.event_id.as_str())
         );
-        assert_eq!(after.next_check_at, "2026-12-16T00:20:00Z");
+        assert_eq!(after.deadline_at, item.deadline_at);
+        assert_eq!(after.next_check_at, "2026-12-15T22:00:00Z"); // An answer does not postpone the promised check.
         assert!(after.asked_message.is_none());
         assert_eq!(store.open_thread_needs_you_count("acra").unwrap(), 0);
         assert_eq!(

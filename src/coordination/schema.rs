@@ -379,6 +379,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              ON desk_inbox(agent_id, resolved_at);
          CREATE INDEX IF NOT EXISTS desk_inbox_thread
              ON desk_inbox(agent_id, thread_id, resolved_at);
+         CREATE INDEX IF NOT EXISTS desk_inbox_task_receipt ON desk_inbox(agent_id,settled_link)
+             WHERE settled_via='task.start';
          CREATE INDEX IF NOT EXISTS desk_inbox_source
              ON desk_inbox(agent_id, source_ref);
          CREATE INDEX IF NOT EXISTS desk_inbox_pending
@@ -392,6 +394,9 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              thread_id TEXT,
              state TEXT NOT NULL CHECK(state IN ('open','tasked','asked','done','dropped','dormant')),
              next_check_at TEXT NOT NULL,
+             deadline_at TEXT,
+             not_before TEXT,
+             deadline_checked_at TEXT,
              checks INTEGER NOT NULL DEFAULT 0,
              chases INTEGER NOT NULL DEFAULT 0,
              task_id TEXT,
@@ -427,8 +432,13 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          CREATE UNIQUE INDEX IF NOT EXISTS open_threads_origin ON open_threads(origin_message) WHERE origin_message IS NOT NULL;
          CREATE UNIQUE INDEX IF NOT EXISTS open_threads_kind_ref ON open_threads(kind, ref) WHERE kind <> 'thread';
          CREATE INDEX IF NOT EXISTS open_threads_due ON open_threads(state, next_check_at);
+         CREATE INDEX IF NOT EXISTS open_threads_early_review ON open_threads(owner,thread_id,deadline_at,id)
+             WHERE kind='thread' AND state='open' AND deadline_at IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS open_threads_link_deadline ON open_threads(deadline_at,id)
+             WHERE kind='thread' AND state='tasked' AND deadline_at IS NOT NULL AND deadline_checked_at IS NULL;
          CREATE INDEX IF NOT EXISTS open_threads_task ON open_threads(task_id);
          CREATE INDEX IF NOT EXISTS open_threads_owner_state ON open_threads(owner,state);
+         CREATE INDEX IF NOT EXISTS open_threads_bound_reply ON open_threads(reply_message) WHERE reply_message IS NOT NULL;
          CREATE INDEX IF NOT EXISTS open_threads_asked ON open_threads(asked_message);
          CREATE INDEX IF NOT EXISTS open_threads_state_phase_next ON open_threads(state,phase,next_attempt_at,id);
          CREATE INDEX IF NOT EXISTS open_threads_state_chase ON open_threads(state,chase_due_at,id);
@@ -448,6 +458,7 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS loose_origins_owner
              ON loose_origins(owner,inbox_id,message_id);
+         CREATE INDEX IF NOT EXISTS loose_origins_by_wake ON loose_origins(inbox_id,owner);
          CREATE INDEX IF NOT EXISTS loose_reviews_event ON loose_reviews(event_id);
          CREATE TABLE IF NOT EXISTS attention_posts (
              post_key TEXT PRIMARY KEY, local_day TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
