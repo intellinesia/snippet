@@ -871,7 +871,7 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
         "from": event.actor_id,
         "kind": event.actor_kind,
         "at": event.created_at,
-        "body": event.payload.get("body").and_then(|v| v.as_str()).unwrap_or_default(),
+        "body": crate::attachments::model_audio(event.payload.get("body").and_then(|v| v.as_str()).unwrap_or_default()),
     });
     if let Some(reply_to) = event.payload.get("reply_to").and_then(|v| v.as_str()) {
         out["reply_to"] = json!(reply_to);
@@ -993,6 +993,8 @@ struct SendAgentMessageArgs {
     forward: Option<String>,
     #[serde(default)]
     choices: Option<Vec<String>>,
+    #[serde(default)]
+    question_task: Option<String>,
 }
 
 /// The session id named by the most recent human message in a direct thread.
@@ -1038,7 +1040,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// inline, or a message sent to a stopped session would be lost.
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Chat, not a ticket: answer or verdict first. Let the app wrap prose. Progress: one or two sentences. Use blank lines around lists when useful; never inline `1) ... 2)`. Use code spans for ids and real line breaks.";
+pub(crate) const POST_BODY: &str = "Chat: post one result once. Answer first. Let prose wrap. Use a blank line for a separate point, real line breaks for lists, and a labeled link to the result. Keep unrequested build details on the task.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "event id a reaction acknowledges or a question/blocker you are answering in the same chat";
@@ -1059,6 +1061,7 @@ impl Tool for SendAgentMessage {
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
                     "forward":{"type":"string","description":"event id of a chat message to quote above your body as context; its text clips at 1500 characters, its attachments are kept"},
+                    "question_task":{"type":"string","description":"Desk question to human only: id of your open task this answer would unblock."},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
                 &["to"],
@@ -1289,6 +1292,26 @@ impl Tool for SendAgentMessage {
             crate::coordination::typed::parse(args.kind.as_deref(), args.urgency.as_deref())
                 .map_err(ToolError::msg)?
         };
+        if let Some(task_id) = args.question_task.as_deref() {
+            let owner = question_owner(ctx)?;
+            if kind != Some("question") || to_kind != "human" {
+                return Err(ToolError::msg(
+                    "question_task applies only to a desk question in the human DM",
+                ));
+            }
+            let task = db
+                .get_task(task_id)
+                .map_err(|e| ToolError::msg(e.to_string()))?
+                .filter(|t| {
+                    t.created_by_kind == "agent"
+                        && t.created_by_id == owner
+                        && !t.status.is_terminal()
+                })
+                .ok_or_else(|| {
+                    ToolError::msg("question_task must be an open task created by this desk")
+                })?;
+            about_task = Some(task.id);
+        }
         let mut extra =
             crate::coordination::typed::payload_fields(kind, urgency, about_task.as_deref());
         if let Ok(id) = crate::review_limits::REVIEW.try_with(|id| *id) {
@@ -3737,6 +3760,8 @@ pub(crate) fn stamp_origin(ctx: &ToolContext, mut payload: Value) -> Value {
 
 pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventList);
+    registry.insert(DeskQuestions);
+    registry.insert(WithdrawDeskQuestion);
     registry.insert(DeskEventAck);
     registry.insert(DeskEventNoop);
     registry.insert(DeskEventDefer);
@@ -3836,6 +3861,80 @@ fn deadline_props(mut props: Value) -> Value {
     props["in_minutes"] = json!({"type": "integer", "minimum": 1});
     props["in_seconds"] = json!({"type": "integer", "minimum": 1});
     props
+}
+
+fn question_owner(ctx: &ToolContext) -> Result<String, ToolError> {
+    let agent = desk_agent(ctx)?;
+    if ctx.lane_origin().is_some()
+        || ctx.durable_session_id() != Some(format!("inbox-{agent}").as_str())
+    {
+        return Err(ToolError::msg(
+            "only the owning desk can manage its questions",
+        ));
+    }
+    Ok(agent)
+}
+
+pub struct DeskQuestions;
+#[async_trait]
+impl Tool for DeskQuestions {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "desk_questions".into(),
+            description:
+                "List your open human DM questions, oldest first. Continue using after_sequence."
+                    .into(),
+            input_schema: schema(
+                json!({"after_sequence":{"type":"integer","minimum":0}}),
+                &[],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let owner = question_owner(ctx)?;
+        let events = db(ctx)?
+            .desk_questions_page(&owner, Some(11), args["after_sequence"].as_i64(), true)
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        let next = (events.len() > 10).then(|| events[9].sequence);
+        let questions: Vec<_> = events
+            .iter()
+            .take(10)
+            .map(|q| {
+                json!({"id":q.event_id, "thread_id":q.thread_id,
+            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
+            })
+            .collect();
+        Ok(ToolResult::success(
+            json!({"questions":questions,"next_after_sequence":next}),
+        ))
+    }
+}
+
+pub struct WithdrawDeskQuestion;
+#[async_trait]
+impl Tool for WithdrawDeskQuestion {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition { name: "withdraw_desk_question".into(), description: "Quietly withdraw your exact ordinary DM question only when its answer or a change of scope makes it unnecessary. Read the evidence first. Never substitute this for consent, re-ask, or clear due to age or unrelated activity.".into(),
+            input_schema: schema(json!({"id":{"type":"string"},"evidence":{"type":"string","description":"message:<later human DM id> or task:<exact linked done/cancelled task id>"},"quote":{"type":"string","description":"For a message, quote the words answering or superseding this request, not attachment metadata.","maxLength":240},"reason":{"type":"string","maxLength":240}}), &["id","evidence","reason"]) }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let owner = question_owner(ctx)?;
+        let val = |key: &str| args[key].as_str().unwrap_or("").trim();
+        let status = db(ctx)?
+            .withdraw_desk_question(
+                &owner,
+                val("id"),
+                val("evidence"),
+                val("quote"),
+                val("reason"),
+                &now_rfc3339(),
+            )
+            .map_err(|e| ToolError::msg(e.to_string()))?;
+        if status == "withdrawn" {
+            crate::session::emit_device_event(json!({"kind":"agent_attention","agent_id":owner}));
+        }
+        Ok(ToolResult::success(json!({"id":val("id"),"status":status})))
+    }
 }
 
 pub struct DeskEventList;

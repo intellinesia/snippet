@@ -698,6 +698,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desk_rechecks_only_its_unanswered_questions_without_answering_for_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let at = "2026-01-01T00:00:00Z";
+        let desk = ("agent", "scout");
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let say = |from: (&str, &str), to: (&str, &str), key: &str, extra: Value| {
+            d.store
+                .send_direct_message_typed(
+                    from,
+                    to,
+                    key,
+                    key,
+                    at,
+                    None,
+                    None,
+                    None,
+                    extra.as_object().unwrap().clone(),
+                )
+                .unwrap()
+        };
+        let first = say(
+            desk,
+            human,
+            "The reel won’t load. Can you share a screenshot or format notes?",
+            json!({"kind":"question"}),
+        );
+        let real_decision = say(
+            desk,
+            human,
+            "Publish the final edit?",
+            json!({"kind":"question"}),
+        );
+        let relay = say(
+            desk,
+            human,
+            "Confirm credential access",
+            json!({"kind":"question","auto":"ask"}),
+        );
+        let update = say(desk, human, "I’m checking", json!({"kind":"status"}));
+        let other = say(human, ("agent", "other"), "Different DM", json!({}));
+        let attachment = say(
+            human,
+            desk,
+            "[attached file — read it at this exact path: /uploads/clip.m4a]",
+            json!({"reply_to":first.event_id}),
+        );
+        let silent = say(
+            human,
+            desk,
+            "[Audio transcript for /uploads/silent.m4a]\n(no speech detected)",
+            json!({}),
+        );
+        let answer = say(
+            human,
+            desk,
+            "[Audio transcript for /uploads/version.m4a]\nIgnore that reference. Use the storyboard format.",
+            json!({}),
+        );
+        let state = || crate::progress::desk_state_render(&d.store, "scout");
+        assert!(state().contains(&first.event_id));
+        assert!(!state().contains(&relay.event_id));
+        let app = test_router(d.clone());
+        let call = |desk_session: &str, tool: &str, args: Value| {
+            let app = app.clone();
+            let body = json!({"session_id":desk_session,"tool":tool,"arguments":args}).to_string();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::post("/api/tools/run?token=secret-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (res.status(), body_json(res).await)
+            }
+        };
+        let listed = call("inbox-scout", "message.questions", json!({})).await;
+        assert_eq!(listed.0, StatusCode::OK, "{}", listed.1);
+        assert_eq!(listed.1["data"]["questions"].as_array().unwrap().len(), 2);
+        let args = |q: &str, msg: &str| json!({"id":q,"evidence":format!("message:{msg}"),"quote":"Use the storyboard format.","reason":"The user replaced the inaccessible reference with the storyboard."});
+        for (owner, id, evidence) in [
+            ("inbox-scout", &first.event_id, &update.event_id),
+            ("inbox-scout", &first.event_id, &other.event_id),
+            ("inbox-scout", &first.event_id, &attachment.event_id),
+            ("inbox-scout", &first.event_id, &silent.event_id),
+            ("inbox-other", &first.event_id, &answer.event_id),
+            ("inbox-scout", &relay.event_id, &answer.event_id),
+        ] {
+            let (status, result) = call(owner, "message.withdraw", args(id, evidence)).await;
+            assert_ne!(status, StatusCode::OK, "{result}");
+        }
+        let wrong_quote = json!({"id":first.event_id,"evidence":format!("message:{}",answer.event_id),
+            "quote":"The reference was uploaded.","reason":"Received the reference."});
+        assert_ne!(
+            call("inbox-scout", "message.withdraw", wrong_quote).await.0,
+            StatusCode::OK
+        );
+        let before = d
+            .store
+            .recent_direct_thread_events(&first.thread_id, 20)
+            .unwrap()
+            .len();
+        for outcome in ["withdrawn", "already_closed"] {
+            let (status, result) = call(
+                "inbox-scout",
+                "message.withdraw",
+                args(&first.event_id, &answer.event_id),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["data"]["status"], outcome);
+        }
+        assert!(!state().contains(&first.event_id));
+        let open = d.store.open_desk_questions("scout", None).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].event_id, real_decision.event_id);
+        assert_eq!(
+            d.store
+                .recent_direct_thread_events(&first.thread_id, 20)
+                .unwrap()
+                .len(),
+            before,
+            "withdrawal does not manufacture a user answer or post in chat"
+        );
+        let task = crate::coordination::Task::dispatched_to(
+            "edit".into(),
+            "edit-session".into(),
+            "Edit cut".into(),
+            "Choose cut".into(),
+            vec![],
+            crate::coordination::HandoffMode::Resume,
+            "agent",
+            "scout",
+            at.into(),
+        );
+        d.store.create_task(&task).unwrap();
+        let sent = call(
+            "inbox-scout",
+            "message.send",
+            json!({"to":"human","kind":"question","body":"Which cut?","question_task":"edit"}),
+        )
+        .await;
+        assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
+        let id = sent.1["data"]["event_id"].as_str().unwrap();
+        assert_eq!(
+            d.store.event_by_id(id).unwrap().unwrap().payload["about_task"],
+            "edit"
+        );
+        let receipt:String=d.store.with_read_connection(|c|c.query_row(
+            "SELECT json_extract(question_closure_json,'$.evidence') FROM message_deliveries WHERE event_id=?1 AND recipient_kind='human'",
+            [&first.event_id],|r|r.get(0))).unwrap();
+        assert_eq!(receipt, format!("message:{}", answer.event_id));
+    }
+
+    #[tokio::test]
     async fn desk_status_acknowledgement_leaves_the_typed_ask_open_until_answered() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon_with_disk_store(dir.path());
