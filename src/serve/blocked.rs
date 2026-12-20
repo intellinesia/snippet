@@ -30,6 +30,7 @@ fn waits_on_something(store: &Store, task: &Task, now: DateTime<Utc>) -> bool {
         Some(BlockedReason::Dependency | BlockedReason::Paths) => return true,
         Some(BlockedReason::Limit {
             resets_at: Some(at),
+            ..
         }) if *at > now.timestamp() => return true,
         _ => {}
     }
@@ -38,9 +39,9 @@ fn waits_on_something(store: &Store, task: &Task, now: DateTime<Utc>) -> bool {
 
 pub(super) fn reason(task: &Task) -> String {
     match &task.blocked_reason {
-        Some(BlockedReason::Limit { resets_at: Some(_) }) => {
-            "usage window ended, check scope before retrying".into()
-        }
+        Some(BlockedReason::Limit {
+            resets_at: Some(_), ..
+        }) => "usage window ended, check scope before retrying".into(),
         Some(BlockedReason::SessionFailed { class: Some(c) }) => format!("session failed ({c})"),
         Some(other) => serde_json::to_value(other)
             .ok()
@@ -219,7 +220,8 @@ mod tests {
                         id,
                         "limited",
                         BlockedReason::Limit {
-                            resets_at: Some(at(2).timestamp())
+                            resets_at: Some(at(2).timestamp()),
+                            profile: None,
                         },
                         &at(0).to_rfc3339()
                     )

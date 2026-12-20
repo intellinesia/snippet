@@ -70,6 +70,9 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              last_active INTEGER,
              -- Per-conversation model override (profile name). Was `.profile`.
              profile TEXT,
+             -- RFC 3339 write stamp for that override. A pin older than a
+             -- limit episode is background configuration, not a response to it.
+             profile_set_at TEXT,
              -- 'lead' | 'standard'. Was `.role`.
              role TEXT NOT NULL DEFAULT 'standard',
              -- The agent working this session, if any. Was `.role`'s agent_id.
@@ -792,12 +795,32 @@ impl Store {
     /// Set (or clear) a session's model override. Was the `.profile` sidecar.
     pub fn set_session_profile(&self, id: &str, profile: Option<&str>) -> Result<(), StoreError> {
         let value = profile.map(str::trim).filter(|p| !p.is_empty());
+        let written = chrono::Utc::now().to_rfc3339();
         self.with_connection(|conn| {
             conn.execute(
-                "UPDATE sessions SET profile = ?2 WHERE id = ?1",
-                params![id, value],
+                "UPDATE sessions
+                 SET profile = ?2,
+                     profile_set_at = CASE
+                         WHEN profile IS ?2 THEN profile_set_at
+                         ELSE ?3
+                     END
+                 WHERE id = ?1",
+                params![id, value, written],
             )?;
             Ok(())
+        })
+    }
+
+    /// When the session's model override was last written, if this database knows.
+    pub fn session_profile_set_at(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT profile_set_at FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
         })
     }
 
@@ -937,6 +960,8 @@ impl Store {
                     state_json = excluded.state_json,
                     last_active = excluded.last_active,
                     profile = excluded.profile,
+                    -- An imported sidecar pin has no reliable write time.
+                    profile_set_at = NULL,
                     role = excluded.role,
                     agent_id = excluded.agent_id",
                 params![

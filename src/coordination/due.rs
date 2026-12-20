@@ -18,6 +18,16 @@ pub struct DueRow {
 
 const COLUMNS: &str = "key, kind, owner, subject, due_at, payload_json, created_at";
 
+pub(crate) fn stamp_for_unix(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+pub(crate) fn stamp_for_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueRow> {
     let payload: String = row.get(5)?;
     Ok(DueRow {

@@ -315,11 +315,12 @@ impl CodingHarness {
             } else {
                 line.to_string()
             };
-            let class = crate::routing::classify(
+            let class = crate::routing::classify_with_reset(
                 error.http_status(),
                 error.provider_code(),
                 error.retryable(),
                 &raw,
+                None,
             );
             return Err(StepResult::ModelError {
                 retryable: !overflow && error.retryable(),

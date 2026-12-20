@@ -146,6 +146,8 @@ pub enum BlockedReason {
     Limit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resets_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     DispatchFailed,
     Dependency,
@@ -990,6 +992,56 @@ fn blocked_reason_text(task: &Task) -> Option<String> {
         .and_then(|r| serde_json::to_string(r).ok())
 }
 
+fn limit_resume_key(task_id: &str) -> String {
+    format!("limit-resume:{task_id}")
+}
+
+fn write_limit_resume_due(conn: &rusqlite::Connection, task: &Task) -> rusqlite::Result<()> {
+    if task.session_id.is_empty() {
+        return Ok(());
+    }
+    let Some(BlockedReason::Limit {
+        resets_at: Some(reset),
+        profile,
+    }) = &task.blocked_reason
+    else {
+        return Ok(());
+    };
+    let payload = serde_json::json!({
+        "profile": profile,
+        "resume_attempts": 0,
+    });
+    conn.execute(
+        "INSERT INTO due_rows (key, kind, owner, subject, due_at, payload_json, created_at)
+         VALUES (?1, 'limit_resume', ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(key) DO UPDATE SET
+           owner=excluded.owner,
+           subject=excluded.subject,
+           due_at=excluded.due_at,
+           done_at=NULL,
+           claimed_until=NULL,
+           payload_json=excluded.payload_json,
+           created_at=excluded.created_at",
+        params![
+            limit_resume_key(&task.id),
+            task.session_id,
+            task.id,
+            super::due::stamp_for_unix(*reset),
+            payload.to_string(),
+            task.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn clear_limit_resume_due(conn: &rusqlite::Connection, task_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM due_rows WHERE key = ?1",
+        [limit_resume_key(task_id)],
+    )?;
+    Ok(())
+}
+
 /// Return the conflicting work, not just a busy bit: the desk may append a
 /// related request to its existing task instead. At dispatch, rows left in an
 /// older database's queue must be allowed to drain. A dependency-blocked task
@@ -1446,6 +1498,12 @@ impl Store {
             task.updated_at = now.to_string();
             write_task(&tx, &task)?;
             if from != task.status {
+                if from == TaskStatus::Blocked {
+                    clear_limit_resume_due(&tx, id)?;
+                }
+                if task.status == TaskStatus::Blocked {
+                    write_limit_resume_due(&tx, &task)?;
+                }
                 if task.status == TaskStatus::Cancelled {
                     // Keep the notice visible as history, but retire any queued work brief.
                     tx.execute(
@@ -1462,7 +1520,11 @@ impl Store {
                     )?;
                 }
                 // The status trigger creates a generic reminder; a known reset is a better deadline.
-                if let Some(BlockedReason::Limit { resets_at: Some(reset) }) = &task.blocked_reason {
+                if let Some(BlockedReason::Limit {
+                    resets_at: Some(reset),
+                    ..
+                }) = &task.blocked_reason
+                {
                     tx.execute(
                         "UPDATE due_rows SET due_at=coalesce(strftime('%Y-%m-%dT%H:%M:%S',?1,'unixepoch'),due_at) WHERE key='blocked:'||?2",
                         params![reset, task.id],
@@ -2891,6 +2953,116 @@ mod tests {
         Store::open_in_memory().unwrap()
     }
 
+    #[test]
+    fn limit_blocks_schedule_one_reset_resume_until_the_work_resumes() {
+        let db = db();
+        let session = "worker-limit";
+        let mut t = task("limited-resume");
+        t.session_id = session.into();
+        t.status = TaskStatus::InProgress;
+        t.reporting_session = Some(session.into());
+        db.create_task(&t).unwrap();
+        let reset = chrono::DateTime::parse_from_rfc3339("2026-01-01T02:00:00Z")
+            .unwrap()
+            .timestamp();
+        let reason = BlockedReason::Limit {
+            resets_at: Some(reset),
+            profile: Some("opus-test".into()),
+        };
+        assert_eq!(
+            db.block_tasks_for_session(session, "limited", reason.clone(), t.updated_at.as_str())
+                .unwrap(),
+            1
+        );
+        let rows = db.due_rows("limit_resume", "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "limit-resume:limited-resume");
+        assert_eq!(rows[0].owner, session);
+        assert_eq!(rows[0].subject, "limited-resume");
+        assert_eq!(rows[0].due_at, "2026-01-01T02:00:00");
+        assert_eq!(rows[0].payload["profile"], "opus-test");
+        assert_eq!(rows[0].payload["resume_attempts"], 0);
+        assert_eq!(
+            db.resume_limit_blocked(session, "2026-01-01T01:00:00Z")
+                .unwrap(),
+            1
+        );
+        assert!(db.due_rows("limit_resume", "9999", 10).unwrap().is_empty());
+        assert_eq!(
+            db.block_tasks_for_session(session, "limited again", reason, "2026-01-01T01:01:00Z")
+                .unwrap(),
+            1
+        );
+        let rows = db.due_rows("limit_resume", "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload["resume_attempts"], 0);
+        assert_eq!(rows[0].created_at, "2026-01-01T01:01:00Z");
+    }
+
+    #[test]
+    fn reopening_the_store_backfills_a_lost_limit_resume_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let session = "worker-reopen";
+        let reset = chrono::DateTime::parse_from_rfc3339("2026-01-01T02:00:00Z")
+            .unwrap()
+            .timestamp();
+        {
+            let db = Store::open(&path).unwrap();
+            let mut t = task("limited-reopen");
+            t.session_id = session.into();
+            t.status = TaskStatus::InProgress;
+            t.reporting_session = Some(session.into());
+            db.create_task(&t).unwrap();
+            assert_eq!(
+                db.block_tasks_for_session(
+                    session,
+                    "limited",
+                    BlockedReason::Limit {
+                        resets_at: Some(reset),
+                        profile: Some("opus-reopen".into()),
+                    },
+                    "2026-01-01T01:00:00Z",
+                )
+                .unwrap(),
+                1
+            );
+            db.with_connection(|conn| {
+                conn.execute("DELETE FROM due_rows WHERE kind='limit_resume'", [])
+                    .map(|_| ())
+            })
+            .unwrap();
+        }
+
+        let reopened = Store::open(&path).unwrap();
+        let rows = reopened.due_rows("limit_resume", "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "limit-resume:limited-reopen");
+        assert_eq!(rows[0].owner, session);
+        assert_eq!(rows[0].due_at, "2026-01-01T02:00:00");
+        assert_eq!(rows[0].payload["profile"], "opus-reopen");
+        assert_eq!(rows[0].payload["resume_attempts"], 0);
+    }
+
+    #[test]
+    fn an_idle_session_has_no_limit_resume_wake() {
+        let db = db();
+        assert_eq!(
+            db.block_tasks_for_session(
+                "idle-worker",
+                "limited",
+                BlockedReason::Limit {
+                    resets_at: Some(1),
+                    profile: Some("opus-test".into()),
+                },
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap(),
+            0
+        );
+        assert!(db.due_rows("limit_resume", "9999", 10).unwrap().is_empty());
+    }
+
     /// A task's profile must survive both write paths.
     ///
     /// The column is written by two separate statements (`create_task`'s INSERT
@@ -3684,7 +3856,13 @@ mod tests {
         db.create_task(&task("dep")).unwrap();
         let reasons = [
             ("waits", BlockedReason::Dependency),
-            ("limited", BlockedReason::Limit { resets_at: Some(1) }),
+            (
+                "limited",
+                BlockedReason::Limit {
+                    resets_at: Some(1),
+                    profile: None,
+                },
+            ),
             ("crashed", BlockedReason::SessionFailed { class: None }),
             ("parked", BlockedReason::DispatchFailed),
             ("held", BlockedReason::Manual),

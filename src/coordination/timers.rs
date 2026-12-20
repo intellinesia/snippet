@@ -50,7 +50,26 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              coalesce(retry_at,''),queued_at FROM message_deliveries WHERE @filter
              AND recipient_kind='group_unanswered' AND delivered_at IS NULL")?;
     blocked_idle(&tx)?;
+    backfill_limit_resume(&tx)?;
     tx.commit()
+}
+
+fn backfill_limit_resume(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO due_rows(key,kind,owner,subject,due_at,payload_json,created_at)
+         SELECT 'limit-resume:'||id, 'limit_resume', session_id, id,
+             coalesce(strftime('%Y-%m-%dT%H:%M:%S', json_extract(blocked_reason,'$.resets_at'), 'unixepoch'), updated_at),
+             CASE WHEN json_extract(blocked_reason,'$.profile') IS NULL
+                  THEN json_object('resume_attempts',0)
+                  ELSE json_object('profile',json_extract(blocked_reason,'$.profile'),'resume_attempts',0)
+             END,
+             updated_at
+         FROM tasks
+         WHERE status='blocked'
+           AND session_id <> ''
+           AND json_extract(blocked_reason,'$.kind')='limit'
+           AND json_extract(blocked_reason,'$.resets_at') IS NOT NULL",
+    )
 }
 
 // Due from entering blocked, not from later writes; a status change restarts the clock.

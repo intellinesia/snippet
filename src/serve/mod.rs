@@ -81,6 +81,7 @@ mod disk;
 mod followups;
 mod groups;
 pub(crate) mod handoff;
+mod limit_resume;
 mod loose_ends;
 mod recurring;
 mod review;

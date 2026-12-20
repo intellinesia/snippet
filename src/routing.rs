@@ -214,12 +214,16 @@ const LIMIT_CODES: &[&str] = &[
     "resource_exhausted",
 ];
 
-pub fn classify(
-    status: Option<u16>,
-    code: Option<&str>,
-    retryable: bool,
-    message: &str,
-) -> ErrorClass {
+// Quota/credit codes are ambiguous without a reset: the same code can mean a
+// hard billing wall or the end of a usage window. A provider-supplied reset
+// disambiguates those, but it must never soften an explicit payment wall.
+const RESETTABLE_QUOTA_CODES: &[&str] = &[
+    "insufficient_quota",
+    "credits_required",
+    "model_requires_usage_credits",
+];
+
+fn classify(status: Option<u16>, code: Option<&str>, retryable: bool, message: &str) -> ErrorClass {
     let code = code.map(str::to_ascii_lowercase);
     let code = code.as_deref();
     if status == Some(402) || code.is_some_and(|c| BILLING_CODES.contains(&c)) {
@@ -238,6 +242,24 @@ pub fn classify(
         None if retryable => ErrorClass::Transient,
         None => ErrorClass::Fatal,
     }
+}
+
+pub fn classify_with_reset(
+    status: Option<u16>,
+    code: Option<&str>,
+    retryable: bool,
+    message: &str,
+    resets_at: Option<i64>,
+) -> ErrorClass {
+    let resettable_quota = resets_at.is_some_and(|at| at > 0)
+        && status != Some(402)
+        && code
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|c| RESETTABLE_QUOTA_CODES.contains(&c.as_str()));
+    if resettable_quota {
+        return ErrorClass::Limit;
+    }
+    classify(status, code, retryable, message)
 }
 
 impl ErrorClass {
@@ -363,6 +385,48 @@ mod tests {
         assert_eq!(
             classify(None, None, false, "You've hit your session limit"),
             ErrorClass::Limit
+        );
+    }
+
+    #[test]
+    fn resettable_credit_and_quota_limits_do_not_open_billing_walls() {
+        use super::classify_with_reset;
+
+        for code in [
+            "credits_required",
+            "insufficient_quota",
+            "model_requires_usage_credits",
+        ] {
+            assert_eq!(
+                classify_with_reset(Some(429), Some(code), false, "", Some(1_800_000_000)),
+                ErrorClass::Limit,
+                "{code} with a reset is a usage window"
+            );
+            assert_eq!(
+                classify_with_reset(Some(429), Some(code), false, "", None),
+                ErrorClass::Billing,
+                "{code} without a reset remains a billing stop"
+            );
+        }
+        assert_eq!(
+            classify_with_reset(
+                Some(429),
+                Some("billing_hard_limit_reached"),
+                false,
+                "",
+                Some(1_800_000_000)
+            ),
+            ErrorClass::Billing
+        );
+        assert_eq!(
+            classify_with_reset(
+                Some(402),
+                Some("credits_required"),
+                false,
+                "",
+                Some(1_800_000_000)
+            ),
+            ErrorClass::Billing
         );
     }
 }

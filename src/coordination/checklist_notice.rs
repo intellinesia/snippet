@@ -431,7 +431,10 @@ mod tests {
         active(&s);
         s.update_task_in("t", T, |t| {
             t.status = TaskStatus::Blocked;
-            t.blocked_reason = Some(BlockedReason::Limit { resets_at: None });
+            t.blocked_reason = Some(BlockedReason::Limit {
+                resets_at: None,
+                profile: None,
+            });
         })
         .unwrap();
         add(&s, 0, "On resume check the build");

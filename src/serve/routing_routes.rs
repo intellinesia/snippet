@@ -63,18 +63,85 @@ pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64
     routing::limited_until(&profile)
 }
 
-async fn profile_of(d: &Daemon, id: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSource {
+    DeskPin,
+    Live,
+    SessionPin,
+    Fallback,
+}
+
+pub(crate) struct ProfileChoice {
+    pub(crate) name: String,
+    /// Where the name came from. Live state is the profile actually running now;
+    /// a session pin is durable only with its write stamp; the global fallback is
+    /// just a default and must not erase the profile recorded on a durable wake.
+    pub(crate) source: ProfileSource,
+    /// Write stamp for a database session pin, used to tell a post-limit choice
+    /// apart from a pin that already existed while a task profile ran instead.
+    pub(crate) written_at: Option<String>,
+}
+
+pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
+    if let Some(pinned) = pinned_desk_profile(d, id) {
+        return ProfileChoice {
+            name: pinned,
+            source: ProfileSource::DeskPin,
+            written_at: None,
+        };
+    }
     let live = d
         .sessions
         .lock()
         .await
         .get(id)
         .and_then(|s| s.profile.clone());
-    live.or_else(|| {
+    if let Some(live) = live {
+        return ProfileChoice {
+            name: live,
+            source: ProfileSource::Live,
+            written_at: None,
+        };
+    }
+    let persisted = d
+        .store
+        .get_session_row(id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.profile)
+        .map(|profile| profile.trim().to_string())
+        .filter(|profile| !profile.is_empty());
+    if let Some(persisted) = persisted {
+        return ProfileChoice {
+            name: persisted,
+            source: ProfileSource::SessionPin,
+            written_at: d.store.session_profile_set_at(id).ok().flatten(),
+        };
+    }
+    if let Some(persisted) =
         crate::session::state_path_for_id(id).and_then(|p| crate::session::read_session_profile(&p))
-    })
-    .or_else(|| d.config.lock().unwrap().active_setup.clone())
-    .unwrap_or_default()
+    {
+        return ProfileChoice {
+            name: persisted,
+            source: ProfileSource::SessionPin,
+            written_at: None,
+        };
+    }
+    ProfileChoice {
+        name: d
+            .config
+            .lock()
+            .unwrap()
+            .active_setup
+            .clone()
+            .unwrap_or_default(),
+        source: ProfileSource::Fallback,
+        written_at: None,
+    }
+}
+
+pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
+    profile_choice(d, id).await.name
 }
 
 async fn send_input(d: &Daemon, id: &str, text: String) {
@@ -127,69 +194,86 @@ async fn continue_on(
     Ok(())
 }
 
+pub(crate) async fn handle_limit_hit(d: &Shared, hit: &LimitHit) {
+    let id = hit.session_id.as_str();
+    if crate::session::is_lane_session_id(id) || !d.store.has_conversation(id).unwrap_or(false) {
+        return;
+    }
+    let profile = profile_of(d, id).await;
+    let pinned = pinned_desk_profile(d, id);
+    let already_limited = routing::limited_until(&profile).is_some();
+    routing::mark_limited(&profile, hit.resets_at);
+    if pinned.is_some() && already_limited {
+        return;
+    }
+    let resets_at = routing::limited_until(&profile).unwrap_or(hit.resets_at);
+    let cfg = d.config.lock().unwrap().clone();
+    let next = reroute_target(&cfg, id, pinned.as_deref(), &profile);
+    if let Some(next) = next {
+        if let Err(e) = continue_on(d, id, &profile, &next, resets_at).await {
+            eprintln!("routing {id}: could not switch to {next}: {e}");
+        } else {
+            return;
+        }
+    }
+    let options = if route_for(id).is_some() {
+        Vec::new()
+    } else {
+        routing::alternatives(&cfg, &profile)
+    };
+    if let Ok(Some(member)) = d.store.member_by_session(id) {
+        let message = format!(
+            "`{}` can't run: its conversation {id} hit the limit on profile `{profile}`. It will miss anything sent to it until that session has a working profile.",
+            member.agent_id
+        );
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = d.store.update_task_in(&member.task_id, &now, |t| {
+            t.notify_once("member_stopped", &message)
+        });
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let parked = match d.store.block_tasks_for_session(
+        id,
+        &format!(
+            "profile `{profile}` is limited until {}",
+            routing::reset_label(resets_at)
+        ),
+        crate::coordination::BlockedReason::Limit {
+            resets_at: Some(resets_at),
+            profile: Some(profile.clone()),
+        },
+        &now,
+    ) {
+        Ok(parked) => parked,
+        Err(error) => {
+            eprintln!("routing {id}: could not park limited task work: {error}");
+            0
+        }
+    };
+    if parked == 0
+        && let Err(error) =
+            super::limit_resume::write_session_limit_resume(&d.store, id, &profile, resets_at, &now)
+    {
+        eprintln!("routing {id}: could not schedule session limit resume: {error}");
+    }
+    record_notice(
+        d,
+        id,
+        HarnessEvent::LimitReached {
+            profile,
+            resets_at,
+            options,
+        },
+    )
+    .await;
+}
+
 pub(crate) async fn routing_loop(
     d: Shared,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LimitHit>,
 ) {
     while let Some(hit) = rx.recv().await {
-        let id = hit.session_id.as_str();
-        if crate::session::is_lane_session_id(id) || !d.store.has_conversation(id).unwrap_or(false)
-        {
-            continue;
-        }
-        let profile = profile_of(&d, id).await;
-        let pinned = pinned_desk_profile(&d, id);
-        let already_limited = routing::limited_until(&profile).is_some();
-        routing::mark_limited(&profile, hit.resets_at);
-        if pinned.is_some() && already_limited {
-            continue;
-        }
-        let resets_at = routing::limited_until(&profile).unwrap_or(hit.resets_at);
-        let cfg = d.config.lock().unwrap().clone();
-        let next = reroute_target(&cfg, id, pinned.as_deref(), &profile);
-        if let Some(next) = next {
-            if let Err(e) = continue_on(&d, id, &profile, &next, resets_at).await {
-                eprintln!("routing {id}: could not switch to {next}: {e}");
-            } else {
-                continue;
-            }
-        }
-        let options = if route_for(id).is_some() {
-            Vec::new()
-        } else {
-            routing::alternatives(&cfg, &profile)
-        };
-        if let Ok(Some(member)) = d.store.member_by_session(id) {
-            let message = format!(
-                "`{}` can't run: its conversation {id} hit the limit on profile `{profile}`. It will miss anything sent to it until that session has a working profile.",
-                member.agent_id
-            );
-            let now = chrono::Utc::now().to_rfc3339();
-            let _ = d.store.update_task_in(&member.task_id, &now, |t| {
-                t.notify_once("member_stopped", &message)
-            });
-        }
-        let _ = d.store.block_tasks_for_session(
-            id,
-            &format!(
-                "profile `{profile}` is limited until {}",
-                routing::reset_label(resets_at)
-            ),
-            crate::coordination::BlockedReason::Limit {
-                resets_at: Some(resets_at),
-            },
-            &chrono::Utc::now().to_rfc3339(),
-        );
-        record_notice(
-            &d,
-            id,
-            HarnessEvent::LimitReached {
-                profile,
-                resets_at,
-                options,
-            },
-        )
-        .await;
+        handle_limit_hit(&d, &hit).await;
     }
 }
 
@@ -231,30 +315,17 @@ pub(crate) async fn resolve_limit(State(d): State<Shared>, Json(req): Json<Limit
             tokio::spawn(async move {
                 let wait = (until - chrono::Utc::now().timestamp()).max(0) as u64;
                 tokio::time::sleep(std::time::Duration::from_secs(wait + 5)).await;
-                let live = d2
-                    .sessions
-                    .lock()
-                    .await
-                    .get(&session)
-                    .is_some_and(|s| !s.join.is_finished());
-                if !live
-                    && d2
-                        .run_session_on_profile(&session, &current, false)
-                        .await
-                        .is_err()
+                if super::limit_resume::has_pending(&d2.store, &session)
+                    || super::limit_resume::session_running(&d2.store, &session)
+                    || profile_of(&d2, &session).await != current
                 {
                     return;
                 }
-                send_input(
-                    &d2,
-                    &session,
-                    crate::envelope::Envelope::new("routing")
-                        .attr("kind", "window_reset")
-                        .attr("from", &current)
-                        .child("note", format!("{current}'s usage window has reset. The last turn stopped unfinished."))
-                        .render(),
-                )
-                .await;
+                if let Err(error) =
+                    super::limit_resume::send_reset(&d2, &session, &current, until, None).await
+                {
+                    eprintln!("routing {session}: could not resume after limit reset: {error}");
+                }
             });
             Json(serde_json::json!({ "resets_at": until })).into_response()
         }
@@ -313,8 +384,8 @@ mod tests {
         cfg
     }
 
-    #[test]
-    fn a_pinned_desk_keeps_its_profile_when_limited() {
+    #[tokio::test]
+    async fn a_pinned_desk_keeps_its_profile_when_limited() {
         let d = daemon();
         d.store.create_agent(&agent("pinned-desk")).unwrap();
         let cfg = config_with_inbox_route(&["pin-route-a", "pin-route-b"]);
@@ -329,6 +400,7 @@ mod tests {
             .unwrap();
         let pinned = pinned_desk_profile(&d, id);
         assert_eq!(pinned.as_deref(), Some("pin-route-a"));
+        assert_eq!(profile_of(&d, id).await, "pin-route-a");
         assert_eq!(
             reroute_target(&cfg, id, pinned.as_deref(), "pin-route-a"),
             None
