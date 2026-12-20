@@ -130,70 +130,86 @@ async fn continue_on(
     Ok(())
 }
 
+pub(crate) async fn handle_limit_hit(d: &Shared, hit: &LimitHit) {
+    let id = hit.session_id.as_str();
+    if crate::session::is_lane_session_id(id) || !d.store.has_conversation(id).unwrap_or(false) {
+        return;
+    }
+    let profile = profile_of(d, id).await;
+    let pinned = pinned_desk_profile(d, id);
+    let already_limited = routing::limited_until(&profile).is_some();
+    routing::mark_limited(&profile, hit.resets_at);
+    if pinned.is_some() && already_limited {
+        return;
+    }
+    let resets_at = routing::limited_until(&profile).unwrap_or(hit.resets_at);
+    let cfg = d.config.lock().unwrap().clone();
+    let next = reroute_target(&cfg, id, pinned.as_deref(), &profile);
+    if let Some(next) = next {
+        if let Err(e) = continue_on(d, id, &profile, &next, resets_at).await {
+            eprintln!("routing {id}: could not switch to {next}: {e}");
+        } else {
+            return;
+        }
+    }
+    let options = if route_for(id).is_some() {
+        Vec::new()
+    } else {
+        routing::alternatives(&cfg, &profile)
+    };
+    if let Ok(Some(member)) = d.store.member_by_session(id) {
+        let message = format!(
+            "`{}` can't run: its conversation {id} hit the limit on profile `{profile}`. It will miss anything sent to it until that session has a working profile.",
+            member.agent_id
+        );
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = d.store.update_task_in(&member.task_id, &now, |t| {
+            t.notify_once("member_stopped", &message)
+        });
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let parked = match d.store.block_tasks_for_session(
+        id,
+        &format!(
+            "profile `{profile}` is limited until {}",
+            routing::reset_label(resets_at)
+        ),
+        crate::coordination::BlockedReason::Limit {
+            resets_at: Some(resets_at),
+            profile: Some(profile.clone()),
+        },
+        &now,
+    ) {
+        Ok(parked) => parked,
+        Err(error) => {
+            eprintln!("routing {id}: could not park limited task work: {error}");
+            0
+        }
+    };
+    if parked == 0
+        && let Err(error) =
+            super::limit_resume::write_session_limit_resume(&d.store, id, &profile, resets_at, &now)
+    {
+        eprintln!("routing {id}: could not schedule session limit resume: {error}");
+    }
+    record_notice(
+        d,
+        id,
+        HarnessEvent::LimitReached {
+            profile,
+            resets_at,
+            options,
+        },
+    )
+    .await;
+}
+
 pub(crate) async fn routing_loop(
     d: Shared,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LimitHit>,
 ) {
     while let Some(hit) = rx.recv().await {
-        let id = hit.session_id.as_str();
-        if crate::session::is_lane_session_id(id) || !d.store.has_conversation(id).unwrap_or(false)
-        {
-            continue;
-        }
-        let profile = profile_of(&d, id).await;
-        let pinned = pinned_desk_profile(&d, id);
-        let already_limited = routing::limited_until(&profile).is_some();
-        routing::mark_limited(&profile, hit.resets_at);
-        if pinned.is_some() && already_limited {
-            continue;
-        }
-        let resets_at = routing::limited_until(&profile).unwrap_or(hit.resets_at);
-        let cfg = d.config.lock().unwrap().clone();
-        let next = reroute_target(&cfg, id, pinned.as_deref(), &profile);
-        if let Some(next) = next {
-            if let Err(e) = continue_on(&d, id, &profile, &next, resets_at).await {
-                eprintln!("routing {id}: could not switch to {next}: {e}");
-            } else {
-                continue;
-            }
-        }
-        let options = if route_for(id).is_some() {
-            Vec::new()
-        } else {
-            routing::alternatives(&cfg, &profile)
-        };
-        if let Ok(Some(member)) = d.store.member_by_session(id) {
-            let message = format!(
-                "`{}` can't run: its conversation {id} hit the limit on profile `{profile}`. It will miss anything sent to it until that session has a working profile.",
-                member.agent_id
-            );
-            let now = chrono::Utc::now().to_rfc3339();
-            let _ = d.store.update_task_in(&member.task_id, &now, |t| {
-                t.notify_once("member_stopped", &message)
-            });
-        }
-        let _ = d.store.block_tasks_for_session(
-            id,
-            &format!(
-                "profile `{profile}` is limited until {}",
-                routing::reset_label(resets_at)
-            ),
-            crate::coordination::BlockedReason::Limit {
-                resets_at: Some(resets_at),
-                profile: Some(profile.clone()),
-            },
-            &chrono::Utc::now().to_rfc3339(),
-        );
-        record_notice(
-            &d,
-            id,
-            HarnessEvent::LimitReached {
-                profile,
-                resets_at,
-                options,
-            },
-        )
-        .await;
+        handle_limit_hit(&d, &hit).await;
     }
 }
 

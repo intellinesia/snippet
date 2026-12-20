@@ -1,6 +1,6 @@
 use super::{Shared, routing_routes};
 use crate::coordination::due::{DueRow, stamp_for_time, stamp_for_unix};
-use crate::coordination::{BlockedReason, Store, Task, TaskStatus};
+use crate::coordination::{BlockedReason, Store, StoreError, TaskStatus};
 use crate::harness::LoopInput;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 pub(crate) const KIND: &str = "limit_resume";
+const SESSION_ROW_PREFIX: &str = "limit-resume-session:";
 const RESET_GRACE_SECS: i64 = 5;
 const FIRST_RETRY_SECS: i64 = 30;
 const MAX_RETRY_SECS: i64 = 15 * 60;
@@ -37,18 +38,89 @@ fn attempts(row: &DueRow) -> u64 {
         .unwrap_or(0)
 }
 
-fn payload(profile: Option<&str>, attempts: u64) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
+fn payload(row: &DueRow, profile: Option<&str>, attempts: u64) -> serde_json::Value {
+    let mut object = row.payload.as_object().cloned().unwrap_or_default();
     if let Some(profile) = profile.filter(|p| !p.is_empty()) {
         object.insert("profile".into(), profile.into());
+    } else {
+        object.remove("profile");
     }
     object.insert("resume_attempts".into(), attempts.into());
     serde_json::Value::Object(object)
 }
 
+/// The narrow session-level fallback: a desk-owned work session that is bound
+/// to task work can hit a limit after the formal task report (for example a
+/// gate-hold follow-up). Being agent-managed alone is not enough — that would
+/// restart idle agent chats — and task association alone is not enough either,
+/// because a human-owned project session may be idle conversation.
+fn eligible_agent_work_session(store: &Store, session: &str) -> bool {
+    let Ok(Some(row)) = store.get_session_row(session) else {
+        return false;
+    };
+    if row.managed_by != "agent"
+        || row.role != "standard"
+        || row.kind != "conversation"
+        || row.settled_at.is_some()
+    {
+        return false;
+    }
+    store
+        .tasks_worked_in(session, None)
+        .map(|tasks| !tasks.is_empty())
+        .unwrap_or(false)
+}
+
+/// Persist the reset wake for the narrow session-level fallback. The row is
+/// keyed by session rather than task because the originating case is precisely
+/// the case where no formal task is still InProgress. Upserting refreshes both
+/// the reset and the episode stamp, so a later limit is not hidden behind the
+/// input idempotency of an earlier one.
+pub(crate) fn write_session_limit_resume(
+    store: &Store,
+    session: &str,
+    profile: &str,
+    reset: i64,
+    now: &str,
+) -> Result<bool, StoreError> {
+    if !eligible_agent_work_session(store, session) {
+        return Ok(false);
+    }
+    let key = format!("{SESSION_ROW_PREFIX}{session}");
+    let payload = serde_json::json!({
+        "profile": profile,
+        "reset": reset,
+        "resume_attempts": 0,
+        "session_fallback": true,
+    });
+    store.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO due_rows (key, kind, owner, subject, due_at, payload_json, created_at)
+             VALUES (?1, 'limit_resume', ?2, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET
+               owner=excluded.owner,
+               subject=excluded.subject,
+               due_at=excluded.due_at,
+               done_at=NULL,
+               claimed_until=NULL,
+               payload_json=excluded.payload_json,
+               created_at=excluded.created_at",
+            rusqlite::params![
+                key,
+                session,
+                stamp_for_unix(reset),
+                payload.to_string(),
+                now,
+            ],
+        )
+        .map(|_| ())
+    })?;
+    Ok(true)
+}
+
 struct Pending {
     row: DueRow,
-    task: Task,
+    session: String,
     profile: Option<String>,
     reset: i64,
 }
@@ -64,6 +136,38 @@ enum RowAction {
 }
 
 fn prepare_row(store: &Store, row: DueRow, now: DateTime<Utc>) -> RowAction {
+    if row
+        .payload
+        .get("session_fallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        if row.subject != row.owner || !eligible_agent_work_session(store, &row.owner) {
+            return RowAction::Finish(row);
+        }
+        let Some(reset) = row.payload.get("reset").and_then(|v| v.as_i64()) else {
+            return RowAction::Finish(row);
+        };
+        let profile = row
+            .payload
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if reset > now.timestamp() {
+            return RowAction::Hold {
+                row,
+                until: reset + RESET_GRACE_SECS,
+                profile,
+            };
+        }
+        return RowAction::Ready(Pending {
+            session: row.owner.clone(),
+            row,
+            profile,
+            reset,
+        });
+    }
+
     let task = match store.get_task(&row.subject) {
         Ok(Some(task)) => task,
         _ => return RowAction::Finish(row),
@@ -96,8 +200,8 @@ fn prepare_row(store: &Store, row: DueRow, now: DateTime<Utc>) -> RowAction {
         };
     }
     RowAction::Ready(Pending {
+        session: task.session_id.clone(),
         row,
-        task,
         profile,
         reset,
     })
@@ -108,7 +212,11 @@ fn finish_row(store: &Store, row: &DueRow, now: DateTime<Utc>) {
 }
 
 fn reschedule_row(store: &Store, row: &DueRow, until: i64, tries: u64, profile: Option<&str>) {
-    let _ = store.reschedule_due(&row.key, &stamp_for_unix(until), &payload(profile, tries));
+    let _ = store.reschedule_due(
+        &row.key,
+        &stamp_for_unix(until),
+        &payload(row, profile, tries),
+    );
 }
 
 pub(crate) fn session_running(store: &Store, session: &str) -> bool {
@@ -320,7 +428,7 @@ async fn resume_group(d: &Shared, session: &str, pending: Vec<Pending>, now: Dat
         let _ = d.store.reschedule_due(
             &item.row.key,
             &retry_stamp,
-            &payload(item.profile.as_deref(), next_attempt),
+            &payload(&item.row, item.profile.as_deref(), next_attempt),
         );
     }
 }
@@ -337,7 +445,7 @@ pub(crate) async fn sweep(d: &Shared, now: DateTime<Utc>) {
     for row in rows {
         match prepare_row(&d.store, row, now) {
             RowAction::Ready(item) => by_session
-                .entry(item.task.session_id.clone())
+                .entry(item.session.clone())
                 .or_default()
                 .push(item),
             RowAction::Finish(row) => finish_row(&d.store, &row, now),
@@ -356,6 +464,7 @@ pub(crate) async fn sweep(d: &Shared, now: DateTime<Utc>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordination::Task;
     use std::sync::Arc;
 
     fn session_row(id: &str) -> crate::conversations::SessionRow {
@@ -666,6 +775,257 @@ mod tests {
                 TaskStatus::Blocked
             );
         }
+    }
+
+    fn done_task_for_session(d: &Shared, session: &str, task_id: &str) {
+        let stamp = Utc::now().to_rfc3339();
+        let mut task = Task::filed_by_human(
+            task_id.into(),
+            task_id.into(),
+            "work".into(),
+            session.into(),
+            0,
+            stamp,
+        );
+        task.status = TaskStatus::Done;
+        d.store.create_task(&task).unwrap();
+    }
+
+    #[test]
+    fn session_fallback_rows_are_narrowly_scoped_and_refresh_episodes() {
+        let d = daemon();
+        let agent_session = "limit-agent-task-session";
+        let mut row = session_row(agent_session);
+        row.managed_by = "agent".into();
+        row.agent_id = Some("snippet".into());
+        d.store.create_conversation(&row, &[], "[]").unwrap();
+        d.store
+            .set_session_managed_by(agent_session, "agent")
+            .unwrap();
+        d.store
+            .set_session_role(agent_session, "standard", Some("snippet"))
+            .unwrap();
+        done_task_for_session(&d, agent_session, "limit-agent-done-task");
+
+        let human_session = "limit-human-task-session";
+        d.store
+            .create_conversation(&session_row(human_session), &[], "[]")
+            .unwrap();
+        done_task_for_session(&d, human_session, "limit-human-done-task");
+
+        let untasked_session = "limit-agent-untasked-session";
+        let mut untasked = session_row(untasked_session);
+        untasked.managed_by = "agent".into();
+        d.store.create_conversation(&untasked, &[], "[]").unwrap();
+        d.store
+            .set_session_managed_by(untasked_session, "agent")
+            .unwrap();
+
+        let settled_session = "limit-agent-settled-session";
+        let mut settled = session_row(settled_session);
+        settled.managed_by = "agent".into();
+        settled.settled_at = Some(1);
+        d.store.create_conversation(&settled, &[], "[]").unwrap();
+        d.store
+            .set_session_managed_by(settled_session, "agent")
+            .unwrap();
+        d.store
+            .set_session_settled(settled_session, Some(1))
+            .unwrap();
+        done_task_for_session(&d, settled_session, "limit-settled-done-task");
+
+        let first = "2026-01-01T00:00:00Z";
+        assert!(
+            write_session_limit_resume(
+                &d.store,
+                agent_session,
+                "opus-session-fallback",
+                100,
+                first
+            )
+            .unwrap()
+        );
+        for session in [human_session, untasked_session, settled_session] {
+            assert!(
+                !write_session_limit_resume(&d.store, session, "opus-session-fallback", 100, first)
+                    .unwrap(),
+                "{session} must not gain an idle-session resume row"
+            );
+        }
+
+        let second = "2026-01-01T00:10:00Z";
+        assert!(
+            write_session_limit_resume(
+                &d.store,
+                agent_session,
+                "opus-session-fallback",
+                200,
+                second
+            )
+            .unwrap()
+        );
+        let rows = d.store.due_rows(KIND, "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner, agent_session);
+        assert_eq!(rows[0].subject, agent_session);
+        assert_eq!(rows[0].created_at, second);
+        assert_eq!(rows[0].payload["reset"], 200);
+        assert_eq!(rows[0].payload["resume_attempts"], 0);
+        assert_eq!(rows[0].payload["session_fallback"], true);
+    }
+
+    #[tokio::test]
+    async fn a_limit_hit_after_the_formal_task_is_done_writes_the_session_fallback() {
+        let d = daemon();
+        let session = "limit-hit-gatehold-session";
+        let profile = "opus-hit-gatehold-profile";
+        let mut row = session_row(session);
+        row.managed_by = "agent".into();
+        row.agent_id = Some("snippet".into());
+        d.store.create_conversation(&row, &[], "[]").unwrap();
+        d.store.set_session_managed_by(session, "agent").unwrap();
+        done_task_for_session(&d, session, "limit-hit-done-task");
+        d.config.lock().unwrap().active_setup = Some(profile.into());
+        let reset = Utc::now().timestamp() + 600;
+
+        routing_routes::handle_limit_hit(
+            &d,
+            &crate::routing::LimitHit {
+                session_id: session.into(),
+                message: "usage limit".into(),
+                resets_at: reset,
+            },
+        )
+        .await;
+
+        let rows = d.store.due_rows(KIND, "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].key.starts_with(SESSION_ROW_PREFIX));
+        assert_eq!(rows[0].payload["session_fallback"], true);
+        assert_eq!(rows[0].payload["profile"], profile);
+    }
+
+    #[tokio::test]
+    async fn a_done_task_gatehold_session_resumes_from_the_session_fallback_row() {
+        let d = daemon();
+        let now = Utc::now();
+        let session = "limit-swept-gatehold-session";
+        let profile = "opus-swept-gatehold-profile";
+        let mut row = session_row(session);
+        row.managed_by = "agent".into();
+        row.agent_id = Some("snippet".into());
+        d.store.create_conversation(&row, &[], "[]").unwrap();
+        d.store.set_session_managed_by(session, "agent").unwrap();
+        done_task_for_session(&d, session, "limit-swept-done-task");
+        assert!(
+            write_session_limit_resume(
+                &d.store,
+                session,
+                profile,
+                now.timestamp() - 1,
+                &now.to_rfc3339(),
+            )
+            .unwrap()
+        );
+        let mut rx = install_live(&d, session, profile).await;
+
+        sweep(&d, now).await;
+
+        let text = one_input(&mut rx);
+        assert!(text.contains("window_reset"));
+        assert!(text.contains(profile));
+        assert!(rx.try_recv().is_err());
+        let rows = d.store.due_rows(KIND, "9999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload["resume_attempts"], 1);
+        assert_eq!(rows[0].payload["session_fallback"], true);
+        assert_eq!(rows[0].payload["reset"], now.timestamp() - 1);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_session_restarts_role_aware_on_its_original_profile() {
+        let mut raw = crate::serve::tests::test_daemon();
+        raw.store = crate::store::Store::open(crate::store::default_db_path()).unwrap();
+        let d = Arc::new(raw);
+        let workspace = tempfile::tempdir().unwrap();
+        let info = crate::session::create_blank_session_in(
+            &d.store,
+            workspace.path(),
+            "limit restart",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let session = info.id;
+        let agent = "limit-reset-worker";
+        let marker = "LIMIT RESET ROLE-AWARE IDENTITY MARKER";
+        d.store
+            .set_session_role(&session, "standard", Some(agent))
+            .unwrap();
+        d.store.set_session_managed_by(&session, "agent").unwrap();
+        let home = crate::coordination::AgentHome::new(
+            crate::coordination::agents_root(&d.lead_root),
+            agent,
+        )
+        .unwrap();
+        home.write_identity(&format!("# Limit worker\n\n{marker}"))
+            .unwrap();
+
+        let profile = "opus-positive-restart-profile";
+        let profile_cfg: crate::config::InferenceProfileConfig =
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai",
+                "api_key": "test-key",
+                "base_url": "http://127.0.0.1:9",
+                "model": "m",
+                "max_retries": 0
+            }))
+            .unwrap();
+        {
+            let mut cfg = d.config.lock().unwrap();
+            cfg.setups = Some(std::iter::once((profile.into(), profile_cfg)).collect());
+            cfg.active_setup = Some(profile.into());
+        }
+        let reset = Utc::now().timestamp() - 1;
+        let expected = reset_envelope(profile, reset);
+
+        send_reset(&d, &session, profile, reset, None)
+            .await
+            .unwrap();
+
+        assert!(reset_started(&d.store, &session, &expected, None));
+        let events = d.store.load_conversation_events(&session).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::harness::HarnessEvent::UserInput { text } if text == &expected
+            )),
+            "the reset context must be the restarted turn's input"
+        );
+        let messages = d.store.load_conversation_messages(&session).unwrap();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                crate::llm::HarnessMessage::System { content } if content.contains(marker)
+            )),
+            "the restart must use the owning agent's role-aware identity"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                crate::llm::HarnessMessage::User { content, .. } if content == &expected
+            )),
+            "the model context must include the reset input"
+        );
+        let mut sessions = d.sessions.lock().await;
+        let live = sessions
+            .remove(&session)
+            .expect("restart installs a live session");
+        assert_eq!(live.profile.as_deref(), Some(profile));
+        drop(sessions);
+        live.join.abort();
+        let _ = live.join.await;
+        d.store.delete_conversation(&session).unwrap();
     }
 
     #[tokio::test]

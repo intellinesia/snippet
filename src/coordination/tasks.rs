@@ -1020,7 +1020,8 @@ fn write_limit_resume_due(conn: &rusqlite::Connection, task: &Task) -> rusqlite:
            due_at=excluded.due_at,
            done_at=NULL,
            claimed_until=NULL,
-           payload_json=excluded.payload_json",
+           payload_json=excluded.payload_json,
+           created_at=excluded.created_at",
         params![
             limit_resume_key(&task.id),
             task.session_id,
@@ -2995,6 +2996,7 @@ mod tests {
         let rows = db.due_rows("limit_resume", "9999", 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].payload["resume_attempts"], 0);
+        assert_eq!(rows[0].created_at, "2026-01-01T01:01:00Z");
     }
 
     #[test]
