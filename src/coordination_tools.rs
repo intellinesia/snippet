@@ -1067,14 +1067,14 @@ pub struct SendAgentMessage;
 pub(crate) const POST_BODY: &str = "Answer the latest ask in your own words. Link the result once; mention material caveats. Keep proof on the ticket.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
-    "Exact same-chat message ID for an answer or reaction.";
-pub(crate) const DESK_QUOTE: &str = "event id a reaction acknowledges, a question/blocker you are answering in the same chat, or the user message your desk quotes";
+    "Exact message ID for an answer or reaction, including a reply to its source session.";
+pub(crate) const DESK_QUOTE: &str = "exact event id a reaction acknowledges, a question/blocker you are answering, a message you are replying to in its source session, or the user message your desk quotes";
 #[async_trait]
 impl Tool for SendAgentMessage {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "send_agent_message".into(),
-            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it.".into(),
+            description: "Reply to a message or contact an agent. For a session-origin message the recipient is its exact `reply_to` value (`session:<id>`); `human` is the user, otherwise an agent id or `task:<id>`. This is conversation only: it cannot create work, transfer ownership or authorise workspace changes (`post_task_coordination` posts task updates). `urgent` interrupts the recipient. reaction acknowledges the message in reply_to without words (check, eyes, thumbs_up, question, thinking); it does not answer a question or authorize action. Set reply_to to the exact question or blocker you answered, or message you are answering at its source session. For other messages, only a desk's reply to `human` quotes it.".into(),
             input_schema: schema(
                 json!({
                     "to":{"type":"string","description":"agent id, `task:<id>`, `session:<id>` or `human`"},
@@ -1226,10 +1226,18 @@ impl Tool for SendAgentMessage {
             .durable_session_id()
             .is_some_and(crate::session::is_inbox_session_id);
         let accepts_quote = |recipient: (&str, &str)| {
-            valid_quote(recipient).is_some_and(|e| {
-                (recipient.0 == "human" && sender_is_desk)
-                    || matches!(e.payload["kind"].as_str(), Some("question" | "blocker"))
-            })
+            (recipient.0 == "session"
+                && quoted.as_ref().is_some_and(|target| {
+                    crate::coordination::direct::is_session_reply_target(
+                        target,
+                        recipient.1,
+                        &crate::coordination::actor_ref(sender_kind, &sender_id),
+                    )
+                }))
+                || valid_quote(recipient).is_some_and(|e| {
+                    (recipient.0 == "human" && sender_is_desk)
+                        || matches!(e.payload["kind"].as_str(), Some("question" | "blocker"))
+                })
         };
         // A valid exact quote keeps an answer or desk acknowledgment in its
         // original DM, even after a newer message from another session.
@@ -1244,6 +1252,15 @@ impl Tool for SendAgentMessage {
             Some(session) => ("session", session),
             None => (requested_kind, requested_id),
         };
+        let has_unmatched_session_quote = to_kind == "session"
+            && reaction.is_none()
+            && reply_to.is_some()
+            && !accepts_quote((to_kind, to_id));
+        if has_unmatched_session_quote && redirect.is_none() {
+            return Err(ToolError::msg(
+                "reply_to isn't a message this session sent to you. Use the exact event_id or omit reply_to for a new message.",
+            ));
+        }
         if to_kind == "agent" {
             // A recipient that is not in the directory would sit undelivered
             // forever, so an unknown id is refused rather than accepted and dropped.
@@ -1343,6 +1360,10 @@ impl Tool for SendAgentMessage {
             extra.insert("review_id".into(), json!(id));
         }
         let desk_to_user = to_kind == "human" && sender_is_desk;
+        if has_unmatched_session_quote {
+            // Keep an old human-DM reply at its routed session, but do not guess a lane.
+            extra.insert("unmatched_session_quote".into(), json!(true));
+        }
         let reply_to = reply_to.filter(|_| reaction.is_some() || accepts_quote((to_kind, to_id)));
         crate::coordination::typed::apply_reply_and_reaction(
             &mut extra,
@@ -5729,7 +5750,7 @@ mod tests {
     async fn send_agent_message_schema_and_reply_reaction_behavior() {
         let def = SendAgentMessage.definition();
         assert!(def.description.contains(
-            "reaction acknowledges the message in reply_to without words (check: done or agreed, eyes: seen and on it, thumbs_up, question: unclear, thinking); Set reply_to to the exact question or blocker you answered. For other messages, only a desk's reply to `human` quotes it."
+            "reaction acknowledges the message in reply_to without words (check, eyes, thumbs_up, question, thinking); it does not answer a question or authorize action."
         ));
         let props = &def.input_schema["properties"];
         assert_eq!(props["reply_to"]["type"], "string");

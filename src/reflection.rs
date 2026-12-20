@@ -662,13 +662,13 @@ pub fn next_review_mark(mark: &ReflectionMark, lines: &[BoardLine], now: i64) ->
     }
 }
 
-pub fn digest_scale(score: i64) -> (usize, usize) {
+fn digest_line_limit(score: i64) -> usize {
     if score >= 24 {
-        (20, 10)
+        20
     } else if score >= 12 {
-        (14, 6)
+        14
     } else {
-        (8, 3)
+        8
     }
 }
 
@@ -680,13 +680,13 @@ fn job_text(line: &BoardLine) -> String {
     }
 }
 
-fn review_note(home: &std::path::Path, reads: usize) -> String {
+fn review_note(home: &std::path::Path) -> String {
     let home = home
         .to_str()
         .filter(|s| s.len() <= 120)
         .unwrap_or("your agent home");
     format!(
-        "Review only. Compare the last plan with outcomes and identify missed moves. Drill into read.board, read.session or tasks only as needed, up to {reads} reads. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with deadline_at or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Do not start work. Stop after planning and steering."
+        "Review only. Compare the last plan with outcomes and identify missed moves. Read the board, sessions or tasks only as needed. Stop investigating once you have enough evidence. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with deadline_at or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Settle your own desk events when warranted and withdraw an ordinary DM question only with exact evidence. You may recover an idle or failed session you manage on its active task using task.session resume=true with profile and exactly one related delivered re event. Do not start new work. Stop after planning and steering."
     )
 }
 
@@ -698,7 +698,6 @@ fn render_review(
     line_limit: usize,
 ) -> String {
     let score = input.score();
-    let (_, reads) = digest_scale(score);
     enum Section {
         Miss,
         Overdue,
@@ -742,7 +741,6 @@ fn render_review(
         .attr("misses", input.misses.len().to_string())
         .attr("overdue", input.overdue.len().to_string())
         .attr("jobs", input.jobs.len().to_string())
-        .attr("reads", reads.to_string())
         .child("misses", misses)
         .child("overdue", overdue)
         .child("jobs", jobs)
@@ -750,7 +748,7 @@ fn render_review(
             "last_plan",
             input.last_plan.as_ref().map(|line| line.summary.as_str()),
         )
-        .child("note", review_note(home, reads))
+        .child("note", review_note(home))
         .render()
 }
 
@@ -760,7 +758,7 @@ pub fn review_envelope(
     since: i64,
     review_id: i64,
 ) -> String {
-    let (max_lines, _) = digest_scale(input.score());
+    let max_lines = digest_line_limit(input.score());
     for lines in (0..=max_lines).rev() {
         let rendered = render_review(home, input, since, review_id, lines);
         if rendered.len() <= MAX_REVIEW_ENVELOPE_BYTES {
@@ -921,16 +919,18 @@ mod tests {
         assert!(rendered.contains("<misses>"));
         assert!(rendered.contains("<overdue>"));
         assert!(rendered.contains("plan: inspect the failed task"));
+        assert!(!rendered.contains(" reads."));
+        assert_eq!(crate::envelope::attr(&rendered, "reads"), None);
         assert!(rendered.len() <= MAX_REVIEW_ENVELOPE_BYTES);
     }
 
     #[test]
-    fn digest_scale_follows_the_score_bands() {
-        assert_eq!(digest_scale(6), (8, 3));
-        assert_eq!(digest_scale(11), (8, 3));
-        assert_eq!(digest_scale(12), (14, 6));
-        assert_eq!(digest_scale(23), (14, 6));
-        assert_eq!(digest_scale(24), (20, 10));
+    fn digest_line_limit_follows_the_score_bands() {
+        assert_eq!(digest_line_limit(6), 8);
+        assert_eq!(digest_line_limit(11), 8);
+        assert_eq!(digest_line_limit(12), 14);
+        assert_eq!(digest_line_limit(23), 14);
+        assert_eq!(digest_line_limit(24), 20);
     }
 
     fn seed_thread(store: &Store, id: &str) {
