@@ -321,6 +321,15 @@ impl Drop for LiveLane {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_live_lane(session_id: &str, lane_id: &str) -> (impl Drop, Arc<LaneMailbox>) {
+    let mailbox = Arc::new(LaneMailbox::default());
+    (
+        LiveLane::register(Some(session_id), lane_id, &mailbox),
+        mailbox,
+    )
+}
+
 const PARENT_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// A lane's line back to the agent that delegated it.

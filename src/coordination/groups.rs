@@ -934,7 +934,7 @@ impl Store {
         idempotency_key: &str,
         created_at: &str,
     ) -> Result<CoordinationEvent, StoreError> {
-        self.post_group_message_inner(
+        self.post_group_message_ex(
             thread_id,
             actor,
             body,
@@ -943,8 +943,59 @@ impl Store {
             idempotency_key,
             created_at,
             None,
+        )
+    }
+
+    /// Return whether this call wrote the event, so HTTP retries don't fan out twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_group_message_with_outcome(
+        &self,
+        thread_id: &str,
+        actor: (&str, &str),
+        body: &str,
+        mentions: &[String],
+        in_reply_to: Option<&str>,
+        idempotency_key: &str,
+        created_at: &str,
+        extra: Option<serde_json::Value>,
+    ) -> Result<(CoordinationEvent, bool), StoreError> {
+        self.post_group_message_inner(
+            thread_id,
+            actor,
+            body,
+            mentions,
+            in_reply_to,
+            idempotency_key,
+            created_at,
+            extra,
             true,
         )
+    }
+
+    /// Return a committed HTTP send before opening attachments or transcribing
+    /// again. The write transaction still deduplicates concurrent requests.
+    pub(crate) fn human_group_post_for_key(
+        &self,
+        thread_id: &str,
+        key: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_events e
+                     JOIN board_threads t ON t.id = e.thread_id AND t.scope = 'group'
+                     JOIN board_participants p ON p.thread_id = e.thread_id
+                         AND p.actor_kind = 'human' AND p.actor_id = 'human'
+                     LEFT JOIN group_meta m ON m.thread_id = e.thread_id
+                     WHERE e.thread_id = ?1 AND e.actor_id = 'human' AND e.idempotency_key = ?2
+                       AND e.actor_kind = 'human' AND e.event_type = 'group_message'
+                       AND m.archived_at IS NULL"
+                ),
+                params![thread_id, key],
+                event_from_row,
+            )
+            .optional()
+        })
     }
 
     /// [`Self::post_group_message`] carrying extra payload keys (approval,
@@ -961,7 +1012,7 @@ impl Store {
         created_at: &str,
         extra: Option<serde_json::Value>,
     ) -> Result<CoordinationEvent, StoreError> {
-        self.post_group_message_inner(
+        self.post_group_message_with_outcome(
             thread_id,
             actor,
             body,
@@ -970,8 +1021,8 @@ impl Store {
             idempotency_key,
             created_at,
             extra,
-            true,
         )
+        .map(|(event, _)| event)
     }
 
     /// A card post that wakes nobody: the event lands on the thread with only
@@ -998,6 +1049,7 @@ impl Store {
             extra,
             false,
         )
+        .map(|(event, _)| event)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1012,7 +1064,7 @@ impl Store {
         created_at: &str,
         extra: Option<serde_json::Value>,
         wake_agents: bool,
-    ) -> Result<CoordinationEvent, StoreError> {
+    ) -> Result<(CoordinationEvent, bool), StoreError> {
         let event_id = uuid::Uuid::new_v4().to_string();
         let after = |secs: i64| {
             chrono::DateTime::parse_from_rfc3339(created_at)
@@ -1109,7 +1161,7 @@ impl Store {
                 &format!("SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_events e WHERE e.thread_id=?1 AND e.actor_id=?2 AND e.idempotency_key=?3"),
                 params![thread_id, actor.1, idempotency_key], event_from_row,
             ).optional()? {
-                return Ok(existing);
+                return Ok((existing, false));
             }
             if let Some(post_id) = in_reply_to {
                 let kind: Option<String> = tx
@@ -1332,7 +1384,7 @@ impl Store {
                 }
             }
             tx.commit()?;
-            Ok(saved)
+            Ok((saved, true))
         }))
     }
 
@@ -1370,63 +1422,36 @@ impl Store {
         idempotency_key: &str,
         created_at: &str,
     ) -> Result<CoordinationEvent, StoreError> {
+        self.post_group_reaction_with_outcome(
+            thread_id,
+            actor,
+            target_event_id,
+            reaction,
+            removed,
+            idempotency_key,
+            created_at,
+            None,
+        )
+        .map(|(event, _)| event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_group_reaction_with_outcome(
+        &self,
+        thread_id: &str,
+        actor: (&str, &str),
+        target_event_id: &str,
+        reaction: &str,
+        removed: bool,
+        idempotency_key: &str,
+        created_at: &str,
+        request_fingerprint: Option<&str>,
+    ) -> Result<(CoordinationEvent, bool), StoreError> {
         let reaction = reaction.trim();
         if reaction.is_empty() {
             return Err(StoreError::InvalidInput("`reaction` is required".into()));
         }
         let event_id = uuid::Uuid::new_v4().to_string();
-        group_store_result(self.with_connection(|conn| {
-            let scope: Option<String> = conn
-                .query_row(
-                    "SELECT scope FROM board_threads WHERE id = ?1",
-                    params![thread_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if scope.as_deref() != Some("group") {
-                return Err(invalid_input(format!(
-                    "`{thread_id}` is not a group thread"
-                )));
-            }
-            refuse_if_archived(&conn, thread_id)?;
-            let member: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM board_participants
-                     WHERE thread_id = ?1 AND actor_kind = ?2 AND actor_id = ?3",
-                    params![thread_id, actor.0, actor.1],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if member.is_none() {
-                return Err(invalid_input(format!(
-                    "{}:{} is not a member of this group",
-                    actor.0, actor.1
-                )));
-            }
-            let target: Option<(String, Option<String>)> = conn
-                .query_row(
-                    "SELECT event_type, json_extract(payload_json, '$.reaction') FROM board_events
-                     WHERE event_id = ?1 AND thread_id = ?2",
-                    params![target_event_id, thread_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if !matches!(target, Some((ref kind, None)) if kind == "group_message") {
-                return Err(invalid_input(format!(
-                    "`{target_event_id}` is not a post in this group"
-                )));
-            }
-            if actor.0 == "human" {
-                conn.execute(
-                    "INSERT OR IGNORE INTO message_deliveries
-                     (event_id, recipient_kind, recipient_id, recipient, queued_at, delivered_at, read_at)
-                     VALUES (?1, 'human', 'human', ?2, ?3, ?3, ?3)",
-                    params![event_id, actor_ref("human", "human"), created_at],
-                )?;
-            }
-            Ok(())
-        }))?;
-
         let mut payload = serde_json::json!({
                 "body": "",
                 "kind": "reaction",
@@ -1440,8 +1465,11 @@ impl Store {
         if removed {
             payload["removed"] = serde_json::json!(true);
         }
+        if let Some(fingerprint) = request_fingerprint {
+            payload["request_fingerprint"] = serde_json::json!(fingerprint);
+        }
         let event = CoordinationEvent {
-            event_id,
+            event_id: event_id.clone(),
             thread_id: thread_id.to_string(),
             partition_key: format!("thread:{thread_id}"),
             sequence: 0,
@@ -1455,11 +1483,76 @@ impl Store {
             idempotency_key: idempotency_key.to_string(),
             created_at: created_at.to_string(),
         };
-        let saved = self.append_event(&event)?;
-        if actor.0 == "agent" && !removed {
-            self.ack_group_round(thread_id, actor.1, target_event_id, created_at)?;
-        }
-        Ok(saved)
+        let stamp = if actor.0 == "agent" && !removed {
+            Some(ts(created_at)?)
+        } else {
+            None
+        };
+        group_store_result(self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let scope: Option<String> = tx
+                .query_row(
+                    "SELECT scope FROM board_threads WHERE id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if scope.as_deref() != Some("group") {
+                return Err(invalid_input(format!(
+                    "`{thread_id}` is not a group thread"
+                )));
+            }
+            refuse_if_archived(&tx, thread_id)?;
+            let member: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM board_participants
+                     WHERE thread_id = ?1 AND actor_kind = ?2 AND actor_id = ?3",
+                    params![thread_id, actor.0, actor.1],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if member.is_none() {
+                return Err(invalid_input(format!(
+                    "{}:{} is not a member of this group",
+                    actor.0, actor.1
+                )));
+            }
+            let target: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT event_type, json_extract(payload_json, '$.reaction') FROM board_events
+                     WHERE event_id = ?1 AND thread_id = ?2",
+                    params![target_event_id, thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if !matches!(target, Some((ref kind, None)) if kind == "group_message") {
+                return Err(invalid_input(format!(
+                    "`{target_event_id}` is not a post in this group"
+                )));
+            }
+            let saved = super::events::append_event_tx(&tx, &event)?;
+            if saved.event_id != event_id {
+                return Ok((saved, false));
+            }
+            if actor.0 == "human" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO message_deliveries
+                     (event_id, recipient_kind, recipient_id, recipient, queued_at, delivered_at, read_at)
+                     VALUES (?1, 'human', 'human', ?2, ?3, ?3, ?3)",
+                    params![event_id, actor_ref("human", "human"), created_at],
+                )?;
+            }
+            if let Some(stamp) = stamp {
+                tx.execute(
+                    "UPDATE group_rounds SET lead_acked_at = ?3
+                     WHERE thread_id = ?1 AND lead_agent = ?2 AND status = 'open'
+                       AND latest_event_id = ?4 AND lead_acked_at IS NULL",
+                    params![thread_id, actor.1, stamp, target_event_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok((saved, true))
+        }))
     }
 
     /// Who leads the current round: the set lead, else the agent the human last
@@ -1706,12 +1799,11 @@ impl Store {
             let mut stmt = conn.prepare(&format!(
                 "SELECT d.event_id, d.recipient_kind, d.recipient_id, d.queued_at,
                         d.delivered_at, d.read_at, d.skipped_at, e.actor_kind,
-                        (SELECT r.created_at FROM board_events r
-                          WHERE r.thread_id = e.thread_id AND r.event_type = 'group_message'
-                            AND r.actor_kind = 'agent' AND r.actor_id = d.recipient_id
-                            AND json_extract(r.payload_json, '$.attention_post') IS NULL
-                            AND r.sequence > e.sequence
-                          ORDER BY r.sequence LIMIT 1)
+                        (SELECT reply.created_at FROM group_replies claim
+                          JOIN board_events reply ON reply.event_id = claim.reply_event_id
+                          WHERE claim.post_event_id = d.event_id
+                            AND claim.agent_id = d.recipient_id
+                            AND json_extract(reply.payload_json, '$.unsent') IS NULL)
                  FROM message_deliveries d
                  JOIN board_events e ON e.event_id = d.event_id
                  WHERE d.event_id IN ({marks})
@@ -3111,6 +3203,8 @@ mod round_tests {
         let (db, g) = group(&[("a", "a"), ("b", "b")], "a");
         let p1 = human(&db, &g, "first", T0);
         let p2 = human(&db, &g, "second", T1);
+        db.post_group_reaction(&g, ("agent", "a"), &p2.event_id, "👍", "ack", T2)
+            .unwrap();
         for stage in ["status", "clarification"] {
             db.post_group_message_ex(
                 &g,
@@ -3128,6 +3222,20 @@ mod round_tests {
             .unwrap();
         assert!(!db.group_post_answered(&p1).unwrap());
         assert!(!db.group_post_answered(&p2).unwrap());
+        let receipts = || {
+            let rows = db.group_receipts(&[p1.event_id.clone(), p2.event_id.clone()])
+                .unwrap();
+            let replied = |post: &CoordinationEvent| {
+                rows[&post.event_id]
+                    .agents
+                    .iter()
+                    .filter(|receipt| receipt.state == GroupReceiptState::Replied)
+                    .map(|receipt| receipt.agent_id.clone())
+                    .collect::<Vec<_>>()
+            };
+            (replied(&p1), replied(&p2))
+        };
+        assert_eq!(receipts(), (vec![], vec![]));
         let send = |key| {
             db.post_group_message_ex(
                 &g,
@@ -3145,6 +3253,7 @@ mod round_tests {
         assert!(send("another-key").is_err());
         assert!(!db.group_post_answered(&p1).unwrap());
         assert!(db.group_post_answered(&p2).unwrap());
+        assert_eq!(receipts(), (vec![], vec!["a".to_string()]));
     }
 
     #[test]

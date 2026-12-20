@@ -132,6 +132,10 @@ fn direct_message_envelope(
             .attr("from", &sender)
             .attr("emoji", reaction)
             .attr_opt("to_message", payload_str("reply_to"))
+            .child(
+                "note",
+                "Acknowledgment only; it does not answer a question or authorize action.",
+            )
             .render();
     }
     let body = payload_str("body").unwrap_or_default();
@@ -420,8 +424,12 @@ fn usable_dm_quote(
     event: &crate::coordination::types::CoordinationEvent,
     target: &crate::coordination::types::CoordinationEvent,
 ) -> bool {
-    target.thread_id == event.thread_id
-        && target.sequence < event.sequence
+    let same_thread = target.thread_id == event.thread_id && target.sequence < event.sequence;
+    let routed_reply = event.payload["recipient"]
+        .as_str()
+        .and_then(|recipient| recipient.strip_prefix("session:"))
+        .is_some_and(|session| exact_session_reply_target(event, target, session));
+    (same_thread || routed_reply)
         && target.event_type == "direct_message.sent"
         && !crate::coordination::unsend::is_unsent(&target.payload)
         && target.payload.get("system").and_then(|v| v.as_bool()) != Some(true)
@@ -481,7 +489,7 @@ fn exact_dm_quote(
         crate::envelope::Envelope::new("reply_context")
             .attr("for_message", &event.event_id)
             .attr("event_id", &target.event_id)
-            .attr("thread_id", &event.thread_id)
+            .attr("thread_id", &target.thread_id)
             .child("quoted", quoted),
     )
 }
@@ -1969,15 +1977,35 @@ const STOP_NOTE_PREFIX: &str =
 pub(crate) fn is_stop_command(body: &str) -> bool {
     let trimmed = body
         .trim()
-        .trim_end_matches(|c: char| c.is_ascii_punctuation() || matches!(c, '…' | '—' | '–'))
+        .trim_end_matches(['.', '!', '…'])
         .trim()
         .to_lowercase();
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     let normalized = words.join(" ");
+    let command = normalized.strip_prefix("please ").unwrap_or(&normalized);
     matches!(
-        normalized.as_str(),
+        command,
         "stop" | "stop now" | "stop that" | "hold on" | "wait" | "pause" | "cancel that" | "abort"
-    ) || (normalized.starts_with("stop ") && words.len() <= 6)
+    ) || command.strip_prefix("stop ").is_some_and(|what| {
+        let what = what
+            .strip_prefix("the ")
+            .or_else(|| what.strip_prefix("this "))
+            .unwrap_or(what);
+        let what = what.strip_prefix("current ").unwrap_or(what);
+        matches!(
+            what,
+            "run"
+                | "task"
+                | "work"
+                | "build"
+                | "deploy"
+                | "deployment"
+                | "test"
+                | "tests"
+                | "command"
+                | "session"
+        )
+    })
 }
 
 fn body_of(payload: &serde_json::Value, envelope: &str) -> String {
@@ -1985,42 +2013,6 @@ fn body_of(payload: &serde_json::Value, envelope: &str) -> String {
         return body.to_string();
     }
     crate::envelope::child(envelope, "body").unwrap_or_else(|| envelope.to_string())
-}
-
-const ANSWERED_BY_REACTION_NOTE: &str = "the user answered the question you were waiting on with this reaction: take it as a yes and carry on.";
-
-/// A human `check` or `thumbs_up` on a message of this agent that was awaiting
-/// a reply is an answer, not an acknowledgement, so it has to wake the agent.
-fn reaction_answers_question(
-    store: &crate::coordination::Store,
-    event: &crate::coordination::types::CoordinationEvent,
-) -> bool {
-    if event.actor_kind != "human"
-        || crate::coordination::direct::is_removed_reaction(&event.payload)
-    {
-        return false;
-    }
-    let settles = event
-        .payload
-        .get("reaction")
-        .and_then(|v| v.as_str())
-        .is_some_and(crate::coordination::direct::settles_question);
-    if !settles {
-        return false;
-    }
-    event
-        .payload
-        .get("reply_to")
-        .and_then(|v| v.as_str())
-        .and_then(|id| store.event_by_id(id).ok().flatten())
-        .is_some_and(|target| {
-            target.thread_id == event.thread_id
-                && target.actor_kind == "agent"
-                && matches!(
-                    target.payload.get("kind").and_then(|k| k.as_str()),
-                    Some("question" | "blocker")
-                )
-        })
 }
 
 fn prefix_envelope_note(envelope: String, prefix: &str) -> String {
@@ -2081,22 +2073,15 @@ pub(super) async fn deliver_by_urgency_with_direction(
     from_human: bool,
     direction: Option<String>,
 ) {
-    let answers_question = payload
-        .get("answers_question")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let is_reaction = !answers_question
-        && (payload.get("reaction").is_some_and(|v| !v.is_null())
-            || payload.get("kind").and_then(|v| v.as_str()) == Some("reaction"));
+    let is_reaction = payload.get("reaction").is_some_and(|v| !v.is_null())
+        || payload.get("kind").and_then(|v| v.as_str()) == Some("reaction");
     let from_human = from_human && !is_reaction;
     // Side metadata for summaries does not certify the entire envelope as a
     // human answer. Keep the existing urgency and decision routes unchanged.
     let input = |envelope| {
         let input = LoopInput::UserMessage(envelope);
         match direction {
-            Some(body) if !is_reaction && !answers_question => {
-                input.with_compaction_direction(body)
-            }
+            Some(body) if !is_reaction => input.with_compaction_direction(body),
             _ => input,
         }
     };
@@ -2273,13 +2258,7 @@ async fn deliver_direct(
             let Some((tx, _path, _stream)) = d.ensure_live(&session_id).await else {
                 return Err(format!("could not start session `{session_id}`"));
             };
-            let history: Vec<_> = d
-                .store
-                .recent_direct_thread_events(&event.thread_id, DIRECT_HISTORY_ON_WAKE + 1)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|prior| prior.sequence < event.sequence)
-                .collect();
+            let history = prior_dm_history(&d.store, event);
             drop(tx);
             deliver_by_urgency(
                 d,
@@ -2300,11 +2279,12 @@ async fn deliver_direct(
             .await;
             return Ok(());
         }
-        let lane = reply_lane(d, event, &session_id);
-        if let Some(lane) = lane.as_deref() {
+        let ask = asked_from_session(d, event, &session_id);
+        let lane = ask.as_ref().and_then(origin_lane);
+        if let Some(lane) = lane {
             let envelope = agent_reply_envelope(
                 event,
-                "this answers the message you sent; carry on with your piece, using it. No reply is needed unless you have a follow-up.",
+                "this replies to a message you sent; use it for your work. No reply is needed unless you have a follow-up.",
                 &body,
             );
             if crate::lanes::deliver_to_lane(
@@ -2315,12 +2295,12 @@ async fn deliver_direct(
                 return Ok(());
             }
         }
-        if answers_own_message(d, event, &session_id) {
-            let note = match lane.as_deref() {
+        if ask.is_some() {
+            let note = match lane {
                 Some(lane) => format!(
-                    "this answers a message your lane {lane} sent, and that lane has finished. Use it yourself, or pass it on with delegate.run (lane_id {lane}) if the lane should act on it."
+                    "this replies to a message your lane {lane} sent, and that lane has finished. Use it yourself, or pass it on with delegate.run (lane_id {lane}) if the lane should act on it."
                 ),
-                None => "this answers the message this session sent; carry on with what you were doing, using it. No reply is needed unless you have a follow-up.".to_string(),
+                None => "this replies to a message this session sent. Use it for your work. No reply is needed unless you have a follow-up.".to_string(),
             };
             let envelope =
                 with_dm_quote(&d.store, event, agent_reply_envelope(event, &note, &body));
@@ -2449,24 +2429,11 @@ async fn deliver_direct(
     if event.payload.get("reaction").is_some() {
         let envelope = direct_message_envelope(event, &[]);
         drop(tx);
-        if reaction_answers_question(&d.store, event) {
-            let envelope = prefix_envelope_note(envelope, ANSWERED_BY_REACTION_NOTE);
-            let mut payload = event.payload.clone();
-            payload["answers_question"] = serde_json::json!(true);
-            deliver_by_urgency(d, &session_id, envelope, &payload, true).await;
-        } else {
-            deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
-        }
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
         return Ok(());
     }
     // Exclude the message being delivered: the envelope carries it as `body`.
-    let history: Vec<_> = d
-        .store
-        .recent_direct_thread_events(&event.thread_id, DIRECT_HISTORY_ON_WAKE + 1)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|prior| prior.sequence < event.sequence)
-        .collect();
+    let history = prior_dm_history(&d.store, event);
     let envelope = with_aliases(
         &d.store,
         agent_id,
@@ -2485,6 +2452,19 @@ async fn deliver_direct(
         deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
     }
     Ok(())
+}
+
+fn prior_dm_history(
+    store: &crate::store::Store,
+    event: &crate::coordination::types::CoordinationEvent,
+) -> Vec<crate::coordination::types::CoordinationEvent> {
+    store
+        .direct_thread_events_before(
+            &event.thread_id,
+            Some(event.sequence),
+            DIRECT_HISTORY_ON_WAKE,
+        )
+        .unwrap_or_default()
 }
 
 fn enqueue_direct_for_desk(
@@ -2546,15 +2526,13 @@ fn enqueue_direct_for_desk(
         .get("reaction")
         .and_then(serde_json::Value::as_str)
     {
-        let prio = if reaction_answers_question(store, event) {
-            30
-        } else {
-            10
-        };
         (
             "dm",
-            prio,
-            format!("{sender} reacted :{reaction} [msg:{}]", event.event_id),
+            10,
+            format!(
+                "{sender} reacted :{reaction} [msg:{}] (acknowledgment only)",
+                event.event_id
+            ),
         )
     } else if is_task_offer(&event.payload) {
         (
@@ -2768,62 +2746,76 @@ fn session_message_envelope(
     body: &str,
 ) -> String {
     let envelope = crate::envelope::Envelope::new("direct_message")
+        .attr("event_id", &event.event_id)
         .attr("thread_id", &event.thread_id)
         .attr("from", format!("{}:{}", event.actor_kind, event.actor_id))
-        .attr_opt("reply_to", reply_to);
+        .attr_opt("reply_to", reply_to)
+        .attr_opt("reply_to_message", event.payload["reply_to"].as_str());
     crate::coordination::typed::envelope_attrs(envelope, &event.payload)
         .child("note", note)
         .child("body", body)
         .render()
 }
 
-/// The lane that sent the latest message from this session on the thread, when
-/// a lane rather than the session itself is the one waiting for the answer.
+fn origin_lane(event: &crate::coordination::types::CoordinationEvent) -> Option<&str> {
+    event.payload["origin_lane"]
+        .as_str()
+        .filter(|lane| !lane.trim().is_empty())
+}
+
 fn reply_lane(
     d: &crate::serve::Daemon,
     event: &crate::coordination::types::CoordinationEvent,
     session_id: &str,
 ) -> Option<String> {
-    asked_from_session(d, event, session_id)?
-        .payload
-        .get("origin_lane")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    origin_lane(&asked_from_session(d, event, session_id)?).map(str::to_string)
 }
 
-/// The message from this session that `event` answers: the latest one sent
-/// from it to the replier.
+fn exact_session_reply_target(
+    event: &crate::coordination::types::CoordinationEvent,
+    target: &crate::coordination::types::CoordinationEvent,
+    session_id: &str,
+) -> bool {
+    let replier = crate::coordination::actor_ref(&event.actor_kind, &event.actor_id);
+    // Sequences are comparable only within the same thread.
+    (if event.thread_id == target.thread_id {
+        target.sequence < event.sequence
+    } else {
+        matches!(
+            (
+                chrono::DateTime::parse_from_rfc3339(&target.created_at),
+                chrono::DateTime::parse_from_rfc3339(&event.created_at),
+            ),
+            (Ok(asked), Ok(replied)) if asked <= replied
+        )
+    }) && crate::coordination::direct::is_session_reply_target(target, session_id, &replier)
+}
+
+/// An exact quote routes to its own session/lane. Fall back only when there is
+/// one outstanding question; ambiguity or an invalid quote stays with the parent.
 fn asked_from_session(
     d: &crate::serve::Daemon,
     event: &crate::coordination::types::CoordinationEvent,
     session_id: &str,
 ) -> Option<crate::coordination::types::CoordinationEvent> {
+    if let Some(reply_to) = event.payload["reply_to"].as_str() {
+        return d
+            .store
+            .event_by_id(reply_to)
+            .ok()
+            .flatten()
+            .filter(|target| exact_session_reply_target(event, target, session_id));
+    }
+    if event.payload["unmatched_session_quote"].as_bool() == Some(true)
+        || !matches!(event.payload["kind"].as_str(), None | Some("result"))
+    {
+        return None;
+    }
     let replier = crate::coordination::actor_ref(&event.actor_kind, &event.actor_id);
     d.store
-        .latest_message_from_session(session_id, &replier, &event.created_at)
+        .unique_open_session_ask(session_id, &replier, &event.created_at)
         .ok()
         .flatten()
-}
-
-/// Whether this session's own agent started the conversation being answered,
-/// as opposed to a person writing from the session.
-fn answers_own_message(
-    d: &crate::serve::Daemon,
-    event: &crate::coordination::types::CoordinationEvent,
-    session_id: &str,
-) -> bool {
-    if asked_from_session(d, event, session_id).is_some() {
-        return true;
-    }
-    d.store
-        .recent_direct_thread_events(&event.thread_id, 20)
-        .unwrap_or_default()
-        .iter()
-        .any(|prior| {
-            prior.sequence < event.sequence
-                && prior.actor_kind != "human"
-                && prior.payload.get("origin_session").and_then(|v| v.as_str()) == Some(session_id)
-        })
 }
 
 /// Deliver every accepted-but-undelivered direct message.
@@ -3189,6 +3181,7 @@ pub(super) async fn direct_list_messages(
                 "thread_id": thread_id,
                 "events": events,
                 "deliveries": deliveries,
+                "read_through_supported": true,
             }))
             .into_response()
         }
@@ -3263,21 +3256,46 @@ pub(super) struct DirectReadReq {
     peer_id: String,
 }
 
-/// POST /coordination/direct/read — mark a conversation read for one side.
+/// POST /coordination/direct/read — legacy whole-thread acknowledgement.
 pub(super) async fn direct_mark_read(
     State(d): State<Shared>,
     Json(req): Json<DirectReadReq>,
 ) -> Response {
+    acknowledge_direct(&d, req, None)
+}
+
+#[derive(Deserialize)]
+pub(super) struct DirectReadThroughReq {
+    #[serde(flatten)]
+    reader: DirectReadReq,
+    through_sequence: u64,
+    through_event_id: String,
+}
+
+/// A separate route: old daemons must fail closed, not ignore cursor fields
+/// on their legacy whole-thread read route.
+pub(super) async fn direct_mark_read_through(
+    State(d): State<Shared>,
+    Json(req): Json<DirectReadThroughReq>,
+) -> Response {
+    acknowledge_direct(&d, req.reader, Some((req.through_sequence, &req.through_event_id)))
+}
+
+fn acknowledge_direct(d: &Shared, req: DirectReadReq, boundary: Option<(u64, &str)>) -> Response {
     let thread_id = crate::coordination::direct_thread_id(
         (req.actor_kind.as_str(), req.actor_id.as_str()),
         (req.peer_kind.as_str(), req.peer_id.as_str()),
     );
     let at = chrono::Utc::now().to_rfc3339();
-    match d
-        .store
-        .mark_direct_read(&req.actor_kind, &req.actor_id, &thread_id, &at)
-    {
+    let result = match boundary {
+        None => d.store.mark_direct_read(&req.actor_kind, &req.actor_id, &thread_id, &at),
+        Some((sequence, event_id)) => d.store.mark_direct_read_through(
+            &req.actor_kind, &req.actor_id, &thread_id, sequence, event_id, &at,
+        ),
+    };
+    match result {
         Ok(()) => Json(json!({"thread_id": thread_id, "read_at": at})).into_response(),
+        Err(crate::store::StoreError::InvalidInput(message)) => api_error(StatusCode::BAD_REQUEST, message),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("mark read: {error}"),
@@ -3362,6 +3380,49 @@ pub(super) async fn direct_answer(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_read_route_marks_only_the_confirmed_page_boundary() {
+        use axum::{Router, body::Body, http::{Request, StatusCode}, routing::{get, post}};
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        let d = test_daemon();
+        let app = Router::new()
+            .route("/coordination/direct/messages", get(super::direct_list_messages))
+            .route("/coordination/direct/read", post(super::direct_mark_read))
+            .route("/coordination/direct/read-through", post(super::direct_mark_read_through))
+            .with_state(d.clone());
+        let send = |key| d.store.send_direct_message(
+            ("agent","review-worker"), ("human", "local"), key, key, "2026-12-20T10:00:00Z"
+        ).unwrap();
+        let first = send("visible");
+        let page = app.clone().oneshot(Request::get(
+            "/coordination/direct/messages?actor_kind=human&actor_id=local&peer_kind=agent&peer_id=review-worker&latest=true"
+        ).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(page.into_body(), 64*1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["read_through_supported"], true);
+        let second = send("arrived-between-fetch-and-ack");
+        let mark = |path: &'static str, boundary: Value| {
+            let app = app.clone();
+            let mut body = json!({"actor_kind":"human","actor_id":"local","peer_kind":"agent","peer_id":"review-worker"});
+            body.as_object_mut().unwrap().extend(boundary.as_object().unwrap().clone());
+            async move {
+                app.oneshot(Request::post(path).header("content-type", "application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+            }
+        };
+        let bounded = "/coordination/direct/read-through";
+        assert_eq!(mark(bounded,json!({"through_event_id": first.event_id})).await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(mark(bounded,json!({"through_sequence": second.sequence, "through_event_id":first.event_id})).await, StatusCode::BAD_REQUEST);
+        let unread = || d.store.list_direct_threads("human","local").unwrap()[0].unread;
+        assert_eq!(unread(),2);
+        assert_eq!(mark(bounded,json!({"through_sequence":first.sequence,"through_event_id":first.event_id})).await,StatusCode::OK);
+        assert_eq!(unread(),1);
+        assert_eq!(mark("/coordination/direct/read",json!({})).await,StatusCode::OK);
+        assert_eq!(unread(),0);
+    }
+
     #[test]
     fn a_mid_turn_desk_holds_a_batch_until_its_turn_ends_unless_the_user_waits() {
         let store = crate::store::Store::open_in_memory().unwrap();
@@ -3667,10 +3728,16 @@ mod tests {
         react.payload["reaction"] = json!("check");
         react.payload["kind"] = json!("reaction");
         let react_env = direct_message_envelope(&react, &[prior]);
+        assert!(crate::envelope::is(&react_env, "reaction"));
         assert_eq!(
-            react_env,
-            "<reaction from=\"human:local\" emoji=\"check\" to_message=\"e1\"/>"
+            crate::envelope::attr(&react_env, "emoji").as_deref(),
+            Some("check")
         );
+        assert_eq!(
+            crate::envelope::attr(&react_env, "to_message").as_deref(),
+            Some("e1")
+        );
+        assert!(react_env.contains("Acknowledgment only"));
         assert!(!react_env.contains("history:"));
     }
 
@@ -3876,13 +3943,16 @@ mod tests {
         .unwrap();
         match lead_rx.try_recv().expect("reaction queued on busy session") {
             LoopInput::Queue(item) => {
+                assert!(crate::envelope::is(&item.text, "reaction"));
                 assert_eq!(
-                    item.text,
-                    format!(
-                        "<reaction from=\"human:local\" emoji=\"eyes\" to_message=\"{}\"/>",
-                        target.event_id
-                    )
+                    crate::envelope::attr(&item.text, "emoji").as_deref(),
+                    Some("eyes")
                 );
+                assert_eq!(
+                    crate::envelope::attr(&item.text, "to_message").as_deref(),
+                    Some(target.event_id.as_str())
+                );
+                assert!(item.text.contains("Acknowledgment only"));
             }
             other => panic!("expected Queue for reaction on busy session, got {other:?}"),
         }
@@ -4187,8 +4257,26 @@ mod tests {
             assert!(super::super::stall::owed_sweep(store, now).is_empty());
 
             let blank_quote = send(&to, None, None).await;
-            let wrong = send(&to, Some(&wrong_quote.event_id), None).await;
-            for id in [blank_quote, wrong] {
+            let mut unrelated = vec![blank_quote];
+            if from.0 == "session" {
+                let req = serde_json::from_value(json!({
+                    "session_id": "inbox-answerer", "tool": "message.send",
+                    "arguments": {"to": to, "body": "Yes", "reply_to": wrong_quote.event_id},
+                }))
+                .unwrap();
+                let response =
+                    crate::serve::tool_routes::run_tool(State(d.clone()), Json(req)).await;
+                let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                    .await
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&bytes)
+                        .contains("isn't a message this session sent to you")
+                );
+            } else {
+                unrelated.push(send(&to, Some(&wrong_quote.event_id), None).await);
+            }
+            for id in unrelated {
                 let event = store.event_by_id(&id).unwrap().unwrap();
                 assert!(event.payload.get("reply_to").is_none(), "{event:?}");
                 if from.0 == "human" {
@@ -4242,6 +4330,149 @@ mod tests {
         };
         d.sessions.lock().await.insert(id.to_string(), live);
         rx
+    }
+
+    #[tokio::test]
+    async fn a_delayed_lead_message_keeps_the_history_that_existed_when_it_was_sent() {
+        let d = test_daemon();
+        let lead = crate::lead::SESSION_ID;
+        let mut inbox = fake_session(&d, lead).await;
+        let say = |body: &str, key: &str| {
+            d.store
+                .send_direct_message(
+                    ("human", "local"),
+                    ("agent", lead),
+                    body,
+                    key,
+                    "2026-01-01T00:00:00Z",
+                )
+                .unwrap()
+        };
+        say("previous decision: use blue", "prior");
+        let delayed = say("build the matching preview", "delayed");
+        for i in 0..=super::DIRECT_HISTORY_ON_WAKE + 1 {
+            say(&format!("later message {i}"), &format!("later-{i}"));
+        }
+        let delivery = d
+            .store
+            .list_pending_direct_deliveries(50, "9999")
+            .unwrap()
+            .into_iter()
+            .find(|delivery| delivery.event.event_id == delayed.event_id)
+            .unwrap();
+        super::deliver_direct(&d, &delivery).await.unwrap();
+
+        let (input, _) = inbox.try_recv().unwrap().unwrap_source();
+        let LoopInput::UserMessage(envelope) = input else {
+            panic!("expected Lead input")
+        };
+        let history = crate::envelope::child(&envelope, "history").unwrap();
+        assert!(history.contains("previous decision: use blue"), "{history}");
+        assert!(
+            !history.contains("build the matching preview") && !history.contains("later message"),
+            "{history}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_reply_reaches_the_quoted_lane_instead_of_the_latest_lane() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let mut d = test_daemon();
+        std::sync::Arc::get_mut(&mut d).unwrap().store =
+            crate::store::Store::open_cached(&sandbox.path().join("snippet.db")).unwrap();
+        let store = &d.store;
+        let (parent, peer, peer_inbox) = ("lane-replies", "lane-peer", "inbox-lane-peer");
+        for id in [peer, "lane-owner"] {
+            store.create_agent(&agent(id)).unwrap();
+        }
+        let blank = HarnessState::blank("/tmp", None);
+        for id in [parent, peer_inbox] {
+            store
+                .import_session(id, "wk", &blank, &Default::default())
+                .unwrap();
+        }
+        let mut parent_inbox = fake_session(&d, parent).await;
+        let (_live_a, lane_a) = crate::lanes::test_live_lane(parent, "one");
+        let (_live_b, lane_b) = crate::lanes::test_live_lane(parent, "two");
+        let ask = |lane, body, at| {
+            store
+                .send_direct_message_typed(
+                    ("agent", "lane-owner"),
+                    ("agent", peer),
+                    body,
+                    lane,
+                    at,
+                    Some(parent),
+                    Some(lane),
+                    None,
+                    serde_json::Map::from_iter([("kind".into(), json!("question"))]),
+                )
+                .unwrap()
+        };
+        let first = ask("one", "Which preview file?", "2026-01-01T00:00:00Z");
+        let second = ask("two", "Which build target?", "2026-01-01T00:01:00Z");
+        let reply = |quote: Option<&str>, body: &str| {
+            let d = d.clone();
+            let request = serde_json::from_value(json!({
+                "session_id": peer_inbox, "tool": "message.send",
+                "arguments": {"to": format!("session:{parent}"), "body": body, "reply_to": quote},
+            }))
+            .unwrap();
+            async move {
+                let response =
+                    crate::serve::tool_routes::run_tool(State(d.clone()), Json(request)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                    .await
+                    .unwrap();
+                let out: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let id = out["data"]["event_id"].as_str().expect("accepted message");
+                let pending = d
+                    .store
+                    .list_pending_direct_deliveries(50, "9999")
+                    .unwrap()
+                    .into_iter()
+                    .find(|delivery| delivery.event.event_id == id)
+                    .unwrap();
+                super::deliver_direct(&d, &pending).await.unwrap();
+                pending.event
+            }
+        };
+
+        reply(None, "I'll send that shortly").await;
+        let (input, _) = parent_inbox
+            .try_recv()
+            .expect("ambiguous reply goes to parent")
+            .unwrap_source();
+        assert!(matches!(input, LoopInput::UserMessage(s) if s.contains("I'll send that shortly")));
+        assert!(lane_a.drain().is_empty() && lane_b.drain().is_empty());
+
+        let exact = reply(Some(&first.event_id), "Use preview.png").await;
+        assert_ne!(exact.thread_id, first.thread_id);
+        assert_eq!(exact.payload["reply_to"], first.event_id);
+        let a = lane_a.drain();
+        assert_eq!(a.len(), 1);
+        assert!(
+            a[0].contains("Which preview file?") && a[0].contains("Use preview.png"),
+            "{}",
+            a[0]
+        );
+        assert!(lane_b.drain().is_empty());
+        assert!(parent_inbox.try_recv().is_err());
+        assert_eq!(
+            store
+                .unique_open_session_ask(parent, "agent:lane-peer", &exact.created_at)
+                .unwrap()
+                .unwrap()
+                .event_id,
+            second.event_id
+        );
+
+        reply(None, "Use the desktop target").await;
+        let b = lane_b.drain();
+        assert_eq!(b.len(), 1);
+        assert!(b[0].contains("Use the desktop target"));
+        assert!(lane_a.drain().is_empty() && parent_inbox.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -5233,103 +5464,55 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_settling_reaction_answers_only_an_awaited_agent_question() {
-        let d = test_daemon();
-        d.store.create_agent(&agent("a")).unwrap();
-        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
-        let send = |from: (&str, &str),
-                    to: (&str, &str),
-                    kind: Option<&str>,
-                    react: Option<(&str, &str)>,
-                    key: &str| {
-            let mut extra = serde_json::Map::new();
-            if let Some(k) = kind {
-                extra.insert("kind".into(), json!(k));
-            }
-            if let Some((target, name)) = react {
-                crate::coordination::typed::apply_reply_and_reaction(
-                    &mut extra,
-                    Some(target),
-                    Some(name),
-                );
-            }
-            d.store
-                .send_direct_message_typed(
-                    from,
-                    to,
-                    "",
-                    key,
-                    "2026-01-01T00:00:00Z",
-                    None,
-                    None,
-                    None,
-                    extra,
-                )
-                .unwrap()
-        };
-        let question = send(("agent", "a"), human, Some("question"), None, "q");
-        let note = send(("agent", "a"), human, Some("note"), None, "n");
-
-        let yes = send(
-            human,
-            ("agent", "a"),
-            None,
-            Some((&question.event_id, "thumbs_up")),
-            "r1",
-        );
-        assert!(
-            super::reaction_answers_question(&d.store, &yes),
-            "thumbs_up on an awaited question answers it"
-        );
-
-        let eyes = send(
-            human,
-            ("agent", "a"),
-            None,
-            Some((&question.event_id, "eyes")),
-            "r2",
-        );
-        assert!(
-            !super::reaction_answers_question(&d.store, &eyes),
-            "eyes is an acknowledgement, not an answer"
-        );
-
-        let on_note = send(
-            human,
-            ("agent", "a"),
-            None,
-            Some((&note.event_id, "check")),
-            "r3",
-        );
-        assert!(
-            !super::reaction_answers_question(&d.store, &on_note),
-            "a check on a plain note answers nothing"
-        );
-    }
-
     #[tokio::test]
-    async fn an_answering_reaction_wakes_an_idle_session() {
+    async fn reacting_to_a_lead_question_is_recorded_but_does_not_wake_lead() {
         let d = test_daemon();
-        let mut idle_rx = fake_session(&d, "idle-answer").await;
-        let mut ev = event(1, "local", "", "agent:a");
-        ev.payload["reaction"] = json!("thumbs_up");
-        ev.payload["kind"] = json!("reaction");
-        ev.payload["reply_to"] = json!("evt-1");
-        ev.payload["answers_question"] = json!(true);
-        let env =
-            prefix_envelope_note(direct_message_envelope(&ev, &[]), ANSWERED_BY_REACTION_NOTE);
-        super::deliver_by_urgency(&d, "idle-answer", env, &ev.payload, true).await;
-        match idle_rx.try_recv() {
-            Ok(LoopInput::UserMessage(text)) => {
-                assert!(
-                    text.contains("take it as a yes"),
-                    "envelope says what the reaction means: {text}"
-                );
-                assert!(text.contains("emoji=\"thumbs_up\" to_message=\"evt-1\""));
-            }
-            other => panic!("an answering reaction must wake the idle session, got {other:?}"),
-        }
+        let lead = crate::lead::SESSION_ID;
+        d.store.create_agent(&agent(lead)).unwrap();
+        let mut rx = fake_session(&d, lead).await;
+        let question = d
+            .store
+            .send_direct_message_typed(
+                ("agent", lead),
+                ("human", "local"),
+                "Which file do you mean?",
+                "question",
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+                None,
+                serde_json::Map::from_iter([("kind".into(), json!("question"))]),
+            )
+            .unwrap();
+        let request = serde_json::from_value(json!({
+            "from_kind": "human", "from_id": "local",
+            "to_kind": "agent", "to_id": lead,
+            "reply_to": question.event_id, "reaction": "thumbs_up",
+        }))
+        .unwrap();
+        let response = super::direct_send_message(State(d.clone()), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let delivery = d
+            .store
+            .list_pending_direct_deliveries(10, "9999")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.recipient_kind == "agent")
+            .unwrap();
+        assert_eq!(delivery.event.payload["reaction"], "thumbs_up");
+        super::deliver_direct(&d, &delivery).await.unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "an acknowledgment must not wake Lead as an answer"
+        );
+        assert_eq!(
+            d.store
+                .latest_open_desk_question(lead)
+                .unwrap()
+                .unwrap()
+                .event_id,
+            question.event_id
+        );
     }
 
     #[test]
@@ -5374,6 +5557,8 @@ mod tests {
         }
         for non_stop in [
             "stop words are tricky in this sentence and keep going anyway",
+            "Stop button color looks wrong",
+            "stop the deployment?",
             "please continue",
             "stopping by to check status",
             "",
@@ -5447,7 +5632,19 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
 
-        let stop_ev = event(3, "local", "stop now", "agent:a");
+        let design = event(3, "local", "Stop button color looks wrong", "agent:a");
+        let env = direct_message_envelope(&design, &[]);
+        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await;
+        let (input, _) = rx.try_recv().expect("ordinary steer").unwrap_source();
+        assert!(
+            matches!(input, LoopInput::UserMessage(text) if text.contains("Stop button color looks wrong") && text.contains("steer:"))
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a Stop button discussion is not an interruption"
+        );
+
+        let stop_ev = event(4, "local", "stop now", "agent:a");
         let stop_env = direct_message_envelope(&stop_ev, &[]);
         super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await;
         assert!(matches!(

@@ -72,6 +72,8 @@ struct GroupPostReq {
     #[serde(default)]
     remove: bool,
     #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
     attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
@@ -384,12 +386,45 @@ async fn group_events(
 /// POST /groups/:id/post {body, mentions?, in_reply_to?, reaction?} — the human
 /// posts to the group; turn-taking is scheduled by the store. With `reaction`
 /// the body is empty and `in_reply_to` names the post reacted to. Answers the
-/// created event.
+/// created event, or the original event when retrying the same idempotency key.
 async fn post_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<GroupPostReq>,
 ) -> Response {
+    let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+        {
+            return api_error(StatusCode::BAD_REQUEST, "invalid idempotency_key");
+        }
+        // Compare the original request, not the derived body (attachments
+        // might disappear or be transcribed differently between attempts).
+        use sha2::{Digest, Sha256};
+        let signature = serde_json::json!([
+            req.body,
+            req.mentions,
+            req.in_reply_to,
+            req.reaction,
+            req.remove,
+            req.attachments.iter()
+                .map(|file| (&file.path, &file.name, file.voice_note))
+                .collect::<Vec<_>>(),
+        ]);
+        let fingerprint = format!("{:x}", Sha256::digest(signature.to_string()));
+        // Keep HTTP request keys distinct from internal group event keys.
+        let key = format!("group-post:{key}");
+        match d.store.human_group_post_for_key(&id, &key) {
+            Ok(Some(saved)) => return group_post_response(saved, Some(&fingerprint)),
+            Ok(None) => (key, Some(fingerprint)),
+            Err(error) => return store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        }
+    } else {
+        (uuid::Uuid::new_v4().to_string(), None)
+    };
     let body = match crate::attachments::resolve(&req.attachments) {
         Ok(found) => crate::attachments::with_markers(&req.body, &found),
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
@@ -410,14 +445,15 @@ async fn post_group(
         let Some(target) = in_reply_to else {
             return api_error(StatusCode::BAD_REQUEST, "a reaction needs in_reply_to");
         };
-        d.store.post_group_reaction_ex(
+        d.store.post_group_reaction_with_outcome(
             &id,
             ("human", "human"),
             target,
             reaction,
             req.remove,
-            &uuid::Uuid::new_v4().to_string(),
+            &key,
             &now,
+            fingerprint.as_deref(),
         )
     } else {
         if body.is_empty() {
@@ -433,27 +469,47 @@ async fn post_group(
             Ok(text) => text,
             Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
         };
-        d.store.post_group_message(
+        d.store.post_group_message_with_outcome(
             &id,
             ("human", "human"),
             &body,
             &mentions,
             in_reply_to,
-            &uuid::Uuid::new_v4().to_string(),
+            &key,
             &now,
+            fingerprint
+                .as_ref()
+                .map(|hash| serde_json::json!({"request_fingerprint": hash})),
         )
     };
     match posted {
-        Ok(saved) => {
-            let _ = d.coordination_events.send(saved.clone());
-            crate::session::emit_device_event(serde_json::json!({
-                "kind": "coordination_event",
-                "event": saved.clone(),
-            }));
-            Json(saved).into_response()
+        Ok((saved, created)) => {
+            if created {
+                let _ = d.coordination_events.send(saved.clone());
+                crate::session::emit_device_event(serde_json::json!({
+                    "kind": "coordination_event",
+                    "event": saved.clone(),
+                }));
+            }
+            group_post_response(saved, fingerprint.as_deref())
         }
         Err(error) => store_error(StatusCode::CONFLICT, error),
     }
+}
+
+fn group_post_response(
+    saved: crate::coordination::types::CoordinationEvent,
+    fingerprint: Option<&str>,
+) -> Response {
+    if let Some(fingerprint) = fingerprint
+        && saved.payload["request_fingerprint"].as_str() != Some(fingerprint)
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "this idempotency key already belongs to a different group send",
+        );
+    }
+    Json(saved).into_response()
 }
 
 /// The `<group_message>` envelope handed to a woken agent. `history` is the
@@ -1450,6 +1506,7 @@ mod tests {
                 in_reply_to: None,
                 reaction: None,
                 remove: false,
+                idempotency_key: None,
                 attachments: vec![
                     crate::attachments::AttachmentInput {
                         path: report_path.clone(),
@@ -1489,6 +1546,7 @@ mod tests {
                 in_reply_to: None,
                 reaction: None,
                 remove: false,
+                idempotency_key: None,
                 attachments: vec![crate::attachments::AttachmentInput {
                     path: dir
                         .path()
@@ -1506,6 +1564,112 @@ mod tests {
             d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
             1
         );
+    }
+
+    async fn saved_post(response: Response) -> crate::coordination::types::CoordinationEvent {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retrying_group_send_after_lost_response_returns_one_post_and_one_wake() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        d.store.create_agent(&worker("a")).unwrap();
+        let thread = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let mut broadcasts = d.coordination_events.subscribe();
+        let dir = tempfile::tempdir().unwrap();
+        let attachment = dir.path().join("notes.txt");
+        std::fs::write(&attachment, "the notes").unwrap();
+        let payload = serde_json::json!({
+            "body": "Read this",
+            "attachments": [{"path": attachment.to_str().unwrap()}],
+            "idempotency_key": "client-send-1",
+        });
+        let concurrent_send = |barrier: std::sync::Arc<tokio::sync::Barrier>| {
+            let d = d.clone();
+            let id = thread.clone();
+            let req = serde_json::from_value(payload.clone()).unwrap();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                super::post_group(State(d), axum::extract::Path(id), Json(req)).await
+            })
+        };
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let first = concurrent_send(barrier.clone());
+        let retry = concurrent_send(barrier);
+        // The first response is lost: only the retried receipt is decoded.
+        drop(first.await.unwrap());
+        let recovered = saved_post(retry.await.unwrap()).await;
+        assert_eq!(broadcasts.try_recv().unwrap().event_id, recovered.event_id);
+        assert!(broadcasts.try_recv().is_err());
+
+        std::fs::remove_file(attachment).unwrap();
+        let send = |id: String, value: serde_json::Value| {
+            super::post_group(
+                State(d.clone()),
+                axum::extract::Path(id),
+                Json(serde_json::from_value(value).unwrap()),
+            )
+        };
+        let replay = saved_post(send(thread.clone(), payload.clone()).await).await;
+        assert_eq!(replay.event_id, recovered.event_id);
+        let mut changed = payload;
+        changed["body"] = serde_json::json!("A different send");
+        assert_eq!(send(thread.clone(), changed).await.status(), StatusCode::CONFLICT);
+        assert!(broadcasts.try_recv().is_err());
+        let posts = d.store.events_for_thread(&thread, 0, 10).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].event_id, recovered.event_id);
+        let wakes = d.store.list_pending_group_deliveries(10, &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event.event_id, recovered.event_id);
+        assert_eq!(wakes[0].recipient_id, "a");
+
+        let other = d.store
+            .create_group("other", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let different_thread = saved_post(send(other, serde_json::json!({
+            "body": "This is independent",
+            "idempotency_key": "client-send-1",
+        })).await).await;
+        assert_ne!(different_thread.event_id, recovered.event_id);
+    }
+
+    #[tokio::test]
+    async fn retrying_group_reaction_is_one_event_and_cannot_change_it() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        let thread = d.store.create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let agent_post = d.store.post_group_message(
+            &thread, ("agent", "a"), "The build is done", &[], None, "agent-post", T0,
+        ).unwrap();
+        let mut broadcasts = d.coordination_events.subscribe();
+        let send = |remove| super::post_group(
+            State(d.clone()),
+            axum::extract::Path(thread.clone()),
+            Json(serde_json::from_value(serde_json::json!({
+                "reaction": "👍",
+                "in_reply_to": agent_post.event_id,
+                "remove": remove,
+                "idempotency_key": "client-react-1",
+            })).unwrap()),
+        );
+        let added = saved_post(send(false).await).await;
+        assert_eq!(saved_post(send(false).await).await.event_id, added.event_id);
+        assert_eq!(send(true).await.status(), StatusCode::CONFLICT);
+        assert_eq!(broadcasts.try_recv().unwrap().event_id, added.event_id);
+        assert!(broadcasts.try_recv().is_err());
+        let events = d.store.events_for_thread(&thread, 0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["reaction"], "👍");
+        assert!(events[1].payload["removed"].is_null());
     }
 
     #[test]
