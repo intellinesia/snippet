@@ -679,6 +679,19 @@ impl Task {
         format!("task:{id}")
     }
 
+    /// The live work session bound to this open task, when there is one to
+    /// interrupt or notify. Lead itself is never treated as a lane-holding worker.
+    pub fn bound_worker_session(&self) -> Option<String> {
+        if self.status.is_terminal() {
+            return None;
+        }
+        let session = self.reporting_session.clone().or_else(|| {
+            (self.status == TaskStatus::InProgress && !self.session_id.is_empty())
+                .then(|| self.session_id.clone())
+        })?;
+        (!crate::lead::is_session_id(&session)).then_some(session)
+    }
+
     /// A task as the human files it: unstarted and owned by nobody yet, but
     /// already pointed at the session that should do the work.
     ///

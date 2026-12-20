@@ -3393,6 +3393,7 @@ impl CodingHarness {
                             }
                             self.record_outdated_question(&mut state, &by, &via);
                             state.pending_question = None;
+                            super::events::cancel_lanes_for_interrupt(&mut state, &mut lanes);
                             if let Some(s) = sink.as_ref() {
                                 StreamBuffer::clear(s);
                             }

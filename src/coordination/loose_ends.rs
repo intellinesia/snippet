@@ -294,14 +294,60 @@ enum LinkedTaskOutcome {
     },
 }
 
+struct LinkedTaskState<'a> {
+    status: &'a str,
+    result_json: Option<&'a str>,
+    scope: &'a str,
+}
+
+/// Scope text fulfilment reconciliation checks before letting a linked task close
+/// a user-visible thread. This intentionally mirrors the scope-changing ledger
+/// fields: constraints recorded as decisions are just as binding as the brief.
+const LINKED_TASK_SCOPE_SQL: &str = concat!(
+    "t.description || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.brief'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.audience'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.definition_of_good'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.deliverables'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.open_questions'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.decisions'),'')"
+);
+
+const LANDING_ACTIONS: &str = r"push(?:ing|ed)?|merge(?:ing|d)?|deploy(?:ing|ed|ment)?|land(?:ing|ed)?|ship(?:ping|ped)?|release(?:ing|d)?|publish(?:ing|ed)?|restart(?:ing|ed)?|production|shared[- ]main";
+
+fn scope_prohibits_landing(scope: &str) -> bool {
+    static NEGATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)\b(?:do(?:es|did)?\s+not|don['’]t|cannot|can['’]t|never|must\s+not|shall\s+not|should\s+not|may\s+not|will\s+not|won['’]t|not\s+(?:allowed|permitted|authorized)\s+to|refrain\s+from|without|no)\b[^.!?\n;]{{0,160}}\b(?:{})\b",
+            LANDING_ACTIONS
+        ))
+        .expect("valid landing restriction regex")
+    });
+    static EXPLICIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)\b(?:prohibit(?:s|ed)?|forbid(?:s|den)?)\b[^.!?\n;]{{0,120}}\b(?:{})\b|\b(?:{})\b[^.!?\n;]{{0,80}}\b(?:is\s+|are\s+|was\s+|were\s+)?(?:prohibited|forbidden|not\s+allowed|off[- ]limits)\b",
+            LANDING_ACTIONS, LANDING_ACTIONS
+        ))
+        .expect("valid explicit prohibition regex")
+    });
+    static PASSIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\bnot\s+(?:be\s+)?(?:pushed|merged|deployed|landed|shipped|released|published|restarted)\b",
+        )
+        .expect("valid passive landing restriction regex")
+    });
+    let scope = scope.replace('’', "'");
+    NEGATED.is_match(&scope) || EXPLICIT.is_match(&scope) || PASSIVE.is_match(&scope)
+}
+
 fn linked_task_outcome(
     item: &OpenThread,
     task_id: &str,
     fulfills: bool,
-    task: Option<(&str, Option<&str>)>,
+    task: Option<LinkedTaskState<'_>>,
     fallback_summary: &str,
 ) -> LinkedTaskOutcome {
-    let Some((status, result_json)) = task else {
+    let Some(task) = task else {
         return LinkedTaskOutcome::Return {
             note: format!(
                 "Open Thread {} returned to you because linked task {} is missing.",
@@ -310,7 +356,8 @@ fn linked_task_outcome(
             action: "task_missing",
         };
     };
-    let summary = result_json.and_then(|raw| {
+    let status = task.status;
+    let summary = task.result_json.and_then(|raw| {
         serde_json::from_str::<serde_json::Value>(raw).ok()?["summary"]
             .as_str()
             .map(str::to_string)
@@ -322,6 +369,15 @@ fn linked_task_outcome(
                 item.id
             ),
             action: "artifact_delivery_pending",
+        },
+        "done" if fulfills && scope_prohibits_landing(task.scope) => LinkedTaskOutcome::Return {
+            note: format!(
+                "Linked task {} finished: {}. Its scope prohibits push, merge, deploy or production edits, so that report alone cannot fulfil Open Thread {}. It stays open awaiting landing, owner authorization, or explicit review.",
+                task_id,
+                summary.as_deref().unwrap_or(fallback_summary),
+                item.id
+            ),
+            action: "landing_pending",
         },
         "done" if fulfills => LinkedTaskOutcome::Close {
             note: format!(
@@ -1779,18 +1835,26 @@ impl Store {
                     tx.commit()?;
                     return Ok(None);
                 };
-                let task_row: Option<(String, Option<String>)> = tx
+                let scope_query = format!(
+                    "SELECT t.status,t.result_json,{LINKED_TASK_SCOPE_SQL}
+                     FROM tasks t LEFT JOIN task_state ts ON ts.task_id=t.id WHERE t.id=?1"
+                );
+                let task_row: Option<(String, Option<String>, String)> = tx
                     .query_row(
-                        "SELECT status,result_json FROM tasks WHERE id=?1",
+                        &scope_query,
                         [task_id.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 let outcome = linked_task_outcome(
                     &item,
                     &task_id,
                     item.task_fulfills,
-                    task_row.as_ref().map(|(status, result)| (status.as_str(), result.as_deref())),
+                    task_row.as_ref().map(|(status, result, scope)| LinkedTaskState {
+                        status: status.as_str(),
+                        result_json: result.as_deref(),
+                        scope,
+                    }),
                     "done",
                 );
                 let (state, detach, completion, note, action) = match outcome {
@@ -1889,21 +1953,29 @@ impl Store {
             if !matches!(old.state.as_str(), "open" | "asked" | "tasked") {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let task_row: Option<(String, Option<String>, String)> = tx
+            let scope_query = format!(
+                "SELECT t.status,t.result_json,t.title,{LINKED_TASK_SCOPE_SQL}
+                 FROM tasks t LEFT JOIN task_state ts ON ts.task_id=t.id WHERE t.id=?1"
+            );
+            let task_row: Option<(String, Option<String>, String, String)> = tx
                 .query_row(
-                    "SELECT status,result_json,title FROM tasks WHERE id=?1",
+                    &scope_query,
                     [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((status, result_json, task_title)) = task_row else {
+            let Some((status, result_json, task_title, scope)) = task_row else {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             };
             let outcome = linked_task_outcome(
                 &old,
                 task_id,
                 fulfills,
-                Some((status.as_str(), result_json.as_deref())),
+                Some(LinkedTaskState {
+                    status: status.as_str(),
+                    result_json: result_json.as_deref(),
+                    scope: &scope,
+                }),
                 &task_title,
             );
             let (state, linked_task, linked_fulfills, phase, next, cycle, completion, note, action) =
@@ -3377,6 +3449,189 @@ mod tests {
         assert!(after.task_id.is_none());
         assert_eq!(last_action(&store, &item.id), "artifact_delivery_pending");
         assert!(notes(&store, &item.id)[0].contains("present.share"));
+    }
+
+    #[test]
+    fn landing_restrictions_are_detected_only_when_scope_forbids_them() {
+        for scope in [
+            "Implement the fix. Do not merge, deploy, restart, or touch production.",
+            "No push, merge, deploy, restart, production checkout, or shared-main edit.",
+            "The scope prohibited push, merge and deploy.",
+            "Work locally without merging or deploying.",
+            "The branch must not be merged or deployed.",
+            "This task is not allowed to merge or deploy.",
+            "Refrain from pushing or merging until the owner reviews it.",
+        ] {
+            assert!(
+                scope_prohibits_landing(scope),
+                "missed restriction: {scope}"
+            );
+        }
+        for scope in [
+            "Implement the fix, merge it after approval, and deploy when asked.",
+            "Report whether the patch merged and deployed.",
+            "Investigate production behavior read-only and report back.",
+        ] {
+            assert!(!scope_prohibits_landing(scope), "false positive: {scope}");
+        }
+    }
+
+    #[test]
+    fn no_merge_fulfilment_returns_thread_for_landing_review() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "local-only", now);
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE tasks SET description=?2 WHERE id=?1",
+                    ("local-only", "Implement the fix locally. Do not merge, deploy, restart, or touch production."),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "ship-local")
+            .unwrap();
+        store
+            .link_open_thread_task(&item.id, "a", item.version, "local-only", true, now)
+            .unwrap()
+            .unwrap();
+        finish_task(
+            &store,
+            "local-only",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert!(!after.task_fulfills);
+        assert!(after.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        let note = &notes(&store, &item.id)[0];
+        assert!(note.contains("awaiting landing"), "{note}");
+        assert!(note.contains("owner authorization"), "{note}");
+        assert!(note.contains("explicit review"), "{note}");
+    }
+
+    #[test]
+    fn ledger_decision_landing_restriction_holds_finished_fulfilment_for_review() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "decision-local", now);
+        store
+            .patch_task_state(
+                "decision-local",
+                &crate::coordination::StatePatch {
+                    add_decisions: vec![
+                        "Do not merge, deploy, restart, or touch production.".into(),
+                    ],
+                    ..Default::default()
+                },
+                None,
+                "lead",
+                now,
+            )
+            .unwrap();
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "decision-local")
+            .unwrap();
+        store
+            .link_open_thread_task(&item.id, "a", item.version, "decision-local", true, now)
+            .unwrap()
+            .unwrap();
+        finish_task(
+            &store,
+            "decision-local",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert!(!after.task_fulfills);
+        assert!(after.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
+    }
+
+    #[test]
+    fn linking_finished_fulfilment_reads_landing_restriction_from_ledger_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "decision-link", now);
+        store
+            .patch_task_state(
+                "decision-link",
+                &crate::coordination::StatePatch {
+                    add_decisions: vec!["No push, merge, deploy, or shared-main edit.".into()],
+                    ..Default::default()
+                },
+                None,
+                "lead",
+                now,
+            )
+            .unwrap();
+        finish_task(
+            &store,
+            "decision-link",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "decision-link")
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "decision-link", true, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "open");
+        assert!(linked.task_id.is_none());
+        assert!(!linked.task_fulfills);
+        assert!(linked.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
+    }
+
+    #[test]
+    fn linking_finished_no_merge_fulfilment_returns_thread_instead_of_closing() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "already-local", now);
+        store
+            .patch_task_state(
+                "already-local",
+                &crate::coordination::StatePatch {
+                    brief: Some("Implement the fix locally. No push, merge, deploy, restart, production checkout, or shared-main edit.".into()),
+                    ..Default::default()
+                },
+                None,
+                "test",
+                now,
+            )
+            .unwrap();
+        finish_task(
+            &store,
+            "already-local",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "link-local")
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "already-local", true, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "open");
+        assert!(linked.task_id.is_none());
+        assert!(!linked.task_fulfills);
+        assert!(linked.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
     }
 
     #[test]

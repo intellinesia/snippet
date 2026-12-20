@@ -500,6 +500,113 @@ fn stop_decision(
     }
 }
 
+fn cancel_persisted_running_lanes(state: &mut crate::harness::HarnessState) -> usize {
+    let mut results = Vec::new();
+    for record in state
+        .lanes
+        .iter_mut()
+        .filter(|lane| lane.status == crate::lanes::LaneStatus::Running)
+    {
+        let Ok(title) = crate::lanes::cancel_record(record, crate::lanes::PARENT_INTERRUPT_REASON)
+        else {
+            continue;
+        };
+        results.push(crate::lanes::LaneResult {
+            id: record.id.clone(),
+            title,
+            status: crate::lanes::LaneStatus::Cancelled,
+            summary: None,
+            report: None,
+            error: Some(format!(
+                "cancelled by parent: {}",
+                crate::lanes::PARENT_INTERRUPT_REASON
+            )),
+            structured: None,
+        });
+    }
+    let count = results.len();
+    for result in results {
+        crate::harness::record_lane_cancellation(
+            state,
+            &result,
+            crate::lanes::PARENT_INTERRUPT_REASON,
+        );
+    }
+    count
+}
+
+/// Interrupt a resolvable session using the same rules as POST /session/interrupt.
+///
+/// Kept separate from the route so daemon-internal enforcement can use the exact
+/// interruption path without making a loopback HTTP request to itself. The JSON
+/// shape is the route contract; internal callers inspect only `stopped`.
+pub(crate) async fn interrupt_existing_session(
+    d: &Shared,
+    session: &str,
+    sp: &Path,
+    reason: Option<&str>,
+    actor_kind: Option<&str>,
+    actor_id: Option<&str>,
+) -> serde_json::Value {
+    let live = d
+        .sessions
+        .lock()
+        .await
+        .get(session)
+        .is_some_and(|s| !s.join.is_finished());
+    let meta = crate::session::read_session_meta(sp);
+    let status = meta.as_ref().map(|s| s.status);
+    let active_turn = matches!(
+        status,
+        Some(
+            crate::harness::HarnessStatus::Running | crate::harness::HarnessStatus::WaitingForInput
+        )
+    );
+    let lanes_running = meta.as_ref().is_some_and(|state| {
+        state
+            .lanes
+            .iter()
+            .any(|lane| lane.status == crate::lanes::LaneStatus::Running)
+    });
+    let working = active_turn || lanes_running;
+    if !live
+        && working
+        && let Some(mut state) = crate::session::read_session_state(sp)
+    {
+        if active_turn {
+            crate::harness::transition(
+                &mut state,
+                crate::harness::HarnessStatus::Idle,
+                Some(crate::harness::StatusWhy::Restarted),
+            );
+        }
+        let cancelled_lanes = cancel_persisted_running_lanes(&mut state);
+        if crate::session::write_session_state(sp, &state).is_ok() {
+            let note = match (active_turn, cancelled_lanes) {
+                (true, 0) => "cleared a run left over from a restart".to_string(),
+                (true, n) => format!(
+                    "cleared a run and cancelled {n} delegated lane(s) left over from a restart"
+                ),
+                (false, n) => format!("cancelled {n} delegated lane(s) left over from a restart"),
+            };
+            return serde_json::json!({"stopped": true, "was": status, "cancelled_lanes": cancelled_lanes, "note": note});
+        }
+    }
+    if !live || !working {
+        return serde_json::json!({"stopped": false, "status": status, "note": "the session isn't running"});
+    }
+    d.deliver(session, LoopInput::Interrupt).await;
+    if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        let (step, reasoning) = stop_decision(actor_kind, actor_id, reason);
+        d.deliver(
+            session,
+            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
+        )
+        .await;
+    }
+    serde_json::json!({"stopped": true, "was": status})
+}
+
 pub(crate) async fn interrupt_session(
     State(d): State<Shared>,
     Json(req): Json<InterruptReq>,
@@ -507,53 +614,16 @@ pub(crate) async fn interrupt_session(
     let Some(sp) = state_path_for_id(&req.session) else {
         return api_error(StatusCode::NOT_FOUND, "no such session");
     };
-    let live = d
-        .sessions
-        .lock()
-        .await
-        .get(&req.session)
-        .is_some_and(|s| !s.join.is_finished());
-    let status = crate::session::read_session_meta(&sp).map(|s| s.status);
-    let working = matches!(
-        status,
-        Some(
-            crate::harness::HarnessStatus::Running | crate::harness::HarnessStatus::WaitingForInput
-        )
-    );
-    if !live
-        && working
-        && let Some(mut state) = crate::session::read_session_state(&sp)
-    {
-        crate::harness::transition(
-            &mut state,
-            crate::harness::HarnessStatus::Idle,
-            Some(crate::harness::StatusWhy::Restarted),
-        );
-        if crate::session::write_session_state(&sp, &state).is_ok() {
-            return Json(serde_json::json!({"stopped": true, "was": status, "note": "cleared a run left over from a restart"}))
-                    .into_response();
-        }
-    }
-    if !live || !working {
-        return Json(serde_json::json!({"stopped": false, "status": status, "note": "the session isn't running"}))
-            .into_response();
-    }
-    d.deliver(&req.session, LoopInput::Interrupt).await;
-    if let Some(reason) = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-    {
-        let (step, reasoning) =
-            stop_decision(req.actor_kind.as_deref(), req.actor_id.as_deref(), reason);
-        d.deliver(
-            &req.session,
-            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
-        )
-        .await;
-    }
-    Json(serde_json::json!({"stopped": true, "was": status})).into_response()
+    let outcome = interrupt_existing_session(
+        &d,
+        &req.session,
+        &sp,
+        req.reason.as_deref(),
+        req.actor_kind.as_deref(),
+        req.actor_id.as_deref(),
+    )
+    .await;
+    Json(outcome).into_response()
 }
 
 #[derive(Deserialize)]
@@ -967,6 +1037,39 @@ mod wire_surface_tests {
     use super::*;
     use crate::harness::HarnessEvent;
     use serde_json::json;
+
+    #[test]
+    fn persisted_running_lanes_cancel_with_a_scope_revalidation_report() {
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.lanes.push(
+            serde_json::from_value(json!({
+                "id": "lane-persisted",
+                "title": "implementation slice",
+                "status": "running",
+                "started_at": "2026-12-20T00:00:00Z"
+            }))
+            .unwrap(),
+        );
+
+        assert_eq!(cancel_persisted_running_lanes(&mut state), 1);
+        assert_eq!(state.lanes[0].status, crate::lanes::LaneStatus::Cancelled);
+        assert!(
+            state.lanes[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("revalidate scope before resuming"))
+        );
+        assert!(state.events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::LaneCancelled { id, reason, .. }
+                if id == "lane-persisted" && reason.contains("revalidate scope")
+        )));
+        assert!(state.messages.iter().any(|message| matches!(
+            message,
+            crate::llm::HarnessMessage::User { content, .. }
+                if content.contains("<lane_report") && content.contains("Revalidate the current scope")
+        )));
+    }
 
     #[test]
     fn wire_events_hide_desk_batches_without_changing_offsets() {

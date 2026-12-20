@@ -1010,6 +1010,28 @@ impl CodingHarness {
     }
 }
 
+pub(crate) fn cancel_lanes_for_interrupt(state: &mut HarnessState, lanes: &mut LaneManager) {
+    let reason = crate::lanes::PARENT_INTERRUPT_REASON;
+    for result in lanes.cancel_running(reason) {
+        record_lane_cancellation(state, &result, reason);
+    }
+}
+
+pub(crate) fn record_lane_cancellation(
+    state: &mut HarnessState,
+    result: &LaneResult,
+    reason: &str,
+) {
+    state.events.push(HarnessEvent::LaneCancelled {
+        id: result.id.clone(),
+        title: result.title.clone(),
+        reason: reason.to_string(),
+    });
+    state
+        .messages
+        .push(HarnessMessage::user(render_lane_report(result, 0)));
+}
+
 pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> String {
     let status = match result.status {
         LaneStatus::Completed => "completed",
@@ -1079,12 +1101,22 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
             envelope = envelope.child(
                 "paused",
                 format!(
-                    "{err}. Context and partial work are saved; continue it (`delegate.run` with `lane_id=\"{}\"`), take the slice over, or `delegate.cancel` it.",
+                    "{err}. Context and partial work are saved; revalidate the current scope, then continue it (`delegate.run` with `lane_id=\"{}\"`), take the slice over, or `delegate.cancel` it.",
                     result.id
                 ),
             );
         }
-        LaneStatus::Cancelled | LaneStatus::Running => {}
+        LaneStatus::Cancelled => {
+            let err = result.error.as_deref().unwrap_or("cancelled");
+            envelope = envelope.child(
+                "cancelled",
+                format!(
+                    "{err}. Revalidate the current scope before resuming it (`delegate.run` with `lane_id=\"{}\"`); otherwise leave it cancelled.",
+                    result.id
+                ),
+            );
+        }
+        LaneStatus::Running => {}
     }
 
     let cue = if outstanding > 0 {
@@ -1538,6 +1570,25 @@ mod lane_report_tests {
                 .starts_with("timed out.")
         );
         assert!(paused.contains("delegate.cancel"));
+        assert!(paused.contains("revalidate the current scope"));
+
+        let cancelled = render_lane_report(
+            &LaneResult {
+                id: "lane-7".into(),
+                title: "stale slice".into(),
+                status: LaneStatus::Cancelled,
+                summary: None,
+                report: None,
+                error: Some("cancelled by parent".into()),
+                structured: None,
+            },
+            0,
+        );
+        assert_eq!(
+            crate::envelope::attr(&cancelled, "status").as_deref(),
+            Some("cancelled")
+        );
+        assert!(cancelled.contains("Revalidate the current scope before resuming"));
     }
 
     #[test]

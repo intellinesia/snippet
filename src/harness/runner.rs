@@ -400,7 +400,7 @@ impl CodingHarness {
                     &mut pending_inputs,
                 );
                 if interrupted {
-                    self.park_interrupted(&mut state, &lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes).await?;
                     continue;
                 }
                 if wants_compact {
@@ -498,7 +498,7 @@ impl CodingHarness {
                     repair_unanswered_tool_calls(&mut state.messages);
                     trim_spoken_calls(&mut state, evt_mark);
                     state.history_rewritten = true;
-                    self.park_interrupted(&mut state, &lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes).await?;
                     continue;
                 };
 
@@ -615,7 +615,7 @@ impl CodingHarness {
                                         pending_inputs.push(msg);
                                     }
                                 }
-                                self.park_interrupted(&mut state, &lanes).await?;
+                                self.park_interrupted(&mut state, &mut lanes).await?;
                                 continue;
                             }
                             Some(RecoveryAction::Retry) => {
@@ -800,9 +800,7 @@ impl CodingHarness {
                                 lane_prompt_shown = false;
                             }
                             self.record_outdated_question(&mut state, &by, &via);
-                            state.pending_question = None;
-                            transition(&mut state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
-                            self.persist(&mut state, &lanes).await?;
+                            self.park_interrupted(&mut state, &mut lanes).await?;
                         }
                         Some((LoopInput::SpawnLane(spec), _)) => {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
@@ -961,9 +959,10 @@ impl CodingHarness {
     async fn park_interrupted(
         &self,
         state: &mut HarnessState,
-        lanes: &LaneManager,
+        lanes: &mut LaneManager,
     ) -> Result<(), ToolError> {
         state.pending_question = None;
+        super::events::cancel_lanes_for_interrupt(state, lanes);
         transition(state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
         state.events.push(HarnessEvent::SystemDecision {
             step: "interrupted".to_string(),
@@ -1152,6 +1151,57 @@ mod outcome_tests {
 
         let typed = [HarnessMessage::user("hello".into()), reply];
         assert!(classify_voice_turn(&typed, &mut []).is_none());
+    }
+
+    #[tokio::test]
+    async fn park_interrupted_cancels_running_lanes_and_requires_scope_revalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = CodingHarness::new(
+            HarnessConfig {
+                memory_enabled: false,
+                ..HarnessConfig::default()
+            },
+            ToolRegistry::new(),
+            ToolContext::new(dir.path()).unwrap(),
+        );
+        let lane: LaneRecord = serde_json::from_value(serde_json::json!({
+            "id": "lane-scope",
+            "title": "implementation slice",
+            "status": "running",
+            "started_at": "2026-12-20T00:00:00Z"
+        }))
+        .unwrap();
+        let (lane_tx, _lane_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let mut lanes = LaneManager::new(
+            None,
+            dir.path().to_path_buf(),
+            dir.path().join("lanes"),
+            lane_tx,
+            progress_tx,
+            None,
+        )
+        .with_records(vec![lane]);
+        let mut state = HarnessState::default();
+
+        harness
+            .park_interrupted(&mut state, &mut lanes)
+            .await
+            .unwrap();
+
+        assert_eq!(lanes.records()[0].status, LaneStatus::Cancelled);
+        assert!(state.events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::LaneCancelled { id, reason, .. }
+                if id == "lane-scope" && reason.contains("revalidate scope before resuming")
+        )));
+        assert!(state.messages.iter().any(|message| matches!(
+            message,
+            HarnessMessage::User { content, .. }
+                if content.contains("<lane_report")
+                    && content.contains("lane-scope")
+                    && content.to_lowercase().contains("revalidate the current scope")
+        )));
     }
 
     #[test]

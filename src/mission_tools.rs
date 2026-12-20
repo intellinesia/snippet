@@ -3539,7 +3539,7 @@ impl Tool for UpdateMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "update_mission_task".into(),
-            description: "Update an existing task on the board (title, description, plan, status, or inference profile). Status `todo` re-queues the task for dispatch; `blocked` parks it; `done` completes it. Work starts only through dispatch. An empty profile clears it.".into(),
+            description: "Update an existing task on the board (title, description, plan, status, or inference profile). Status `todo` re-queues the task for dispatch; `blocked` parks it; `done` completes it. Work starts only through dispatch. An empty profile clears it. Changing the description of active work interrupts it for scope revalidation.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string"},
@@ -3640,6 +3640,16 @@ impl Tool for UpdateMissionTask {
             };
             let _ = store.patch_task_state(task_id, &patch, None, "user", &now);
         }
+        let before = store
+            .get_task(task_id)
+            .map_err(|e| ToolError::msg(format!("load task: {e}")))?
+            .ok_or_else(|| ToolError::msg(format!("no task `{task_id}`")))?;
+        let description_scope_changed = args
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .is_some_and(|description| description != before.description.trim());
         let mut updated_task = store
             .update_task_in(task_id, &now, |t| {
                 if let Some(ref title) = args.title
@@ -3718,6 +3728,7 @@ impl Tool for UpdateMissionTask {
                     json!({
                         "body": format!("Task updated by Lead: {body}"),
                         "task_id": task_id,
+                        "scope_changed": description_scope_changed,
                     }),
                 ),
                 causation_id: None,
@@ -4306,11 +4317,7 @@ impl Tool for CancelMissionTask {
 
 /// The session a cancelled task was bound to, if it had one to tell.
 fn cancelled_worker(task: &Task) -> Option<String> {
-    let session = task.reporting_session.clone().or_else(|| {
-        (task.status == TaskStatus::InProgress && !task.session_id.is_empty())
-            .then(|| task.session_id.clone())
-    })?;
-    (!crate::lead::is_session_id(&session)).then_some(session)
+    task.bound_worker_session()
 }
 
 fn cancelled_envelope(
@@ -4332,11 +4339,23 @@ fn cancelled_envelope(
 }
 
 fn session_is_running(store: &Store, session: &str) -> bool {
+    let Some(row) = store.get_session_row(session).ok().flatten() else {
+        return false;
+    };
+    if matches!(row.status.as_str(), "running" | "waiting_for_input") {
+        return true;
+    }
     store
-        .get_session_row(session)
+        .load_session_scalar(&row.id)
         .ok()
         .flatten()
-        .is_some_and(|row| matches!(row.status.as_str(), "running" | "waiting_for_input"))
+        .and_then(|scalar| serde_json::from_str::<serde_json::Value>(&scalar).ok())
+        .and_then(|state| state.get("lanes")?.as_array().cloned())
+        .is_some_and(|lanes| {
+            lanes.iter().any(|lane| {
+                lane.get("status").and_then(serde_json::Value::as_str) == Some("running")
+            })
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -5795,6 +5814,30 @@ mod tests {
         assert_eq!(updated.title, "Updated title");
         assert_eq!(updated.plan, "Step 1: Code\nStep 2: Review");
 
+        UpdateMissionTask
+            .execute(
+                &ctx,
+                json!({
+                    "task_id": "t-mc",
+                    "description": "Updated scope: mobile only"
+                }),
+            )
+            .await
+            .unwrap();
+        let markers: Vec<bool> = db
+            .recent_events_for_thread("task:t-mc", 10)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "task.updated")
+            .map(|event| {
+                event.payload["scope_changed"]
+                    .as_bool()
+                    .expect("task updates carry a scope marker")
+            })
+            .collect();
+        assert!(markers.contains(&false), "title/plan edit stays wake-only");
+        assert!(markers.contains(&true), "description edit is a scope edit");
+
         db.add_task_agent_full(
             "t-mc",
             "snippet",
@@ -6365,6 +6408,43 @@ mod desk_session_tests {
             .with_durable_session_id(crate::session::inbox_session_id(agent))
             .with_store_path(crate::store::default_db_path())
             .with_agent_id(agent)
+    }
+
+    #[test]
+    fn running_lane_makes_an_idle_parent_session_stoppable() {
+        let store = Store::open_in_memory().unwrap();
+        let id = uid("lane-parent");
+        let mut state = HarnessState::blank("/tmp", None);
+        assert_eq!(state.status, crate::harness::HarnessStatus::Idle);
+        state.lanes.push(
+            serde_json::from_value(json!({
+                "id": "lane-active",
+                "title": "implementation slice",
+                "status": "running",
+                "started_at": "2026-12-20T00:00:00Z"
+            }))
+            .unwrap(),
+        );
+        store
+            .import_session(
+                &id,
+                "wk",
+                &state,
+                &crate::conversations::SessionExtras::default(),
+            )
+            .unwrap();
+        assert!(super::session_is_running(&store, &id));
+
+        state.lanes[0].status = crate::lanes::LaneStatus::Cancelled;
+        store
+            .import_session(
+                &id,
+                "wk",
+                &state,
+                &crate::conversations::SessionExtras::default(),
+            )
+            .unwrap();
+        assert!(!super::session_is_running(&store, &id));
     }
 
     #[tokio::test]
