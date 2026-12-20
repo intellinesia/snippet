@@ -1849,3 +1849,58 @@ mod d1_decision_record_harness_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod attachment_expansion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_image_marker_expands_to_one_view_image_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let harness = CodingHarness::new(
+            HarnessConfig::default(),
+            crate::builtins::coding_tools(None),
+            ToolContext::new(dir.path()).expect("ctx"),
+        );
+        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
+        let marker = format!(
+            "[attached image — call view_image on this exact path to see it: {}]",
+            path.display()
+        );
+        state.messages.push(HarnessMessage::User {
+            content: format!("first {marker}\nsecond {marker}"),
+            human_direction: None,
+        });
+
+        harness.expand_attachments(&mut state).await;
+
+        let calls: Vec<_> = state
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                HarnessMessage::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+            .filter(|call| call.name == "view_image")
+            .collect();
+        assert_eq!(calls.len(), 1, "{:?}", state.messages);
+        let results = state
+            .messages
+            .iter()
+            .filter(|message| matches!(message, HarnessMessage::ToolResult { tool_name, .. } if tool_name == "view_image"))
+            .count();
+        assert_eq!(results, 1, "{:?}", state.messages);
+        let content = state
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                HarnessMessage::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(content.matches("[attached image:").count(), 2, "{content}");
+    }
+}

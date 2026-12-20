@@ -2518,7 +2518,8 @@ fn enqueue_direct_for_desk(
         "session" => format!("session:{}", event.actor_id),
         _ => event.thread_id.clone(),
     };
-    // The sender's own words lead, so a long forward is what the row clips.
+    // Attribution leads the sender's own words so row clipping cannot erase it;
+    // marker-safe clipping can still preserve a forwarded attachment later in the row.
     let body = crate::attachments::model_audio(body);
     let text = match event.payload.get("forwarded_from") {
         Some(forwarded) => {
@@ -2529,7 +2530,7 @@ fn enqueue_direct_for_desk(
                     .unwrap_or_default()
             };
             format!(
-                "{body} (forwarded from {}:{}, event {}) {}",
+                "(forwarded from {}:{}, event {}) {body} {}",
                 field("actor_kind"),
                 field("actor_id"),
                 field("event_id"),
@@ -5790,6 +5791,35 @@ mod tests {
         let mut removed = original;
         removed.payload["unsent"] = json!(true);
         assert!(!usable_dm_quote(&reply, &removed));
+    }
+
+    #[test]
+    fn forwarded_attribution_survives_long_sender_words_in_desk_row() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/report.pdf]";
+        let sender_words = format!("check {}", "x".repeat(1_000));
+        let mut forwarded = event(1, "b", &sender_words, "agent:a");
+        forwarded.actor_kind = "agent".into();
+        forwarded.payload["forwarded_from"] = json!({
+            "event_id": "original-event",
+            "thread_id": "direct:agent:a|human:local",
+            "actor_kind": "human",
+            "actor_id": "local",
+            "text": format!("{} {marker}", "quote ".repeat(300)),
+        });
+
+        enqueue_direct_for_desk(&store, "a", &forwarded).unwrap();
+        let rows = store.list_open_desk_events("a", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let summary = &rows[0].summary;
+        let attribution = "(forwarded from human:local, event original-event)";
+        assert!(summary.contains(attribution), "{summary}");
+        assert!(summary.contains(marker), "{summary}");
+        assert!(
+            summary.find(attribution).unwrap() < summary.find("check").unwrap(),
+            "{summary}"
+        );
     }
 
     #[test]
