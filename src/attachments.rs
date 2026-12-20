@@ -155,13 +155,46 @@ fn recorded_marker(description: Option<&str>) -> bool {
         .is_some_and(|s| s.trim().trim_end_matches(':') == "recorded voice note")
 }
 
+fn marker_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(open) = text[cursor..].find("[attached ").map(|i| cursor + i) else {
+            break;
+        };
+        let after_open = open + "[attached ".len();
+        let Some(close) = text[after_open..].find(']').map(|i| after_open + i + 1) else {
+            break;
+        };
+        if let Some(nested) = text[after_open..close]
+            .find("[attached ")
+            .map(|i| after_open + i)
+        {
+            cursor = nested;
+            continue;
+        }
+        let candidate = &text[open..close];
+        if MARKER
+            .captures(candidate)
+            .and_then(|caps| caps.get(0))
+            .is_some_and(|m| m.as_str() == candidate)
+        {
+            spans.push((open, close));
+        }
+        cursor = close;
+    }
+    spans
+}
+
 pub fn parse(text: &str) -> Vec<Attachment> {
     if !text.contains("[attached ") {
         return Vec::new();
     }
-    MARKER
-        .captures_iter(text)
-        .map(|caps| {
+    marker_spans(text)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let marker = &text[start..end];
+            let caps = MARKER.captures(marker)?;
             let name = caps
                 .get(2)
                 .and_then(|d| d.as_str().split_once("; "))
@@ -169,7 +202,7 @@ pub fn parse(text: &str) -> Vec<Attachment> {
             let mut attachment = describe(caps[3].trim(), name, &caps[1] == "image");
             attachment.voice_note =
                 attachment.kind == "audio" && recorded_marker(caps.get(2).map(|m| m.as_str()));
-            attachment
+            Some(attachment)
         })
         .collect()
 }
@@ -307,24 +340,18 @@ pub fn clip(text: &str, max: usize, ellipsis: &str) -> String {
             return flat;
         };
         *left = 0;
-        let mut kept = &flat[..cut];
-        // An unclosed marker would swallow the next whole one when parsed.
-        if let Some(open) = kept.rfind("[attached ")
-            && !kept[open..].contains(']')
-        {
-            kept = kept[..open].trim_end();
-        }
+        let kept = &flat[..cut];
         format!("{kept}{ellipsis}")
     }
     let (mut parts, mut left, mut at) = (Vec::new(), max, 0);
-    let markers = MARKER
-        .find_iter(text)
-        .filter(|m| m.len() <= MARKER_MAX_BYTES)
+    let markers = marker_spans(text)
+        .into_iter()
+        .filter(|span| span.1 - span.0 <= MARKER_MAX_BYTES)
         .take(CLIP_MAX_MARKERS);
-    for marker in markers {
-        parts.push(prose(&text[at..marker.start()], &mut left, ellipsis));
-        parts.push(marker.as_str().to_string());
-        at = marker.end();
+    for (start, end) in markers {
+        parts.push(prose(&text[at..start], &mut left, ellipsis));
+        parts.push(text[start..end].to_string());
+        at = end;
     }
     parts.push(prose(&text[at..], &mut left, ellipsis));
     parts.retain(|part| !part.is_empty());
@@ -377,9 +404,15 @@ mod tests {
             "[attached file — read it at this exact path: /{}]",
             "a".repeat(50_000)
         );
+        let flattened = format!("see {huge}")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prefix = flattened.chars().take(800).collect::<String>();
+        assert_eq!(prefix.chars().count(), 800);
         assert_eq!(
             clip(&format!("see {huge}\n{file}"), 800, "…"),
-            format!("see… {file}")
+            format!("{prefix}… {file}")
         );
 
         let many: String = (0..500)
@@ -390,6 +423,22 @@ mod tests {
         let paths: Vec<String> = parse(&kept).into_iter().map(|a| a.path).collect();
         assert_eq!(paths.len(), CLIP_MAX_MARKERS + 1);
         assert_eq!(paths[0], "/u/0.pdf");
+    }
+
+    #[test]
+    fn unclosed_marker_text_does_not_swallow_a_later_real_marker() {
+        let huge = format!(
+            "[attached file — read it at this exact path: /{}]",
+            "h".repeat(1_100)
+        );
+        let real = "[attached file — read it at this exact path: /u/real.pdf]";
+        let clipped = clip(&format!("{huge}\n{real}"), 100, "…");
+
+        assert!(clipped.contains("/hhh"), "{clipped}");
+        assert!(clipped.contains(real), "{clipped}");
+        let parsed = parse(&clipped);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].path, "/u/real.pdf");
     }
 
     #[test]
