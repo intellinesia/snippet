@@ -853,7 +853,7 @@ impl CodingHarness {
         } else {
             Vec::new()
         };
-        let live_reason = if tool_name == "bash" && !vault_secrets_used.is_empty() {
+        let live_reason = if tool_name == "bash" && vault_secrets_used.len() == 1 {
             match crate::serve::vault_live::on_request(
                 &self.context,
                 &args,
@@ -867,7 +867,13 @@ impl CodingHarness {
                     Self::record_rule_decision(
                         state,
                         "bash",
-                        "Scoped GitHub repository metadata read (no shell).".into(),
+                        if value.pointer("/data/executor").and_then(Value::as_str)
+                            == Some("vault_exact_https")
+                        {
+                            "Exact HTTPS GET (no shell).".into()
+                        } else {
+                            "Scoped Vault request (no shell).".into()
+                        },
                         "Vault live rule".into(),
                     );
                     return Executed::Answer(value);

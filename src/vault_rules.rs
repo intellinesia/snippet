@@ -42,6 +42,7 @@ fn connect(path: &Path) -> Result<Connection, Error> {
         .map_err(|_| Error::Store)?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS vault_rule_docs(name TEXT PRIMARY KEY, revision TEXT NOT NULL, rules TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_live_scopes(name TEXT PRIMARY KEY, revision TEXT NOT NULL, binding TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS vault_https_scopes(name TEXT PRIMARY KEY, revision TEXT NOT NULL, binding TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_live_control(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS vault_rule_events(id INTEGER PRIMARY KEY, name TEXT NOT NULL, revision TEXT NOT NULL, action TEXT NOT NULL, provider TEXT, at INTEGER NOT NULL);").map_err(|_| Error::Store)?;
     Ok(conn)
@@ -84,6 +85,14 @@ fn forget(conn: &mut Connection, scope: &str) -> Result<(), Error> {
         .map_err(|_| Error::Store)?;
     tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [scope])
         .map_err(|_| Error::Store)?;
+    let has_https: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_https_scopes')",
+        [], |r| r.get(0),
+    ).map_err(|_| Error::Store)?;
+    if has_https {
+        tx.execute("DELETE FROM vault_https_scopes WHERE name=?", [scope])
+            .map_err(|_| Error::Store)?;
+    }
     tx.execute("DELETE FROM vault_rule_events WHERE name=?", [scope])
         .map_err(|_| Error::Store)?;
     tx.commit().map_err(|_| Error::Store)
@@ -123,11 +132,32 @@ pub(crate) fn read(path: &Path, name: &str) -> Result<Policy, Error> {
     tx.commit().map_err(|_| Error::Store)?;
     Ok(doc)
 }
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HttpsScope {
+    pub provider: LiveProvider,
+    pub url: String,
+    pub share_context: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn write(
     path: &Path,
     name: &str,
     revision: &str,
+    rules: Vec<String>,
+) -> Result<Policy, Error> {
+    write_with_evaluation(path, name, revision, rules, None)
+}
+
+/// None: compatibility write. Some(None): explicit revoke. Some(Some):
+/// owner-authorized exact URL and classifier, saved with the rule text.
+pub(crate) fn write_with_evaluation(
+    path: &Path,
+    name: &str,
+    revision: &str,
     mut rules: Vec<String>,
+    evaluation: Option<Option<&HttpsScope>>,
 ) -> Result<Policy, Error> {
     let mut unique = std::collections::HashSet::new();
     if rules.len() > MAX_RULES {
@@ -151,7 +181,21 @@ pub(crate) fn write(
     if old.revision != revision {
         return Err(Error::Stale);
     }
-    if old.rules == rules {
+    if evaluation.flatten().is_some() && rules.is_empty() {
+        return Err(Error::Rules);
+    }
+    if evaluation.flatten().is_some()
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_live_scopes WHERE name=? AND revision=?)",
+                params![name, revision],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| Error::Store)?
+    {
+        return Err(Error::Stale);
+    }
+    if old.rules == rules && evaluation.is_none() {
         tx.commit().map_err(|_| Error::Store)?;
         return Ok(old);
     }
@@ -162,7 +206,33 @@ pub(crate) fn write(
         params![rev, raw, name],
     )
     .map_err(|_| Error::Store)?;
-    record(&tx, name, &rev, "edited", None)?;
+    // Every write with changed text or explicit consent invalidates older grants.
+    tx.execute("DELETE FROM vault_https_scopes WHERE name=?", [name])
+        .map_err(|_| Error::Store)?;
+    tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [name])
+        .map_err(|_| Error::Store)?;
+    if let Some(scope) = evaluation.flatten() {
+        tx.execute(
+            "INSERT INTO vault_https_scopes VALUES(?,?,?)",
+            params![
+                name,
+                rev,
+                serde_json::to_string(scope).map_err(|_| Error::Store)?
+            ],
+        )
+        .map_err(|_| Error::Store)?;
+    }
+    record(
+        &tx,
+        name,
+        &rev,
+        match evaluation {
+            Some(Some(_)) => "https_enabled",
+            Some(None) => "https_disabled",
+            None => "edited",
+        },
+        evaluation.flatten().map(|scope| scope.provider.id()),
+    )?;
     tx.commit().map_err(|_| Error::Store)?;
     Ok(Policy {
         revision: rev,
@@ -303,6 +373,17 @@ pub(crate) fn set_live(
     if doc.revision != expected {
         return Err(Error::Stale);
     }
+    if scope.is_some()
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_https_scopes WHERE name=? AND revision=?)",
+                params![name, expected],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| Error::Store)?
+    {
+        return Err(Error::Stale);
+    }
     if scope.is_some() && doc.rules.is_empty() {
         return Err(Error::Rules);
     }
@@ -313,6 +394,8 @@ pub(crate) fn set_live(
     )
     .map_err(|_| Error::Store)?;
     tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [name])
+        .map_err(|_| Error::Store)?;
+    tx.execute("DELETE FROM vault_https_scopes WHERE name=?", [name])
         .map_err(|_| Error::Store)?;
     if let Some(s) = scope {
         tx.execute(
@@ -368,6 +451,52 @@ pub(crate) fn commit_live(
         return Err(Error::Stale);
     }
     record(&tx, name, rev, event, Some(scope.provider.id()))?;
+    tx.commit().map_err(|_| Error::Store)
+}
+
+fn https_scope(conn: &Connection, name: &str, rev: &str) -> Result<Option<HttpsScope>, Error> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT l.binding FROM vault_rule_docs d LEFT JOIN vault_https_scopes l
+         ON l.name=d.name AND l.revision=d.revision WHERE d.name=? AND d.revision=?",
+            params![name, rev],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Store)?
+        .ok_or(Error::Stale)?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| Error::Store))
+        .transpose()
+}
+
+pub(crate) fn read_https(path: &Path, name: &str, rev: &str) -> Result<Option<HttpsScope>, Error> {
+    https_scope(&connect(path)?, name, rev)
+}
+
+pub(crate) fn commit_https(
+    path: &Path,
+    name: &str,
+    rev: &str,
+    scope: &HttpsScope,
+    gate: &LiveControl,
+) -> Result<(), Error> {
+    let mut conn = connect(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Store)?;
+    if !gate.enabled
+        || control(&tx)? != *gate
+        || https_scope(&tx, name, rev)?.as_ref() != Some(scope)
+    {
+        return Err(Error::Stale);
+    }
+    record(
+        &tx,
+        name,
+        rev,
+        "https_dispatched",
+        Some(scope.provider.id()),
+    )?;
     tx.commit().map_err(|_| Error::Store)
 }
 

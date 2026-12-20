@@ -17,6 +17,14 @@ pub(super) struct Save {
     name: String,
     revision: String,
     rules: Vec<String>,
+    #[serde(default, deserialize_with = "explicit_evaluation")]
+    evaluation: Option<Option<store::HttpsScope>>,
+}
+fn explicit_evaluation<'de, D>(d: D) -> Result<Option<Option<store::HttpsScope>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<store::HttpsScope>::deserialize(d).map(Some)
 }
 #[derive(Deserialize)]
 pub(super) struct Lookup {
@@ -129,7 +137,15 @@ pub(super) fn doc(d: &Shared, name: &str, policy: Policy) -> Response {
         Ok(g) => g,
         Err(e) => return error(e),
     };
-    Json(json!({"vault_live_enabled":gate.enabled,"mode":if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
+    let scope = match Binding::for_secret(&crate::vault::Vault::load(), name) {
+        Ok(b) => b.scope,
+        Err(e) => return e,
+    };
+    let evaluation = match store::read_https(&store::db_path(), &scope, &policy.revision) {
+        Ok(v) => v,
+        Err(e) => return error(e),
+    };
+    Json(json!({"policy_supported":true,"evaluation":evaluation,"vault_live_enabled":gate.enabled,"mode":if evaluation.is_some() {"evaluated"} else if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
 }
 pub(super) fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
     let Ok(c) = d.config.lock() else {
@@ -171,11 +187,31 @@ pub(super) async fn put(State(d): State<Shared>, Json(q): Json<Save>) -> Respons
             "Remove credential-like data from the rule.",
         );
     }
+    if let Some(Some(scope)) = &q.evaluation
+        && (!scope.share_context
+            || super::vault_live::https_read::target(&scope.url).is_none()
+            || !safe_rules(&d, std::slice::from_ref(&scope.url), &vault)
+            || !d
+                .config
+                .lock()
+                .is_ok_and(|c| super::vault_live::provider_key(&c, scope.provider).is_some()))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Choose an exact public HTTPS URL and a configured classifier. Confirm sharing the rules and limited context.",
+        );
+    }
     let binding = match Binding::for_secret(&vault, &q.name) {
         Ok(binding) => binding,
         Err(e) => return e,
     };
-    match store::write(&store::db_path(), &binding.scope, &q.revision, q.rules) {
+    match store::write_with_evaluation(
+        &store::db_path(),
+        &binding.scope,
+        &q.revision,
+        q.rules,
+        q.evaluation.as_ref().map(|v| v.as_ref()),
+    ) {
         Ok(v) if binding.still_current(&q.name) => doc(&d, &q.name, v),
         Ok(_) => error(store::Error::Stale),
         Err(e) => error(e),

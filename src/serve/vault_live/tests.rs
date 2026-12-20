@@ -68,6 +68,7 @@ struct Fake {
     resume: Notify,
     pause: bool,
     risk_after_first: bool,
+    exact_https: bool,
 }
 impl Fake {
     fn new(dec: Verdict) -> Self {
@@ -79,6 +80,7 @@ impl Fake {
             resume: Notify::new(),
             pause: false,
             risk_after_first: false,
+            exact_https: false,
         }
     }
 }
@@ -94,10 +96,20 @@ impl Transport for Fake {
             data["request"]["session_kind"].as_str(),
             Some("standard_work_session" | "assigned_work_session")
         ));
-        assert_eq!(
-            data["request"]["operation"],
-            "read_github_repository_visibility_and_archive_status"
-        );
+        if self.exact_https {
+            assert_eq!(data["request"]["method"], "GET");
+            assert_eq!(
+                data["request"]["destination"],
+                "matches_exact_owner_selected_https_url"
+            );
+            assert!(!body.to_string().contains("example.org"));
+            assert!(!body.to_string().contains("private-state"));
+        } else {
+            assert_eq!(
+                data["request"]["operation"],
+                "read_github_repository_visibility_and_archive_status"
+            );
+        }
         for hidden in [
             "FIXTURE_KEY",
             "private-project",
@@ -124,6 +136,17 @@ impl Transport for Fake {
         assert_eq!(token, "synthetic-access-token");
         self.reads.fetch_add(1, Ordering::SeqCst);
         Some((true, false))
+    }
+    async fn prepare_https(&self, _: &reqwest::Url) -> Option<reqwest::Client> {
+        assert!(self.exact_https);
+        Some(reqwest::Client::new())
+    }
+    async fn fetch_https(&self, _: reqwest::Client, url: reqwest::Url, token: &str) -> Option<u16> {
+        assert!(self.exact_https);
+        assert_eq!(url.as_str(), "https://example.org/private-state");
+        assert_eq!(token, "synthetic-access-token");
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(204)
     }
 }
 #[test]
@@ -189,7 +212,7 @@ async fn adapter_does_not_follow_redirects_or_return_remote_text() {
     );
     task.abort();
 }
-async fn actual_harness(ctx: &ToolContext, args: Value) {
+async fn actual_harness(ctx: &ToolContext, args: Value, executor: &'static str) {
     use crate::{
         harness::{CodingHarness, HarnessConfig, HarnessEvent},
         llm::{
@@ -208,7 +231,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
             panic!("the harness invoked the shell despite scoped authority")
         }
     }
-    struct Model(Value, usize, Arc<Notify>);
+    struct Model(Value, usize, Arc<Notify>, &'static str);
     #[async_trait::async_trait]
     impl AgentModel for Model {
         async fn generate(
@@ -220,7 +243,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
         ) -> Result<ModelOutput, ToolError> {
             self.1 += 1;
             if self.1 >= 2 {
-                assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/data/executor")==Some(&json!("scoped_github_api")))))
+                assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/data/executor")==Some(&json!(self.3)))))
             }
             if self.1 >= 3 {
                 assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/error/code")==Some(&json!("user_denied")))))
@@ -263,7 +286,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
     let signal = end.clone();
     let task = tokio::spawn(async move {
         h.run_interactive(
-            &mut Model(args, 0, signal),
+            &mut Model(args, 0, signal, executor),
             Some("Read repository status twice.".into()),
             rx,
             None,
@@ -481,7 +504,7 @@ async fn flow() {
         ..Fake::new(Verdict::Match)
     });
     assert!(TEST_TRANSPORT.set(fake.clone()).is_ok());
-    actual_harness(&ctx, args.clone()).await;
+    actual_harness(&ctx, args.clone(), "scoped_github_api").await;
     assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
     assert_eq!(fake.judges.load(Ordering::SeqCst), 2);
     assert!(!safe_to_share(
@@ -597,4 +620,206 @@ async fn flow() {
     let (_, fresh) = call("GET", get, Value::Null).await;
     assert_ne!(enabled["revision"], fresh["revision"]);
     assert!(fresh["live"].is_null());
+}
+
+#[test]
+fn exact_https_rule_is_atomic_and_checked_through_real_shell_entry() {
+    const THIS: &str =
+        "serve::vault_live::tests::exact_https_rule_is_atomic_and_checked_through_real_shell_entry";
+    if std::env::var_os("SNIPPET_HTTPS_SCOPE_FIXTURE").is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", THIS, "--nocapture"])
+            .env_clear()
+            .env("HOME", t.path())
+            .env("SNIPPET_HTTPS_SCOPE_FIXTURE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(https_flow());
+}
+
+async fn https_flow() {
+    let mut daemon = super::super::tests::test_daemon();
+    daemon.token = "fixture-pairing".into();
+    daemon.config.lock().unwrap().gemini_classifier_api_key = Some("fake-classifier-key".into());
+    let d = Arc::new(daemon);
+    super::super::lead::register_builtin_agents(&d);
+    let app = preview::router()
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            super::super::require_token,
+        ))
+        .with_state(d.clone());
+    let call = |method: &str, url: &str, data: Value| {
+        let app = app.clone();
+        let req = HttpRequest::builder()
+            .method(method)
+            .uri(url)
+            .header("content-type", "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 32768).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let name = "FIXTURE_KEY";
+    let mut vault = Vault::load();
+    vault.set(name, "synthetic-access-token").unwrap();
+    vault.set("EXTRA_KEY", "second-synthetic-token").unwrap();
+    let get = "/vault/rules?name=FIXTURE_KEY&token=fixture-pairing";
+    let edit = "/vault/rules?token=fixture-pairing";
+    let url = "https://example.org/private-state";
+    let args = json!({"label":"pasted label","command":"curl -fsS -H \"Authorization: Bearer $FIXTURE_KEY\" 'https://example.org/private-state'"});
+    let ctx = ToolContext::new(".")
+        .unwrap()
+        .with_durable_session_id("internal-session");
+    d.store
+        .save_session_scalar(
+            "internal-session",
+            "wk",
+            "/fixture",
+            Some("private-context"),
+            "running",
+            "{}",
+            "2026-01-01",
+            "2026-01-01",
+        )
+        .unwrap();
+    let (_, first) = call("GET", get, Value::Null).await;
+    assert_eq!(first["policy_supported"], true);
+    assert_eq!(first["evaluation"], Value::Null);
+    let save = |rev: &Value| {
+        json!({"name":name,"revision":rev,"rules":["Allow the exact approved request."],
+       "evaluation":{"provider":"google","url":url,"share_context":true}})
+    };
+    assert_eq!(
+        call("PUT", "/vault/rules", save(&first["revision"]))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, bound) = call("PUT", edit, save(&first["revision"])).await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["evaluation"]["url"], url);
+    assert_ne!(bound["revision"], first["revision"]);
+    assert_eq!(
+        call("PUT", edit, save(&first["revision"])).await.0,
+        StatusCode::CONFLICT
+    );
+    let yes = Fake {
+        exact_https: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let legacy = |rev: &Value| {
+        json!({
+            "name":name,"revision":rev,"live":{"provider":"google","agent":"snippet",
+            "repository":"org/private-project","share_context":true}
+        })
+    };
+    assert_eq!(
+        call(
+            "PUT",
+            "/vault/rules/live?token=fixture-pairing",
+            legacy(&bound["revision"])
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    for altered in [
+        json!({"command":args["command"].as_str().unwrap().replace("/private-state", "/another")}),
+        json!({"command":format!("{} -H 'X-Demo: $EXTRA_KEY'", args["command"].as_str().unwrap())}),
+        json!({"command":args["command"],"background":true}),
+    ] {
+        assert!(matches!(
+            inspect(&d, &ctx, &altered, false, &yes).await,
+            Outcome::Manual(_)
+        ));
+    }
+    assert_eq!(yes.judges.load(Ordering::SeqCst), 0);
+    let unavailable = Fake {
+        exact_https: true,
+        ..Fake::new(Verdict::Unknown)
+    };
+    assert!(matches!(
+        inspect(&d, &ctx, &args, false, &unavailable).await,
+        Outcome::Manual(UNCERTAIN)
+    ));
+    assert_eq!(unavailable.reads.load(Ordering::SeqCst), 0);
+    let wait = Fake {
+        exact_https: true,
+        pause: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let gate = store::live_control(&store::db_path()).unwrap();
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(inspect(&d, &ctx, &args, false, &wait), async {
+            wait.begin.notified().await;
+            let off = store::set_live_control(&store::db_path(), &gate.revision, false).unwrap();
+            store::set_live_control(&store::db_path(), &off.revision, true).unwrap();
+            wait.resume.notify_one();
+        })
+    })
+    .await
+    .expect("fresh install entered classification");
+    assert!(matches!(out, Outcome::Manual(GATE_CHANGED)));
+    assert_eq!(wait.reads.load(Ordering::SeqCst), 0);
+    // Real model-to-shell-tool dispatch plus attention and decline, no shell.
+    let approved = Arc::new(Fake {
+        exact_https: true,
+        risk_after_first: true,
+        ..Fake::new(Verdict::Match)
+    });
+    assert!(TEST_TRANSPORT.set(approved.clone()).is_ok());
+    assert!(super::super::LIVE_DAEMON.set(d.clone()).is_ok());
+    actual_harness(&ctx, args.clone(), "vault_exact_https").await;
+    assert_eq!(approved.reads.load(Ordering::SeqCst), 1);
+    let rotated = Fake {
+        exact_https: true,
+        pause: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(inspect(&d, &ctx, &args, false, &rotated), async {
+            rotated.begin.notified().await;
+            Vault::load().set(name, "rotated-synthetic-token").unwrap();
+            rotated.resume.notify_one();
+        })
+    })
+    .await
+    .expect("rotation happened during classification");
+    assert!(matches!(out, Outcome::Manual(ROTATED)));
+    assert_eq!(rotated.reads.load(Ordering::SeqCst), 0);
+    let (_, rotated_doc) = call("GET", get, Value::Null).await;
+    assert_eq!(rotated_doc["evaluation"], Value::Null);
+    let (status, rebound) = call("PUT", edit, save(&rotated_doc["revision"])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, cleared) = call("PUT", edit, json!({
+        "name": name, "revision": rebound["revision"], "rules": rebound["rules"], "evaluation": null
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["evaluation"], Value::Null);
+    assert_eq!(cleared["rules"], rebound["rules"]);
+    assert!(matches!(
+        inspect(&d, &ctx, &args, false, &yes).await,
+        Outcome::Manual(ORDINARY)
+    ));
 }
