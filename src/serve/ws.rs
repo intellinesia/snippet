@@ -1309,6 +1309,89 @@ mod tests {
             "a session change must trigger a state check"
         );
     }
+
+    #[test]
+    fn websocket_user_and_queue_inputs_expand_multiple_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.pdf");
+        let image = dir.path().join("screen.png");
+        std::fs::write(&report, b"%PDF").unwrap();
+        std::fs::write(&image, b"png").unwrap();
+        let report_path = report.to_string_lossy().into_owned();
+        let image_path = image.to_string_lossy().into_owned();
+        let mut raw = serde_json::json!({
+            "kind": "user_message",
+            "value": "look",
+            "attachments": [
+                {"path": report_path, "name": "Q3 report.pdf"},
+                {"path": image_path}
+            ]
+        });
+
+        let parsed: LoopInput = serde_json::from_value(raw.clone()).unwrap();
+        let input = with_attachments(parsed, Some(&raw));
+        let LoopInput::UserMessage(text) = input else {
+            panic!("user message input changed kind");
+        };
+        assert!(
+            text.starts_with("look\n\n[attached file — Q3 report.pdf;"),
+            "{text}"
+        );
+        assert!(text.contains("[attached image — call view_image"), "{text}");
+        let paths: Vec<String> = crate::attachments::parse(&text)
+            .into_iter()
+            .map(|a| a.path)
+            .collect();
+        assert_eq!(paths, vec![report_path, image_path]);
+
+        raw["kind"] = serde_json::json!("queue");
+        raw["value"] = serde_json::json!({"id": "q", "text": "queued"});
+        let parsed: LoopInput = serde_json::from_value(raw.clone()).unwrap();
+        let queued = with_attachments(parsed, Some(&raw));
+        let LoopInput::Queue(item) = queued else {
+            panic!("queue input changed kind");
+        };
+        assert_eq!(crate::attachments::parse(&item.text).len(), 2);
+    }
+
+    #[test]
+    fn websocket_attachment_validation_failure_stays_an_inline_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("valid.pdf");
+        std::fs::write(&file, b"%PDF").unwrap();
+        let valid = file.to_string_lossy().into_owned();
+        let missing = dir
+            .path()
+            .join("missing.pdf")
+            .to_string_lossy()
+            .into_owned();
+        let raw = serde_json::json!({"attachments": [{"path": missing}]});
+        let input = with_attachments(LoopInput::UserMessage("look".into()), Some(&raw));
+        let LoopInput::UserMessage(text) = input else {
+            panic!("user message input changed kind");
+        };
+        assert!(
+            text.starts_with("look\n\n[attachment not delivered: attachment not found:"),
+            "{text}"
+        );
+
+        let too_many = serde_json::json!({
+            "attachments": (0..=crate::attachments::MAX_PER_MESSAGE)
+                .map(|_| serde_json::json!({"path": valid}))
+                .collect::<Vec<_>>()
+        });
+        let input = with_attachments(LoopInput::UserMessage("look".into()), Some(&too_many));
+        let LoopInput::UserMessage(text) = input else {
+            panic!("user message input changed kind");
+        };
+        assert!(
+            text.contains(&format!(
+                "at most {} attachments per message",
+                crate::attachments::MAX_PER_MESSAGE
+            )),
+            "{text}"
+        );
+    }
 }
 
 fn stream_frame(

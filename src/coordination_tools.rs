@@ -6027,7 +6027,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwarding_a_long_message_keeps_its_attachment() {
+    async fn forwarding_a_long_message_keeps_its_attachments() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrate(dir.path());
         for id in ["a", "b"] {
@@ -6042,7 +6042,9 @@ mod tests {
             .unwrap();
         }
         let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
-        let body = format!("{}\n\n{marker}", "x".repeat(1600));
+        let image =
+            "[attached image — call view_image on this exact path to see it: /u/screen.png]";
+        let body = format!("{}\n\n{marker}\n\n{image}", "x".repeat(1600));
         let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
         let at = "2026-01-01T00:00:00Z";
 
@@ -6082,11 +6084,10 @@ mod tests {
                 let quote = &sent.payload["forwarded_from"];
                 assert_eq!(quote["event_id"], source.event_id);
                 let text = quote["text"].as_str().unwrap();
-                assert_eq!(text, format!("{} {marker}", "x".repeat(1500)));
-                assert_eq!(
-                    json!(crate::attachments::parse(text)),
-                    source.payload["attachments"]
-                );
+                assert_eq!(text, format!("{} {marker} {image}", "x".repeat(1500)));
+                let forwarded = crate::attachments::parse(text);
+                assert_eq!(forwarded.len(), 2, "{forwarded:?}");
+                assert_eq!(json!(forwarded), source.payload["attachments"]);
             }
         }
     }

@@ -3948,6 +3948,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_send_round_trips_multiple_attachments() {
+        let d = test_daemon();
+        d.store.create_agent(&agent("a")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.pdf");
+        let image = dir.path().join("screen.png");
+        std::fs::write(&report, b"%PDF").unwrap();
+        std::fs::write(&image, b"png").unwrap();
+        let report_path = report.to_string_lossy().into_owned();
+        let image_path = image.to_string_lossy().into_owned();
+
+        let response = super::direct_send_message(
+            State(d.clone()),
+            Json(super::DirectSendReq {
+                from_kind: "human".into(),
+                from_id: crate::coordination::LOCAL_HUMAN_ID.into(),
+                to_kind: "agent".into(),
+                to_id: "a".into(),
+                body: String::new(),
+                origin_session: None,
+                idempotency_key: "multi-attach".into(),
+                reply_to: None,
+                reaction: None,
+                remove: false,
+                kind: None,
+                attachments: vec![
+                    crate::attachments::AttachmentInput {
+                        path: report_path.clone(),
+                        name: Some("Q3 report.pdf".into()),
+                        voice_note: false,
+                    },
+                    crate::attachments::AttachmentInput {
+                        path: image_path.clone(),
+                        name: None,
+                        voice_note: false,
+                    },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = saved["payload"]["body"].as_str().unwrap();
+        assert!(
+            body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
+            "{body}"
+        );
+        let attachments = saved["payload"]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2, "{saved}");
+        assert_eq!(attachments[0]["name"], "Q3 report.pdf");
+        assert_eq!(attachments[0]["mime"], "application/pdf");
+        assert_eq!(attachments[1]["name"], "screen.png");
+        assert_eq!(attachments[1]["kind"], "image");
+
+        let invalid = super::direct_send_message(
+            State(d.clone()),
+            Json(super::DirectSendReq {
+                from_kind: "human".into(),
+                from_id: crate::coordination::LOCAL_HUMAN_ID.into(),
+                to_kind: "agent".into(),
+                to_id: "a".into(),
+                body: "look".into(),
+                origin_session: None,
+                idempotency_key: "bad-attach".into(),
+                reply_to: None,
+                reaction: None,
+                remove: false,
+                kind: None,
+                attachments: vec![crate::attachments::AttachmentInput {
+                    path: dir
+                        .path()
+                        .join("missing.pdf")
+                        .to_string_lossy()
+                        .into_owned(),
+                    name: None,
+                    voice_note: false,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let thread = crate::coordination::direct_thread_id(
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+            ("agent", "a"),
+        );
+        assert_eq!(
+            d.store
+                .recent_direct_thread_events(&thread, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn overdue_dm_reminder_answers_only_its_original_question() {
         let sandbox = tempfile::tempdir().unwrap();
         let path = sandbox.path().join("snippet.db");
