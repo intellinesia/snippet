@@ -323,6 +323,250 @@ fn room_wake_carries_the_ledger_but_a_ledger_update_carries_only_its_delta() {
     assert!(!delta.contains("ledger v4"), "{delta}");
 }
 
+fn dummy_live_session(
+    state_path: PathBuf,
+) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<LoopInput>) {
+    let (input_tx, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let join = tokio::spawn(async {
+        std::future::pending::<()>().await;
+        Ok::<crate::harness::HarnessState, String>(crate::harness::HarnessState::default())
+    });
+    (
+        live_from_handle(
+            crate::session::SessionHandle {
+                input_tx,
+                join,
+                state_path,
+                stream: None,
+            },
+            None,
+        ),
+        receiver,
+    )
+}
+
+fn persist_running_session(session: &str, workspace: &Path) -> PathBuf {
+    // The canonical test store is process-shared; serialize its first open so
+    // concurrent scope tests cannot race the initial migration.
+    static STORE_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _open = STORE_OPEN.lock().unwrap();
+    let state_path = crate::session::state_path_for_id(session).unwrap();
+    let state = crate::harness::HarnessState {
+        status: crate::harness::HarnessStatus::Running,
+        workspace: workspace.display().to_string(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        ..crate::harness::HarnessState::default()
+    };
+    crate::session::write_session_state(&state_path, &state).unwrap();
+    state_path
+}
+
+fn scoped_task_event(
+    task: &crate::coordination::Task,
+    scope_changed: bool,
+) -> crate::coordination::types::CoordinationEvent {
+    crate::coordination::types::CoordinationEvent {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        thread_id: task.thread_id.clone(),
+        partition_key: format!("thread:{}", task.thread_id),
+        sequence: 1,
+        event_type: "task.state_updated".into(),
+        actor_kind: "agent".into(),
+        actor_id: crate::lead::SESSION_ID.into(),
+        payload_version: 1,
+        payload: serde_json::json!({
+            "body": if scope_changed { "brief is now: mobile only" } else { "current step is now: tests" },
+            "task_id": task.id,
+            "version": 2,
+            "scope_changed": scope_changed,
+        }),
+        causation_id: None,
+        correlation_id: Some(task.id.clone()),
+        idempotency_key: uuid::Uuid::new_v4().to_string(),
+        created_at: "2026-01-01T00:00:01Z".into(),
+    }
+}
+
+type TestLoopInputs = tokio::sync::mpsc::UnboundedReceiver<LoopInput>;
+
+async fn running_bound_worker(
+    d: &Shared,
+    workspace: &Path,
+) -> (crate::coordination::Task, TestLoopInputs) {
+    let unique = uuid::Uuid::new_v4().to_string().replace('-', "");
+    let session = format!("scopeworker{unique}");
+    let state_path = persist_running_session(&session, workspace);
+    let (live, inputs) = dummy_live_session(state_path);
+    d.sessions.lock().await.insert(session.clone(), live);
+
+    let mut task = crate::coordination::Task::dispatched_to(
+        format!("scope-task-{unique}"),
+        session.clone(),
+        "scoped work".into(),
+        "original scope".into(),
+        Vec::new(),
+        crate::coordination::HandoffMode::Resume,
+        "agent",
+        crate::lead::SESSION_ID,
+        "2026-01-01T00:00:00Z".into(),
+    );
+    task.status = crate::coordination::TaskStatus::InProgress;
+    task.reporting_session = Some(session);
+    d.store.create_task(&task).unwrap();
+    (task, inputs)
+}
+
+async fn expect_scope_interruption(inputs: &mut TestLoopInputs) -> String {
+    let first = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(first, LoopInput::Interrupt),
+        "scope edit first interrupts active work"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            second,
+            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { .. })
+        ),
+        "the interrupt carries its scope-change reason"
+    );
+    let third = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let LoopInput::UserMessage(wake) = third else {
+        panic!("scope edit must re-wake the worker for revalidation")
+    };
+    wake
+}
+
+/// The enforcement chain itself: a marked scope edit interrupts active work and
+/// then re-wakes the same worker with revalidation instructions; a progress-only
+/// ledger event takes neither action.
+#[tokio::test]
+async fn scope_updates_interrupt_and_revalidate_worker_but_progress_updates_do_not() {
+    let workspace = tempfile::tempdir().unwrap();
+    let d = Arc::new(test_daemon());
+    let (task, mut inputs) = running_bound_worker(&d, workspace.path()).await;
+
+    coordination::wake_coordination_thread_participants(&d, &scoped_task_event(&task, true)).await;
+    let wake = expect_scope_interruption(&mut inputs).await;
+    assert!(wake.contains("<task_scope_updated"), "{wake}");
+    assert!(
+        wake.contains("revalidate the plan against the updated scope"),
+        "{wake}"
+    );
+    assert!(wake.contains("brief is now: mobile only"), "{wake}");
+
+    coordination::wake_coordination_thread_participants(&d, &scoped_task_event(&task, false)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), inputs.recv())
+            .await
+            .is_err(),
+        "progress-only ledger updates remain ordinary wakes and do not interrupt"
+    );
+}
+
+#[tokio::test]
+async fn http_patch_scope_update_interrupts_worker_when_its_wake_is_processed() {
+    let workspace = tempfile::tempdir().unwrap();
+    let d = Arc::new(test_daemon());
+    let (task, mut inputs) = running_bound_worker(&d, workspace.path()).await;
+    let response = coordination::update_task(
+        State(d.clone()),
+        axum::extract::Path(task.id.clone()),
+        Json(coordination::CoordinationTaskPatch {
+            title: None,
+            description: Some("mobile only now".into()),
+            plan: None,
+            priority: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let event = d
+        .store
+        .recent_events_for_thread(&task.thread_id, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("HTTP PATCH records the scope update");
+    assert_eq!(event.event_type, "task.updated");
+
+    coordination::wake_coordination_thread_participants(&d, &event).await;
+    let wake = expect_scope_interruption(&mut inputs).await;
+    assert!(wake.contains("mobile only now"), "{wake}");
+    assert!(wake.contains("<current_task_description>"), "{wake}");
+}
+
+#[tokio::test]
+async fn task_patch_marks_only_real_description_scope_changes() {
+    let d = authed_daemon();
+    let task = crate::coordination::Task::filed_by_human(
+        "patch-scope".into(),
+        "T".into(),
+        "original scope".into(),
+        "worker".into(),
+        0,
+        "2020-01-01T00:00:00Z".into(),
+    );
+    d.store.create_task(&task).unwrap();
+    let req =
+        |description: Option<&str>, title: Option<&str>| coordination::CoordinationTaskPatch {
+            title: title.map(str::to_string),
+            description: description.map(str::to_string),
+            plan: None,
+            priority: None,
+        };
+    let response = coordination::update_task(
+        State(d.clone()),
+        axum::extract::Path("patch-scope".to_string()),
+        Json(req(Some("mobile only now"), None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = d
+        .store
+        .recent_events_for_thread("task:patch-scope", 10)
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "a real description edit posts one scope event"
+    );
+    assert_eq!(events[0].event_type, "task.updated");
+    assert_eq!(events[0].payload["scope_changed"], true);
+
+    for patch in [
+        req(Some("mobile only now"), None),
+        req(None, Some("new title")),
+    ] {
+        let response = coordination::update_task(
+            State(d.clone()),
+            axum::extract::Path("patch-scope".to_string()),
+            Json(patch),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let events = d
+        .store
+        .recent_events_for_thread("task:patch-scope", 10)
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "an unchanged description or a title-only edit stays wake-only"
+    );
+}
+
 #[test]
 fn the_task_api_exposes_ledger_acceptance_verify_mode_review_and_revision_additively() {
     let store = crate::store::Store::open_in_memory().unwrap();

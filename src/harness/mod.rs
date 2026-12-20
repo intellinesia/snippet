@@ -952,6 +952,7 @@ mod memory_reflection;
 mod meta_tools;
 mod persistence;
 pub mod presence;
+pub(crate) use events::record_lane_cancellation;
 pub(crate) use persistence::ensure_snippet_gitignored;
 pub(crate) mod prompts;
 mod runner;
