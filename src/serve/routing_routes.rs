@@ -63,7 +63,10 @@ pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64
     routing::limited_until(&profile)
 }
 
-async fn profile_of(d: &Daemon, id: &str) -> String {
+pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
+    if let Some(pinned) = pinned_desk_profile(d, id) {
+        return pinned;
+    }
     let live = d
         .sessions
         .lock()
@@ -177,6 +180,7 @@ pub(crate) async fn routing_loop(
             ),
             crate::coordination::BlockedReason::Limit {
                 resets_at: Some(resets_at),
+                profile: Some(profile.clone()),
             },
             &chrono::Utc::now().to_rfc3339(),
         );
@@ -231,30 +235,17 @@ pub(crate) async fn resolve_limit(State(d): State<Shared>, Json(req): Json<Limit
             tokio::spawn(async move {
                 let wait = (until - chrono::Utc::now().timestamp()).max(0) as u64;
                 tokio::time::sleep(std::time::Duration::from_secs(wait + 5)).await;
-                let live = d2
-                    .sessions
-                    .lock()
-                    .await
-                    .get(&session)
-                    .is_some_and(|s| !s.join.is_finished());
-                if !live
-                    && d2
-                        .run_session_on_profile(&session, &current, false)
-                        .await
-                        .is_err()
+                if super::limit_resume::has_pending(&d2.store, &session)
+                    || super::limit_resume::session_running(&d2.store, &session)
+                    || profile_of(&d2, &session).await != current
                 {
                     return;
                 }
-                send_input(
-                    &d2,
-                    &session,
-                    crate::envelope::Envelope::new("routing")
-                        .attr("kind", "window_reset")
-                        .attr("from", &current)
-                        .child("note", format!("{current}'s usage window has reset. The last turn stopped unfinished."))
-                        .render(),
-                )
-                .await;
+                if let Err(error) =
+                    super::limit_resume::send_reset(&d2, &session, &current, until, None).await
+                {
+                    eprintln!("routing {session}: could not resume after limit reset: {error}");
+                }
             });
             Json(serde_json::json!({ "resets_at": until })).into_response()
         }
@@ -313,8 +304,8 @@ mod tests {
         cfg
     }
 
-    #[test]
-    fn a_pinned_desk_keeps_its_profile_when_limited() {
+    #[tokio::test]
+    async fn a_pinned_desk_keeps_its_profile_when_limited() {
         let d = daemon();
         d.store.create_agent(&agent("pinned-desk")).unwrap();
         let cfg = config_with_inbox_route(&["pin-route-a", "pin-route-b"]);
@@ -329,6 +320,7 @@ mod tests {
             .unwrap();
         let pinned = pinned_desk_profile(&d, id);
         assert_eq!(pinned.as_deref(), Some("pin-route-a"));
+        assert_eq!(profile_of(&d, id).await, "pin-route-a");
         assert_eq!(
             reroute_target(&cfg, id, pinned.as_deref(), "pin-route-a"),
             None
