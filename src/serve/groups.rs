@@ -1416,6 +1416,88 @@ mod tests {
         (db, group.id)
     }
 
+    #[tokio::test]
+    async fn group_post_round_trips_multiple_attachments() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        let group = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.pdf");
+        let image = dir.path().join("screen.png");
+        std::fs::write(&report, b"%PDF").unwrap();
+        std::fs::write(&image, b"png").unwrap();
+        let report_path = report.to_string_lossy().into_owned();
+        let image_path = image.to_string_lossy().into_owned();
+
+        let response = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: String::new(),
+                mentions: Vec::new(),
+                in_reply_to: None,
+                reaction: None,
+                remove: false,
+                attachments: vec![
+                    crate::attachments::AttachmentInput {
+                        path: report_path.clone(),
+                        name: Some("Q3 report.pdf".into()),
+                        voice_note: false,
+                    },
+                    crate::attachments::AttachmentInput {
+                        path: image_path.clone(),
+                        name: None,
+                        voice_note: false,
+                    },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = saved["payload"]["body"].as_str().unwrap();
+        assert!(
+            body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
+            "{body}"
+        );
+        let attachments = saved["payload"]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2, "{saved}");
+        assert_eq!(attachments[0]["mime"], "application/pdf");
+        assert_eq!(attachments[1]["mime"], "image/png");
+
+        let invalid = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: "look".into(),
+                mentions: Vec::new(),
+                in_reply_to: None,
+                reaction: None,
+                remove: false,
+                attachments: vec![crate::attachments::AttachmentInput {
+                    path: dir
+                        .path()
+                        .join("missing.pdf")
+                        .to_string_lossy()
+                        .into_owned(),
+                    name: None,
+                    voice_note: false,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
+            1
+        );
+    }
+
     #[test]
     fn desk_direction_uses_saved_requested_group_origin_not_coalesced_text() {
         use crate::coordination::desk_inbox::NewDeskEvent;
