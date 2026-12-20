@@ -63,9 +63,20 @@ pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64
     routing::limited_until(&profile)
 }
 
-pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
+pub(crate) struct ProfileChoice {
+    pub(crate) name: String,
+    /// Live and persisted session profiles are evidence that this session really
+    /// moved to that profile. The global active setup is only a default: after a
+    /// daemon restart it must not erase the profile recorded on a durable wake.
+    pub(crate) authoritative: bool,
+}
+
+pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
     if let Some(pinned) = pinned_desk_profile(d, id) {
-        return pinned;
+        return ProfileChoice {
+            name: pinned,
+            authoritative: true,
+        };
     }
     let live = d
         .sessions
@@ -73,11 +84,44 @@ pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
         .await
         .get(id)
         .and_then(|s| s.profile.clone());
-    live.or_else(|| {
-        crate::session::state_path_for_id(id).and_then(|p| crate::session::read_session_profile(&p))
-    })
-    .or_else(|| d.config.lock().unwrap().active_setup.clone())
-    .unwrap_or_default()
+    if let Some(live) = live {
+        return ProfileChoice {
+            name: live,
+            authoritative: true,
+        };
+    }
+    let persisted = d
+        .store
+        .get_session_row(id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.profile)
+        .map(|profile| profile.trim().to_string())
+        .filter(|profile| !profile.is_empty())
+        .or_else(|| {
+            crate::session::state_path_for_id(id)
+                .and_then(|p| crate::session::read_session_profile(&p))
+        });
+    if let Some(persisted) = persisted {
+        return ProfileChoice {
+            name: persisted,
+            authoritative: true,
+        };
+    }
+    ProfileChoice {
+        name: d
+            .config
+            .lock()
+            .unwrap()
+            .active_setup
+            .clone()
+            .unwrap_or_default(),
+        authoritative: false,
+    }
+}
+
+pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
+    profile_choice(d, id).await.name
 }
 
 async fn send_input(d: &Daemon, id: &str, text: String) {

@@ -352,7 +352,27 @@ pub(crate) async fn send_reset(
 }
 
 async fn resume_group(d: &Shared, session: &str, pending: Vec<Pending>, now: DateTime<Utc>) {
-    let current = routing_routes::profile_of(d, session).await;
+    let choice = routing_routes::profile_choice(d, session).await;
+    let durable_profile = pending
+        .iter()
+        .filter_map(|item| {
+            item.profile
+                .as_deref()
+                .filter(|profile| !profile.is_empty())
+                .map(|profile| (item.row.created_at.as_str(), profile))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, profile)| profile.to_string());
+    // A live or persisted session profile is a real move and cancels the old
+    // profile's rows below. The global active setup is only a fallback default:
+    // when it is all that survives a daemon restart, the durable row is the only
+    // remaining evidence of which limited profile actually needs the reset.
+    let authoritative = choice.authoritative;
+    let current = if authoritative {
+        choice.name
+    } else {
+        durable_profile.unwrap_or(choice.name)
+    };
     if current.is_empty() {
         for item in &pending {
             finish_row(&d.store, &item.row, now);
@@ -496,6 +516,11 @@ mod tests {
 
     fn daemon() -> Shared {
         Arc::new(crate::serve::tests::test_daemon())
+    }
+
+    fn process_db_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
 
     fn block_task(d: &Shared, session: &str, task_id: &str, profile: &str, reset: i64) {
@@ -712,6 +737,36 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!has_pending(&d.store, session));
         let task = d.store.get_task("limit-switched-task").unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Blocked);
+    }
+
+    #[tokio::test]
+    async fn a_persisted_profile_choice_cancels_the_original_limits_auto_resume() {
+        let d = daemon();
+        let now = Utc::now();
+        let session = "limit-persisted-choice";
+        block_task(
+            &d,
+            session,
+            "limit-persisted-choice-task",
+            "opus-persisted-original",
+            now.timestamp() - 1,
+        );
+        d.store
+            .create_conversation(&session_row(session), &[], "[]")
+            .unwrap();
+        d.store
+            .set_session_profile(session, Some("opus-persisted-choice"))
+            .unwrap();
+
+        sweep(&d, now).await;
+
+        assert!(!has_pending(&d.store, session));
+        let task = d
+            .store
+            .get_task("limit-persisted-choice-task")
+            .unwrap()
+            .unwrap();
         assert_eq!(task.status, TaskStatus::Blocked);
     }
 
@@ -944,6 +999,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_agent_session_restarts_role_aware_on_its_original_profile() {
+        let _process_db = process_db_lock().lock().await;
         let mut raw = crate::serve::tests::test_daemon();
         raw.store = crate::store::Store::open(crate::store::default_db_path()).unwrap();
         let d = Arc::new(raw);
@@ -1025,6 +1081,72 @@ mod tests {
         drop(sessions);
         live.join.abort();
         let _ = live.join.await;
+        d.store.delete_conversation(&session).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_live_profile_uses_the_durable_original_profile() {
+        let _process_db = process_db_lock().lock().await;
+        let mut raw = crate::serve::tests::test_daemon();
+        raw.store = crate::store::Store::open(crate::store::default_db_path()).unwrap();
+        let d = Arc::new(raw);
+        let workspace = tempfile::tempdir().unwrap();
+        let info = crate::session::create_blank_session_in(
+            &d.store,
+            workspace.path(),
+            "limit original profile",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let session = info.id;
+        let original = "opus-durable-original-profile";
+        let fallback = "opus-active-fallback-profile";
+        let profile_cfg = || {
+            serde_json::from_value::<crate::config::InferenceProfileConfig>(serde_json::json!({
+                "provider": "openai",
+                "api_key": "test-key",
+                "base_url": "http://127.0.0.1:9",
+                "model": "m",
+                "max_retries": 0
+            }))
+            .unwrap()
+        };
+        {
+            let mut cfg = d.config.lock().unwrap();
+            cfg.setups = Some(
+                [
+                    (original.into(), profile_cfg()),
+                    (fallback.into(), profile_cfg()),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            cfg.active_setup = Some(fallback.into());
+        }
+        let task_id = format!("limit-origin-profile-{}", uuid::Uuid::new_v4());
+        block_task(&d, &session, &task_id, original, Utc::now().timestamp() - 1);
+
+        sweep(&d, Utc::now()).await;
+
+        let mut sessions = d.sessions.lock().await;
+        let live = sessions
+            .remove(&session)
+            .expect("the reset sweep must restart the stopped session");
+        assert_eq!(
+            live.profile.as_deref(),
+            Some(original),
+            "the global active fallback must not replace the durable limited profile"
+        );
+        drop(sessions);
+        live.join.abort();
+        let _ = live.join.await;
+        d.store
+            .with_connection(|conn| {
+                conn.execute("DELETE FROM due_rows WHERE owner = ?1", [&session])
+                    .map(|_| ())
+            })
+            .unwrap();
         d.store.delete_conversation(&session).unwrap();
     }
 
