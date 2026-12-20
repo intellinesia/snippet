@@ -53,14 +53,12 @@ pub(crate) async fn is_desk_profile_limited(d: &Daemon, agent_id: &str) -> bool 
 
 pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64> {
     let id = crate::session::inbox_session_id(agent_id);
-    let profile = match pinned_desk_profile(d, &id) {
-        Some(pinned) => pinned,
-        None => profile_of(d, &id).await,
-    };
-    if profile.is_empty() {
+    let choice = profile_choice(d, &id).await;
+    // An unassigned desk can still route around a limited global default.
+    if choice.source == ProfileSource::Fallback || choice.name.is_empty() {
         return None;
     }
-    routing::limited_until(&profile)
+    routing::limited_until(&choice.name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

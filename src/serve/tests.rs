@@ -323,6 +323,44 @@ fn room_wake_carries_the_ledger_but_a_ledger_update_carries_only_its_delta() {
     assert!(!delta.contains("ledger v4"), "{delta}");
 }
 
+#[tokio::test]
+async fn desk_limits_follow_assigned_profiles_not_the_global_default() {
+    let d = test_daemon();
+    let agent = "desk-limit-source";
+    let id = crate::session::inbox_session_id(agent);
+    let profile = "desk-limit-default";
+    let until = chrono::Utc::now().timestamp() + 600;
+    d.config.lock().unwrap().active_setup = Some(profile.into());
+    crate::routing::mark_limited(profile, until);
+
+    assert_eq!(routing_routes::profile_of(&d, &id).await, profile);
+    assert!(!routing_routes::is_desk_profile_limited(&d, agent).await);
+
+    let (mut live, _rx) = dummy_live_session(PathBuf::new());
+    live.profile = Some(profile.into());
+    d.sessions.lock().await.insert(id.clone(), live);
+    assert_eq!(
+        routing_routes::desk_limited_until(&d, agent).await,
+        Some(until)
+    );
+    d.sessions.lock().await.remove(&id).unwrap().join.abort();
+
+    insert_test_session(
+        &d,
+        &id,
+        &d.lead_root,
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    d.store.set_session_profile(&id, Some(profile)).unwrap();
+    assert_eq!(
+        routing_routes::desk_limited_until(&d, agent).await,
+        Some(until)
+    );
+}
+
 fn dummy_live_session(
     state_path: PathBuf,
 ) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<LoopInput>) {
