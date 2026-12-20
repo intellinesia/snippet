@@ -155,6 +155,13 @@ fn recorded_marker(description: Option<&str>) -> bool {
         .is_some_and(|s| s.trim().trim_end_matches(':') == "recorded voice note")
 }
 
+fn valid_marker(candidate: &str) -> bool {
+    MARKER
+        .captures(candidate)
+        .and_then(|caps| caps.get(0))
+        .is_some_and(|m| m.as_str() == candidate)
+}
+
 fn marker_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut cursor = 0;
@@ -166,20 +173,16 @@ fn marker_spans(text: &str) -> Vec<(usize, usize)> {
         let Some(close) = text[after_open..].find(']').map(|i| after_open + i + 1) else {
             break;
         };
-        if let Some(nested) = text[after_open..close]
-            .find("[attached ")
-            .map(|i| after_open + i)
+        let openings = text[open..close]
+            .match_indices("[attached ")
+            .map(|(i, _)| open + i)
+            .collect::<Vec<_>>();
+        if let Some(start) = openings
+            .into_iter()
+            .rev()
+            .find(|start| valid_marker(&text[*start..close]))
         {
-            cursor = nested;
-            continue;
-        }
-        let candidate = &text[open..close];
-        if MARKER
-            .captures(candidate)
-            .and_then(|caps| caps.get(0))
-            .is_some_and(|m| m.as_str() == candidate)
-        {
-            spans.push((open, close));
+            spans.push((start, close));
         }
         cursor = close;
     }
@@ -439,6 +442,16 @@ mod tests {
         let parsed = parse(&clipped);
         assert_eq!(parsed.len(), 1, "{parsed:?}");
         assert_eq!(parsed[0].path, "/u/real.pdf");
+    }
+
+    #[test]
+    fn marker_like_text_inside_a_valid_path_keeps_the_outer_marker() {
+        let marker = "[attached file: /tmp/[attached notes/file.pdf]";
+
+        assert_eq!(clip(marker, 10, "…"), marker);
+        let parsed = parse(marker);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].path, "/tmp/[attached notes/file.pdf");
     }
 
     #[test]
