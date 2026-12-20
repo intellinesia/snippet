@@ -867,7 +867,7 @@ impl CodingHarness {
                     Self::record_rule_decision(
                         state,
                         "bash",
-                        "Scoped GitHub repository metadata read (no shell).".into(),
+                        "Rule-authorized service metadata read (no shell).".into(),
                         "Vault live rule".into(),
                     );
                     return Executed::Answer(value);

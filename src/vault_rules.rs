@@ -13,6 +13,8 @@ pub(crate) enum Error {
     Rules,
     #[error("Rules changed. Reload and try again.")]
     Stale,
+    #[error("Remove the existing scoped permission before selecting a different use.")]
+    Scope,
     #[error("Vault rule storage is unavailable.")]
     Store,
 }
@@ -123,11 +125,23 @@ pub(crate) fn read(path: &Path, name: &str) -> Result<Policy, Error> {
     tx.commit().map_err(|_| Error::Store)?;
     Ok(doc)
 }
+#[cfg(test)]
 pub(crate) fn write(
     path: &Path,
     name: &str,
     revision: &str,
+    rules: Vec<String>,
+) -> Result<Policy, Error> {
+    write_runtime(path, name, revision, rules, None)
+}
+// None = old client's text-only save, Some(None) = explicit manual decision.
+// Scope and text are one revision and one storage transaction.
+pub(crate) fn write_runtime(
+    path: &Path,
+    name: &str,
+    revision: &str,
     mut rules: Vec<String>,
+    runtime: Option<Option<RuleGrant>>,
 ) -> Result<Policy, Error> {
     let mut unique = std::collections::HashSet::new();
     if rules.len() > MAX_RULES {
@@ -151,7 +165,21 @@ pub(crate) fn write(
     if old.revision != revision {
         return Err(Error::Stale);
     }
-    if old.rules == rules {
+    let current = grant_in(&tx, name, revision)?;
+    let target = runtime;
+    if let Some(Some(g)) = &target {
+        // An old grant can only be retained verbatim. Switching service needs
+        // an explicit removal, not a potentially ambiguous edit of its text.
+        match (&current, g) {
+            (Some(RuleGrant::Legacy(_)), RuleGrant::Runtime(_)) => return Err(Error::Scope),
+            (_, RuleGrant::Legacy(_)) if current.as_ref() != Some(g) => return Err(Error::Stale),
+            _ => {}
+        }
+    }
+    if matches!(&target, Some(Some(_))) && rules.is_empty() {
+        return Err(Error::Rules);
+    }
+    if old.rules == rules && target.as_ref().is_none_or(|g| g == &current) {
         tx.commit().map_err(|_| Error::Store)?;
         return Ok(old);
     }
@@ -162,7 +190,29 @@ pub(crate) fn write(
         params![rev, raw, name],
     )
     .map_err(|_| Error::Store)?;
-    record(&tx, name, &rev, "edited", None)?;
+    tx.execute("DELETE FROM vault_live_scopes WHERE name=?", [name])
+        .map_err(|_| Error::Store)?;
+    if let Some(Some(grant)) = &target {
+        tx.execute(
+            "INSERT INTO vault_live_scopes VALUES(?,?,?)",
+            params![
+                name,
+                rev,
+                serde_json::to_string(grant).map_err(|_| Error::Store)?
+            ],
+        )
+        .map_err(|_| Error::Store)?;
+    }
+    record(
+        &tx,
+        name,
+        &rev,
+        "edited",
+        target
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .map(|g| g.provider().id()),
+    )?;
     tx.commit().map_err(|_| Error::Store)?;
     Ok(Policy {
         revision: rev,
@@ -192,6 +242,31 @@ pub(crate) struct LiveScope {
     pub agent: String,
     pub agent_instance: String,
     pub repository: String,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Service {
+    Apify,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuntimeScope {
+    pub provider: LiveProvider,
+    pub service: Service,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum RuleGrant {
+    Legacy(LiveScope),
+    Runtime(RuntimeScope),
+}
+impl RuleGrant {
+    pub fn provider(&self) -> LiveProvider {
+        match self {
+            Self::Runtime(v) => v.provider,
+            Self::Legacy(v) => v.provider,
+        }
+    }
 }
 pub(crate) fn valid_repo(s: &str) -> bool {
     let Some((o, r)) = s.split_once('/') else {
@@ -273,8 +348,17 @@ pub(crate) fn set_live_control(
     tx.commit().map_err(|_| Error::Store)?;
     Ok(next)
 }
+#[cfg(test)]
 pub(crate) fn read_live(path: &Path, name: &str, rev: &str) -> Result<Option<LiveScope>, Error> {
-    let conn = connect(path)?;
+    Ok(read_grant(path, name, rev)?.and_then(|g| match g {
+        RuleGrant::Legacy(s) => Some(s),
+        _ => None,
+    }))
+}
+pub(crate) fn read_grant(path: &Path, name: &str, rev: &str) -> Result<Option<RuleGrant>, Error> {
+    grant_in(&connect(path)?, name, rev)
+}
+fn grant_in(conn: &Connection, name: &str, rev: &str) -> Result<Option<RuleGrant>, Error> {
     // Distinguish an off switch (NULL) from a stale or unreadable document.
     let raw: Option<String> = conn
         .query_row(
@@ -302,6 +386,11 @@ pub(crate) fn set_live(
     let mut doc = read_or_init(&tx, name)?;
     if doc.revision != expected {
         return Err(Error::Stale);
+    }
+    if scope.is_some() && matches!(grant_in(&tx, name, expected)?, Some(RuleGrant::Runtime(_))) {
+        // A legacy client doesn't understand the current service binding.
+        // Never reinterpret the same credential for another service on edit.
+        return Err(Error::Scope);
     }
     if scope.is_some() && doc.rules.is_empty() {
         return Err(Error::Rules);
@@ -341,11 +430,29 @@ pub(crate) fn set_live(
 }
 /// This transaction is the linearization point of a single scoped use, not a grant
 /// remembered for later requests. Call inside the Vault generation lock.
+#[cfg(test)]
 pub(crate) fn commit_live(
     path: &Path,
     name: &str,
     rev: &str,
     scope: &LiveScope,
+    gate: &LiveControl,
+    event: &'static str,
+) -> Result<(), Error> {
+    commit_grant(
+        path,
+        name,
+        rev,
+        &RuleGrant::Legacy(scope.clone()),
+        gate,
+        event,
+    )
+}
+pub(crate) fn commit_grant(
+    path: &Path,
+    name: &str,
+    rev: &str,
+    scope: &RuleGrant,
     gate: &LiveControl,
     event: &'static str,
 ) -> Result<(), Error> {
@@ -358,16 +465,10 @@ pub(crate) fn commit_live(
     if !gate.enabled || control(&tx)? != *gate {
         return Err(Error::Stale);
     }
-    let raw:Option<String>=tx.query_row("SELECT l.binding FROM vault_live_scopes l JOIN vault_rule_docs d ON d.name=l.name AND d.revision=l.revision WHERE l.name=? AND d.revision=?", params![name,rev], |r|r.get(0)).optional().map_err(|_|Error::Store)?;
-    if raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<LiveScope>(s).ok())
-        .as_ref()
-        != Some(scope)
-    {
+    if grant_in(&tx, name, rev)?.as_ref() != Some(scope) {
         return Err(Error::Stale);
     }
-    record(&tx, name, rev, event, Some(scope.provider.id()))?;
+    record(&tx, name, rev, event, Some(scope.provider().id()))?;
     tx.commit().map_err(|_| Error::Store)
 }
 

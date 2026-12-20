@@ -1,4 +1,4 @@
-//! Paired-client rule authoring and preview API. Live use is separate.
+//! Paired rule editing: save explicit real-request consent atomically with the policy.
 use super::{Shared, api_error};
 use crate::vault_rules::{self as store, Intent, Policy};
 use axum::{
@@ -17,6 +17,28 @@ pub(super) struct Save {
     name: String,
     revision: String,
     rules: Vec<String>,
+    #[serde(default, deserialize_with = "explicit_field")]
+    runtime: Option<Option<RuntimeSave>>,
+}
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RuntimeSave {
+    Activate {
+        provider: store::LiveProvider,
+        service: store::Service,
+        share_context: bool,
+    },
+    Preserve {
+        preserve_scope: bool,
+        share_context: bool,
+    },
+}
+// serde ordinarily collapses absent and explicit null; they have different
+// authority semantics for clients written before runtime rules existed.
+fn explicit_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<RuntimeSave>>, D::Error> {
+    Ok(Some(Option::<RuntimeSave>::deserialize(d)?))
 }
 #[derive(Deserialize)]
 pub(super) struct Lookup {
@@ -52,7 +74,7 @@ pub(super) struct Preview {
 pub(super) fn error(e: store::Error) -> Response {
     use store::Error::*;
     let code = match e {
-        Stale => StatusCode::CONFLICT,
+        Stale | Scope => StatusCode::CONFLICT,
         Rules => StatusCode::BAD_REQUEST,
         Store => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -123,13 +145,19 @@ pub(super) fn doc(d: &Shared, name: &str, policy: Policy) -> Response {
         Ok(v) => v,
         Err(e) => return error(e),
     };
-    let live =
-        live.map(|s| json!({"provider":s.provider,"agent":s.agent,"repository":s.repository}));
+    let (live, runtime) = match live {
+        Some(store::RuleGrant::Legacy(s)) => (
+            Some(json!({"provider":s.provider,"agent":s.agent,"repository":s.repository})),
+            None,
+        ),
+        Some(store::RuleGrant::Runtime(s)) => (None, Some(s)),
+        None => (None, None),
+    };
     let gate = match store::live_control(&store::db_path()) {
         Ok(g) => g,
         Err(e) => return error(e),
     };
-    Json(json!({"vault_live_enabled":gate.enabled,"mode":if live.is_some() {"scoped_live"} else {store::MODE},"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
+    Json(json!({"vault_live_enabled":gate.enabled,"runtime_supported":true,"runtime_services":["apify"],"mode":if runtime.is_some() {"runtime_rules"} else if live.is_some() {"scoped_live"} else {store::MODE},"runtime":runtime,"name":name,"revision":policy.revision,"rules":policy.rules,"providers":providers,"live_supported":true,"live":live,"live_providers":live_providers})).into_response()
 }
 pub(super) fn safe_rules(d: &Shared, rs: &[String], vault: &crate::vault::Vault) -> bool {
     let Ok(c) = d.config.lock() else {
@@ -175,7 +203,60 @@ pub(super) async fn put(State(d): State<Shared>, Json(q): Json<Save>) -> Respons
         Ok(binding) => binding,
         Err(e) => return e,
     };
-    match store::write(&store::db_path(), &binding.scope, &q.revision, q.rules) {
+    let runtime = match q.runtime {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(r)) => {
+            let (grant, share_context) = match r {
+                RuntimeSave::Activate {
+                    provider,
+                    service,
+                    share_context,
+                } => (
+                    store::RuleGrant::Runtime(store::RuntimeScope { provider, service }),
+                    share_context,
+                ),
+                RuntimeSave::Preserve {
+                    preserve_scope: true,
+                    share_context,
+                } => match store::read_grant(&store::db_path(), &binding.scope, &q.revision) {
+                    Ok(Some(g @ store::RuleGrant::Legacy(_))) => (g, share_context),
+                    Ok(_) => return error(store::Error::Stale),
+                    Err(e) => return error(e),
+                },
+                RuntimeSave::Preserve { .. } => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "Choose an existing scoped permission.",
+                    );
+                }
+            };
+            if !share_context || !super::vault_live::safe_to_share(&d, &vault, &q.rules) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Confirm sharing the rule and limited request facts before saving.",
+                );
+            }
+            if !d
+                .config
+                .lock()
+                .is_ok_and(|c| super::vault_live::provider_key(&c, grant.provider()).is_some())
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Configure the selected classifier in Accounts first.",
+                );
+            }
+            Some(Some(grant))
+        }
+    };
+    match store::write_runtime(
+        &store::db_path(),
+        &binding.scope,
+        &q.revision,
+        q.rules,
+        runtime,
+    ) {
         Ok(v) if binding.still_current(&q.name) => doc(&d, &q.name, v),
         Ok(_) => error(store::Error::Stale),
         Err(e) => error(e),

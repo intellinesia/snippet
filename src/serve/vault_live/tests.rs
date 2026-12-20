@@ -94,10 +94,17 @@ impl Transport for Fake {
             data["request"]["session_kind"].as_str(),
             Some("standard_work_session" | "assigned_work_session")
         ));
-        assert_eq!(
-            data["request"]["operation"],
-            "read_github_repository_visibility_and_archive_status"
-        );
+        match data["request"]["operation"].as_str() {
+            Some("read_github_repository_visibility_and_archive_status") => {
+                assert_eq!(data["request"]["destination"], "api.github.com")
+            }
+            Some("read_latest_apify_run_status") => {
+                assert_eq!(data["request"]["destination"], "api.apify.com");
+                assert_eq!(data["request"]["agent_identity"], "not_shared");
+                assert!(data["request"].get("repository").is_none());
+            }
+            other => panic!("Unexpected classifier operation {other:?}"),
+        }
         for hidden in [
             "FIXTURE_KEY",
             "private-project",
@@ -119,11 +126,19 @@ impl Transport for Fake {
         }
         self.dec
     }
-    async fn fetch(&self, repo: &str, token: &str) -> Option<(bool, bool)> {
-        assert_eq!(repo, "org/private-project");
+    async fn fetch(&self, op: Operation<'_>, token: &str) -> Option<Metadata> {
         assert_eq!(token, "synthetic-access-token");
         self.reads.fetch_add(1, Ordering::SeqCst);
-        Some((true, false))
+        match op {
+            Operation::Github(repo) => {
+                assert_eq!(repo, "org/private-project");
+                Some(Metadata::Github {
+                    private: true,
+                    archived: false,
+                })
+            }
+            Operation::ApifyLatest => Some(Metadata::Apify("SUCCEEDED")),
+        }
     }
 }
 #[test]
@@ -189,7 +204,7 @@ async fn adapter_does_not_follow_redirects_or_return_remote_text() {
     );
     task.abort();
 }
-async fn actual_harness(ctx: &ToolContext, args: Value) {
+async fn actual_harness(ctx: &ToolContext, args: Value, executor: &'static str) {
     use crate::{
         harness::{CodingHarness, HarnessConfig, HarnessEvent},
         llm::{
@@ -208,7 +223,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
             panic!("the harness invoked the shell despite scoped authority")
         }
     }
-    struct Model(Value, usize, Arc<Notify>);
+    struct Model(Value, usize, Arc<Notify>, &'static str);
     #[async_trait::async_trait]
     impl AgentModel for Model {
         async fn generate(
@@ -220,7 +235,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
         ) -> Result<ModelOutput, ToolError> {
             self.1 += 1;
             if self.1 >= 2 {
-                assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/data/executor")==Some(&json!("scoped_github_api")))))
+                assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/data/executor")==Some(&json!(self.3)))))
             }
             if self.1 >= 3 {
                 assert!(m.iter().any(|e|matches!(e,HarnessMessage::ToolResult{content,..} if content.pointer("/error/code")==Some(&json!("user_denied")))))
@@ -263,8 +278,8 @@ async fn actual_harness(ctx: &ToolContext, args: Value) {
     let signal = end.clone();
     let task = tokio::spawn(async move {
         h.run_interactive(
-            &mut Model(args, 0, signal),
-            Some("Read repository status twice.".into()),
+            &mut Model(args, 0, signal, executor),
+            Some("Check the authenticated service status.".into()),
             rx,
             None,
             None,
@@ -373,6 +388,18 @@ async fn flow() {
     let (s, active) = call("PUT", live, enable(&base["revision"])).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(active["mode"], "scoped_live");
+    let mut edited = json!({"name":name,"rules":["Read visibility and archive status of the existing scoped repo."],"revision":active["revision"],"runtime":{"preserve_scope":true,"share_context":true}});
+    let mut broad = edited.clone();
+    broad["runtime"] = json!({"provider":"google","service":"apify","share_context":true});
+    assert_eq!(call("PUT", edit, broad).await.0, StatusCode::CONFLICT);
+    let (s, actual) = call("PUT", edit, edited.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(actual["live"], active["live"]);
+    assert!(actual["runtime"].is_null());
+    edited["revision"] = actual["revision"].clone();
+    edited["rules"] = active["rules"].clone();
+    let (s, active) = call("PUT", edit, edited).await;
+    assert_eq!(s, StatusCode::OK);
     assert!(matches!(
         inspect(&d, &ctx, &args, true, &yes).await,
         Outcome::Manual(_)
@@ -481,7 +508,7 @@ async fn flow() {
         ..Fake::new(Verdict::Match)
     });
     assert!(TEST_TRANSPORT.set(fake.clone()).is_ok());
-    actual_harness(&ctx, args.clone()).await;
+    actual_harness(&ctx, args.clone(), "scoped_github_api").await;
     assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
     assert_eq!(fake.judges.load(Ordering::SeqCst), 2);
     assert!(!safe_to_share(
@@ -597,4 +624,194 @@ async fn flow() {
     let (_, fresh) = call("GET", get, Value::Null).await;
     assert_ne!(enabled["revision"], fresh["revision"]);
     assert!(fresh["live"].is_null());
+}
+
+const LATEST: &str = r#"curl -fsS -H "Authorization: Bearer $FIXTURE_KEY" 'https://api.apify.com/v2/actor-runs?limit=1&desc=1' | jq -r '.data.items[0].status // "NO_RUNS"'"#;
+
+#[test]
+fn saved_rule_governs_actual_apify_requests_and_legacy_text_stays_inert() {
+    if std::env::var_os("SNIPPET_RUNTIME_RULE_FIXTURE").is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let out=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","serve::vault_live::tests::saved_rule_governs_actual_apify_requests_and_legacy_text_stays_inert","--nocapture"])
+            .env_clear().env("HOME",t.path()).env("SNIPPET_RUNTIME_RULE_FIXTURE","1").output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(runtime_flow());
+}
+async fn runtime_flow() {
+    let mut daemon = super::super::tests::test_daemon();
+    daemon.token = "fixture-pairing".into();
+    daemon.config.lock().unwrap().gemini_classifier_api_key = Some("fake-classifier-key".into());
+    let d = Arc::new(daemon);
+    super::super::lead::register_builtin_agents(&d);
+    let app = preview::router()
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            super::super::require_token,
+        ))
+        .with_state(d.clone());
+    let call = |method: &str, url: &str, data: Value| {
+        let app = app.clone();
+        let req = HttpRequest::builder()
+            .method(method)
+            .uri(url)
+            .header("content-type", "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 32768).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let mut v = Vault::load();
+    v.set("FIXTURE_KEY", "synthetic-access-token").unwrap();
+    d.store
+        .save_session_scalar(
+            "internal-session",
+            "wk",
+            "/fixture",
+            Some("private-context"),
+            "running",
+            "{}",
+            "2026-01-01",
+            "2026-01-01",
+        )
+        .unwrap();
+    let ctx = ToolContext::new(".")
+        .unwrap()
+        .with_durable_session_id("internal-session");
+    let get = "/vault/rules?name=FIXTURE_KEY&token=fixture-pairing";
+    let put = "/vault/rules?token=fixture-pairing";
+    let paired = |doc: &Value| json!({"name":"FIXTURE_KEY","revision":doc["revision"],"rules":["Allow reads of the status of my most recent Apify run."]});
+    let grant = json!({"service":"apify","provider":"google","share_context":true});
+    let args = json!({"command":LATEST,"label":"pasted label","reason":"private-context"});
+    let yes = Fake::new(Verdict::Match);
+    let (_, first) = call("GET", get, Value::Null).await;
+    assert_eq!(first["runtime_supported"], true);
+    assert_eq!(first["runtime_services"], json!(["apify"]));
+    // Text-only writes from an older app never activate its preview rules.
+    let (s, old) = call("PUT", put, paired(&first)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(old["runtime"].is_null());
+    assert!(matches!(
+        inspect(&d, &ctx, &args, false, &yes).await,
+        Outcome::Manual(_)
+    ));
+    let mut save = paired(&old);
+    save["runtime"] = grant.clone();
+    assert_eq!(
+        call("PUT", "/vault/rules", save.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut wrong = save.clone();
+    wrong["runtime"]["share_context"] = json!(false);
+    assert_eq!(call("PUT", put, wrong).await.0, StatusCode::BAD_REQUEST);
+    let mut unbounded = save.clone();
+    unbounded["runtime"]["service"] = json!("github");
+    assert!(call("PUT", put, unbounded).await.0.is_client_error());
+    let (s, active) = call("PUT", put, save.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(active["mode"], "runtime_rules");
+    assert_eq!(
+        active["runtime"],
+        json!({"service":"apify","provider":"google"})
+    );
+    assert_eq!(call("PUT", put, save).await.0, StatusCode::CONFLICT);
+    let swap = json!({"name":"FIXTURE_KEY","revision":active["revision"],"live":{"provider":"google","agent":"snippet","repository":"org/private-project","share_context":true}});
+    assert_eq!(
+        call("PUT", "/vault/rules/live?token=fixture-pairing", swap)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for a in [
+        json!({"command":"GH_TOKEN=$FIXTURE_KEY gh repo view org/private-project --json isPrivate,isArchived"}),
+        json!({"command":LATEST.replace("limit=1","limit=2")}),
+        json!({"command":LATEST.replace("api.apify.com","example.org")}),
+        json!({"command":LATEST,"background":true}),
+    ] {
+        assert!(matches!(
+            inspect(&d, &ctx, &a, false, &yes).await,
+            Outcome::Manual(_)
+        ));
+    }
+    assert_eq!(yes.judges.load(Ordering::SeqCst), 0);
+    assert_eq!(yes.reads.load(Ordering::SeqCst), 0);
+    let test = Arc::new(Fake {
+        risk_after_first: true,
+        ..Fake::new(Verdict::Match)
+    });
+    assert!(
+        super::super::LIVE_DAEMON.set(d.clone()).is_ok()
+            && TEST_TRANSPORT.set(test.clone()).is_ok()
+    );
+    // Same public call is allowed once, asks on risk, and still asks after denial.
+    actual_harness(&ctx, args.clone(), "scoped_apify_api").await;
+    assert_eq!(test.judges.load(Ordering::SeqCst), 2);
+    assert_eq!(test.reads.load(Ordering::SeqCst), 1);
+    let held = Fake {
+        pause: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let revoke = async {
+        held.begin.notified().await;
+        let mut save = paired(&active);
+        save["runtime"] = Value::Null;
+        let (s, manual) = call("PUT", put, save).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(manual["rules"], active["rules"]);
+        assert!(manual["runtime"].is_null());
+        held.resume.notify_one();
+    };
+    let (result, ()) = tokio::join!(inspect(&d, &ctx, &args, false, &held), revoke);
+    assert!(matches!(result, Outcome::Manual(_)));
+    assert_eq!(held.reads.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn apify_returns_only_bounded_status_not_run_ids_or_remote_prose() {
+    use axum::{Router, extract::RawQuery, http::HeaderMap, routing::get};
+    let server=Router::new().route("/v2/actor-runs",get(|h:HeaderMap,RawQuery(q):RawQuery|async move{
+        assert_eq!(h["authorization"],"Bearer fixture");
+        assert_eq!(q.as_deref(),Some("limit=1&desc=1"));
+        Json(json!({"data":{"items":[{"id":"sensitive-fixture-id","status":"SUCCEEDED","extra":"untrusted body"}]}}))
+    })).route("/bad",get(||async{Json(json!({"data":{"items":[{"status":"free text"}]}}))}))
+    .route("/empty",get(||async{Json(json!({"data":{"items":[]}}))}));
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", sock.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(sock, server).await.unwrap() });
+    let c = client_builder().build().unwrap();
+    assert!(matches!(
+        get_apify_metadata(
+            c.get(format!("{base}/v2/actor-runs?limit=1&desc=1")),
+            "fixture"
+        )
+        .await,
+        Some(Metadata::Apify("SUCCEEDED"))
+    ));
+    assert!(
+        get_apify_metadata(c.get(format!("{base}/bad")), "fixture")
+            .await
+            .is_none()
+    );
+    assert!(matches!(
+        get_apify_metadata(c.get(format!("{base}/empty")), "fixture").await,
+        Some(Metadata::Apify("NO_RUNS"))
+    ));
+    task.abort();
 }
