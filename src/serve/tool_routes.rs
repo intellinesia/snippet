@@ -321,6 +321,34 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
     let mut exec_args = exec_args;
+    if !re_ids.is_empty() {
+        match crate::review_limits::active(&resolved.context) {
+            Ok(Some(_)) => {
+                let recovering = exec_name == "steer_session" && exec_args["resume"] == true;
+                if recovering && re_ids.len() != 1 {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "review recovery requires exactly one re=<desk event id>",
+                    );
+                }
+                if matches!(
+                    exec_name.as_str(),
+                    "desk_questions"
+                        | "withdraw_desk_question"
+                        | "desk_event_ack"
+                        | "desk_event_noop"
+                        | "desk_event_defer"
+                ) {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "use the tool's own target; omit re during review settlement",
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    }
     if exec_name == "steer_session" && exec_args["resume"] == true {
         let Some(id) = re_ids.first() else {
             return api_error(
@@ -474,6 +502,100 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_http_recovery_accepts_one_wake_and_cannot_piggyback_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        let state = crate::harness::HarnessState::blank(dir.path().display().to_string(), None);
+        d.store
+            .import_session(
+                "inbox-scout",
+                "project",
+                &state,
+                &crate::conversations::SessionExtras {
+                    agent_id: Some("scout".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ctx = build_session_tools(&d, "inbox-scout").ok().unwrap().context;
+        d.store
+            .with_connection(|c| {
+                c.execute_batch(
+                    "INSERT INTO agent_reflections(agent_id,last_at) VALUES('scout',100)",
+                )
+            })
+            .unwrap();
+        crate::review_limits::accept(
+            &ctx,
+            r#"<review review_id="100"/>"#,
+            Some(&crate::harness::DecisionSource {
+                by: "daemon".into(),
+                via: "self_review".into(),
+                human_direction: None,
+            }),
+        );
+        let event = d
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "scout".into(),
+                    kind: "task_report".into(),
+                    summary: "Existing task needs recovery".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                "2026-12-20T10:00:00Z",
+            )
+            .unwrap();
+        let app = test_router(d.clone());
+        let call = |tool: &str, args: Value| {
+            let app = app.clone();
+            let body = json!({"session_id":"inbox-scout","tool":tool,"arguments":args}).to_string();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::post("/api/tools/run?token=secret-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (res.status(), body_json(res).await)
+            }
+        };
+        let mut resume = json!({
+            "session_id":"missing-work", "profile":"work", "resume":true, "re": event.id
+        });
+        let (status, error) = call("task.session", resume.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.to_string().contains("unknown session"), "{error}");
+        resume["re"] = json!([event.id, "another-event"]);
+        let (status, error) = call("task.session", resume).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.to_string().contains("exactly one re"), "{error}");
+        for (tool, args) in [
+            ("event.noop", json!({"id":event.id,"re":event.id})),
+            (
+                "message.withdraw",
+                json!({"id":"ordinary-question","re":event.id}),
+            ),
+        ] {
+            let (status, error) = call(tool, args).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(error.to_string().contains("omit re"), "{error}");
+        }
+        assert!(
+            d.store
+                .get_desk_event("scout", &event.id)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
     }
 
     #[tokio::test]
