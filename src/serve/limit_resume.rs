@@ -351,6 +351,27 @@ pub(crate) async fn send_reset(
     Err("reset input was not confirmed as started".to_string())
 }
 
+fn stamp_time(stamp: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(stamp).ok()
+}
+
+fn pin_postdates_episodes(choice: &routing_routes::ProfileChoice, pending: &[Pending]) -> bool {
+    if choice.source != routing_routes::ProfileSource::SessionPin {
+        return false;
+    }
+    let Some(pin_at) = choice.written_at.as_deref().and_then(stamp_time) else {
+        return false;
+    };
+    let Some(episode_at) = pending
+        .iter()
+        .filter_map(|item| stamp_time(&item.row.created_at))
+        .max()
+    else {
+        return false;
+    };
+    pin_at >= episode_at
+}
+
 async fn resume_group(d: &Shared, session: &str, pending: Vec<Pending>, now: DateTime<Utc>) {
     let choice = routing_routes::profile_choice(d, session).await;
     let durable_profile = pending
@@ -363,12 +384,16 @@ async fn resume_group(d: &Shared, session: &str, pending: Vec<Pending>, now: Dat
         })
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, profile)| profile.to_string());
-    // A live or persisted session profile is a real move and cancels the old
-    // profile's rows below. The global active setup is only a fallback default:
-    // when it is all that survives a daemon restart, the durable row is the only
-    // remaining evidence of which limited profile actually needs the reset.
-    let authoritative = choice.authoritative;
-    let current = if authoritative {
+    // Desk and live profiles describe the work as it is actually running now.
+    // A dormant session pin only proves a post-limit choice when its write stamp
+    // postdates the limit episode: the pin may have existed all along while a
+    // task profile took precedence. The global active setup is only a default.
+    let choice_is_current = match choice.source {
+        routing_routes::ProfileSource::DeskPin | routing_routes::ProfileSource::Live => true,
+        routing_routes::ProfileSource::SessionPin => pin_postdates_episodes(&choice, &pending),
+        routing_routes::ProfileSource::Fallback => false,
+    };
+    let current = if choice_is_current {
         choice.name
     } else {
         durable_profile.unwrap_or(choice.name)
@@ -1137,6 +1162,94 @@ mod tests {
             live.profile.as_deref(),
             Some(original),
             "the global active fallback must not replace the durable limited profile"
+        );
+        drop(sessions);
+        live.join.abort();
+        let _ = live.join.await;
+        d.store
+            .with_connection(|conn| {
+                conn.execute("DELETE FROM due_rows WHERE owner = ?1", [&session])
+                    .map(|_| ())
+            })
+            .unwrap();
+        d.store.delete_conversation(&session).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_session_pin_does_not_cancel_a_task_profile_resume() {
+        let _process_db = process_db_lock().lock().await;
+        let mut raw = crate::serve::tests::test_daemon();
+        raw.store = crate::store::Store::open(crate::store::default_db_path()).unwrap();
+        let d = Arc::new(raw);
+        let workspace = tempfile::tempdir().unwrap();
+        let info = crate::session::create_blank_session_in(
+            &d.store,
+            workspace.path(),
+            "limit pin precedence",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let session = info.id;
+        let original = "opus-task-profile-original";
+        let older_pin = "opus-preexisting-session-pin";
+        let fallback = "opus-active-pin-fallback";
+        let profile_cfg = || {
+            serde_json::from_value::<crate::config::InferenceProfileConfig>(serde_json::json!({
+                "provider": "openai",
+                "api_key": "test-key",
+                "base_url": "http://127.0.0.1:9",
+                "model": "m",
+                "max_retries": 0
+            }))
+            .unwrap()
+        };
+        {
+            let mut cfg = d.config.lock().unwrap();
+            cfg.setups = Some(
+                [
+                    (original.into(), profile_cfg()),
+                    (older_pin.into(), profile_cfg()),
+                    (fallback.into(), profile_cfg()),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            cfg.active_setup = Some(fallback.into());
+        }
+        // The pin predates the limit episode. Rewind its stamp deterministically:
+        // the writes otherwise happen within the same scheduling quantum.
+        d.store
+            .set_session_profile(&session, Some(older_pin))
+            .unwrap();
+        d.store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET profile_set_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                    [&session],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let task_id = format!("limit-pin-precedence-{}", uuid::Uuid::new_v4());
+        block_task(&d, &session, &task_id, original, Utc::now().timestamp() - 1);
+        let stamp = Utc::now().to_rfc3339();
+        d.store
+            .update_task_in(&task_id, &stamp, |task| {
+                task.profile = Some(original.into())
+            })
+            .unwrap();
+
+        sweep(&d, Utc::now()).await;
+
+        let mut sessions = d.sessions.lock().await;
+        let live = sessions
+            .remove(&session)
+            .expect("the reset sweep must restart the stopped session");
+        assert_eq!(
+            live.profile.as_deref(),
+            Some(original),
+            "a pin older than the limit episode must not erase the task-profile run"
         );
         drop(sessions);
         live.join.abort();

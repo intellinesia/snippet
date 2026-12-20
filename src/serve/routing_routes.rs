@@ -63,19 +63,31 @@ pub(crate) async fn desk_limited_until(d: &Daemon, agent_id: &str) -> Option<i64
     routing::limited_until(&profile)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSource {
+    DeskPin,
+    Live,
+    SessionPin,
+    Fallback,
+}
+
 pub(crate) struct ProfileChoice {
     pub(crate) name: String,
-    /// Live and persisted session profiles are evidence that this session really
-    /// moved to that profile. The global active setup is only a default: after a
-    /// daemon restart it must not erase the profile recorded on a durable wake.
-    pub(crate) authoritative: bool,
+    /// Where the name came from. Live state is the profile actually running now;
+    /// a session pin is durable only with its write stamp; the global fallback is
+    /// just a default and must not erase the profile recorded on a durable wake.
+    pub(crate) source: ProfileSource,
+    /// Write stamp for a database session pin, used to tell a post-limit choice
+    /// apart from a pin that already existed while a task profile ran instead.
+    pub(crate) written_at: Option<String>,
 }
 
 pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
     if let Some(pinned) = pinned_desk_profile(d, id) {
         return ProfileChoice {
             name: pinned,
-            authoritative: true,
+            source: ProfileSource::DeskPin,
+            written_at: None,
         };
     }
     let live = d
@@ -87,7 +99,8 @@ pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
     if let Some(live) = live {
         return ProfileChoice {
             name: live,
-            authoritative: true,
+            source: ProfileSource::Live,
+            written_at: None,
         };
     }
     let persisted = d
@@ -97,15 +110,21 @@ pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
         .flatten()
         .and_then(|row| row.profile)
         .map(|profile| profile.trim().to_string())
-        .filter(|profile| !profile.is_empty())
-        .or_else(|| {
-            crate::session::state_path_for_id(id)
-                .and_then(|p| crate::session::read_session_profile(&p))
-        });
+        .filter(|profile| !profile.is_empty());
     if let Some(persisted) = persisted {
         return ProfileChoice {
             name: persisted,
-            authoritative: true,
+            source: ProfileSource::SessionPin,
+            written_at: d.store.session_profile_set_at(id).ok().flatten(),
+        };
+    }
+    if let Some(persisted) =
+        crate::session::state_path_for_id(id).and_then(|p| crate::session::read_session_profile(&p))
+    {
+        return ProfileChoice {
+            name: persisted,
+            source: ProfileSource::SessionPin,
+            written_at: None,
         };
     }
     ProfileChoice {
@@ -116,7 +135,8 @@ pub(crate) async fn profile_choice(d: &Daemon, id: &str) -> ProfileChoice {
             .active_setup
             .clone()
             .unwrap_or_default(),
-        authoritative: false,
+        source: ProfileSource::Fallback,
+        written_at: None,
     }
 }
 
