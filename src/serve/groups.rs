@@ -1174,29 +1174,29 @@ async fn check_round_failovers(d: &Shared) {
                 {
                     continue;
                 }
-                post_round_stalled_notice(d, &round, limited_until);
+                post_round_stalled_notice(d, &round, reason, limited_until);
             }
         }
     }
 }
 
-/// The one notice a round gets when its lead is passed over and no other
-/// member can take it.
+fn round_stalled_body(reason: &str) -> String {
+    format!(
+        "The round lead {reason}. No other agent took over, so this round is on hold. Post again or @mention an agent to retry."
+    )
+}
+
 fn post_round_stalled_notice(
     d: &Shared,
     round: &crate::coordination::GroupRound,
+    reason: &str,
     limited_until: Option<i64>,
 ) {
-    let body = if limited_until.is_some() {
-        "Every agent in this group is rate-limited or unavailable right now, so this round is on hold. Post again or @mention an agent once a limit resets."
-    } else {
-        "Nobody in this group has picked up this round and no other agent is available to take it. Post again or @mention an agent to retry."
-    };
     let stamp = chrono::Utc::now().to_rfc3339();
     let posted = d.store.post_group_card(
         &round.thread_id,
         ("agent", round.lead_agent.as_str()),
-        body,
+        &round_stalled_body(reason),
         Some(serde_json::json!({"notice": "round_stalled", "round_id": round.round_id})),
         &match limited_until {
             // One notice per limit window, however many posts arrive during it.
@@ -1287,6 +1287,16 @@ pub async fn group_dispatch_loop(d: Shared) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stalled_notice_only_attributes_the_limit_to_the_lead() {
+        let body = super::round_stalled_body("is rate-limited");
+        assert!(body.contains("lead is rate-limited"));
+        assert!(!body.contains("Every agent"));
+        let timeout = super::round_stalled_body("did not answer within 10 min");
+        assert!(timeout.contains("lead did not answer"));
+        assert!(!timeout.contains("rate-limited"));
+    }
+
     #[test]
     fn a_round_fails_over_on_limit_or_timeout_only() {
         let now = chrono::Utc::now();
