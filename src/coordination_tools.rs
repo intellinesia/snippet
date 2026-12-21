@@ -3089,6 +3089,16 @@ const SHARE_ARTIFACT_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 /// The `payload.artifact` object `share_artifact` builds and origin mirrors
 /// post: the latest version's signed link, valid for
 /// [`SHARE_ARTIFACT_TTL_SECS`].
+fn artifact_ref_from_payload(payload: &Value) -> Option<String> {
+    let session = payload.get("session")?.as_str()?;
+    let id = payload.get("id")?.as_str()?;
+    let version = payload.get("version").and_then(Value::as_u64);
+    Some(match version {
+        Some(v) => format!("artifact:{session}/{id}@{v}"),
+        None => format!("artifact:{session}/{id}"),
+    })
+}
+
 pub(crate) fn artifact_payload(
     session: &str,
     artifact: &crate::artifacts::Artifact,
@@ -3503,6 +3513,15 @@ impl Tool for ShareArtifactTool {
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
             )?;
+        let artifact_ref = format!(
+            "artifact:{}/{}{}",
+            artifact_payload["session"].as_str().unwrap_or(session),
+            artifact.id,
+            artifact_payload["version"]
+                .as_u64()
+                .map(|v| format!("@{v}"))
+                .unwrap_or_default()
+        );
         let body = args
             .note
             .as_deref()
@@ -3558,8 +3577,10 @@ impl Tool for ShareArtifactTool {
                     json!({"kind": "coordination_event", "event": event}),
                 );
             }
+            let delivered_ref = artifact_ref_from_payload(&event.payload["artifact"])
+                .unwrap_or_else(|| artifact_ref.clone());
             return Ok(ToolResult::success(json!({
-                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"], "ref":delivered_ref,
                 "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
             })));
         }
@@ -3569,6 +3590,7 @@ impl Tool for ShareArtifactTool {
             return Ok(ToolResult::success(json!({
                 "to": "desk",
                 "artifact": artifact_payload,
+                "ref": artifact_ref,
                 "note": "available to your desk, not delivered to the requester",
             })));
         }
@@ -3593,15 +3615,6 @@ impl Tool for ShareArtifactTool {
             &artifact_payload,
         )?;
 
-        let ref_session = shared_from.as_deref().unwrap_or(session);
-        let artifact_ref = format!(
-            "artifact:{ref_session}/{}{}",
-            artifact.id,
-            artifact
-                .latest()
-                .map(|v| format!("@{}", v.n))
-                .unwrap_or_default()
-        );
         Ok(ToolResult::success(json!({
             "event_id": saved.event_id,
             "thread_id": saved.thread_id,
@@ -6423,6 +6436,9 @@ mod tests {
             "Latest Android APK"
         );
         assert_eq!(replay.value["data"]["link_refreshed"], false);
+        let expected_ref = format!("artifact:{worker}/{}@{}", built.artifact.id, built.version);
+        assert_eq!(first.value["data"]["ref"], expected_ref);
+        assert_eq!(replay.value["data"]["ref"], expected_ref);
         assert_eq!(first.value["data"]["request_closed"], true);
         assert_eq!(replay.value["data"]["replayed"], true);
         assert_eq!(
@@ -6439,6 +6455,7 @@ mod tests {
             [event_id],
         )).unwrap();
         let repaired = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(repaired.value["data"]["ref"], expected_ref);
         assert_eq!(repaired.value["data"]["replayed"], true);
         assert_eq!(repaired.value["data"]["link_refreshed"], true);
         assert_eq!(repaired.value["data"]["event_id"], event_id);

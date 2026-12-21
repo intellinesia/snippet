@@ -221,6 +221,8 @@ pub fn list_all() -> Vec<(String, Artifact)> {
     out
 }
 
+const FIND_UNIQUE_SESSION_CAP: usize = 2000;
+
 /// Resolve a bare artifact id across sessions only when it matches one document.
 pub fn find_unique_by_id(id: &str) -> Option<(String, Artifact)> {
     if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
@@ -230,7 +232,11 @@ pub fn find_unique_by_id(id: &str) -> Option<(String, Artifact)> {
         return None;
     };
     let mut found = None;
-    for dir in sessions.flatten().take(2000) {
+    for (seen, dir) in sessions.flatten().enumerate() {
+        // Treat cap exhaustion as ambiguous rather than returning a partial match.
+        if seen >= FIND_UNIQUE_SESSION_CAP {
+            return None;
+        }
         let Some(name) = dir.file_name().to_str().map(str::to_string) else {
             continue;
         };
