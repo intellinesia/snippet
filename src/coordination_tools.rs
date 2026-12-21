@@ -3593,11 +3593,21 @@ impl Tool for ShareArtifactTool {
             &artifact_payload,
         )?;
 
+        let ref_session = shared_from.as_deref().unwrap_or(session);
+        let artifact_ref = format!(
+            "artifact:{ref_session}/{}{}",
+            artifact.id,
+            artifact
+                .latest()
+                .map(|v| format!("@{}", v.n))
+                .unwrap_or_default()
+        );
         Ok(ToolResult::success(json!({
             "event_id": saved.event_id,
             "thread_id": saved.thread_id,
             "to": target,
             "artifact": artifact_payload,
+            "ref": artifact_ref,
         })))
     }
 }
@@ -6159,6 +6169,10 @@ mod tests {
         assert_eq!(art["title"], "Weekly Report");
         assert_eq!(art["version"], 1);
         assert_eq!(art["kind"], "html");
+        assert_eq!(
+            shared_human.value["data"]["ref"],
+            format!("artifact:{session}/{aid}@1")
+        );
         let url = art["url"].as_str().unwrap();
         assert!(url.starts_with("/a/"), "{url}");
 

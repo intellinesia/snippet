@@ -178,7 +178,11 @@ pub async fn resolve(State(d): State<Shared>, Query(q): Query<ResolveQuery>) -> 
             .list_canvases()
             .ok()
             .and_then(|l| l.into_iter().find(|c| c.canvas_id == canvas_id))
-            .map(|c| canvas_card(&secret, &c)),
+            .map(|c| canvas_card(&secret, &c))
+            .or_else(|| {
+                crate::artifacts::find_unique_by_id(&canvas_id)
+                    .map(|(session, a)| document_card(&secret, &session, &a))
+            }),
     })
     .await;
     match res {

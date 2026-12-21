@@ -221,6 +221,30 @@ pub fn list_all() -> Vec<(String, Artifact)> {
     out
 }
 
+/// Resolve a bare artifact id across sessions only when it matches one document.
+pub fn find_unique_by_id(id: &str) -> Option<(String, Artifact)> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return None;
+    }
+    let Ok(sessions) = fs::read_dir(root()) else {
+        return None;
+    };
+    let mut found = None;
+    for dir in sessions.flatten().take(2000) {
+        let Some(name) = dir.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(artifact) = load(&dir.path().join(id)) else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((name.replace('~', "/"), artifact));
+    }
+    found
+}
+
 pub fn markdown_link(session: &str, title: &str, id: &str, version: u32) -> String {
     let label: String = title
         .chars()

@@ -350,6 +350,7 @@ pub struct Sources<'a> {
     pub store: &'a Store,
     pub canvas: &'a CanvasService,
     pub artifact: &'a dyn Fn(&str, &str) -> Option<Artifact>,
+    pub artifact_by_id: &'a dyn Fn(&str) -> Option<(String, Artifact)>,
     pub sessions: &'a dyn Fn() -> Vec<SessionMeta>,
 }
 
@@ -435,6 +436,10 @@ impl<'a> Resolver<'a> {
                         f.target["artifact_kind"] = json!("canvas");
                         Lookup::Found(f)
                     }
+                    Lookup::NotFound => match (self.src.artifact_by_id)(body) {
+                        Some((session, a)) => self.document_entry(&session, &a, *rev),
+                        None => Lookup::NotFound,
+                    },
                     other => other,
                 },
             },
@@ -504,6 +509,10 @@ impl<'a> Resolver<'a> {
         let Some(a) = (self.src.artifact)(session, id) else {
             return Lookup::NotFound;
         };
+        self.document_entry(session, &a, rev)
+    }
+
+    fn document_entry(&self, session: &str, a: &Artifact, rev: Option<u64>) -> Lookup {
         let latest = a.latest().map(|v| v.n as u64).unwrap_or(0);
         if rev.is_some_and(|r| r == 0 || r > latest) {
             return Lookup::NotFound;
@@ -666,6 +675,7 @@ impl<'a> Resolver<'a> {
 
 fn resolve_all(d: &Shared, refs: &[String]) -> Vec<Resolved> {
     let artifact = |session: &str, id: &str| crate::artifacts::get(session, id);
+    let artifact_by_id = |id: &str| crate::artifacts::find_unique_by_id(id);
     let sessions = || {
         crate::session::list_device_sessions()
             .into_iter()
@@ -676,6 +686,7 @@ fn resolve_all(d: &Shared, refs: &[String]) -> Vec<Resolved> {
         store: &d.store,
         canvas: &d.canvas,
         artifact: &artifact,
+        artifact_by_id: &artifact_by_id,
         sessions: &sessions,
     });
     refs.iter().map(|r| resolver.resolve(r)).collect()
@@ -870,11 +881,18 @@ mod tests {
         }]
     }
 
+    fn artifact_by_id(id: &str) -> Option<(String, Artifact)> {
+        (id == "report")
+            .then(|| artifacts("s1/conversations/c1", id).map(|a| ("s1/conversations/c1".into(), a)))
+            .flatten()
+    }
+
     fn resolve(f: &Fixture, refs: &[&str]) -> Vec<Resolved> {
         let r = Resolver::new(Sources {
             store: &f.store,
             canvas: &f.canvas,
             artifact: &artifacts,
+            artifact_by_id: &artifact_by_id,
             sessions: &sessions,
         });
         refs.iter().map(|x| r.resolve(x)).collect()
@@ -960,6 +978,14 @@ mod tests {
         assert_eq!(pruned["rev_available"], false);
         assert_unavailable(&one(&f, "artifact:s1/conversations/c1/report@6"));
         assert_unavailable(&one(&f, "artifact:s1/conversations/c1/deleted"));
+
+        let bare = one(&f, "artifact:report");
+        assert_eq!(bare.status, "ok");
+        assert_eq!(bare.target.unwrap()["artifact_kind"], "document");
+        let bare_pinned = one(&f, "artifact:report@4");
+        assert_eq!(bare_pinned.status, "ok");
+        assert_eq!(bare_pinned.target.unwrap()["rev"], 4);
+        assert_unavailable(&one(&f, "artifact:missing-doc"));
 
         let r = one(&f, &format!("artifact:{}@2", f.canvas_id));
         assert_eq!(r.status, "ok");
