@@ -129,12 +129,12 @@ const PRESENT: Surface = Surface {
         act(
             "show",
             "present_file",
-            "show the user a file; title creates an artifact, artifact_id adds a version.",
+            "show a file in this session; title creates an artifact, artifact_id adds a version.",
         ),
         act(
             "share",
             "share_artifact",
-            "send a file or artifact to the user, an agent, group or channel.",
+            "share a file, artifact or canvas in its intended chat; title labels the card.",
         ),
     ],
 };
@@ -213,35 +213,37 @@ const SKILL: Surface = Surface {
 
 const MESSAGE: Surface = Surface {
     name: "message",
-    intro: "Direct, task-room and group messages or push alerts.",
+    intro: "Chat and push alerts.",
     acts: &[
         act(
             "send",
             "send_agent_message",
-            "chat only. For a session reply copy the incoming reply_to as to; reply_to on your post is the exact message event id.",
+            "DM: copy incoming reply_to as to; reply_to is the exact message event id.",
         ),
         act(
             "task",
             "post_task_coordination",
-            "chat in the named task room; to names who must act. A post is not a task verdict.",
+            "Post to the named task room; to names who acts. Not a verdict.",
         ),
         op(
             "group",
             "group_thread",
-            "post chat to the exact group thread; in_reply_to targets the message. Also create groups or manage membership.",
+            "Threaded post: exact in_reply_to and reply_stage (status, clarification, answer).",
         ),
         act(
             "unsend",
             "unsend_message",
-            "unsend your post/DM within 30 min; no notice, alerts withdrawn, reads unchanged.",
+            "Unsend your post within 30 min; no notice.",
         ),
-        act("push", "ping_user", "notify the user's phone."),
+        act("questions", "desk_questions", "your open DM questions, oldest first."),
+        act("withdraw", "withdraw_desk_question", "withdraw a resolved DM ask; never grants consent."),
+        act("push", "ping_user", "Phone notification."),
     ],
 };
 
 const READ: Surface = Surface {
     name: "read",
-    intro: "Read chats, boards and sessions.",
+    intro: "Read chats and work.",
     acts: &[
         act(
             "chats",
@@ -251,7 +253,7 @@ const READ: Surface = Surface {
         act(
             "thread",
             "read_chat",
-            "group, room or DM by thread_id; read.agent takes a peer.",
+            "Chat by thread_id; read.agent takes a peer.",
         ),
         act(
             "agent",
@@ -267,7 +269,7 @@ const READ: Surface = Surface {
         act(
             "board",
             "read_coordination_board",
-            "agent board: recent progress, reports and notes.",
+            "Recent board entries.",
         ),
         fixed("groups", "group_thread", "list", "your groups."),
         fixed(
@@ -281,7 +283,7 @@ const READ: Surface = Surface {
             "inspect_session",
             "session state and activity.",
         ),
-        act("sessions", "list_sessions", "50 recent sessions; offset=next_offset, full for metadata."),
+        act("sessions", "list_sessions", "Recent sessions; use next_offset to page."),
     ],
 };
 
@@ -293,7 +295,7 @@ const TASK: Surface = Surface {
         act(
             "report",
             "report_mission_task",
-            "report done, blocked or failed on your assigned task id; give evidence, not a chat acknowledgement.",
+            "Report done, blocked or failed on your task, with evidence.",
         ),
         act(
             "ledger",
@@ -308,7 +310,7 @@ const TASK: Surface = Surface {
         act(
             "pass",
             "pass_turn",
-            "pass the turn: done, next, risks.",
+            "Pass the turn with done, next, risks.",
         ),
         act(
             "invite",
@@ -318,7 +320,7 @@ const TASK: Surface = Surface {
         act(
             "review",
             "submit_review",
-            "give your assigned verdict; human review stays with the requester.",
+            "Assigned verdict only; requester gives human verdict.",
         ),
         act(
             "answer",
@@ -343,7 +345,7 @@ const TASK: Surface = Surface {
         act(
             "inspect",
             "inspect_task",
-            "a task's brief, steps, agents, blockers and result.",
+            "Task status, brief and result.",
         ),
         act(
             "list",
@@ -395,7 +397,7 @@ const CODE: Surface = Surface {
 
 const CALLS: Surface = Surface {
     name: "calls",
-    intro: "Direct (default): one call per step, each result visible. Code: script calls tools in one round trip, returning only what you need to save context/quota on chains, loops and large output; can pause for images or decisions. Switch as needed; session mode overrides agent mode.",
+    intro: "Direct (default): one visible result per call. Code: scripts can batch calls and pause for input. Session mode overrides agent mode.",
     acts: &[
         act("list", "calls_list", "recent calls with ids, newest first."),
         act(
@@ -585,13 +587,13 @@ const TASKS: Surface = Surface {
         act(
             "inspect",
             "inspect_task",
-            "a task's brief, steps, agents, blockers and result.",
+            "Task status, brief and result.",
         ),
         act("ledger", "task_ledger", "read a task's shared ledger."),
         act(
             "review",
             "submit_review",
-            "give your assigned verdict; human review stays with the requester.",
+            "Assigned verdict only; requester gives human verdict.",
         ),
         act(
             "report",
@@ -920,9 +922,12 @@ pub fn advertise(
 ) -> Vec<NativeToolDefinition> {
     if role != SeatRole::Desk
         && let Some(send) = internal.iter_mut().find(|d| d.name == "send_agent_message")
-        && let Some(reply_to) = send.input_schema.pointer_mut("/properties/reply_to")
+        && let Some(props) = send.input_schema.get_mut("properties").and_then(Value::as_object_mut)
     {
-        reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
+        props.remove("question_task");
+        if let Some(reply_to) = props.get_mut("reply_to") {
+            reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
+        }
     }
     let by_name: HashMap<&str, &NativeToolDefinition> =
         internal.iter().map(|d| (d.name.as_str(), d)).collect();
@@ -1071,6 +1076,34 @@ fn op_values(
         .unwrap_or_default()
 }
 
+fn shared_schema_key(key: &str) -> bool {
+    matches!(
+        key,
+        "description"
+            | "title"
+            | "default"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "example"
+            | "examples"
+            | "enum"
+            | "nullable"
+            | "$comment"
+    )
+}
+
+fn typed_schema_branch(schema: &Map<String, Value>, type_name: &str) -> Value {
+    let mut branch = Map::new();
+    branch.insert("type".to_string(), json!(type_name));
+    for (key, value) in schema {
+        if key != "type" && !shared_schema_key(key) {
+            branch.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(branch)
+}
+
 fn merge_property_collision(existing: &mut Value, incoming: &mut Value) {
     let (Some(ex), Some(inc)) = (existing.as_object_mut(), incoming.as_object()) else {
         return;
@@ -1084,15 +1117,34 @@ fn merge_property_collision(existing: &mut Value, incoming: &mut Value) {
     if let (Some(t1), Some(t2)) = (ex_type, inc_type)
         && t1 != t2
     {
+        let existing_branch = typed_schema_branch(ex, &t1);
+        let incoming_branch = typed_schema_branch(inc, &t2);
+        let type_detail_keys: Vec<String> = ex
+            .keys()
+            .filter(|key| *key != "type" && !shared_schema_key(key))
+            .cloned()
+            .collect();
         ex.remove("type");
-        ex.insert("anyOf".to_string(), json!([{ "type": t1 }, { "type": t2 }]));
-    } else if let Some(any_of) = ex.get_mut("anyOf").and_then(Value::as_array_mut)
+        for key in type_detail_keys {
+            ex.remove(&key);
+        }
+        ex.insert(
+            "anyOf".to_string(),
+            json!([existing_branch, incoming_branch]),
+        );
+    } else if ex.get("anyOf").is_some()
         && let Some(t2) = inc.get("type").and_then(Value::as_str)
-        && !any_of
+    {
+        let incoming_branch = typed_schema_branch(inc, t2);
+        let Some(any_of) = ex.get_mut("anyOf").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if !any_of
             .iter()
             .any(|v| v.get("type").and_then(Value::as_str) == Some(t2))
-    {
-        any_of.push(json!({ "type": t2 }));
+        {
+            any_of.push(incoming_branch);
+        }
     }
 }
 
@@ -1257,6 +1309,87 @@ mod tests {
     }
 
     #[test]
+    fn message_to_collision_preserves_array_items_through_repeated_merges() {
+        let defs = vec![
+            NativeToolDefinition {
+                name: "send_agent_message".into(),
+                description: "Send a message.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": {"type": "string", "description": "one recipient"},
+                    },
+                    "required": ["to"],
+                }),
+            },
+            NativeToolDefinition {
+                name: "post_task_coordination".into(),
+                description: "Post to a task room.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "recipients needing action"
+                        },
+                    },
+                }),
+            },
+        ];
+
+        let adv = advertise(SeatRole::Work, defs);
+        let message = adv.iter().find(|d| d.name == "message").unwrap();
+        let to = &message.input_schema["properties"]["to"];
+        assert!(to.get("type").is_none());
+        assert_eq!(to["description"], json!("one recipient"));
+        assert_eq!(
+            to["anyOf"],
+            json!([
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}}
+            ])
+        );
+
+        let mut merged = to.clone();
+        let mut object_collision = json!({
+            "type": "object",
+            "properties": {"agent": {"type": "string"}},
+            "required": ["agent"]
+        });
+        merge_property_collision(&mut merged, &mut object_collision);
+        assert_eq!(
+            merged["anyOf"],
+            json!([
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+                {
+                    "type": "object",
+                    "properties": {"agent": {"type": "string"}},
+                    "required": ["agent"]
+                }
+            ])
+        );
+
+        let production = advertise(
+            SeatRole::Work,
+            crate::session::work_tool_registry(None, None).definitions(),
+        );
+        let production_to = &production
+            .iter()
+            .find(|d| d.name == "message")
+            .unwrap()
+            .input_schema["properties"]["to"];
+        assert!(
+            production_to["anyOf"].as_array().unwrap().iter().any(
+                |branch| branch["type"] == json!("array")
+                    && branch["items"]["type"] == json!("string")
+            ),
+            "production message schema lost array item details: {production_to}"
+        );
+    }
+
+    #[test]
     fn advertised_sets_and_byte_totals_match_spec() {
         let key = Some("k".to_string());
         let sizes = |defs: &[NativeToolDefinition]| -> (Vec<String>, usize) {
@@ -1364,7 +1497,11 @@ mod tests {
             settle_args,
             json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
         );
-        assert_eq!(lead_names.len(), 15);
+        // Duplex input never exposes generated playback; historical recordings
+        // still have their archive surface.
+        assert_eq!(lead_names.len(), 14);
+        assert!(lead_names.iter().any(|n| n == "ambient"));
+        assert!(!lead_names.iter().any(|n| n == "speak"));
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));
         assert!(!cli_names.iter().any(|n| n == "update_plan"));

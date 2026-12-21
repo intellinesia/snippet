@@ -1010,6 +1010,28 @@ impl CodingHarness {
     }
 }
 
+pub(crate) fn cancel_lanes_for_interrupt(state: &mut HarnessState, lanes: &mut LaneManager) {
+    let reason = crate::lanes::PARENT_INTERRUPT_REASON;
+    for result in lanes.cancel_running(reason) {
+        record_lane_cancellation(state, &result, reason);
+    }
+}
+
+pub(crate) fn record_lane_cancellation(
+    state: &mut HarnessState,
+    result: &LaneResult,
+    reason: &str,
+) {
+    state.events.push(HarnessEvent::LaneCancelled {
+        id: result.id.clone(),
+        title: result.title.clone(),
+        reason: reason.to_string(),
+    });
+    state
+        .messages
+        .push(HarnessMessage::user(render_lane_report(result, 0)));
+}
+
 pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> String {
     let status = match result.status {
         LaneStatus::Completed => "completed",
@@ -1079,12 +1101,22 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
             envelope = envelope.child(
                 "paused",
                 format!(
-                    "{err}. Context and partial work are saved; continue it (`delegate.run` with `lane_id=\"{}\"`), take the slice over, or `delegate.cancel` it.",
+                    "{err}. Context and partial work are saved; revalidate the current scope, then continue it (`delegate.run` with `lane_id=\"{}\"`), take the slice over, or `delegate.cancel` it.",
                     result.id
                 ),
             );
         }
-        LaneStatus::Cancelled | LaneStatus::Running => {}
+        LaneStatus::Cancelled => {
+            let err = result.error.as_deref().unwrap_or("cancelled");
+            envelope = envelope.child(
+                "cancelled",
+                format!(
+                    "{err}. Revalidate the current scope before resuming it (`delegate.run` with `lane_id=\"{}\"`); otherwise leave it cancelled.",
+                    result.id
+                ),
+            );
+        }
+        LaneStatus::Running => {}
     }
 
     let cue = if outstanding > 0 {
@@ -1538,6 +1570,25 @@ mod lane_report_tests {
                 .starts_with("timed out.")
         );
         assert!(paused.contains("delegate.cancel"));
+        assert!(paused.contains("revalidate the current scope"));
+
+        let cancelled = render_lane_report(
+            &LaneResult {
+                id: "lane-7".into(),
+                title: "stale slice".into(),
+                status: LaneStatus::Cancelled,
+                summary: None,
+                report: None,
+                error: Some("cancelled by parent".into()),
+                structured: None,
+            },
+            0,
+        );
+        assert_eq!(
+            crate::envelope::attr(&cancelled, "status").as_deref(),
+            Some("cancelled")
+        );
+        assert!(cancelled.contains("Revalidate the current scope before resuming"));
     }
 
     #[test]
@@ -1847,5 +1898,60 @@ mod d1_decision_record_harness_tests {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_expansion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_image_marker_expands_to_one_view_image_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let harness = CodingHarness::new(
+            HarnessConfig::default(),
+            crate::builtins::coding_tools(None),
+            ToolContext::new(dir.path()).expect("ctx"),
+        );
+        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
+        let marker = format!(
+            "[attached image — call view_image on this exact path to see it: {}]",
+            path.display()
+        );
+        state.messages.push(HarnessMessage::User {
+            content: format!("first {marker}\nsecond {marker}"),
+            human_direction: None,
+        });
+
+        harness.expand_attachments(&mut state).await;
+
+        let calls: Vec<_> = state
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                HarnessMessage::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+            .filter(|call| call.name == "view_image")
+            .collect();
+        assert_eq!(calls.len(), 1, "{:?}", state.messages);
+        let results = state
+            .messages
+            .iter()
+            .filter(|message| matches!(message, HarnessMessage::ToolResult { tool_name, .. } if tool_name == "view_image"))
+            .count();
+        assert_eq!(results, 1, "{:?}", state.messages);
+        let content = state
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                HarnessMessage::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(content.matches("[attached image:").count(), 2, "{content}");
     }
 }

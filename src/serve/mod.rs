@@ -65,6 +65,7 @@ mod fs;
 mod git;
 mod github_routes;
 mod lifecycle;
+mod link_preview;
 pub mod maintenance;
 mod memory_routes;
 mod references;
@@ -78,6 +79,7 @@ mod disk;
 mod followups;
 mod groups;
 pub(crate) mod handoff;
+mod limit_resume;
 mod loose_ends;
 mod recurring;
 mod review;
@@ -91,6 +93,8 @@ pub mod sidecar;
 mod tool_routes;
 mod transcribe;
 mod tunnel;
+pub(crate) mod vault_live;
+mod vault_rules;
 // Passive input is explicitly opt-in; group and active audio are not wired.
 mod voice_duplex_budget;
 mod voice_duplex_wire;
@@ -1478,6 +1482,7 @@ pub async fn run_serve(
             get(direct::direct_list_threads),
         )
         .route("/coordination/direct/read", post(direct::direct_mark_read))
+        .route("/coordination/direct/read-through", post(direct::direct_mark_read_through))
         .route(
             "/coordination/messages/{event_id}/unsend",
             post(direct::unsend_message),
@@ -1490,6 +1495,7 @@ pub async fn run_serve(
         .merge(agent_wakes::router())
         .merge(memory_routes::router())
         .merge(artifact_routes::router())
+        .merge(link_preview::router())
         .merge(canvas_routes::router())
         .merge(references::router())
         .merge(github_routes::router())
@@ -1518,6 +1524,7 @@ pub async fn run_serve(
         )
         .route("/config/manual_approval", post(set_manual_approval))
         .route("/config/voice", post(config_routes::set_voice))
+        .merge(config_routes::classifier_router())
         .route("/config/web_search", post(config_routes::set_web_search))
         .route("/config/routing", post(set_routing))
         .route("/provider/models", post(provider_models))
@@ -1525,6 +1532,7 @@ pub async fn run_serve(
             "/vault",
             get(vault_list).put(vault_set).delete(vault_delete),
         )
+        .merge(vault_rules::router())
         .route("/ambient/events", get(ambient_routes::list))
         .route(
             "/ambient/recording",

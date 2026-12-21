@@ -481,7 +481,7 @@ async fn get_task(State(d): State<Shared>, Path(task_id): Path<String>) -> Respo
     }
 }
 
-async fn update_task(
+pub(super) async fn update_task(
     State(d): State<Shared>,
     Path(task_id): Path<String>,
     Json(req): Json<CoordinationTaskPatch>,
@@ -494,12 +494,65 @@ async fn update_task(
         .filter(|v| !v.is_empty());
     let description = req.description.as_deref().map(str::trim);
     let plan = req.plan.as_deref().map(str::trim);
+    let before = match d.store.get_task(&task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "no such task"),
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("load task: {error}"),
+            );
+        }
+    };
+    let description_scope_changed =
+        description.is_some_and(|updated| updated != before.description.trim());
     match d
         .store
         .update_task_full(&task_id, title, description, plan, req.priority, &now)
     {
         Ok(true) => match d.store.get_task(&task_id) {
-            Ok(Some(task)) => Json(task).into_response(),
+            Ok(Some(task)) => {
+                if description_scope_changed {
+                    let body = format!(
+                        "Task scope updated through the coordination API:\n{}",
+                        task.description
+                    );
+                    let event = CoordinationEvent {
+                        event_id: uuid::Uuid::new_v4().to_string(),
+                        thread_id: task.thread_id.clone(),
+                        partition_key: format!("thread:{}", task.thread_id),
+                        sequence: 0,
+                        event_type: "task.updated".into(),
+                        actor_kind: "human".into(),
+                        actor_id: "human".into(),
+                        payload_version: 1,
+                        payload: serde_json::json!({
+                            "body": body,
+                            "task_id": task.id,
+                            "scope_changed": true,
+                        }),
+                        causation_id: None,
+                        correlation_id: Some(task.id.clone()),
+                        idempotency_key: uuid::Uuid::new_v4().to_string(),
+                        created_at: now,
+                    };
+                    match d.store.append_event(&event) {
+                        Ok(saved) => {
+                            crate::session::emit_device_event(serde_json::json!({
+                                "kind": "coordination_event",
+                                "event": saved.clone(),
+                            }));
+                            queue_coordination_wake(&d.store, saved);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[coordination] scope update event not recorded for {task_id}: {error}"
+                            );
+                        }
+                    }
+                }
+                Json(task).into_response()
+            }
             _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "task vanished"),
         },
         Ok(false) => api_error(StatusCode::NOT_FOUND, "no such task"),
@@ -1275,6 +1328,101 @@ pub(super) fn identity_overlay(d: &super::Daemon, agent_id: &str, session_id: &s
     }
 }
 
+/// Whether this room event is an explicit structured scope edit. Progress-only
+/// ledger updates deliberately do not carry the marker and remain ordinary wakes.
+pub(super) fn scope_update_interrupt_event(event: &CoordinationEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "task.updated" | "task.state_updated"
+    ) && event
+        .payload
+        .get("scope_changed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Interrupt the task's bound worker before the scope-change wake is delivered.
+/// The interrupt cancels running lanes in the harness; a direct revalidation wake
+/// then makes the parent re-read the updated scope instead of resuming them by
+/// accident. Returns the worker session so ordinary room routing does not duplicate it.
+pub(super) async fn interrupt_scope_updated_worker(
+    d: &Shared,
+    event: &CoordinationEvent,
+    room_task: Option<&Task>,
+) -> Option<String> {
+    if !scope_update_interrupt_event(event) {
+        return None;
+    }
+    let task = match room_task.cloned() {
+        Some(task) => Some(task),
+        None => {
+            let task_id = event
+                .payload
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .or(event.correlation_id.as_deref());
+            match task_id {
+                Some(id) => d.store.get_task(id).ok().flatten(),
+                None => None,
+            }
+        }
+    };
+    let task = task?;
+    if task.thread_id != event.thread_id {
+        return None;
+    }
+    let session = task.bound_worker_session()?;
+    let sp = crate::session::state_path_for_id(&session)?;
+    let actor = if event.actor_id.trim().is_empty() {
+        "the task owner"
+    } else {
+        event.actor_id.as_str()
+    };
+    let reason = format!(
+        "task {} scope updated by {actor}; revalidate the updated scope before resuming, continuing, or starting delegated work",
+        task.id
+    );
+    let outcome =
+        super::interrupt_existing_session(d, &session, &sp, Some(&reason), Some("system"), None)
+            .await;
+    let interrupted = outcome
+        .get("stopped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let update = event
+        .payload
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("the task scope changed");
+    let ledger = crate::task_state_tools::ledger_block(&d.store, &task, true);
+    let note = if interrupted {
+        "Active work was interrupted because the task scope changed. Running delegated lanes were cancelled by that interrupt. Before mutating files, taking visible or irreversible action, or resuming or spawning any lane, re-read this ledger and revalidate the plan against the updated scope. Cancel what no longer fits; resume or redelegate only what still does."
+    } else {
+        "The task scope changed. Before mutating files, taking visible or irreversible action, or resuming or spawning any lane, re-read this ledger and revalidate the plan against the updated scope. Cancel what no longer fits; resume or redelegate only what still does."
+    };
+    let envelope = crate::envelope::Envelope::new("task_scope_updated")
+        .attr("task_id", &task.id)
+        .attr("actor_id", actor)
+        .attr("interrupted", if interrupted { "true" } else { "false" })
+        .child("note", note)
+        .child("update", update)
+        .child("current_task_description", &task.description)
+        .child("task_ledger", ledger)
+        .render();
+    match d
+        .deliver_guarded(&session, LoopInput::UserMessage(envelope), None)
+        .await
+    {
+        Ok(_) => Some(session),
+        Err(error) => {
+            eprintln!(
+                "[coordination] scope revalidation wake undeliverable to `{session}`: {error}"
+            );
+            None
+        }
+    }
+}
+
 pub async fn wake_coordination_thread_participants(d: &Shared, saved: &CoordinationEvent) {
     let participants = d
         .store
@@ -1295,6 +1443,11 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         .as_ref()
         .and_then(|t| d.store.list_task_agents(&t.id).ok())
         .unwrap_or_default();
+    let scope_worker = if scope_update_interrupt_event(saved) {
+        interrupt_scope_updated_worker(d, saved, task.as_ref()).await
+    } else {
+        None
+    };
     if let Some(task) = task.as_ref().filter(|_| {
         roster.iter().any(|m| {
             m.removed_at.is_none() && m.work_session_id.as_deref().is_some_and(|s| !s.is_empty())
@@ -1335,7 +1488,7 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         .map(|agent| agent.id)
         .collect();
     let human_at = d.store.last_human_event_at(&saved.thread_id).ok().flatten();
-    let targets = wake_targets(
+    let mut targets = wake_targets(
         saved,
         &history,
         &participants,
@@ -1344,6 +1497,9 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         &idle_agents,
         human_at.as_deref(),
     );
+    if let Some(worker) = scope_worker.as_deref() {
+        targets.retain(|target| target.session != worker);
+    }
     if targets.is_empty() {
         return;
     }

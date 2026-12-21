@@ -952,6 +952,7 @@ mod memory_reflection;
 mod meta_tools;
 mod persistence;
 pub mod presence;
+pub(crate) use events::record_lane_cancellation;
 pub(crate) use persistence::ensure_snippet_gitignored;
 pub(crate) mod prompts;
 mod runner;
@@ -1002,7 +1003,7 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
 static NEXT_SHELL_GRANTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Arm a one-time approval bypass for the next gated `bash` command on `session_id`.
+/// Arm an ordinary, one-time shell approval. This never authorizes use of Vault.
 pub fn grant_next_shell(session_id: &str) {
     if let Ok(mut set) = NEXT_SHELL_GRANTS.lock() {
         set.insert(session_id.to_string());
@@ -1015,4 +1016,10 @@ pub fn take_next_shell(session_id: &str) -> bool {
         .lock()
         .map(|mut set| set.remove(session_id))
         .unwrap_or(false)
+}
+
+/// A desk grant is for the ordinary shell approval only. A separate Vault or
+/// first-use decision must go to its existing human approval path instead.
+pub(crate) fn take_ordinary_shell_grant(session_id: Option<&str>, separate_approval: bool) -> bool {
+    !separate_approval && session_id.is_some_and(take_next_shell)
 }

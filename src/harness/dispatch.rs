@@ -853,6 +853,36 @@ impl CodingHarness {
         } else {
             Vec::new()
         };
+        let live_reason = if tool_name == "bash" && vault_secrets_used.len() == 1 {
+            match crate::serve::vault_live::on_request(
+                &self.context,
+                &args,
+                state.approval_mode == ApprovalMode::Manual,
+                conversation_mode,
+                &state.events,
+            )
+            .await
+            {
+                crate::serve::vault_live::Outcome::Handled(value) => {
+                    Self::record_rule_decision(
+                        state,
+                        "bash",
+                        if value.pointer("/data/executor").and_then(Value::as_str)
+                            == Some("vault_exact_https")
+                        {
+                            "Exact HTTPS GET (no shell).".into()
+                        } else {
+                            "Scoped Vault request (no shell).".into()
+                        },
+                        "Vault live rule".into(),
+                    );
+                    return Executed::Answer(value);
+                }
+                crate::serve::vault_live::Outcome::Manual(reason) => Some(reason),
+            }
+        } else {
+            None
+        };
         let first_run = custom.as_ref().is_some_and(|c| c.needs_first_approval);
         let mut lane_approved = false;
         if !conversation_mode
@@ -867,6 +897,8 @@ impl CodingHarness {
                     approval_summary(&tool_name, &args)
                 ),
             };
+            let summary =
+                live_reason.map_or(summary.clone(), |reason| format!("{reason} {summary}"));
             if !route.ask(&tool_name, &summary).await {
                 let result = json!({
                     "schema_version": 1,
@@ -929,12 +961,9 @@ impl CodingHarness {
             };
             Self::record_rule_decision(state, &tool_name, summary, label);
         } else if !lane_approved
-            && (force_vault_approval || manual_gated)
+            && manual_gated
             && tool_name == "bash"
-            && self
-                .session_id()
-                .as_deref()
-                .is_some_and(super::take_next_shell)
+            && super::take_ordinary_shell_grant(self.session_id().as_deref(), force_vault_approval)
         {
             let summary = approval_summary(&tool_name, &args);
             Self::record_rule_decision(
@@ -964,7 +993,9 @@ impl CodingHarness {
                 index: *approval_index,
                 total: total_mutating.max(*approval_index),
                 title: super::allow_rules::title(&tool_name, &args),
-                reason: super::allow_rules::reason(&args),
+                reason: live_reason
+                    .map(str::to_string)
+                    .or_else(|| super::allow_rules::reason(&args)),
                 rule,
             });
             transition(

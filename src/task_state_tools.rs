@@ -63,6 +63,36 @@ fn memory_line(task: &Task) -> String {
         .unwrap_or_default()
 }
 
+fn replacement_text_changed(new: &Option<String>, current: &str) -> bool {
+    new.as_deref()
+        .map(str::trim)
+        .is_some_and(|new| new != current)
+}
+
+/// Whether a ledger patch changes the agreed scope rather than reporting progress.
+/// Verification settings stay wake-only: they change how finished work is judged,
+/// not what in-flight lanes are allowed to build. New decisions do revalidate:
+/// they are the ledger's structured way to record a narrowing or change of course.
+pub(crate) fn patch_updates_scope(patch: &StatePatch, before: &TaskState) -> bool {
+    replacement_text_changed(&patch.brief, &before.brief)
+        || replacement_text_changed(&patch.audience, &before.audience)
+        || replacement_text_changed(&patch.definition_of_good, &before.definition_of_good)
+        || patch
+            .deliverables
+            .as_ref()
+            .is_some_and(|items| items != &before.deliverables)
+        || patch
+            .open_questions
+            .as_ref()
+            .is_some_and(|items| items != &before.open_questions)
+        || patch
+            .add_decisions
+            .iter()
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .any(|text| before.decisions.iter().all(|d| d.text != text))
+}
+
 /// The ledger for a dispatch envelope. Stamps the workspace revision work starts
 /// from (once), and leaves the brief out when the envelope already carries it as `scope`.
 pub fn dispatch_ledger(
@@ -354,6 +384,7 @@ pub fn post_state_event(
     author: &str,
     state: &TaskState,
     changes: &[String],
+    scope_changed: bool,
 ) {
     let body = format!(
         "Task ledger v{} updated by {author}:\n- {}",
@@ -375,6 +406,7 @@ pub fn post_state_event(
                 "body": body,
                 "task_id": task.id,
                 "version": state.version,
+                "scope_changed": scope_changed,
             }),
         ),
         causation_id: None,
@@ -461,7 +493,7 @@ impl Tool for UpdateTaskState {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "update_task_state".into(),
-            description: "Change the task ledger the whole task shares. Send the version you last read; a stale one is refused. The others on the task are woken with only what changed.".into(),
+            description: "Change the task ledger the whole task shares. Send the version you last read; a stale one is refused. The others on the task are woken with only what changed. Changing the brief, deliverables, open questions, audience, definition of good, or decisions interrupts running work for scope revalidation; progress-only fields only wake.".into(),
             input_schema: json!({"type":"object","properties":{
                 "task_id":{"type":"string","description":"Defaults to the task in progress in this session."},
                 "expected_version":{"type":"integer"},
@@ -486,6 +518,12 @@ impl Tool for UpdateTaskState {
         }
         let author = author_of(ctx);
         let now = chrono::Utc::now().to_rfc3339();
+        let before = store
+            .task_state(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| TaskState::seeded(&task));
+        let scope_changed = patch_updates_scope(&patch, &before);
         let (state, changes) = match store.patch_task_state(
             &task.id,
             &patch,
@@ -512,7 +550,7 @@ impl Tool for UpdateTaskState {
         }
         let _ = store.touch_task_progress(&task.id, &now);
         remember_decisions(&task.id, &author, &changes);
-        post_state_event(&store, ctx, &task, &author, &state, &changes);
+        post_state_event(&store, ctx, &task, &author, &state, &changes, scope_changed);
         Ok(ToolResult::success(
             json!({"version": state.version, "changed": changes}),
         ))
@@ -600,6 +638,80 @@ mod tests {
         let events = store.recent_events_for_thread(&task.thread_id, 5).unwrap();
         assert!(events.iter().any(|e| e.event_type == "task.state_updated"
             && e.payload["body"].as_str().unwrap().contains("step one")));
+    }
+
+    #[test]
+    fn scope_patch_classification_covers_contract_fields_and_excludes_progress() {
+        let before = TaskState {
+            brief: "old brief".into(),
+            deliverables: vec!["old outcome".into()],
+            open_questions: vec!["old question".into()],
+            audience: "old audience".into(),
+            definition_of_good: "old bar".into(),
+            ..TaskState::default()
+        };
+        for patch in [
+            json!({"brief": "new brief"}),
+            json!({"deliverables": ["new outcome"]}),
+            json!({"open_questions": ["new question"]}),
+            json!({"audience": "new audience"}),
+            json!({"definition_of_good": "new bar"}),
+            json!({"add_decisions": ["mobile only now"]}),
+        ] {
+            let patch: StatePatch = serde_json::from_value(patch).unwrap();
+            assert!(patch_updates_scope(&patch, &before), "{patch:?}");
+        }
+        for patch in [
+            json!({"current_step": "step two"}),
+            json!({"add_changed_files": ["src/lib.rs"]}),
+            json!({"verify_mode": "reviewer"}),
+        ] {
+            let patch: StatePatch = serde_json::from_value(patch).unwrap();
+            assert!(!patch_updates_scope(&patch, &before), "{patch:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_ledger_updates_are_marked_but_progress_updates_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "sess-1");
+        let (store, task) = seed(dir.path(), "sess-1");
+        UpdateTaskState
+            .execute(
+                &ctx,
+                json!({"expected_version": 1, "patch": {"current_step": "step one"}}),
+            )
+            .await
+            .unwrap();
+        UpdateTaskState
+            .execute(
+                &ctx,
+                json!({"expected_version": 2, "patch": {"brief": "mobile only now"}}),
+            )
+            .await
+            .unwrap();
+        UpdateTaskState
+            .execute(
+                &ctx,
+                json!({"expected_version": 3, "patch": {"add_changed_files": ["src/lib.rs"]}}),
+            )
+            .await
+            .unwrap();
+        let events = store.recent_events_for_thread(&task.thread_id, 10).unwrap();
+        let marker = |version: u64| {
+            events
+                .iter()
+                .find(|e| {
+                    e.event_type == "task.state_updated"
+                        && e.payload["version"].as_u64() == Some(version)
+                })
+                .unwrap_or_else(|| panic!("missing ledger event v{version}"))
+                .payload["scope_changed"]
+                .as_bool()
+        };
+        assert_eq!(marker(2), Some(false));
+        assert_eq!(marker(3), Some(true));
+        assert_eq!(marker(4), Some(false));
     }
 
     #[tokio::test]

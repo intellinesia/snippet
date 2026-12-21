@@ -72,6 +72,8 @@ struct GroupPostReq {
     #[serde(default)]
     remove: bool,
     #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
     attachments: Vec<crate::attachments::AttachmentInput>,
 }
 
@@ -384,12 +386,45 @@ async fn group_events(
 /// POST /groups/:id/post {body, mentions?, in_reply_to?, reaction?} — the human
 /// posts to the group; turn-taking is scheduled by the store. With `reaction`
 /// the body is empty and `in_reply_to` names the post reacted to. Answers the
-/// created event.
+/// created event, or the original event when retrying the same idempotency key.
 async fn post_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<GroupPostReq>,
 ) -> Response {
+    let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+        {
+            return api_error(StatusCode::BAD_REQUEST, "invalid idempotency_key");
+        }
+        // Compare the original request, not the derived body (attachments
+        // might disappear or be transcribed differently between attempts).
+        use sha2::{Digest, Sha256};
+        let signature = serde_json::json!([
+            req.body,
+            req.mentions,
+            req.in_reply_to,
+            req.reaction,
+            req.remove,
+            req.attachments.iter()
+                .map(|file| (&file.path, &file.name, file.voice_note))
+                .collect::<Vec<_>>(),
+        ]);
+        let fingerprint = format!("{:x}", Sha256::digest(signature.to_string()));
+        // Keep HTTP request keys distinct from internal group event keys.
+        let key = format!("group-post:{key}");
+        match d.store.human_group_post_for_key(&id, &key) {
+            Ok(Some(saved)) => return group_post_response(saved, Some(&fingerprint)),
+            Ok(None) => (key, Some(fingerprint)),
+            Err(error) => return store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        }
+    } else {
+        (uuid::Uuid::new_v4().to_string(), None)
+    };
     let body = match crate::attachments::resolve(&req.attachments) {
         Ok(found) => crate::attachments::with_markers(&req.body, &found),
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
@@ -410,14 +445,15 @@ async fn post_group(
         let Some(target) = in_reply_to else {
             return api_error(StatusCode::BAD_REQUEST, "a reaction needs in_reply_to");
         };
-        d.store.post_group_reaction_ex(
+        d.store.post_group_reaction_with_outcome(
             &id,
             ("human", "human"),
             target,
             reaction,
             req.remove,
-            &uuid::Uuid::new_v4().to_string(),
+            &key,
             &now,
+            fingerprint.as_deref(),
         )
     } else {
         if body.is_empty() {
@@ -433,27 +469,47 @@ async fn post_group(
             Ok(text) => text,
             Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
         };
-        d.store.post_group_message(
+        d.store.post_group_message_with_outcome(
             &id,
             ("human", "human"),
             &body,
             &mentions,
             in_reply_to,
-            &uuid::Uuid::new_v4().to_string(),
+            &key,
             &now,
+            fingerprint
+                .as_ref()
+                .map(|hash| serde_json::json!({"request_fingerprint": hash})),
         )
     };
     match posted {
-        Ok(saved) => {
-            let _ = d.coordination_events.send(saved.clone());
-            crate::session::emit_device_event(serde_json::json!({
-                "kind": "coordination_event",
-                "event": saved.clone(),
-            }));
-            Json(saved).into_response()
+        Ok((saved, created)) => {
+            if created {
+                let _ = d.coordination_events.send(saved.clone());
+                crate::session::emit_device_event(serde_json::json!({
+                    "kind": "coordination_event",
+                    "event": saved.clone(),
+                }));
+            }
+            group_post_response(saved, fingerprint.as_deref())
         }
         Err(error) => store_error(StatusCode::CONFLICT, error),
     }
+}
+
+fn group_post_response(
+    saved: crate::coordination::types::CoordinationEvent,
+    fingerprint: Option<&str>,
+) -> Response {
+    if let Some(fingerprint) = fingerprint
+        && saved.payload["request_fingerprint"].as_str() != Some(fingerprint)
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "this idempotency key already belongs to a different group send",
+        );
+    }
+    Json(saved).into_response()
 }
 
 /// The `<group_message>` envelope handed to a woken agent. `history` is the
@@ -524,7 +580,7 @@ fn group_message_envelope(
         Some((_, true)) => envelope.child_with(
             "lead",
             &[("agent", "you")],
-            "You lead this round: you own what it commits to (a schedule, a follow-up, the summary the user gets). Say so in your post when you take one on, and see it through.",
+            "You lead this round. See through anything you commit to. You don't need to describe who owns the work.",
         ),
         Some((lead, false)) => envelope.child_with(
             "lead",
@@ -538,7 +594,7 @@ fn group_message_envelope(
     } else if !replies.is_empty() {
         "this post has already been answered (replies below). message.group (op: post) reaches the group; plain text is visible only in this session."
     } else if reply_expected {
-        "this post is waiting on the group. message.group (op: post) with in_reply_to set to the event answers it; plain text is visible only in this session. Other members may be answering the same post."
+        "This post is waiting on the group. Use message.group (op: post) with in_reply_to set to this event. reply_stage=status or clarification leaves it owed; answer delivers the result. Plain text stays in this session."
     } else {
         "a member posted this to the group. message.group (op: post) reaches the group; plain text is visible only in this session. Other members may be answering the same post."
     };
@@ -546,7 +602,11 @@ fn group_message_envelope(
         "note",
         format!("{note} Recent history only; use read.thread for more."),
     );
-    envelope = super::direct::with_history(envelope, history).child("body", body);
+    if reply_expected && replies.is_empty() && group_human_body(event).is_some() {
+        envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
+    }
+    envelope = super::direct::with_history(envelope, history)
+        .child("body", crate::attachments::model_audio(body));
     let mut answered = String::new();
     for reply in replies {
         let text = reply
@@ -582,9 +642,9 @@ fn group_unanswered_envelope(
         .attr("waiting_minutes", waiting_minutes.to_string())
         .child(
             "note",
-            "nobody in the group has answered this post and you lead the group. message.group (op: post, in_reply_to this event) answers it.",
+            "Nobody has answered this group post yet. Use message.group (op: post) with in_reply_to set to this exact event ID. Use reply_stage=answer for the final result, or reply_stage=status or reply_stage=clarification while it is still owed.",
         )
-        .child("body", body)
+        .child("body", crate::attachments::model_audio(body))
         .render()
 }
 
@@ -631,7 +691,7 @@ fn member_label(id: &str, nickname: Option<&str>) -> String {
     }
 }
 
-fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+fn group_human_body(event: &crate::coordination::types::CoordinationEvent) -> Option<&str> {
     if event.actor_kind != "human"
         || event.actor_id != "human"
         || event.event_type != "group_message"
@@ -653,19 +713,24 @@ fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) 
     if body.is_empty() {
         return None;
     }
+    Some(body)
+}
+
+fn group_human_direction(event: &crate::coordination::types::CoordinationEvent) -> Option<String> {
+    let body = group_human_body(event)?;
     Some(format!(
         "In {} (message {}):\n{body}",
         event.thread_id, event.event_id
     ))
 }
 
-pub(super) fn desk_batch_human_direction(
+pub(super) fn desk_group_turn(
     store: &crate::coordination::Store,
     events: &[crate::coordination::desk_inbox::DeskEvent],
-) -> Option<String> {
+) -> (Option<String>, Option<crate::envelope::Envelope>) {
     // Only one side reference travels with a mixed batch; all of the original
     // messages stay on the board and the batch's actual delivery is unchanged.
-    events
+    let origin = events
         .iter()
         .filter(|e| e.kind == "group" && e.wake && e.resolved_at.is_none())
         .filter_map(|e| {
@@ -674,12 +739,79 @@ pub(super) fn desk_batch_human_direction(
                 .ok()
                 .flatten()
         })
-        .filter_map(|event| {
-            let direction = group_human_direction(&event)?;
-            Some((event.created_at, event.sequence, direction))
-        })
-        .max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))
-        .map(|(_, _, direction)| direction)
+        .filter(|event| group_human_body(event).is_some())
+        .max_by(|a, b| (&a.created_at, a.sequence).cmp(&(&b.created_at, b.sequence)));
+    let Some(origin) = origin else {
+        return (None, None);
+    };
+    let direction = group_human_direction(&origin);
+    // Don't carry extra conversation excerpts into cross-destination batches.
+    // The human's own direction is still selected exactly as before.
+    let single_room = events.iter().all(|e| {
+        e.thread_id.as_deref() == Some(origin.thread_id.as_str())
+            && e.reply_thread
+                .as_deref()
+                .is_none_or(|thread| thread == origin.thread_id)
+    });
+    let context = single_room
+        .then(|| prior_group_post(store, &origin))
+        .flatten();
+    (direction, context)
+}
+
+// This excerpt is public conversation context, never part of human direction.
+// Prefer the actual quote to nearby text; don't substitute another message for
+// a deleted quote. Without a quote, only show the immediately preceding agent.
+fn prior_group_post(
+    store: &crate::coordination::Store,
+    origin: &crate::coordination::types::CoordinationEvent,
+) -> Option<crate::envelope::Envelope> {
+    let quote = origin.payload.get("in_reply_to").and_then(|v| v.as_str());
+    let prior = if let Some(id) = quote {
+        store.event_by_id(id).ok()??
+    } else {
+        store
+            .events_before(&origin.thread_id, origin.sequence, 1)
+            .ok()?
+            .pop()?
+    };
+    if prior.thread_id != origin.thread_id
+        || prior.sequence >= origin.sequence
+        || prior.event_type != "group_message"
+        || !(prior.actor_kind == "agent" || (quote.is_some() && prior.actor_kind == "human"))
+        || crate::coordination::unsend::is_unsent(&prior.payload)
+        || ["auto", "reaction"]
+            .iter()
+            .any(|k| prior.payload.get(k).is_some_and(|v| !v.is_null()))
+        || prior.payload.get("system").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let body = prior.payload.get("body")?.as_str()?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let mut chars = body.chars();
+    let mut excerpt: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    Some(
+        crate::envelope::Envelope::new("group_context")
+            .attr("thread_id", &origin.thread_id)
+            .attr("for_message", &origin.event_id)
+            .attr("event_id", &prior.event_id)
+            .attr(
+                "relation",
+                if quote.is_some() {
+                    "quoted"
+                } else {
+                    "previous"
+                },
+            )
+            .attr("from", format!("{}:{}", prior.actor_kind, prior.actor_id))
+            .child("excerpt", excerpt),
+    )
 }
 
 /// Hand one scheduled group wake to its agent's session. A deferred wake
@@ -857,6 +989,7 @@ async fn deliver_group(
             GroupWakeKind::Asked => 25,
             GroupWakeKind::Peer | GroupWakeKind::Optional => 10,
         };
+        let body = crate::attachments::model_audio(body);
         let summary = if let Some(reaction) = event
             .payload
             .get("reaction")
@@ -1008,10 +1141,7 @@ async fn check_round_failovers(d: &Shared) {
         let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
             continue;
         };
-        if d.store
-            .has_agent_reply_after(&round.thread_id, post.sequence)
-            .unwrap_or(false)
-        {
+        if d.store.group_post_answered(&post).unwrap_or(false) {
             continue;
         }
         let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;
@@ -1100,29 +1230,29 @@ async fn check_round_failovers(d: &Shared) {
                 {
                     continue;
                 }
-                post_round_stalled_notice(d, &round, limited_until);
+                post_round_stalled_notice(d, &round, reason, limited_until);
             }
         }
     }
 }
 
-/// The one notice a round gets when its lead is passed over and no other
-/// member can take it.
+fn round_stalled_body(reason: &str) -> String {
+    format!(
+        "The round lead {reason}. No other agent took over, so this round is on hold. Post again or @mention an agent to retry."
+    )
+}
+
 fn post_round_stalled_notice(
     d: &Shared,
     round: &crate::coordination::GroupRound,
+    reason: &str,
     limited_until: Option<i64>,
 ) {
-    let body = if limited_until.is_some() {
-        "Every agent in this group is rate-limited or unavailable right now, so this round is on hold. Post again or @mention an agent once a limit resets."
-    } else {
-        "Nobody in this group has picked up this round and no other agent is available to take it. Post again or @mention an agent to retry."
-    };
     let stamp = chrono::Utc::now().to_rfc3339();
     let posted = d.store.post_group_card(
         &round.thread_id,
         ("agent", round.lead_agent.as_str()),
-        body,
+        &round_stalled_body(reason),
         Some(serde_json::json!({"notice": "round_stalled", "round_id": round.round_id})),
         &match limited_until {
             // One notice per limit window, however many posts arrive during it.
@@ -1213,6 +1343,16 @@ pub async fn group_dispatch_loop(d: Shared) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stalled_notice_only_attributes_the_limit_to_the_lead() {
+        let body = super::round_stalled_body("is rate-limited");
+        assert!(body.contains("lead is rate-limited"));
+        assert!(!body.contains("Every agent"));
+        let timeout = super::round_stalled_body("did not answer within 10 min");
+        assert!(timeout.contains("lead did not answer"));
+        assert!(!timeout.contains("rate-limited"));
+    }
+
     #[test]
     fn a_round_fails_over_on_limit_or_timeout_only() {
         let now = chrono::Utc::now();
@@ -1342,6 +1482,196 @@ mod tests {
         (db, group.id)
     }
 
+    #[tokio::test]
+    async fn group_post_round_trips_multiple_attachments() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        let group = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.pdf");
+        let image = dir.path().join("screen.png");
+        std::fs::write(&report, b"%PDF").unwrap();
+        std::fs::write(&image, b"png").unwrap();
+        let report_path = report.to_string_lossy().into_owned();
+        let image_path = image.to_string_lossy().into_owned();
+
+        let response = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: String::new(),
+                mentions: Vec::new(),
+                in_reply_to: None,
+                reaction: None,
+                remove: false,
+                idempotency_key: None,
+                attachments: vec![
+                    crate::attachments::AttachmentInput {
+                        path: report_path.clone(),
+                        name: Some("Q3 report.pdf".into()),
+                        voice_note: false,
+                    },
+                    crate::attachments::AttachmentInput {
+                        path: image_path.clone(),
+                        name: None,
+                        voice_note: false,
+                    },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = saved["payload"]["body"].as_str().unwrap();
+        assert!(
+            body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
+            "{body}"
+        );
+        let attachments = saved["payload"]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2, "{saved}");
+        assert_eq!(attachments[0]["mime"], "application/pdf");
+        assert_eq!(attachments[1]["mime"], "image/png");
+
+        let invalid = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: "look".into(),
+                mentions: Vec::new(),
+                in_reply_to: None,
+                reaction: None,
+                remove: false,
+                idempotency_key: None,
+                attachments: vec![crate::attachments::AttachmentInput {
+                    path: dir
+                        .path()
+                        .join("missing.pdf")
+                        .to_string_lossy()
+                        .into_owned(),
+                    name: None,
+                    voice_note: false,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
+            1
+        );
+    }
+
+    async fn saved_post(response: Response) -> crate::coordination::types::CoordinationEvent {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retrying_group_send_after_lost_response_returns_one_post_and_one_wake() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        d.store.create_agent(&worker("a")).unwrap();
+        let thread = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let mut broadcasts = d.coordination_events.subscribe();
+        let dir = tempfile::tempdir().unwrap();
+        let attachment = dir.path().join("notes.txt");
+        std::fs::write(&attachment, "the notes").unwrap();
+        let payload = serde_json::json!({
+            "body": "Read this",
+            "attachments": [{"path": attachment.to_str().unwrap()}],
+            "idempotency_key": "client-send-1",
+        });
+        let concurrent_send = |barrier: std::sync::Arc<tokio::sync::Barrier>| {
+            let d = d.clone();
+            let id = thread.clone();
+            let req = serde_json::from_value(payload.clone()).unwrap();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                super::post_group(State(d), axum::extract::Path(id), Json(req)).await
+            })
+        };
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let first = concurrent_send(barrier.clone());
+        let retry = concurrent_send(barrier);
+        // The first response is lost: only the retried receipt is decoded.
+        drop(first.await.unwrap());
+        let recovered = saved_post(retry.await.unwrap()).await;
+        assert_eq!(broadcasts.try_recv().unwrap().event_id, recovered.event_id);
+        assert!(broadcasts.try_recv().is_err());
+
+        std::fs::remove_file(attachment).unwrap();
+        let send = |id: String, value: serde_json::Value| {
+            super::post_group(
+                State(d.clone()),
+                axum::extract::Path(id),
+                Json(serde_json::from_value(value).unwrap()),
+            )
+        };
+        let replay = saved_post(send(thread.clone(), payload.clone()).await).await;
+        assert_eq!(replay.event_id, recovered.event_id);
+        let mut changed = payload;
+        changed["body"] = serde_json::json!("A different send");
+        assert_eq!(send(thread.clone(), changed).await.status(), StatusCode::CONFLICT);
+        assert!(broadcasts.try_recv().is_err());
+        let posts = d.store.events_for_thread(&thread, 0, 10).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].event_id, recovered.event_id);
+        let wakes = d.store.list_pending_group_deliveries(10, &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event.event_id, recovered.event_id);
+        assert_eq!(wakes[0].recipient_id, "a");
+
+        let other = d.store
+            .create_group("other", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let different_thread = saved_post(send(other, serde_json::json!({
+            "body": "This is independent",
+            "idempotency_key": "client-send-1",
+        })).await).await;
+        assert_ne!(different_thread.event_id, recovered.event_id);
+    }
+
+    #[tokio::test]
+    async fn retrying_group_reaction_is_one_event_and_cannot_change_it() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        let thread = d.store.create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap().id;
+        let agent_post = d.store.post_group_message(
+            &thread, ("agent", "a"), "The build is done", &[], None, "agent-post", T0,
+        ).unwrap();
+        let mut broadcasts = d.coordination_events.subscribe();
+        let send = |remove| super::post_group(
+            State(d.clone()),
+            axum::extract::Path(thread.clone()),
+            Json(serde_json::from_value(serde_json::json!({
+                "reaction": "👍",
+                "in_reply_to": agent_post.event_id,
+                "remove": remove,
+                "idempotency_key": "client-react-1",
+            })).unwrap()),
+        );
+        let added = saved_post(send(false).await).await;
+        assert_eq!(saved_post(send(false).await).await.event_id, added.event_id);
+        assert_eq!(send(true).await.status(), StatusCode::CONFLICT);
+        assert_eq!(broadcasts.try_recv().unwrap().event_id, added.event_id);
+        assert!(broadcasts.try_recv().is_err());
+        let events = d.store.events_for_thread(&thread, 0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["reaction"], "👍");
+        assert!(events[1].payload["removed"].is_null());
+    }
+
     #[test]
     fn desk_direction_uses_saved_requested_group_origin_not_coalesced_text() {
         use crate::coordination::desk_inbox::NewDeskEvent;
@@ -1408,7 +1738,7 @@ mod tests {
         assert_eq!(mixed.id, first.id);
         assert!(mixed.summary.contains("Peer context"));
         assert_eq!(
-            super::desk_batch_human_direction(&db, std::slice::from_ref(&mixed)),
+            super::desk_group_turn(&db, std::slice::from_ref(&mixed)).0,
             Some(format!(
                 "In {thread} (message {}):\n@a Stop the test on task:abc-42",
                 post.event_id
@@ -1416,7 +1746,80 @@ mod tests {
         );
         db.unsend_message(&post.event_id, Some(&thread), ("human", "human"), T2)
             .unwrap();
-        assert!(super::desk_batch_human_direction(&db, &[mixed]).is_none());
+        assert!(super::desk_group_turn(&db, &[mixed]).0.is_none());
+    }
+
+    #[test]
+    fn group_followup_wake_keeps_reference_scoped_to_the_public_room() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        let (db, thread) = group();
+        let post = |actor, body: &str, quoted, key| {
+            db.post_group_message(&thread, actor, body, &["a".into()], quoted, key, T0)
+                .unwrap()
+        };
+        let quoted = post(
+            ("agent", "b"),
+            "The <preview> build is ready.",
+            None,
+            "quoted",
+        );
+        let _noise = post(("agent", "c"), "An unrelated report", None, "noise");
+        let request = post(
+            ("human", "human"),
+            "@a Which build?",
+            Some(&quoted.event_id),
+            "follow",
+        );
+        let row = db
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "group".into(),
+                    thread_id: Some(thread.clone()),
+                    reply_thread: Some(thread.clone()),
+                    source_ref: Some(request.event_id.clone()),
+                    summary: "Follow-up in build".into(),
+                    payload: Some(serde_json::json!({"origin_message_id":request.event_id,
+                "open_thread_eligible":true,"awaits_reply":true})),
+                    wake: true,
+                    ..Default::default()
+                },
+                T1,
+            )
+            .unwrap();
+        let rows = [row.clone()];
+        let (direction, reference) = desk_group_turn(&db, &rows);
+        let reference = reference.unwrap().render();
+        assert!(reference.contains("relation=\"quoted\""));
+        assert!(reference.contains("The &lt;preview&gt; build is ready."));
+        assert!(!reference.contains("unrelated report"));
+        assert!(!direction.unwrap().contains("preview"));
+        let mut other = row.clone();
+        other.reply_thread = Some("dm:a:human".into());
+        assert!(desk_group_turn(&db, &[row.clone(), other]).1.is_none());
+        let mut unquoted = request.clone();
+        unquoted
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("in_reply_to");
+        assert!(
+            prior_group_post(&db, &unquoted)
+                .unwrap()
+                .render()
+                .contains("An unrelated report")
+        );
+        unquoted.thread_id = "group:another".into();
+        unquoted.payload["in_reply_to"] = serde_json::json!(quoted.event_id);
+        assert!(prior_group_post(&db, &unquoted).is_none());
+        db.unsend_message(&quoted.event_id, Some(&thread), ("agent", "b"), T2)
+            .unwrap();
+        let (direction, reference) = desk_group_turn(&db, &rows);
+        assert!(direction.is_some());
+        assert!(
+            reference.is_none(),
+            "never substitute later conversation for a missing quote"
+        );
     }
 
     /// The spec's scripted three-agent test with a fake deliverer: pending
@@ -1564,6 +1967,87 @@ mod tests {
         let peer = group_message_envelope(&reply, "t", GroupWakeKind::Peer, &[], &[], &[], None);
         assert!(peer.contains("reply_expected=\"false\""));
         assert!(peer.contains("not asked to answer"));
+    }
+
+    #[test]
+    fn a_recorded_group_post_keeps_the_main_reply_guide_and_matching_transcript() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let group = db
+            .create_group(
+                "Release chat",
+                ("human", "human"),
+                &["desk".into()],
+                None,
+                T0,
+            )
+            .unwrap();
+        let marker = "[attached file — Take; recorded voice note: /uploads/note.m4a]";
+        let note = format!(
+            "{marker}\n\n[Audio transcript for /uploads/note.m4a]\nPlease check the preview."
+        );
+        let post = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                &note,
+                &[],
+                None,
+                "recorded",
+                T0,
+            )
+            .unwrap();
+        assert_eq!(post.payload["attachments"][0]["voice_note"], true);
+        let env = group_message_envelope(
+            &post,
+            "Release chat",
+            GroupWakeKind::Asked,
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        assert!(
+            crate::envelope::child(&env, "reply_style").is_some(),
+            "{env}"
+        );
+        assert!(
+            env.contains("Voice note transcript: Please check the preview."),
+            "{env}"
+        );
+        assert_eq!(env.matches("Please check the preview.").count(), 1);
+        assert_eq!(env.matches(marker).count(), 1);
+    }
+
+    #[test]
+    fn unanswered_group_wake_names_the_exact_post_and_valid_tool_stages() {
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let group = db
+            .create_group("Build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap();
+        let post = db
+            .post_group_message(
+                &group.id,
+                ("human", "human"),
+                "Check the build",
+                &[],
+                None,
+                "build",
+                T0,
+            )
+            .unwrap();
+        let wake = group_unanswered_envelope(&post, 5);
+        assert_eq!(
+            crate::envelope::attr(&wake, "event_id").as_deref(),
+            Some(post.event_id.as_str())
+        );
+        for instruction in [
+            "in_reply_to set to this exact event ID",
+            "reply_stage=answer",
+            "reply_stage=status",
+            "reply_stage=clarification",
+        ] {
+            assert!(wake.contains(instruction), "{wake}");
+        }
     }
 
     #[test]

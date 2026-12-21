@@ -17,6 +17,31 @@ use serde::{Deserialize, Serialize};
 use super::types::CoordinationEvent;
 use super::{Store, StoreError};
 
+// Only ordinary questions from this desk to the local human. Session relays,
+// approvals and explicitly tracked Open Threads have their own lifecycles.
+const DESK_QUESTION: &str = "e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
+    AND e.event_type='direct_message.sent'
+    AND json_extract(e.payload_json, '$.kind')='question'
+    AND json_extract(e.payload_json, '$.unsent') IS NULL
+    AND json_extract(e.payload_json, '$.auto') IS NULL
+    AND COALESCE(json_extract(e.payload_json, '$.system'),0)=0
+    AND json_extract(e.payload_json, '$.attention_post') IS NULL
+    AND json_extract(e.payload_json, '$.open_threads') IS NULL";
+
+/// Ignore attachment metadata and empty STT results. A caption or actual
+/// transcript supplies words; the fact that a file arrived does not.
+fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().map(str::trim).filter(|&line| {
+        !line.is_empty()
+            && line != "(no speech detected)"
+            && !((line.starts_with("[attached file")
+                || line.starts_with("[attached image")
+                || line.starts_with("[Audio transcript for ")
+                || line.starts_with("[Audio transcription unavailable:"))
+                && line.ends_with(']'))
+    })
+}
+
 /// A participant reference in its canonical wire form: `kind:id`.
 pub fn actor_ref(kind: &str, id: &str) -> String {
     format!("{kind}:{id}")
@@ -286,16 +311,32 @@ pub(super) fn event_from_row(
     })
 }
 
-/// `(delivered_at, read_at)` for one event.
-/// The app sends emoji and agents send names; either form of a yes settles a question.
 pub(crate) fn is_removed_reaction(payload: &serde_json::Value) -> bool {
     payload.get("removed").and_then(|v| v.as_bool()) == Some(true)
 }
 
-pub(crate) fn settles_question(reaction: &str) -> bool {
-    matches!(reaction, "check" | "thumbs_up" | "✅" | "✔️") || reaction.starts_with('👍')
+/// A reply addressed to a session can quote an event from the agent's DM.
+/// Its authoring session and addressed replier must both match; an event ID
+/// alone is not a routing or quote authorization.
+pub(crate) fn is_session_reply_target(
+    target: &CoordinationEvent,
+    session_id: &str,
+    replier: &str,
+) -> bool {
+    let canonical = crate::conversations::canonical_session_id;
+    target.event_type == "direct_message.sent"
+        && !super::unsend::is_unsent(&target.payload)
+        && target.payload["auto"].is_null()
+        && target.payload["reaction"].is_null()
+        && target.payload["system"].as_bool() != Some(true)
+        && target.payload["recipient"].as_str() == Some(replier)
+        && target.payload["origin_session"]
+            .as_str()
+            .or((target.actor_kind == "session").then_some(target.actor_id.as_str()))
+            .is_some_and(|origin| canonical(origin) == canonical(session_id))
 }
 
+/// `(delivered_at, read_at)` for one event.
 pub type DeliveryMarks = (Option<String>, Option<String>);
 
 impl Store {
@@ -582,16 +623,13 @@ impl Store {
                     owes_reply
                 ],
             )?;
-            let settles = if is_reaction {
-                sender.0 == "human"
-                    && reaction.is_some_and(settles_question)
-                    && !is_removed_reaction(&saved.payload)
-            } else {
-                !is_system
-                    && !super::unsend::is_unsent(&saved.payload)
-                    && matches!(saved.payload["kind"].as_str(), None | Some("result"))
-                    && saved.payload["body"].as_str().is_some_and(|body| !body.trim().is_empty())
-            };
+            // Emoji acknowledges a message; it cannot select a choice, supply a
+            // missing detail or stand in for a human approval.
+            let settles = !is_reaction
+                && !is_system
+                && !super::unsend::is_unsent(&saved.payload)
+                && matches!(saved.payload["kind"].as_str(), None | Some("result"))
+                && saved.payload["body"].as_str().is_some_and(|body| if sender.0 == "human" { answer_lines(body).next().is_some() } else { !body.trim().is_empty() });
             // A reply is evidence only for the event it targets. A new topic, a
             // status update or an acknowledgement does not answer older questions.
             let quoted_target = saved.payload["reply_to"].as_str();
@@ -599,7 +637,7 @@ impl Store {
                 .then(|| saved.payload["answer_to"].as_str())
                 .flatten();
             if settles && let Some(target_id) = quoted_target.or(relayed_target) {
-                conn.execute(
+                let updated = conn.execute(
                     "UPDATE message_deliveries SET awaiting_reply = NULL
                      WHERE awaiting_reply IS NOT NULL AND recipient = ?1 AND event_id = ?2
                        AND EXISTS (SELECT 1 FROM board_events
@@ -608,6 +646,24 @@ impl Store {
                              AND (?7 OR json_extract(payload_json, '$.auto') = 'ask'))",
                     params![sender_ref, target_id, saved.thread_id, recipient.1, recipient.0, saved.sequence, quoted_target.is_some()],
                 )?;
+                if updated == 0 && recipient.0 == "session" && quoted_target.is_some() {
+                    let target = conn.query_row(
+                        &format!("SELECT {EVENT_COLUMNS} FROM board_events WHERE event_id=?1
+                                  AND julianday(created_at) <= julianday(?2)"),
+                        params![target_id, saved.created_at],
+                        event_from_row,
+                    ).optional()?;
+                    if target.as_ref().is_some_and(|target| {
+                        is_session_reply_target(target, recipient.1, &sender_ref)
+                            && matches!(target.payload["kind"].as_str(), Some("question" | "blocker"))
+                    }) {
+                        conn.execute(
+                            "UPDATE message_deliveries SET awaiting_reply=NULL
+                             WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
+                            params![target_id, sender_ref],
+                        )?;
+                    }
+                }
             }
             conn.execute(
                 "INSERT OR IGNORE INTO message_deliveries
@@ -627,6 +683,69 @@ impl Store {
         Ok(saved)
     }
 
+    /// Quietly withdraw one of the calling desk's own questions. The original
+    /// chat event stays immutable and this never answers an approval or wakes a session.
+    pub(crate) fn withdraw_desk_question(
+        &self,
+        owner: &str,
+        question: &str,
+        evidence: &str,
+        quote: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<&'static str, StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > 240 {
+            return Err(StoreError::InvalidInput(
+                "give a brief reason (1-240 characters)".into(),
+            ));
+        }
+        let human = ("human", super::LOCAL_HUMAN_ID);
+        let peer = actor_ref(human.0, human.1);
+        let thread = direct_thread_id(("agent", owner), human);
+        let outcome = self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let target: Option<(i64, Option<String>, String, bool)> = tx.query_row(
+                &format!("SELECT e.sequence,json_extract(e.payload_json,'$.about_task'),e.created_at,
+                          d.awaiting_reply IS NOT NULL FROM board_events e JOIN message_deliveries d
+                          ON d.event_id=e.event_id WHERE {DESK_QUESTION} AND d.recipient=?3 AND e.event_id=?4"),
+                params![thread, owner, peer, question], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+            ).optional()?;
+            let Some((seq, task, asked_at, open)) = target else {return Ok("not_yours")};
+            if !open { return Ok("already_closed"); }
+            let grounded: bool = if let Some(msg) = evidence.strip_prefix("message:") {
+                // A substantive later human message in the original conversation.
+                // A reply explicitly about another message isn't evidence for this ask.
+                tx.query_row("SELECT json_extract(payload_json,'$.body') FROM board_events WHERE event_id=?1 AND thread_id=?2
+                    AND sequence>?3 AND event_type='direct_message.sent' AND actor_kind='human' AND actor_id=?4
+                    AND json_extract(payload_json,'$.recipient')=?5 AND json_extract(payload_json,'$.unsent') IS NULL
+                    AND json_extract(payload_json,'$.reaction') IS NULL AND json_extract(payload_json,'$.auto') IS NULL
+                    AND COALESCE(json_extract(payload_json,'$.system'),0)=0
+                    AND COALESCE(json_extract(payload_json,'$.kind'),'result') IN ('result','note')
+                    AND COALESCE(json_extract(payload_json,'$.reply_to'),?6)=?6",
+                    params![msg,thread,seq,human.1,actor_ref("agent",owner),question], |r|r.get::<_,String>(0))
+                    .optional()?.is_some_and(|body| !quote.trim().is_empty() && quote.chars().count()<=240
+                        && answer_lines(&body).any(|line| line.contains(quote.trim())))
+            } else if let Some(id) = evidence.strip_prefix("task:").filter(|id| Some(*id)==task.as_deref()) {
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status IN ('done','cancelled')
+                              AND julianday(COALESCE(completed_at,updated_at))>=julianday(?2))",
+                    params![id,asked_at], |r|r.get(0))?
+            } else { false };
+            if !grounded { return Ok("unsupported"); }
+            tx.execute("UPDATE message_deliveries SET awaiting_reply=NULL,
+                       question_closure_json=json_object('by',?3,'at',?4,'evidence',?5)
+                       WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
+                       params![question,peer,owner,now,evidence])?;
+            tx.commit()?;
+            Ok("withdrawn")
+        })?;
+        match outcome {
+            "withdrawn" | "already_closed" => Ok(outcome),
+            "not_yours" => Err(StoreError::InvalidInput("not your ordinary direct question".into())),
+            _ => Err(StoreError::InvalidInput("keep this question open: quote the relevant words from a later human message in its DM, or cite its own subsequently completed/cancelled linked task".into())),
+        }
+    }
+
     /// The newest still-owed question a desk asked directly of the human.
     pub fn latest_open_desk_question(
         &self,
@@ -644,27 +763,34 @@ impl Store {
         agent_id: &str,
         limit: Option<i64>,
     ) -> Result<Vec<CoordinationEvent>, StoreError> {
+        self.desk_questions_page(agent_id, limit, None, false)
+    }
+
+    pub(crate) fn desk_questions_page(
+        &self,
+        agent_id: &str,
+        limit: Option<i64>,
+        after: Option<i64>,
+        oldest_first: bool,
+    ) -> Result<Vec<CoordinationEvent>, StoreError> {
         let human = ("human", super::LOCAL_HUMAN_ID);
         let thread = direct_thread_id(("agent", agent_id), human);
+        let direction = if oldest_first { "ASC" } else { "DESC" };
         self.with_read_connection(|c| {
             let mut q = c.prepare(&format!(
                 "SELECT {EVENT_COLUMNS_QUALIFIED}
                  FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
-                 WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2
-                   AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
-                   AND json_extract(e.payload_json, '$.kind')='question'
-                   AND json_extract(e.payload_json, '$.unsent') IS NULL
-                   AND json_extract(e.payload_json, '$.auto') IS NULL
-                   AND json_extract(e.payload_json, '$.attention_post') IS NULL
-                   AND json_extract(e.payload_json, '$.open_threads') IS NULL
-                 ORDER BY e.sequence DESC LIMIT ?4"
+                 WHERE {DESK_QUESTION} AND d.recipient=?3 AND d.awaiting_reply IS NOT NULL
+                   AND (?5 IS NULL OR e.sequence > ?5)
+                 ORDER BY e.sequence {direction} LIMIT ?4"
             ))?;
             q.query_map(
                 params![
                     thread,
                     agent_id,
                     actor_ref(human.0, human.1),
-                    limit.unwrap_or(-1)
+                    limit.unwrap_or(-1),
+                    after
                 ],
                 event_from_row,
             )?
@@ -995,7 +1121,8 @@ impl Store {
         })
     }
 
-    /// Mark every unread message in a thread as read for one participant.
+    /// Legacy clients acknowledge the whole thread. The first read time is a
+    /// receipt, not a last-opened timestamp.
     pub fn mark_direct_read(
         &self,
         reader_kind: &str,
@@ -1003,15 +1130,70 @@ impl Store {
         thread_id: &str,
         at: &str,
     ) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE message_deliveries SET read_at = ?1
-                 WHERE recipient_kind = ?2 AND recipient_id = ?3
-                   AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?4)",
-                params![at, reader_kind, reader_id, thread_id],
-            )?;
+        self.mark_direct_read_inner((reader_kind, reader_id), thread_id, None, at)
+    }
+
+    /// Acknowledge only through the exact event the client saw in this thread.
+    pub fn mark_direct_read_through(
+        &self,
+        reader_kind: &str,
+        reader_id: &str,
+        thread_id: &str,
+        sequence: u64,
+        event_id: &str,
+        at: &str,
+    ) -> Result<(), StoreError> {
+        let sequence = i64::try_from(sequence)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| StoreError::InvalidInput("invalid read sequence".into()))?;
+        self.mark_direct_read_inner((reader_kind, reader_id), thread_id, Some((sequence, event_id)), at)
+    }
+
+    fn mark_direct_read_inner(
+        &self,
+        reader: (&str, &str),
+        thread_id: &str,
+        boundary: Option<(i64, &str)>,
+        at: &str,
+    ) -> Result<(), StoreError> {
+        let valid = self.with_connection(|conn| {
+            if let Some((sequence, event_id)) = boundary {
+                // Validation and the recipient-scoped update are both bounded by
+                // the exact event identity; later commits cannot extend the ack.
+                let tx = conn.unchecked_transaction()?;
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM board_events
+                     WHERE event_id=?1 AND thread_id=?2 AND sequence=?3)",
+                    params![event_id, thread_id, sequence],
+                    |row| row.get(0),
+                )?;
+                if !valid {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE message_deliveries SET read_at = ?1
+                     WHERE read_at IS NULL AND recipient_kind = ?2 AND recipient_id = ?3
+                       AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?4
+                                        AND sequence <= ?5)",
+                    params![at, reader.0, reader.1, thread_id, sequence],
+                )?;
+                tx.commit()?;
+            } else {
+                conn.execute(
+                    "UPDATE message_deliveries SET read_at = ?1
+                     WHERE read_at IS NULL AND recipient_kind = ?2 AND recipient_id = ?3
+                       AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?4)",
+                    params![at, reader.0, reader.1, thread_id],
+                )?;
+            }
+            Ok(true)
+        })?;
+        if valid {
             Ok(())
-        })
+        } else {
+            Err(StoreError::InvalidInput("read boundary is not an event in this thread".into()))
+        }
     }
 
     /// Delivery state of the given events for their agent *recipient*, as
@@ -1143,10 +1325,9 @@ impl Store {
         })
     }
 
-    /// The latest message a session (or one of its lanes) sent to `recipient`
-    /// before `before`. A reply to a session lands on a different thread from
-    /// the question when the session spoke as an agent, so it is found by origin.
-    pub fn latest_message_from_session(
+    /// The single outstanding ask from this session to the replier, if any.
+    /// With multiple candidates an unquoted reply must stay with the parent.
+    pub(crate) fn unique_open_session_ask(
         &self,
         session_id: &str,
         recipient: &str,
@@ -1154,17 +1335,28 @@ impl Store {
     ) -> Result<Option<CoordinationEvent>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {EVENT_COLUMNS} FROM board_events
-                 WHERE event_type = 'direct_message.sent'
-                   AND actor_kind <> 'human'
-                   AND json_extract(payload_json, '$.origin_session') = ?1
-                   AND json_extract(payload_json, '$.recipient') = ?2
-                   AND created_at < ?3
-                 ORDER BY created_at DESC LIMIT 1"
+                "SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_events e
+                 JOIN message_deliveries d ON d.event_id = e.event_id AND d.recipient = ?2
+                 WHERE e.event_type = 'direct_message.sent'
+                   AND e.actor_kind <> 'human'
+                   AND json_extract(e.payload_json, '$.origin_session') IN (?1, ?1 || '.json')
+                   AND json_extract(e.payload_json, '$.recipient') = ?2
+                   AND json_extract(e.payload_json, '$.kind') IN ('question', 'blocker')
+                   AND json_extract(e.payload_json, '$.unsent') IS NULL
+                   AND json_extract(e.payload_json, '$.auto') IS NULL
+                   AND COALESCE(json_extract(e.payload_json, '$.system'), 0) = 0
+                   AND d.awaiting_reply IS NOT NULL
+                   AND julianday(e.created_at) <= julianday(?3)
+                 LIMIT 2"
             ))?;
-            let mut rows =
-                stmt.query_map(params![session_id, recipient, before], event_from_row)?;
-            rows.next().transpose()
+            let canonical = crate::conversations::canonical_session_id(session_id);
+            let mut rows = stmt.query_map(params![canonical, recipient, before], event_from_row)?;
+            let first = rows.next().transpose()?;
+            Ok(if rows.next().transpose()?.is_some() {
+                None
+            } else {
+                first
+            })
         })
     }
 
@@ -1230,6 +1422,65 @@ mod tests {
             status: AgentStatus::Active,
             capabilities: vec![],
         }
+    }
+
+    #[test]
+    fn withdrawn_question_requires_its_exact_linked_task_to_be_finished() {
+        use super::super::{Task, TaskStatus};
+        use crate::coordination::tasks::HandoffMode;
+        let db = Store::open_in_memory().unwrap();
+        let at = "2026-01-01T00:00:00Z";
+        for id in ["linked", "unrelated"] {
+            let task = Task::dispatched_to(
+                id.into(),
+                format!("session-{id}"),
+                "Pick a format".into(),
+                "Determine the format".into(),
+                vec![],
+                HandoffMode::Resume,
+                "agent",
+                "scout",
+                at.into(),
+            );
+            db.create_task(&task).unwrap();
+        }
+        let q = db
+            .send_direct_message_typed(
+                ("agent", "scout"),
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                "Which format?",
+                "ask",
+                at,
+                None,
+                None,
+                Some("linked"),
+                serde_json::Map::from_iter([("kind".into(), serde_json::json!("question"))]),
+            )
+            .unwrap();
+        let later = "2026-01-01T00:01:00Z";
+        db.move_task(
+            "unrelated",
+            TaskStatus::Cancelled,
+            "no longer needed",
+            later,
+        )
+        .unwrap();
+        let withdraw = |evidence: &str| {
+            db.withdraw_desk_question(
+                "scout",
+                &q.event_id,
+                evidence,
+                "",
+                "Cancelled scope no longer needs a format",
+                later,
+            )
+        };
+        assert!(withdraw("task:unrelated").is_err());
+        assert!(withdraw("task:linked").is_err());
+        db.move_task("linked", TaskStatus::Cancelled, "no longer needed", later)
+            .unwrap();
+        assert_eq!(withdraw("task:linked").unwrap(), "withdrawn");
+        assert!(db.latest_open_desk_question("scout").unwrap().is_none());
     }
 
     #[test]
@@ -1479,6 +1730,36 @@ mod tests {
     }
 
     #[test]
+    fn bounded_read_preserves_first_receipt_and_other_recipients() {
+        let db = Store::open_in_memory().unwrap();
+        db.create_agent(&worker("a")).unwrap();
+        db.create_agent(&worker("b")).unwrap();
+        db.create_agent(&worker("c")).unwrap();
+        let send = |from, to, key| db.send_direct_message(("agent", from), ("agent", to), key, key, "t").unwrap();
+        let first = send("a", "b", "first");
+        let own_outgoing = send("b", "a", "outgoing");
+        let latest = send("a", "b", "latest");
+        let other = send("c", "b", "other-thread");
+
+        db.mark_direct_read_through("agent","b",&first.thread_id,own_outgoing.sequence,&own_outgoing.event_id,"t1").unwrap();
+        db.mark_direct_read_through("agent","b",&first.thread_id,first.sequence,&first.event_id,"t2").unwrap();
+        assert!(db.mark_direct_read_through("agent","b",&first.thread_id,other.sequence,&other.event_id,"t3").is_err());
+        assert!(db.mark_direct_read_through("agent","b",&first.thread_id,latest.sequence+1,&latest.event_id,"t3").is_err());
+        let ids = [first.event_id.clone(),latest.event_id.clone(),own_outgoing.event_id.clone(),other.event_id.clone()];
+        let receipts = db.direct_deliveries(&ids).unwrap();
+        assert_eq!(receipts[&first.event_id].1.as_deref(), Some("t1"));
+        for id in &ids[1..] {
+            assert_eq!(receipts[id].1, None, "{id}");
+        }
+        db.mark_direct_read("agent","b",&first.thread_id,"t4").unwrap();
+        let receipts = db.direct_deliveries(&ids).unwrap();
+        assert_eq!(receipts[&first.event_id].1.as_deref(), Some("t1"));
+        assert_eq!(receipts[&latest.event_id].1.as_deref(), Some("t4"));
+        assert_eq!(receipts[&own_outgoing.event_id].1, None);
+        assert_eq!(receipts[&other.event_id].1, None);
+    }
+
+    #[test]
     fn both_directions_share_one_thread() {
         let db = Store::open_in_memory().unwrap();
         db.create_agent(&worker("a")).unwrap();
@@ -1577,171 +1858,93 @@ mod tests {
     }
 
     #[test]
-    fn human_check_or_thumbs_up_reaction_settles_target_question_only() {
+    fn reactions_are_acknowledgments_and_only_text_settles_the_exact_ask() {
         let db = Store::open_in_memory().unwrap();
         db.create_agent(&worker("a")).unwrap();
-
-        let ask = |key: &str, at: &str| {
-            let mut extra = serde_json::Map::new();
-            extra.insert("kind".into(), serde_json::json!("question"));
+        let human = ("human", LOCAL_HUMAN_ID);
+        let agent = ("agent", "a");
+        let send = |from, to, key, body, fields| {
             db.send_direct_message_typed(
-                ("agent", "a"),
-                ("human", LOCAL_HUMAN_ID),
-                "ship now?",
+                from,
+                to,
+                body,
                 key,
-                at,
+                "2026-01-01T00:00:00Z",
                 None,
                 None,
                 None,
-                extra,
+                fields,
             )
             .unwrap()
         };
-        let react = |target: &str, name: &str, key: &str, at: &str| {
-            let mut extra = serde_json::Map::new();
-            crate::coordination::typed::apply_reply_and_reaction(
-                &mut extra,
-                Some(target),
-                Some(name),
-            );
-            db.send_direct_message_typed(
-                ("human", LOCAL_HUMAN_ID),
-                ("agent", "a"),
-                "",
+        let ask = |key, body, choices: serde_json::Value| {
+            send(
+                agent,
+                human,
                 key,
-                at,
-                None,
-                None,
-                None,
-                extra,
+                body,
+                serde_json::Map::from_iter([
+                    ("kind".into(), serde_json::json!("question")),
+                    ("choices".into(), choices),
+                ]),
             )
-            .unwrap()
         };
-        let awaiting = |event_id: &str| -> Option<String> {
-            db.with_connection(|conn| {
-                conn.query_row(
-                    "SELECT awaiting_reply FROM message_deliveries WHERE event_id = ?1 AND recipient = 'human:local'",
-                    params![event_id],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap()
+        let open = |event: &CoordinationEvent| {
+            db.open_desk_questions("a", None)
+                .unwrap()
+                .iter()
+                .any(|q| q.event_id == event.event_id)
         };
-
-        let q1 = ask("q1", "2026-01-01T00:00:00Z");
-        let q2 = ask("q2", "2026-01-01T00:00:01Z");
-        assert!(awaiting(&q1.event_id).is_some());
-        assert!(awaiting(&q2.event_id).is_some());
-
-        react(
-            &q1.event_id,
-            "question",
-            "r-question",
-            "2026-01-01T00:00:02Z",
+        let open_ended = ask("open", "Which file should I use?", serde_json::Value::Null);
+        let choice = ask("choice", "Pick a color", serde_json::json!(["Red", "Blue"]));
+        let binary = ask(
+            "binary",
+            "Is this the correct file?",
+            serde_json::json!(["Yes", "No"]),
         );
-        assert!(
-            awaiting(&q1.event_id).is_some(),
-            "question reaction must not settle"
-        );
-
-        {
-            let mut extra = serde_json::Map::new();
+        let reply = |target: &CoordinationEvent, key, reaction, body| {
+            let mut fields = serde_json::Map::new();
             crate::coordination::typed::apply_reply_and_reaction(
-                &mut extra,
-                Some(&q1.event_id),
-                Some("check"),
+                &mut fields,
+                Some(&target.event_id),
+                reaction,
             );
-            extra.insert("removed".into(), serde_json::json!(true));
-            db.send_direct_message_typed(
-                ("human", LOCAL_HUMAN_ID),
-                ("agent", "a"),
-                "",
-                "r-removed",
-                "2026-01-01T00:00:02Z",
-                None,
-                None,
-                None,
-                extra,
-            )
-            .unwrap();
+            send(human, agent, key, body, fields)
+        };
+        for (q, key, emoji) in [
+            (&open_ended, "react-open", "check"),
+            (&choice, "react-choice", "👍🏽"),
+            (&binary, "react-binary", "thumbs_up"),
+        ] {
+            let reaction = reply(q, key, Some(emoji), "");
+            assert_eq!(reaction.payload["reply_to"], q.event_id);
+            assert_eq!(reaction.payload["reaction"], emoji);
+            assert!(open(q), "an emoji is not a decision");
         }
-        assert!(
-            awaiting(&q1.event_id).is_some(),
-            "removing a check must not settle"
-        );
 
-        react(&q1.event_id, "eyes", "r-eyes", "2026-01-01T00:00:03Z");
-        assert!(
-            awaiting(&q1.event_id).is_some(),
-            "eyes reaction must not settle"
-        );
+        reply(&binary, "explicit-choice", None, "Yes");
+        assert!(!open(&binary));
+        assert!(open(&open_ended) && open(&choice));
+        reply(&binary, "react-closed", Some("✅"), "");
+        assert!(!open(&binary));
 
-        let check_ev = react(&q1.event_id, "check", "r-check", "2026-01-01T00:00:04Z");
-        assert_eq!(check_ev.payload["reply_to"], q1.event_id);
-        assert_eq!(check_ev.payload["reaction"], "check");
-        assert_eq!(check_ev.payload["kind"], "reaction");
-        assert_eq!(
-            awaiting(&q1.event_id),
-            None,
-            "check clears awaiting_reply for target"
-        );
-        assert!(
-            awaiting(&q2.event_id).is_some(),
-            "other questions stay unsettled"
-        );
-
-        react(&q2.event_id, "thumbs_up", "r-up", "2026-01-01T00:00:05Z");
-        assert_eq!(awaiting(&q2.event_id), None, "thumbs_up also clears target");
-
-        let q3 = ask("q3", "2026-01-01T00:00:05Z");
-        let q4 = ask("q4", "2026-01-01T00:00:05Z");
-        react(&q3.event_id, "👀", "r-eyes-emoji", "2026-01-01T00:00:05Z");
-        assert!(
-            awaiting(&q3.event_id).is_some(),
-            "an eyes emoji must not settle"
-        );
-        react(&q3.event_id, "✅", "r-check-emoji", "2026-01-01T00:00:05Z");
-        assert_eq!(
-            awaiting(&q3.event_id),
-            None,
-            "the check emoji settles like the name"
-        );
-        react(&q4.event_id, "👍🏽", "r-up-emoji", "2026-01-01T00:00:05Z");
-        assert_eq!(
-            awaiting(&q4.event_id),
-            None,
-            "a toned thumbs up settles too"
-        );
-
-        let mut agent_react = serde_json::Map::new();
+        let mut agent_reaction = serde_json::Map::new();
         crate::coordination::typed::apply_reply_and_reaction(
-            &mut agent_react,
-            Some(&q1.event_id),
+            &mut agent_reaction,
+            Some(&binary.event_id),
             Some("eyes"),
         );
         db.mark_direct_read(
             "human",
             LOCAL_HUMAN_ID,
-            &q1.thread_id,
+            &binary.thread_id,
             "2026-01-01T00:00:06Z",
         )
         .unwrap();
-        db.send_direct_message_typed(
-            ("agent", "a"),
-            ("human", LOCAL_HUMAN_ID),
-            "",
-            "agent-react",
-            "2026-01-01T00:00:07Z",
-            None,
-            None,
-            None,
-            agent_react,
-        )
-        .unwrap();
-        let human_threads = db.list_direct_threads("human", LOCAL_HUMAN_ID).unwrap();
+        send(agent, human, "agent-react", "", agent_reaction);
         assert_eq!(
-            human_threads[0].unread, 0,
-            "reactions do not count as unread for human"
+            db.list_direct_threads("human", LOCAL_HUMAN_ID).unwrap()[0].unread,
+            0
         );
     }
 

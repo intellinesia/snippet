@@ -66,18 +66,63 @@ pub fn reserve(db: &Store, agent: &str, id: i64, name: &str, a: &Value) -> Resul
                 _ => ("review_peer", 3),
             }
         }
+        "steer_session" => {
+            // Only the recovery route. In particular, a review cannot change a
+            // profile alone, hand off work, or grant additional shell authority.
+            if a.as_object().is_some_and(|o| o.len() == 4)
+                && a["resume"].as_bool() == Some(true)
+                && ["session_id", "profile", "recovery_event"]
+                    .iter()
+                    .all(|key| !text(key).is_empty())
+            {
+                return Ok(());
+            }
+            return Err(
+                "Review can only resume existing work with profile and one related re event".into(),
+            );
+        }
+        "desk_event_ack" => {
+            for event in crate::coordination_tools::parse_event_ids(
+                a.get("ids").or_else(|| a.get("id")).unwrap_or(&Value::Null),
+            ) {
+                settlement_target(db, agent, &event)?;
+            }
+            return Ok(());
+        }
+        "desk_event_defer" => {
+            // At the ordinary desk cap, defer can start new work through the
+            // overflow policy. A review may only do an ordinary scoped defer.
+            if db.desk_cap_pressure(agent).map_err(|e| e.to_string())? {
+                return Err("Review cannot defer through desk overflow".into());
+            }
+            return Ok(());
+        }
         "file_follow_up_task" => ("review_files", 2),
         "schedule_wake"
             if a["in_seconds"].is_null() && a["in_minutes"].is_null() && a["cancel"].is_null() =>
         {
             return Ok(());
         }
-        "loose_track" if !text("review_id").is_empty() || text("check_in").is_empty() => {
-            return Err("Review follow-ups need a check_in".into());
+        "loose_track"
+            if !text("review_id").is_empty()
+                || (text("check_in").is_empty() == text("deadline_at").is_empty()) =>
+        {
+            return Err("Review follow-ups need either deadline_at or check_in".into());
         }
         "schedule_wake" | "loose_track" => ("review_chases", 3),
-        "progress_report" | "bash" | "change_files" | "view_image" | "view_task_board"
-        | "desk_guide" | "loose_list" | "desk_event_list" | "web_search" | "web_read"
+        "progress_report"
+        | "bash"
+        | "change_files"
+        | "view_image"
+        | "view_task_board"
+        | "desk_guide"
+        | "loose_list"
+        | "desk_event_list"
+        | "web_search"
+        | "web_read"
+        | "desk_questions"
+        | "withdraw_desk_question"
+        | "desk_event_noop"
         | "context_limit" => return Ok(()),
         n if n.starts_with("read_") || n.starts_with("list_") || n.starts_with("inspect_") => {
             return Ok(());
@@ -93,6 +138,16 @@ pub fn reserve(db: &Store, agent: &str, id: i64, name: &str, a: &Value) -> Resul
         ))
     }
 }
+// An ack finishes the question/approval fallback. Review may quietly noop
+// these events, but must never ack them as if a human reply had been routed.
+pub(crate) fn settlement_target(db: &Store, agent: &str, event: &str) -> Result<(), String> {
+    let row = db.get_desk_event(agent, event).map_err(|e| e.to_string())?;
+    if row.is_some_and(|e| crate::coordination::desk_inbox::is_relay_kind(&e.kind)) {
+        return Err("Review cannot acknowledge a pending question or approval; use noop to leave its fallback intact".into());
+    }
+    Ok(())
+}
+
 pub fn plan(ctx: &ToolContext, id: i64, summary: &str) -> Result<ToolResult, ToolError> {
     let agent = desk(ctx).ok_or_else(|| ToolError::msg("desk only"))?;
     let summary = summary.trim();
@@ -197,8 +252,8 @@ mod tests {
         for _ in 0..3 {
             send(json!({"to":"peer"})).unwrap();
         }
-        for _ in 0..2 {
-            reserve(&db, "a", 100, "loose_track", &json!({"check_in":"later"})).unwrap();
+        for schedule in [json!({"deadline_at":"later"}), json!({"check_in":"later"})] {
+            reserve(&db, "a", 100, "loose_track", &schedule).unwrap();
             reserve(&db, "a", 100, "file_follow_up_task", &json!({})).unwrap();
         }
         let reopened = Store::open(dir.path().join("db")).unwrap();
@@ -228,5 +283,211 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn review_registry_reads_resumes_and_settles_only_within_scope() {
+        use crate::coordination::desk_inbox::NewDeskEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("db"))
+            .with_durable_session_id("inbox-review-scout")
+            .with_agent_id("review-scout");
+        let db = ctx.store().unwrap();
+        db.with_connection(|c| {
+            c.execute_batch(
+                "INSERT INTO agent_reflections(agent_id,last_at) VALUES('review-scout',100)",
+            )
+        })
+        .unwrap();
+        let source = crate::harness::DecisionSource {
+            by: "daemon".into(),
+            via: "self_review".into(),
+            human_direction: None,
+        };
+        accept(&ctx, r#"<review review_id="100"/>"#, Some(&source));
+        let tools = crate::session::coordination_tool_registry(None);
+        // Each read is a real registry execution; there is no review read quota.
+        for _ in 0..11 {
+            assert!(
+                tools
+                    .execute(&ctx, "desk_questions", json!({}))
+                    .await
+                    .is_ok()
+            );
+        }
+        let enqueue = |agent: &str, kind: &str| {
+            db.enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: agent.into(),
+                    kind: kind.into(),
+                    summary: "review event".into(),
+                    wake: true,
+                    ..Default::default()
+                },
+                "2026-12-20T10:00:00Z",
+            )
+            .unwrap()
+            .id
+        };
+        let owned = enqueue("review-scout", "task_report");
+        let other = enqueue("review-peer", "task_report");
+        let relay = enqueue("review-scout", "approval");
+        let later = enqueue("review-scout", "self");
+        assert!(
+            tools
+                .execute(&ctx, "desk_event_defer", json!({"id":later,"in_minutes":5}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            db.get_desk_event("review-scout", &later)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert!(
+            tools
+                .execute(&ctx, "desk_event_ack", json!({"ids":[owned,other]}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            db.get_desk_event("review-scout", &owned)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_some()
+        );
+        assert!(
+            db.get_desk_event("review-peer", &other)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert!(
+            tools
+                .execute(&ctx, "desk_event_ack", json!({"id":relay}))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.get_desk_event("review-scout", &relay)
+                .unwrap()
+                .unwrap()
+                .resolved_at
+                .is_none()
+        );
+        assert!(
+            tools
+                .execute(&ctx, "desk_event_noop", json!({"id":relay}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            tools
+                .execute(
+                    &ctx,
+                    "withdraw_desk_question",
+                    json!({
+                        "id":"unknown","evidence":"message:nope","quote":"no","reason":"not needed"
+                    })
+                )
+                .await
+                .is_err()
+        );
+
+        let ask = |agent: &str, key: &str| {
+            db.send_direct_message_typed(
+                ("agent", agent),
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                "Which format should I use?",
+                key,
+                "2026-12-20T10:01:00Z",
+                None,
+                None,
+                None,
+                serde_json::Map::from_iter([("kind".into(), json!("question"))]),
+            )
+            .unwrap()
+        };
+        let obsolete = ask("review-scout", "format-ask");
+        let unrelated = ask("review-peer", "other-desk-ask");
+        let correction = db
+            .send_direct_message_typed(
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                ("agent", "review-scout"),
+                "We no longer need a video.",
+                "format-correction",
+                "2026-12-20T10:02:00Z",
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let close_args = |id: &str| {
+            json!({
+                "id":id, "evidence":format!("message:{}", correction.event_id),
+                "quote":"We no longer need a video.", "reason":"The video was dropped."
+            })
+        };
+        assert!(
+            tools
+                .execute(
+                    &ctx,
+                    "withdraw_desk_question",
+                    close_args(&unrelated.event_id)
+                )
+                .await
+                .is_err()
+        );
+        let result = tools
+            .execute(
+                &ctx,
+                "withdraw_desk_question",
+                close_args(&obsolete.event_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.value["data"]["status"], "withdrawn");
+        assert!(
+            db.latest_open_desk_question("review-scout")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.latest_open_desk_question("review-peer")
+                .unwrap()
+                .is_some()
+        );
+
+        let args = json!({"session_id":"other-session","resume":true,"profile":"some-profile","recovery_event":owned});
+        let within_review = tools
+            .execute(&ctx, "steer_session", args.clone())
+            .await
+            .unwrap_err();
+        assert!(within_review.to_string().contains("unknown session"));
+        for (key, value) in [
+            ("resume", json!(false)),
+            ("recovery_event", json!("")),
+            ("to_agent", json!("other")),
+            ("tool_mode", json!("direct")),
+            ("allow_next_shell", json!(true)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            let err = tools
+                .execute(&ctx, "steer_session", invalid)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Review can only resume existing work")
+            );
+        }
     }
 }

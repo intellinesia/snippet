@@ -303,19 +303,20 @@ fn classifier_questions(with_pending: bool, expecting: bool) -> Value {
     questions
 }
 
+pub(super) const JEV_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+pub(super) fn jev_payload(state: Value, questions: Value) -> Value {
+    json!({"model":"jev-latest","state":state,"questions":questions})
+}
+
 async fn ask_classifier(
     key: &str,
     state: Value,
     with_pending: bool,
     expecting: bool,
 ) -> Result<Verdict, String> {
-    let body = json!({
-        "model": "jev-latest",
-        "state": state,
-        "questions": classifier_questions(with_pending, expecting),
-    });
+    let body = jev_payload(state, classifier_questions(with_pending, expecting));
     let response = classifier_client()
-        .post("https://api.typesafe.ai/v1/systemone")
+        .post(JEV_ENDPOINT)
         .bearer_auth(key)
         .json(&body)
         .send()
@@ -741,11 +742,10 @@ pub(crate) async fn classify(
 ) -> Verdict {
     let id = ids.last().map(String::as_str).unwrap_or("");
     let excluded = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
-    let (key, watcher, phrases, chat_context, policy) = {
+    let (key, phrases, chat_context, policy) = {
         let c = d.config.lock().unwrap();
         (
-            c.typesafe_api_key.clone().filter(|k| !k.trim().is_empty()),
-            c.ambient.watcher.clone(),
+            c.voice_jev_key().map(str::to_owned),
             c.ambient.wake_phrases.clone(),
             c.ambient.watcher_chat_context,
             crate::recording_policy::live_or(&c.recording),
@@ -766,7 +766,7 @@ pub(crate) async fn classify(
             ..Verdict::inherited()
         };
     }
-    let Some(key) = key.filter(|_| watcher == "classifier" || watcher == "jev") else {
+    let Some(key) = key else {
         let mut v = Verdict {
             voice: ready_voice(&voices),
             ..rule(text, &phrases)
@@ -911,11 +911,10 @@ pub(crate) async fn classify_live(
     during_playback: bool,
     user_voice: Option<f64>,
 ) -> Verdict {
-    let (key, watcher, phrases, chat_context, policy) = {
+    let (key, phrases, chat_context, policy) = {
         let c = d.config.lock().unwrap();
         (
-            c.typesafe_api_key.clone().filter(|k| !k.trim().is_empty()),
-            c.ambient.watcher.clone(),
+            c.voice_jev_key().map(str::to_owned),
             c.ambient.wake_phrases.clone(),
             c.ambient.watcher_chat_context,
             crate::recording_policy::live_or(&c.recording),
@@ -935,7 +934,7 @@ pub(crate) async fn classify_live(
             ..Verdict::inherited()
         };
     }
-    let Some(key) = key.filter(|_| watcher == "classifier" || watcher == "jev") else {
+    let Some(key) = key else {
         let mut v = rule(text, &phrases);
         apply_policy(&mut v, text, &phrases, &policy, now_ms);
         return v;

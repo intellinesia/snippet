@@ -26,6 +26,23 @@ use crate::tools::{Tool, ToolContext, ToolError, ToolResult, coding_tools};
 pub type ModelFactory =
     Arc<dyn Fn(Option<&str>, Option<String>) -> Result<Box<dyn AgentModel>, String> + Send + Sync>;
 
+pub(crate) const PARENT_INTERRUPT_REASON: &str =
+    "interrupted with its parent; revalidate scope before resuming";
+
+/// Brief prefix for a lane the runtime itself is resuming after a process stop.
+/// Unlike a follow-up written by the parent, this continuation carries no fresh
+/// evidence that the old orders are still wanted.
+pub(crate) fn interrupted_resume_brief(handoff: &str) -> String {
+    let notice = crate::envelope::Envelope::new("scope_revalidation")
+        .attr("kind", "restart_resume")
+        .child(
+            "note",
+            "This lane is resuming after its parent process stopped. Before changing files or doing anything externally visible or irreversible, confirm with the parent that this work is still in current scope: use `message_parent` with `wait: true` and ask exactly that. If the parent says the work is no longer wanted, finish with `terminate_loop` and report that no further action was taken. If the tool reports no answer, its generic carry-on note does not authorize this work: confine yourself to inspection and report the uncertainty instead of changing files.",
+        )
+        .render();
+    format!("{notice}\n\n{handoff}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LaneStatus {
@@ -302,6 +319,15 @@ impl Drop for LiveLane {
             LIVE_LANES.lock().unwrap().remove(key);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_lane(session_id: &str, lane_id: &str) -> (impl Drop, Arc<LaneMailbox>) {
+    let mailbox = Arc::new(LaneMailbox::default());
+    (
+        LiveLane::register(Some(session_id), lane_id, &mailbox),
+        mailbox,
+    )
 }
 
 const PARENT_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -912,13 +938,40 @@ impl LaneManager {
                 record.status
             ));
         }
+        // A finished lane can be followed up under the same id, leaving its old
+        // handle ahead of the live one. Abort every matching handle: stopping only
+        // the first can mark the record cancelled while the relaunched lane runs on.
         for (id, handle) in &self.handles {
             if id == lane_id {
                 handle.abort();
-                break;
             }
         }
         cancel_record(record, reason)
+    }
+
+    pub fn cancel_running(&mut self, reason: &str) -> Vec<LaneResult> {
+        let ids: Vec<String> = self
+            .records
+            .iter()
+            .filter(|r| r.status == LaneStatus::Running)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for id in ids {
+            let Ok(title) = self.cancel(&id, reason) else {
+                continue;
+            };
+            cancelled.push(LaneResult {
+                id,
+                title,
+                status: LaneStatus::Cancelled,
+                summary: None,
+                report: None,
+                error: Some(format!("cancelled by parent: {reason}")),
+                structured: None,
+            });
+        }
+        cancelled
     }
 
     /// Start a new lane copying brief, paths, access, profile, and agent from a
@@ -1117,6 +1170,7 @@ impl LaneManager {
                 .unwrap_or_else(|| {
                     "Continue the delegated task from the saved lane state.".to_string()
                 });
+            let handoff = interrupted_resume_brief(&handoff);
             self.launch(&id, &title, &handoff, true, read_only, agent, profile);
         }
     }
@@ -1359,7 +1413,7 @@ pub(crate) fn lane_tool_registry(
     tools
 }
 
-pub const WORK_TOOL_BUDGET_BYTES: usize = 26_624;
+pub const WORK_TOOL_BUDGET_BYTES: usize = 26_650;
 pub const LEAD_TOOL_BUDGET_BYTES: usize = 31_900;
 pub const DESK_TOOL_BUDGET_BYTES: usize = 13_900;
 pub const LANE_TOOL_BUDGET_BYTES: usize = 10_500;
@@ -2972,6 +3026,219 @@ Open: docs pending
         );
         assert_eq!(rec.activity.as_deref(), Some("stopped by the user"));
         assert!(cancel_record(&mut rec, "again").is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_resumed_lane_brief_requires_parent_scope_revalidation() {
+        use crate::llm::{GeneratedToolCall, HarnessMessage, ModelOutput};
+
+        struct CaptureModel {
+            seen: mpsc::UnboundedSender<Vec<String>>,
+            output: Option<ModelOutput>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentModel for CaptureModel {
+            async fn generate(
+                &mut self,
+                messages: &[HarnessMessage],
+                _tools: &[NativeToolDefinition],
+                _force_tool: bool,
+                _sink: Option<crate::llm::StreamHandle>,
+            ) -> Result<ModelOutput, ToolError> {
+                let user_text = messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        HarnessMessage::User { content, .. } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let _ = self.seen.send(user_text);
+                Ok(self.output.take().unwrap_or_else(|| ModelOutput {
+                    calls: vec![GeneratedToolCall {
+                        tool_name: "terminate_loop".into(),
+                        arguments: serde_json::json!({ "summary": "done" }),
+                        id: Some("capture".into()),
+                        origin_model: None,
+                        signature: None,
+                    }],
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane_root = dir.path().join("lanes");
+        std::fs::create_dir_all(&lane_root).unwrap();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<Vec<String>>();
+        let factory: ModelFactory = Arc::new(move |_, _| {
+            Ok(Box::new(CaptureModel {
+                seen: seen_tx.clone(),
+                output: None,
+            }))
+        });
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let mut record = test_record();
+        record.id = "lane-resume".into();
+        record.handoff = Some("continue the Mac fix".into());
+        let mut mgr = LaneManager::new(
+            Some(factory),
+            dir.path().to_path_buf(),
+            lane_root,
+            result_tx,
+            progress_tx,
+            None,
+        )
+        .with_records(vec![record]);
+
+        mgr.resume_interrupted();
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("lane model called")
+            .expect("lane model input captured");
+        let brief = seen
+            .iter()
+            .find(|text| text.contains("continue the Mac fix"))
+            .expect("resumed brief reached the lane");
+        assert!(brief.contains("<scope_revalidation"), "{brief}");
+        assert!(brief.contains("message_parent"), "{brief}");
+        assert!(brief.contains("wait: true"), "{brief}");
+        assert!(brief.contains("still in current scope"), "{brief}");
+        assert!(brief.contains("generic carry-on note does not authorize"), "{brief}");
+
+        drop(mgr);
+    }
+
+    #[test]
+    fn cancel_running_marks_only_active_lanes_for_scope_revalidation() {
+        let root = std::env::temp_dir();
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let mut running = test_record();
+        running.id = "lane-running".into();
+        let mut completed = test_record();
+        completed.id = "lane-complete".into();
+        completed.status = LaneStatus::Completed;
+        completed.started_at = Utc::now().to_rfc3339();
+        completed.finished_at = Some(Utc::now().to_rfc3339());
+        let mut mgr = LaneManager::new(None, root.clone(), root, result_tx, progress_tx, None)
+            .with_records(vec![running, completed]);
+
+        let cancelled =
+            mgr.cancel_running("interrupted with its parent; revalidate scope before resuming");
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].id, "lane-running");
+        assert_eq!(cancelled[0].status, LaneStatus::Cancelled);
+        let running = mgr
+            .records()
+            .iter()
+            .find(|r| r.id == "lane-running")
+            .unwrap();
+        assert_eq!(running.status, LaneStatus::Cancelled);
+        assert!(
+            running
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("revalidate scope before resuming")),
+            "{:?}",
+            running.error
+        );
+        let completed = mgr
+            .records()
+            .iter()
+            .find(|r| r.id == "lane-complete")
+            .unwrap();
+        assert_eq!(completed.status, LaneStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_stale_and_live_handles_for_a_relaunched_lane() {
+        use crate::llm::{HarnessMessage, ModelOutput};
+
+        struct PendingModel {
+            started: mpsc::UnboundedSender<()>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentModel for PendingModel {
+            async fn generate(
+                &mut self,
+                _messages: &[HarnessMessage],
+                _tools: &[NativeToolDefinition],
+                _force_tool: bool,
+                _sink: Option<crate::llm::StreamHandle>,
+            ) -> Result<ModelOutput, ToolError> {
+                let _ = self.started.send(());
+                std::future::pending::<Result<ModelOutput, ToolError>>().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane_root = dir.path().join("lanes");
+        std::fs::create_dir_all(&lane_root).unwrap();
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+        let factory: ModelFactory = Arc::new(move |_, _| {
+            Ok(Box::new(PendingModel {
+                started: started_tx.clone(),
+            }))
+        });
+        let mut mgr = LaneManager::new(
+            Some(factory),
+            dir.path().to_path_buf(),
+            lane_root,
+            result_tx,
+            progress_tx,
+            None,
+        );
+        let lane_id = mgr.spawn("audit", "watch the workspace", true, None, None).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("first lane reaches its live model call")
+            .unwrap();
+        mgr.cancel(&lane_id, "first cancellation").unwrap();
+
+        mgr.follow_up(&lane_id, "continue after revalidation", None)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("follow-up relaunches a live model call")
+            .unwrap();
+        assert_eq!(
+            mgr.handles
+                .iter()
+                .filter(|(id, _)| id == &lane_id)
+                .count(),
+            2,
+            "the relaunch leaves the stale handle ahead of the live one"
+        );
+
+        mgr.cancel(&lane_id, "scope changed").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if mgr
+                    .handles
+                    .iter()
+                    .filter(|(id, _)| id == &lane_id)
+                    .all(|(_, handle)| handle.is_finished())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancellation must reach the live handle behind a stale duplicate");
+        assert_eq!(
+            mgr.records()
+                .iter()
+                .find(|r| r.id == lane_id)
+                .unwrap()
+                .status,
+            LaneStatus::Cancelled
+        );
     }
 
     #[tokio::test]

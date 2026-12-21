@@ -76,6 +76,7 @@ fn item_json(store: &Store, item: &OpenThread, task: Option<&Task>) -> Value {
                 let detail = report.unwrap_or_else(|| match task.blocked_reason.as_ref() {
                     Some(BlockedReason::Limit {
                         resets_at: Some(at),
+                        ..
                     }) if *at > chrono::Utc::now().timestamp() => {
                         "Waiting for the usage limit to reset".into()
                     }
@@ -108,12 +109,7 @@ fn single_item_json(store: &Store, item: &OpenThread) -> Value {
 }
 
 pub(super) fn emit_open_thread_event(item: &OpenThread) {
-    crate::session::emit_device_event(json!({
-        "kind": "open_thread",
-        "id": item.id,
-        "version": item.version,
-        "cycle": item.cycle,
-    }));
+    item.emit_update();
 }
 
 async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) -> Response {

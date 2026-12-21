@@ -3393,6 +3393,7 @@ impl CodingHarness {
                             }
                             self.record_outdated_question(&mut state, &by, &via);
                             state.pending_question = None;
+                            super::events::cancel_lanes_for_interrupt(&mut state, &mut lanes);
                             if let Some(s) = sink.as_ref() {
                                 StreamBuffer::clear(s);
                             }
@@ -3598,9 +3599,22 @@ impl CodingHarness {
                                 }
                                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
                                     let code = info.and_then(|i| i.get("errorCode")).and_then(Value::as_str);
-                                    match crate::routing::classify(Some(429), code, false, "") {
+                                    let resets_at = info
+                                        .and_then(|i| i.get("resetsAt"))
+                                        .and_then(Value::as_i64);
+                                    match crate::routing::classify_with_reset(
+                                        Some(429), code, false, "", resets_at,
+                                    ) {
                                         crate::routing::ErrorClass::Billing => error_class = Some(crate::routing::ErrorClass::Billing),
-                                        _ => account_limit = Some(info.and_then(|i| i.get("resetsAt")).and_then(Value::as_i64).unwrap_or(0)),
+                                        crate::routing::ErrorClass::Limit => {
+                                            if resets_at.is_some_and(|at| at > 0)
+                                                && error_class == Some(crate::routing::ErrorClass::Billing)
+                                            {
+                                                error_class = None;
+                                            }
+                                            account_limit = Some(resets_at.unwrap_or(0));
+                                        }
+                                        class => error_class = Some(class),
                                     }
                                 }
                             }
@@ -3608,7 +3622,13 @@ impl CodingHarness {
                                 && event.get("type").and_then(Value::as_str) == Some("assistant")
                                 && let Some(code) = event.get("error").and_then(Value::as_str)
                                 && let class @ (crate::routing::ErrorClass::Billing | crate::routing::ErrorClass::Auth) =
-                                    crate::routing::classify(None, Some(code), false, "")
+                                    crate::routing::classify_with_reset(
+                                        None,
+                                        Some(code),
+                                        false,
+                                        "",
+                                        account_limit.filter(|at| *at > 0),
+                                    )
                             {
                                 error_class = Some(class);
                             }
@@ -3624,7 +3644,14 @@ impl CodingHarness {
                                 && let Some(status) = event.get("api_error_status").and_then(Value::as_u64)
                             {
                                 let code = event.get("error").and_then(Value::as_str);
-                                match crate::routing::classify(Some(status as u16), code, false, "") {
+                                let reset_hint = account_limit.filter(|at| *at > 0);
+                                match crate::routing::classify_with_reset(
+                                    Some(status as u16),
+                                    code,
+                                    false,
+                                    "",
+                                    reset_hint,
+                                ) {
                                     crate::routing::ErrorClass::Limit if account_limit.is_none() => account_limit = Some(0),
                                     crate::routing::ErrorClass::Limit => {}
                                     class => error_class = Some(class),

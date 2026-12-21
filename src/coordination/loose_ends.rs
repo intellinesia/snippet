@@ -20,6 +20,12 @@ pub struct OpenThread {
     pub thread_id: Option<String>,
     pub state: String,
     pub next_check_at: String,
+    /// Owner check by this instant, not the time at which work may start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<String>,
+    /// An explicit wait, unlike a deadline or the scheduler's mutable watchdog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
     pub checks: u32,
     pub chases: u32,
     pub task_id: Option<String>,
@@ -47,6 +53,15 @@ pub struct OpenThread {
     pub selected_artifact: Option<serde_json::Value>,
     #[serde(default)]
     pub task_fulfills: bool,
+}
+
+impl OpenThread {
+    /// Clients refetch through their existing, scoped HTTP route.
+    pub(crate) fn emit_update(&self) {
+        crate::session::emit_device_event(serde_json::json!({
+            "kind": "open_thread", "id": self.id, "version": self.version, "cycle": self.cycle,
+        }));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,9 +112,11 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenThread> {
             .get::<_, Option<String>>(29)?
             .and_then(|v| serde_json::from_str(&v).ok()),
         task_fulfills: r.get(30)?,
+        deadline_at: r.get(31)?,
+        not_before: r.get(32)?,
     })
 }
-pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at,require_artifact_delivery,CASE WHEN json_extract(selected_artifact_json,'$.cycle')=cycle AND json_extract(selected_artifact_json,'$.owner')=owner THEN json_extract(selected_artifact_json,'$.output') END,task_fulfills FROM open_threads";
+pub(crate) const SELECT: &str = "SELECT id,owner,title,origin_message,thread_id,state,next_check_at,checks,chases,task_id,version,cycle,phase,snoozes,check_event,check_inbox_id,check_version,asked_message,chase_due_at,action_requested,settled_via,settled_link,completion_note,queued_at,asked_at,reply_message,park_reason,next_attempt_at,require_artifact_delivery,CASE WHEN json_extract(selected_artifact_json,'$.cycle')=cycle AND json_extract(selected_artifact_json,'$.owner')=owner THEN json_extract(selected_artifact_json,'$.output') END,task_fulfills,deadline_at,not_before FROM open_threads";
 
 fn retire_open_thread_check_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -123,6 +140,9 @@ fn refresh_open_thread_check_tx(
     title: Option<&str>,
     now: &str,
 ) -> rusqlite::Result<()> {
+    if old.phase != "checking" {
+        return Ok(());
+    }
     let Some(check_id) = old.check_inbox_id.as_deref() else {
         return Ok(());
     };
@@ -162,7 +182,7 @@ pub(crate) struct OpenThreadReplyBinding {
 
 /// Bind an eligible human reply to exactly one live ask, inside the caller's
 /// desk-inbox transaction. The transition is deliberately narrow: the user has
-/// replied, not chosen Do/Later/Drop, so the owner gets a fresh check in 12h
+/// replied, not chosen Do/Later/Drop, so the owner gets a fresh check within 12h or by its deadline
 /// and no textual decision is inferred.
 pub(crate) fn bind_open_thread_reply_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -223,7 +243,7 @@ pub(crate) fn bind_open_thread_reply_tx(
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let new_version = item.version + 1;
     let changed = tx.execute(
-        "UPDATE open_threads SET state='open',phase='scheduled',next_check_at=?2,reply_message=?3,
+        "UPDATE open_threads SET state='open',phase='scheduled',next_check_at=CASE WHEN deadline_at IS NULL THEN ?2 ELSE min(?2,max(deadline_at,?5)) END,not_before=NULL,reply_message=?3,
            asked_message=NULL,asked_at=NULL,chase_due_at=NULL,queued_at=NULL,next_attempt_at=NULL,park_reason=NULL,
            version=?4,updated_at=?5
          WHERE id=?1 AND version=?6 AND state='asked' AND asked_message=?7 AND kind='thread'",
@@ -274,14 +294,60 @@ enum LinkedTaskOutcome {
     },
 }
 
+struct LinkedTaskState<'a> {
+    status: &'a str,
+    result_json: Option<&'a str>,
+    scope: &'a str,
+}
+
+/// Scope text fulfilment reconciliation checks before letting a linked task close
+/// a user-visible thread. This intentionally mirrors the scope-changing ledger
+/// fields: constraints recorded as decisions are just as binding as the brief.
+const LINKED_TASK_SCOPE_SQL: &str = concat!(
+    "t.description || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.brief'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.audience'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.definition_of_good'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.deliverables'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.open_questions'),'') || char(10) || ",
+    "COALESCE(json_extract(ts.state_json,'$.decisions'),'')"
+);
+
+const LANDING_ACTIONS: &str = r"push(?:ing|ed)?|merge(?:ing|d)?|deploy(?:ing|ed|ment)?|land(?:ing|ed)?|ship(?:ping|ped)?|release(?:ing|d)?|publish(?:ing|ed)?|restart(?:ing|ed)?|production|shared[- ]main";
+
+fn scope_prohibits_landing(scope: &str) -> bool {
+    static NEGATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)\b(?:do(?:es|did)?\s+not|don['’]t|cannot|can['’]t|never|must\s+not|shall\s+not|should\s+not|may\s+not|will\s+not|won['’]t|not\s+(?:allowed|permitted|authorized)\s+to|refrain\s+from|without|no)\b[^.!?\n;]{{0,160}}\b(?:{})\b",
+            LANDING_ACTIONS
+        ))
+        .expect("valid landing restriction regex")
+    });
+    static EXPLICIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)\b(?:prohibit(?:s|ed)?|forbid(?:s|den)?)\b[^.!?\n;]{{0,120}}\b(?:{})\b|\b(?:{})\b[^.!?\n;]{{0,80}}\b(?:is\s+|are\s+|was\s+|were\s+)?(?:prohibited|forbidden|not\s+allowed|off[- ]limits)\b",
+            LANDING_ACTIONS, LANDING_ACTIONS
+        ))
+        .expect("valid explicit prohibition regex")
+    });
+    static PASSIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\bnot\s+(?:be\s+)?(?:pushed|merged|deployed|landed|shipped|released|published|restarted)\b",
+        )
+        .expect("valid passive landing restriction regex")
+    });
+    let scope = scope.replace('’', "'");
+    NEGATED.is_match(&scope) || EXPLICIT.is_match(&scope) || PASSIVE.is_match(&scope)
+}
+
 fn linked_task_outcome(
     item: &OpenThread,
     task_id: &str,
     fulfills: bool,
-    task: Option<(&str, Option<&str>)>,
+    task: Option<LinkedTaskState<'_>>,
     fallback_summary: &str,
 ) -> LinkedTaskOutcome {
-    let Some((status, result_json)) = task else {
+    let Some(task) = task else {
         return LinkedTaskOutcome::Return {
             note: format!(
                 "Open Thread {} returned to you because linked task {} is missing.",
@@ -290,7 +356,8 @@ fn linked_task_outcome(
             action: "task_missing",
         };
     };
-    let summary = result_json.and_then(|raw| {
+    let status = task.status;
+    let summary = task.result_json.and_then(|raw| {
         serde_json::from_str::<serde_json::Value>(raw).ok()?["summary"]
             .as_str()
             .map(str::to_string)
@@ -302,6 +369,15 @@ fn linked_task_outcome(
                 item.id
             ),
             action: "artifact_delivery_pending",
+        },
+        "done" if fulfills && scope_prohibits_landing(task.scope) => LinkedTaskOutcome::Return {
+            note: format!(
+                "Linked task {} finished: {}. Its scope prohibits push, merge, deploy or production edits, so that report alone cannot fulfil Open Thread {}. It stays open awaiting landing, owner authorization, or explicit review.",
+                task_id,
+                summary.as_deref().unwrap_or(fallback_summary),
+                item.id
+            ),
+            action: "landing_pending",
         },
         "done" if fulfills => LinkedTaskOutcome::Close {
             note: format!(
@@ -361,6 +437,24 @@ fn insert_open_thread_note_tx(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum InitialCheck {
+    Deadline,
+    LegacyCheck,
+}
+impl InitialCheck {
+    fn hold(self, at: Option<&str>) -> Option<&str> {
+        matches!(self, Self::LegacyCheck).then_some(at).flatten()
+    }
+
+    fn hash_part(self, at: Option<&str>) -> String {
+        match (self, at) {
+            (Self::Deadline, Some(at)) => format!("deadline:{at}"),
+            (_, at) => at.unwrap_or_default().to_owned(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn track_open_thread_origin_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -371,6 +465,7 @@ fn track_open_thread_origin_tx(
     request_key: &str,
     now: &str,
     check_in: Option<&str>,
+    timing: InitialCheck,
 ) -> rusqlite::Result<OpenThread> {
     let id = format!("le-{}", Uuid::new_v4());
     let default_due = (DateTime::parse_from_rfc3339(now)
@@ -423,7 +518,7 @@ fn track_open_thread_origin_tx(
                 title.trim(),
                 detail.unwrap_or(""),
                 message_id,
-                check_in.unwrap_or("")
+                timing.hash_part(check_in)
             )
             .as_bytes(),
         )
@@ -456,10 +551,12 @@ fn track_open_thread_origin_tx(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let due = check_in.unwrap_or(&default_due);
-    let initial_snoozes = i64::from(check_in.is_some());
+    let hold = timing.hold(check_in);
+    let deadline = hold.is_none().then_some(due);
+    let initial_snoozes = i64::from(hold.is_some());
     tx.execute(
-        "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10)",
-        params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now, crate::review_limits::source()],
+        "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source,deadline_at,not_before) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10,?11,?12)",
+        params![id, owner, title.trim(), detail, message_id, thread, due, initial_snoozes, now, crate::review_limits::source(), deadline, hold],
     )?;
     tx.execute(
         "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
@@ -641,7 +738,7 @@ impl Store {
                 payload_version: 1,
                 payload: if event_type == "group_message" {
                     serde_json::json!({"body": body, "artifact": artifact, "from_kind":"agent",
-                        "from_id": owner, "mentions": [], "in_reply_to": origin})
+                        "from_id": owner, "mentions": [], "in_reply_to": origin, "reply_stage": "answer"})
                 } else {
                     serde_json::json!({"body": body, "artifact": artifact,
                         "recipient": super::direct::actor_ref("human", human), "kind":"result",
@@ -659,6 +756,15 @@ impl Store {
                 || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
             {
                 return Err(invalid());
+            }
+            // This is an exact final result, not a new request. Commit its
+            // claim alongside the artifact; retries repair the same card and
+            // a failed/rolled-back share can never silence the original ask.
+            if event_type == "group_message" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO group_replies(post_event_id,agent_id,reply_event_id,claimed_at)
+                     VALUES(?1,?2,?3,?4)", params![origin, owner, saved.event_id, now],
+                )?;
             }
             if replay {
                 if item.settled_link.as_deref() != Some(&saved.event_id) {
@@ -748,6 +854,55 @@ impl Store {
         key: &str,
         check_in: Option<&str>,
     ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_timed(
+            owner,
+            title,
+            detail,
+            origin,
+            thread,
+            now,
+            key,
+            check_in,
+            InitialCheck::LegacyCheck,
+        )
+    }
+
+    pub fn track_open_thread_with_deadline(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        origin: Option<&str>,
+        thread: Option<&str>,
+        now: &str,
+        key: &str,
+        check_in: Option<&str>,
+    ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_timed(
+            owner,
+            title,
+            detail,
+            origin,
+            thread,
+            now,
+            key,
+            check_in,
+            InitialCheck::Deadline,
+        )
+    }
+
+    fn track_open_thread_timed(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        origin: Option<&str>,
+        thread: Option<&str>,
+        now: &str,
+        key: &str,
+        check_in: Option<&str>,
+        timing: InitialCheck,
+    ) -> Result<OpenThread, StoreError> {
         let now = norm(now)?;
         let check_in = check_in.map(norm).transpose()?;
         if title.trim().is_empty() || owner.trim().is_empty() || key.trim().is_empty() {
@@ -771,7 +926,7 @@ impl Store {
                         title.trim(),
                         detail.unwrap_or(""),
                         origin.unwrap_or(""),
-                        check_in.as_deref().unwrap_or("")
+                        timing.hash_part(check_in.as_deref())
                     )
                     .as_bytes(),
                 )
@@ -814,10 +969,12 @@ impl Store {
                 }
             }
             let due = check_in.clone().unwrap_or(default_due);
-            let initial_snoozes = i64::from(check_in.is_some());
+            let hold = timing.hold(check_in.as_deref());
+            let deadline = hold.is_none().then_some(due.as_str());
+            let initial_snoozes = i64::from(hold.is_some());
             tx.execute(
-                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10)",
-                params![id, owner, title.trim(), detail, origin, thread, due, initial_snoozes, now, crate::review_limits::source()],
+                "INSERT INTO open_threads(id,owner,title,detail,origin_message,thread_id,state,next_check_at,snoozes,created_at,updated_at,source,deadline_at,not_before) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,?9,?9,?10,?11,?12)",
+                params![id, owner, title.trim(), detail, origin, thread, due, initial_snoozes, now, crate::review_limits::source(), deadline, hold],
             )?;
             tx.execute(
                 "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key,payload_hash) VALUES(?1,1,1,?2,'track',?3,?4,?5)",
@@ -954,6 +1111,14 @@ impl Store {
             if state == Some("done") && old.require_artifact_delivery {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "This request stays open until present.share records the artifact delivery".into(),
+                ));
+            }
+            if state == Some("done") && old.state == "tasked" && old.task_fulfills
+                && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='done')",
+                    params![old.task_id], |r| r.get::<_,bool>(0))?
+            {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "The fulfilling task must finish with any required review before closing this follow-up".into(),
                 ));
             }
             if state == Some("done") && !matches!(old.state.as_str(), "open" | "asked" | "tasked") {
@@ -1106,6 +1271,57 @@ impl Store {
         check_in: Option<&str>,
         require_artifact_delivery: bool,
     ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_origin_timed(
+            owner,
+            title,
+            detail,
+            message_id,
+            request_key,
+            now,
+            check_in,
+            require_artifact_delivery,
+            InitialCheck::LegacyCheck,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_open_thread_origin_with_deadline(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        message_id: &str,
+        request_key: &str,
+        now: &str,
+        check_in: Option<&str>,
+        require_artifact_delivery: bool,
+    ) -> Result<OpenThread, StoreError> {
+        self.track_open_thread_origin_timed(
+            owner,
+            title,
+            detail,
+            message_id,
+            request_key,
+            now,
+            check_in,
+            require_artifact_delivery,
+            InitialCheck::Deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track_open_thread_origin_timed(
+        &self,
+        owner: &str,
+        title: &str,
+        detail: Option<&str>,
+        message_id: &str,
+        request_key: &str,
+        now: &str,
+        check_in: Option<&str>,
+        require_artifact_delivery: bool,
+        timing: InitialCheck,
+    ) -> Result<OpenThread, StoreError> {
         let now = norm(now)?;
         let check_in = check_in.map(norm).transpose()?;
         if title.trim().is_empty() || owner.trim().is_empty() || request_key.trim().is_empty() {
@@ -1124,6 +1340,7 @@ impl Store {
                 request_key,
                 &now,
                 check_in.as_deref(),
+                timing,
             )?;
             let item = if require_artifact_delivery && !item.require_artifact_delivery {
                 if !matches!(item.state.as_str(), "open" | "asked" | "tasked")
@@ -1307,7 +1524,7 @@ impl Store {
                 "owner, review_id and at least one id are required".into(),
             ));
         }
-        let outcomes: Result<Vec<LooseReviewOutcome>, StoreError> = self.with_connection(|c| {
+        let outcomes: Result<_, StoreError> = self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
             let review: Option<(String, String, Option<String>)> = tx
                 .query_row(
@@ -1361,6 +1578,7 @@ impl Store {
             }
 
             let mut outcomes = Vec::new();
+            let mut created = Vec::new();
             for message_id in unique {
                 let existing: Option<(String, String)> = tx
                     .query_row(
@@ -1408,13 +1626,17 @@ impl Store {
                     &request_key,
                     &now,
                     None,
+                    InitialCheck::Deadline,
                 ) {
-                    Ok(item) => outcomes.push(LooseReviewOutcome {
-                        id: message_id,
-                        status: "tracked".into(),
-                        open_thread_id: Some(item.id),
-                        reason: None,
-                    }),
+                    Ok(item) => {
+                        outcomes.push(LooseReviewOutcome {
+                            id: message_id,
+                            status: "tracked".into(),
+                            open_thread_id: Some(item.id.clone()),
+                            reason: None,
+                        });
+                        created.push(item);
+                    }
                     Err(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
                         outcomes.push(LooseReviewOutcome {
                             id: message_id,
@@ -1435,9 +1657,14 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             tx.commit()?;
-            Ok(outcomes)
+            Ok((outcomes, created))
         });
-        outcomes.map_err(|error| match error {
+        outcomes.map(|(outcomes, created)| {
+            for item in created {
+                item.emit_update();
+            }
+            outcomes
+        }).map_err(|error| match error {
             StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
                 "review is unknown, belongs to another desk, is already settled, or ids were not offered".into(),
             ),
@@ -1484,6 +1711,9 @@ impl Store {
             let id=event.payload.as_ref().and_then(|p|p.get("open_thread_id")).and_then(serde_json::Value::as_str).unwrap_or("");
             let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND version=?2 AND state='open' AND phase IN ('scheduled','action_requested') AND kind='thread'"),params![id,version],row).optional()?;
             let Some(old)=old else { tx.commit()?; return Ok(false) };
+            let watchdog = old.deadline_at.as_deref()
+                .filter(|at| now.as_str() < *at && *at < deadline.as_str())
+                .unwrap_or(deadline.as_str());
             let ordinal=old.checks+1;
             let source=format!("loose:{}:{}:{}",old.id,old.cycle,ordinal);
             let inbox_id=format!("de-{}",Uuid::new_v4());
@@ -1492,7 +1722,7 @@ impl Store {
             payload["version"]=serde_json::json!(old.version+1);
             payload["check"]=serde_json::json!(ordinal);
             tx.execute("INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,?7,1,?8,?8,0)",params![inbox_id,old.owner,old.thread_id,source,event.summary,payload.to_string(),event.deadline_at,now])?;
-            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase IN ('scheduled','action_requested') AND kind='thread'",params![id,ordinal,source,inbox_id,old.version+1,deadline,now,old.version])?;
+            let changed=tx.execute("UPDATE open_threads SET phase='checking',checks=?2,check_event=?3,check_inbox_id=?4,check_version=?5,next_check_at=?6,deadline_checked_at=CASE WHEN deadline_at <= ?7 THEN coalesce(deadline_checked_at,?7) ELSE deadline_checked_at END,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND state='open' AND phase IN ('scheduled','action_requested') AND kind='thread'",params![id,ordinal,source,inbox_id,old.version+1,watchdog,now,old.version])?;
             if changed!=1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
             tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,'system','check_issued',?4,?5)",params![id,old.version+1,old.cycle,now,format!("check:{id}:{}:{ordinal}",old.cycle)])?;
             tx.commit()?;
@@ -1501,7 +1731,63 @@ impl Store {
     }
     pub fn due_open_threads(&self, now: &str, limit: usize) -> Result<Vec<OpenThread>, StoreError> {
         let now = norm(now)?;
-        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1) OR (phase='checking' AND next_check_at<=?1 AND (check_event IS NOT NULL OR (check_inbox_id IS NULL AND check_version IS NULL)))) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
+        self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1 AND (not_before IS NULL OR not_before<=?1)) OR (phase='checking' AND next_check_at<=?1 AND (check_event IS NOT NULL OR (check_inbox_id IS NULL AND check_version IS NULL)))) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
+    }
+    /// Task reconciliation owns progress and completion. At the deadline, let
+    /// the owning desk look once, without making a task, a human ask or a chase.
+    pub(crate) fn check_linked_open_thread_deadlines(
+        &self,
+        now: &str,
+        limit: usize,
+    ) -> Result<Vec<OpenThread>, StoreError> {
+        let now = norm(now)?;
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut items = {
+                let mut q = tx.prepare(&format!(
+                    "{SELECT} INDEXED BY open_threads_link_deadline WHERE kind='thread' AND state='tasked' AND deadline_at IS NOT NULL
+                       AND deadline_at<=?1 AND deadline_checked_at IS NULL
+                       AND (not_before IS NULL OR not_before<=?1)
+                       AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=open_threads.task_id
+                                   AND t.status NOT IN ('done','failed','cancelled'))
+                     ORDER BY deadline_at,id LIMIT ?2"
+                ))?;
+                q.query_map(params![now, limit.min(100) as i64], row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for item in &mut items {
+                let id = format!("de-{}", Uuid::new_v4());
+                let source = format!("loose-deadline:{}:{}", item.id, item.cycle);
+                let version = item.version + 1;
+                let payload = serde_json::json!({
+                    "open_thread_id": item.id, "task_id": item.task_id,
+                    "deadline_at": item.deadline_at, "cycle": item.cycle, "version": version,
+                });
+                let summary = format!(
+                    "Check the linked task for ‘{}’. Its follow-up deadline has arrived. Keep any required review open; only contact the user if there is a new decision for them.",
+                    item.title
+                );
+                tx.execute(
+                    "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,wake,created_at,updated_at)
+                     VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,1,?7,?7)",
+                    params![id, item.owner, item.thread_id, source, summary, payload.to_string(), now],
+                )?;
+                tx.execute(
+                    "UPDATE open_threads SET deadline_checked_at=?3,check_inbox_id=?4,version=?5,updated_at=?3
+                     WHERE id=?1 AND version=?2 AND state='tasked' AND deadline_checked_at IS NULL",
+                    params![item.id, item.version, now, id, version],
+                )?;
+                tx.execute(
+                    "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
+                     VALUES(?1,?2,?3,'system','linked_deadline_check',?4,?5)",
+                    params![item.id, version, item.cycle, now, source],
+                )?;
+                item.version = version;
+                item.check_inbox_id = Some(id);
+            }
+            tx.commit()?;
+            Ok(items)
+        })
     }
     #[cfg(test)]
     pub fn reconcile_open_thread_tasks(
@@ -1549,18 +1835,26 @@ impl Store {
                     tx.commit()?;
                     return Ok(None);
                 };
-                let task_row: Option<(String, Option<String>)> = tx
+                let scope_query = format!(
+                    "SELECT t.status,t.result_json,{LINKED_TASK_SCOPE_SQL}
+                     FROM tasks t LEFT JOIN task_state ts ON ts.task_id=t.id WHERE t.id=?1"
+                );
+                let task_row: Option<(String, Option<String>, String)> = tx
                     .query_row(
-                        "SELECT status,result_json FROM tasks WHERE id=?1",
+                        &scope_query,
                         [task_id.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 let outcome = linked_task_outcome(
                     &item,
                     &task_id,
                     item.task_fulfills,
-                    task_row.as_ref().map(|(status, result)| (status.as_str(), result.as_deref())),
+                    task_row.as_ref().map(|(status, result, scope)| LinkedTaskState {
+                        status: status.as_str(),
+                        result_json: result.as_deref(),
+                        scope,
+                    }),
                     "done",
                 );
                 let (state, detach, completion, note, action) = match outcome {
@@ -1659,21 +1953,29 @@ impl Store {
             if !matches!(old.state.as_str(), "open" | "asked" | "tasked") {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let task_row: Option<(String, Option<String>, String)> = tx
+            let scope_query = format!(
+                "SELECT t.status,t.result_json,t.title,{LINKED_TASK_SCOPE_SQL}
+                 FROM tasks t LEFT JOIN task_state ts ON ts.task_id=t.id WHERE t.id=?1"
+            );
+            let task_row: Option<(String, Option<String>, String, String)> = tx
                 .query_row(
-                    "SELECT status,result_json,title FROM tasks WHERE id=?1",
+                    &scope_query,
                     [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((status, result_json, task_title)) = task_row else {
+            let Some((status, result_json, task_title, scope)) = task_row else {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             };
             let outcome = linked_task_outcome(
                 &old,
                 task_id,
                 fulfills,
-                Some((status.as_str(), result_json.as_deref())),
+                Some(LinkedTaskState {
+                    status: status.as_str(),
+                    result_json: result_json.as_deref(),
+                    scope: &scope,
+                }),
                 &task_title,
             );
             let (state, linked_task, linked_fulfills, phase, next, cycle, completion, note, action) =
@@ -1768,7 +2070,40 @@ impl Store {
                 "check_in must be in the future".into(),
             ));
         }
-        self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND kind='thread'"),params![id,owner,version],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};if old.snoozes>=2{return Err(rusqlite::Error::InvalidQuery)}let changed=tx.execute("UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?4,snoozes=snoozes+1,version=version+1,updated_at=?5 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",params![id,owner,version,due,now])?;if changed!=1{tx.commit()?;return Ok(None)}if let Some(event)=old.check_inbox_id.as_deref(){tx.execute("UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2 WHERE id=?1 AND resolved_at IS NULL",params![event,now])?;}tx.execute("INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key) VALUES(?1,?2,?3,?4,'snooze',?5,?6)",params![id,version+1,old.cycle,owner,now,format!("snooze:{id}:{version}")])?;let out=tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"),[id],row)?;tx.commit()?;Ok(Some(out))}).map_err(|e|match e{StoreError::Sqlite(rusqlite::Error::InvalidQuery)=>StoreError::InvalidInput("Open Thread has reached the two-snooze limit".into()),other=>other})
+        self.with_connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old = tx.query_row(
+                &format!("{SELECT} WHERE id=?1 AND owner=?2 AND version=?3 AND state='open' AND kind='thread'"),
+                params![id, owner, version], row,
+            ).optional()?;
+            let Some(old) = old else { return Ok(None) };
+            if old.snoozes >= 2 {
+                return Err(rusqlite::Error::InvalidParameterName("Open Thread has reached the two-snooze limit".into()));
+            }
+            let deadline_seen: bool = tx.query_row("SELECT deadline_checked_at IS NOT NULL FROM open_threads WHERE id=?1", [id], |r| r.get(0))?;
+            if !deadline_seen && old.deadline_at.as_deref().is_some_and(|at| at < due.as_str()) {
+                return Err(rusqlite::Error::InvalidParameterName("Choose a check at or before the follow-up deadline".into()));
+            }
+            let changed = tx.execute(
+                "UPDATE open_threads SET phase='scheduled',check_event=NULL,check_inbox_id=NULL,check_version=NULL,
+                   next_check_at=?4,not_before=?4,snoozes=snoozes+1,version=version+1,updated_at=?5
+                 WHERE id=?1 AND owner=?2 AND version=?3 AND kind='thread'",
+                params![id, owner, version, due, now],
+            )?;
+            if changed != 1 { return Ok(None); }
+            retire_open_thread_check_tx(&tx, &old, &now)?;
+            tx.execute(
+                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
+                 VALUES(?1,?2,?3,?4,'snooze',?5,?6)",
+                params![id, version + 1, old.cycle, owner, now, format!("snooze:{id}:{version}")],
+            )?;
+            let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
+            tx.commit()?;
+            Ok(Some(out))
+        }).map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => StoreError::InvalidInput(message),
+            other => other,
+        })
     }
     pub fn expire_open_thread_check(
         &self,
@@ -1779,8 +2114,25 @@ impl Store {
         let now = norm(now)?;
         self.with_connection(|c|{let tx=c.unchecked_transaction()?;let old:Option<OpenThread>=tx.query_row(&format!("{SELECT} WHERE id=?1 AND (check_inbox_id=?2 OR (?2='' AND check_event IS NULL AND check_inbox_id IS NULL AND check_version IS NULL)) AND state='open' AND phase='checking' AND next_check_at<=?3 AND kind='thread'"),params![id,event_id,now],row).optional()?;let Some(old)=old else{tx.commit()?;return Ok(None)};
             let exhausted = old.checks>=3;
-            let (state,phase,park) = if exhausted && old.action_requested {("dormant","off",Some("owner_missed"))} else if exhausted {("open","queued",None)} else {("open","scheduled",None)};
-            let due=now.clone();
+            // Early owner checks may run out before a long deadline. Reserve one
+            // final check at the deadline instead of parking the thread too soon.
+            let final_due = if exhausted && old.deadline_at.is_some() && !old.action_requested {
+                tx.query_row("SELECT deadline_at FROM open_threads WHERE id=?1 AND deadline_checked_at IS NULL", [id],
+                    |r| r.get::<_,String>(0)).optional()?
+            } else { None };
+            let (state,phase,park) = if exhausted && old.action_requested {
+                ("dormant", "off", Some("owner_missed"))
+            } else if final_due.is_some() {
+                ("open", "scheduled", None)
+            } else if exhausted && old.deadline_at.is_some() {
+                // A missed private review is not evidence that the human owes a decision.
+                ("open", "waiting_evidence", None)
+            } else if exhausted {
+                ("open", "queued", None)
+            } else {
+                ("open", "scheduled", None)
+            };
+            let due=final_due.as_deref().unwrap_or(now.as_str()).max(now.as_str());
             let changed=tx.execute("UPDATE open_threads SET state=?2,phase=?3,park_reason=?4,queued_at=CASE WHEN ?3='queued' THEN ?5 ELSE NULL END,check_event=NULL,check_inbox_id=NULL,check_version=NULL,next_check_at=?6,version=version+1,updated_at=?7 WHERE id=?1 AND version=?8 AND kind='thread'",
                 params![id,state,phase,park,due,due,now,old.version])?;
             if changed!=1{tx.commit()?;return Ok(None)}
@@ -2065,7 +2417,11 @@ impl Store {
             let keep_check = d.action == "edit" && old.state == "open" && old.phase == "checking";
             let new_version = old.version + 1;
             let n = tx.execute(
-                "UPDATE open_threads SET state=?3,phase=?4,cycle=?5,next_check_at=?6,action_requested=?7,checks=?8,snoozes=?9,chases=?10,
+                "UPDATE open_threads SET state=?3,phase=?4,cycle=?5,next_check_at=?6,
+                   deadline_at=CASE WHEN ?21='later' AND deadline_at IS NOT NULL THEN max(deadline_at,?6) WHEN ?21='revive' AND deadline_at IS NOT NULL THEN ?6 ELSE deadline_at END,
+                   not_before=CASE WHEN ?21='later' THEN ?6 WHEN ?21 IN ('do','revive') THEN NULL ELSE not_before END,
+                   deadline_checked_at=CASE WHEN ?21 IN ('later','revive') THEN NULL ELSE deadline_checked_at END,
+                   action_requested=?7,checks=?8,snoozes=?9,chases=?10,
                    asked_message=CASE WHEN ?11 THEN NULL ELSE asked_message END,
                    asked_at=CASE WHEN ?11 THEN NULL ELSE asked_at END,
                    chase_due_at=CASE WHEN ?11 THEN NULL ELSE chase_due_at END,
@@ -2086,7 +2442,7 @@ impl Store {
                     action_requested, checks, snoozes, chases, clear_ask,
                     edit_phase, now, d.reason.map(str::trim),
                     d.title.map(str::trim), d.detail, new_version, now,
-                    d.action == "revive", keep_check
+                    d.action == "revive", keep_check, d.action
                 ],
             )?;
             if n != 1 {
@@ -2151,7 +2507,7 @@ impl Store {
                 return Ok(None);
             };
             if old.state != "open"
-                || !matches!(old.phase.as_str(), "scheduled" | "checking" | "queued")
+                || !matches!(old.phase.as_str(), "scheduled" | "checking" | "queued" | "waiting_evidence")
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -2195,7 +2551,7 @@ impl Store {
             let new_version = old.version + 1;
             let new_cycle = old.cycle + 1;
             let n = tx.execute(
-                "UPDATE open_threads SET owner=?4,cycle=?5,state='open',phase='scheduled',next_check_at=?6,
+                "UPDATE open_threads SET owner=?4,cycle=?5,state='open',phase='scheduled',next_check_at=max(?6,coalesce(not_before,?6)),
                    checks=0,snoozes=0,chases=0,action_requested=0,
                    asked_message=NULL,asked_at=NULL,chase_due_at=NULL,reply_message=NULL,queued_at=NULL,park_reason=NULL,
                    check_event=NULL,check_inbox_id=NULL,check_version=NULL,version=?7,updated_at=?8
@@ -2212,7 +2568,7 @@ impl Store {
                 params![id, new_version, new_cycle, caller, now, key],
             )?;
             let summary = format!(
-                "Open Thread {} was passed to you by {}: {}. It is scheduled for an owner check now; use loose.update with the current version.",
+                "Open Thread {} was passed to you by {}: {}. Check the current timing and use loose.update with the current version.",
                 old.id, caller, old.title
             );
             let mut note_item = old.clone();
@@ -2647,7 +3003,7 @@ mod tests {
                     item.version,
                     &event,
                     "2026-12-16T10:00:00Z",
-                    now
+                    &item.next_check_at
                 )
                 .unwrap()
         );
@@ -2664,6 +3020,8 @@ mod tests {
             .into_iter()
             .find(|row| row.id == item.id)
             .unwrap();
+        assert_eq!(issued.deadline_at, item.deadline_at);
+        assert_ne!(issued.deadline_at.as_ref(), Some(&issued.next_check_at));
         let check_row_id = issued.check_inbox_id.as_deref().unwrap();
         let expired = store
             .expire_open_thread_check(&item.id, check_row_id, "2026-12-16T10:00:00Z")
@@ -2839,10 +3197,15 @@ mod tests {
         assert!(after.completion_note.is_none());
         assert_eq!(after.cycle, item.cycle + 1);
         assert_eq!(after.snoozes, 1);
-        assert_eq!(after.next_check_at, later);
+        assert_eq!(after.deadline_at, item.deadline_at);
+        assert!(
+            store.due_open_threads(later, 10).unwrap().is_empty(),
+            "the quiet task result is not an excuse to break the explicit snooze"
+        );
+
         assert!(
             store
-                .due_open_threads(later, 10)
+                .due_open_threads("2026-12-18T22:00:00Z", 10)
                 .unwrap()
                 .iter()
                 .any(|due| due.id == item.id)
@@ -3086,6 +3449,189 @@ mod tests {
         assert!(after.task_id.is_none());
         assert_eq!(last_action(&store, &item.id), "artifact_delivery_pending");
         assert!(notes(&store, &item.id)[0].contains("present.share"));
+    }
+
+    #[test]
+    fn landing_restrictions_are_detected_only_when_scope_forbids_them() {
+        for scope in [
+            "Implement the fix. Do not merge, deploy, restart, or touch production.",
+            "No push, merge, deploy, restart, production checkout, or shared-main edit.",
+            "The scope prohibited push, merge and deploy.",
+            "Work locally without merging or deploying.",
+            "The branch must not be merged or deployed.",
+            "This task is not allowed to merge or deploy.",
+            "Refrain from pushing or merging until the owner reviews it.",
+        ] {
+            assert!(
+                scope_prohibits_landing(scope),
+                "missed restriction: {scope}"
+            );
+        }
+        for scope in [
+            "Implement the fix, merge it after approval, and deploy when asked.",
+            "Report whether the patch merged and deployed.",
+            "Investigate production behavior read-only and report back.",
+        ] {
+            assert!(!scope_prohibits_landing(scope), "false positive: {scope}");
+        }
+    }
+
+    #[test]
+    fn no_merge_fulfilment_returns_thread_for_landing_review() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "local-only", now);
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE tasks SET description=?2 WHERE id=?1",
+                    ("local-only", "Implement the fix locally. Do not merge, deploy, restart, or touch production."),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "ship-local")
+            .unwrap();
+        store
+            .link_open_thread_task(&item.id, "a", item.version, "local-only", true, now)
+            .unwrap()
+            .unwrap();
+        finish_task(
+            &store,
+            "local-only",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert!(!after.task_fulfills);
+        assert!(after.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        let note = &notes(&store, &item.id)[0];
+        assert!(note.contains("awaiting landing"), "{note}");
+        assert!(note.contains("owner authorization"), "{note}");
+        assert!(note.contains("explicit review"), "{note}");
+    }
+
+    #[test]
+    fn ledger_decision_landing_restriction_holds_finished_fulfilment_for_review() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "decision-local", now);
+        store
+            .patch_task_state(
+                "decision-local",
+                &crate::coordination::StatePatch {
+                    add_decisions: vec![
+                        "Do not merge, deploy, restart, or touch production.".into(),
+                    ],
+                    ..Default::default()
+                },
+                None,
+                "lead",
+                now,
+            )
+            .unwrap();
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "decision-local")
+            .unwrap();
+        store
+            .link_open_thread_task(&item.id, "a", item.version, "decision-local", true, now)
+            .unwrap()
+            .unwrap();
+        finish_task(
+            &store,
+            "decision-local",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        assert_eq!(store.reconcile_open_thread_tasks(now, 100).unwrap(), 1);
+        let after = store.list_open_threads(Some("a"), None).unwrap().remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_none());
+        assert!(!after.task_fulfills);
+        assert!(after.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
+    }
+
+    #[test]
+    fn linking_finished_fulfilment_reads_landing_restriction_from_ledger_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "decision-link", now);
+        store
+            .patch_task_state(
+                "decision-link",
+                &crate::coordination::StatePatch {
+                    add_decisions: vec!["No push, merge, deploy, or shared-main edit.".into()],
+                    ..Default::default()
+                },
+                None,
+                "lead",
+                now,
+            )
+            .unwrap();
+        finish_task(
+            &store,
+            "decision-link",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "decision-link")
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "decision-link", true, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "open");
+        assert!(linked.task_id.is_none());
+        assert!(!linked.task_fulfills);
+        assert!(linked.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
+    }
+
+    #[test]
+    fn linking_finished_no_merge_fulfilment_returns_thread_instead_of_closing() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        linked_task(&store, "already-local", now);
+        store
+            .patch_task_state(
+                "already-local",
+                &crate::coordination::StatePatch {
+                    brief: Some("Implement the fix locally. No push, merge, deploy, restart, production checkout, or shared-main edit.".into()),
+                    ..Default::default()
+                },
+                None,
+                "test",
+                now,
+            )
+            .unwrap();
+        finish_task(
+            &store,
+            "already-local",
+            TaskStatus::Done,
+            "Fix committed locally",
+        );
+        let item = store
+            .track_open_thread("a", "Ship the fix", None, None, None, now, "link-local")
+            .unwrap();
+        let linked = store
+            .link_open_thread_task(&item.id, "a", item.version, "already-local", true, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.state, "open");
+        assert!(linked.task_id.is_none());
+        assert!(!linked.task_fulfills);
+        assert!(linked.completion_note.is_none());
+        assert_eq!(last_action(&store, &item.id), "landing_pending");
+        assert!(notes(&store, &item.id)[0].contains("awaiting landing"));
     }
 
     #[test]
@@ -3809,6 +4355,14 @@ mod tests {
         assert_eq!(done.cycle, item.cycle + 1);
         assert_eq!(done.phase, "scheduled");
         assert_eq!(done.next_check_at, "2026-12-22T10:00:00Z");
+        assert_eq!(
+            done.not_before.as_deref(),
+            Some(done.next_check_at.as_str())
+        );
+        assert_eq!(
+            done.deadline_at.as_deref(),
+            Some(done.next_check_at.as_str())
+        );
         assert_eq!(done.checks, 0);
         assert!(matches!(
             decide(&store, &done, "drop", "x", now),
@@ -4152,6 +4706,140 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a second sweep in the same local day must not duplicate the row"
+        );
+    }
+
+    #[test]
+    fn explicit_deadline_does_not_become_a_hold_or_spend_the_snooze_budget() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-18T10:00:00Z";
+        let due = "2026-12-18T12:00:00Z";
+        let item = store
+            .track_open_thread_with_deadline("a", "verify", None, None, None, now, "key", Some(due))
+            .unwrap();
+        assert_eq!(item.deadline_at.as_deref(), Some(due));
+        assert!(item.not_before.is_none());
+        assert_eq!(item.snoozes, 0);
+        assert!(
+            store
+                .track_open_thread_with_check(
+                    "a",
+                    "verify",
+                    None,
+                    None,
+                    None,
+                    now,
+                    "key",
+                    Some(due)
+                )
+                .is_err(),
+            "a retry cannot reinterpret a deadline as a hold"
+        );
+        assert!(
+            store
+                .snooze_open_thread(&item.id, "a", item.version, "2026-12-18T13:00:00Z", now)
+                .is_err()
+        );
+        let snoozed = store
+            .snooze_open_thread(&item.id, "a", item.version, "2026-12-18T11:00:00Z", now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snoozed.deadline_at, item.deadline_at);
+        assert_eq!(snoozed.not_before.as_deref(), Some("2026-12-18T11:00:00Z"));
+        assert!(store.due_open_threads(now, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn human_pause_inside_the_deadline_does_not_postpone_it_and_do_overrides_the_pause() {
+        let store = Store::open_in_memory().unwrap();
+        let start = "2026-12-18T10:00:00Z";
+        let deadline = "2026-12-20T10:00:00Z";
+        let resume = "2026-12-19T10:00:00Z";
+        let item = store
+            .track_open_thread_with_deadline(
+                "a",
+                "take a look",
+                None,
+                Some("m"),
+                Some("direct:agent:a|human:local"),
+                start,
+                "key",
+                Some(deadline),
+            )
+            .unwrap();
+        let pause = OpenThreadDecision {
+            until: Some(resume),
+            ..human_decision(&item, "later", None, "pause", start)
+        };
+        let DecideOutcome::Applied(paused) = store.decide_open_thread(&pause).unwrap() else {
+            panic!("pause not applied")
+        };
+        assert_eq!(paused.not_before.as_deref(), Some(resume));
+        assert_eq!(paused.deadline_at, item.deadline_at);
+        assert!(
+            store
+                .due_open_threads("2026-12-19T09:59:00Z", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let DecideOutcome::Applied(ready) = decide(&store, &paused, "do", "now", start).unwrap()
+        else {
+            panic!("do not applied")
+        };
+        assert!(ready.not_before.is_none());
+        assert_eq!(ready.deadline_at, item.deadline_at);
+        assert_eq!(store.due_open_threads(start, 10).unwrap()[0].id, item.id);
+    }
+
+    #[test]
+    fn migration_keeps_old_open_thread_check_times_without_inventing_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("continuity.db");
+        let store = Store::open(&path).unwrap();
+        let before = store
+            .track_open_thread_with_check(
+                "a",
+                "not before noon",
+                None,
+                None,
+                None,
+                "2026-12-18T10:00:00Z",
+                "old",
+                Some("2026-12-18T12:00:00Z"),
+            )
+            .unwrap();
+        drop(store);
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "DROP INDEX open_threads_early_review;
+                DROP INDEX open_threads_link_deadline;
+                ALTER TABLE open_threads DROP COLUMN deadline_at;
+                ALTER TABLE open_threads DROP COLUMN not_before;
+                ALTER TABLE open_threads DROP COLUMN deadline_checked_at;",
+            )
+            .unwrap();
+        }
+        let migrated = Store::open(&path).unwrap();
+        let old = migrated
+            .list_open_threads(Some("a"), Some("open"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(old.next_check_at, before.next_check_at);
+        assert!(old.deadline_at.is_none() && old.not_before.is_none());
+        assert!(
+            migrated
+                .due_open_threads("2026-12-18T11:59:59Z", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            migrated
+                .due_open_threads("2026-12-18T12:00:00Z", 10)
+                .unwrap()[0]
+                .id,
+            old.id
         );
     }
 

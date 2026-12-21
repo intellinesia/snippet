@@ -323,6 +323,288 @@ fn room_wake_carries_the_ledger_but_a_ledger_update_carries_only_its_delta() {
     assert!(!delta.contains("ledger v4"), "{delta}");
 }
 
+#[tokio::test]
+async fn desk_limits_follow_assigned_profiles_not_the_global_default() {
+    let d = test_daemon();
+    let agent = "desk-limit-source";
+    let id = crate::session::inbox_session_id(agent);
+    let profile = "desk-limit-default";
+    let until = chrono::Utc::now().timestamp() + 600;
+    d.config.lock().unwrap().active_setup = Some(profile.into());
+    crate::routing::mark_limited(profile, until);
+
+    assert_eq!(routing_routes::profile_of(&d, &id).await, profile);
+    assert!(!routing_routes::is_desk_profile_limited(&d, agent).await);
+
+    let (mut live, _rx) = dummy_live_session(PathBuf::new());
+    live.profile = Some(profile.into());
+    d.sessions.lock().await.insert(id.clone(), live);
+    assert_eq!(
+        routing_routes::desk_limited_until(&d, agent).await,
+        Some(until)
+    );
+    d.sessions.lock().await.remove(&id).unwrap().join.abort();
+
+    insert_test_session(
+        &d,
+        &id,
+        &d.lead_root,
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    d.store.set_session_profile(&id, Some(profile)).unwrap();
+    assert_eq!(
+        routing_routes::desk_limited_until(&d, agent).await,
+        Some(until)
+    );
+}
+
+fn dummy_live_session(
+    state_path: PathBuf,
+) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<LoopInput>) {
+    let (input_tx, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let join = tokio::spawn(async {
+        std::future::pending::<()>().await;
+        Ok::<crate::harness::HarnessState, String>(crate::harness::HarnessState::default())
+    });
+    (
+        live_from_handle(
+            crate::session::SessionHandle {
+                input_tx,
+                join,
+                state_path,
+                stream: None,
+            },
+            None,
+        ),
+        receiver,
+    )
+}
+
+fn persist_running_session(session: &str, workspace: &Path) -> PathBuf {
+    // The canonical test store is process-shared; serialize its first open so
+    // concurrent scope tests cannot race the initial migration.
+    static STORE_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _open = STORE_OPEN.lock().unwrap();
+    let state_path = crate::session::state_path_for_id(session).unwrap();
+    let state = crate::harness::HarnessState {
+        status: crate::harness::HarnessStatus::Running,
+        workspace: workspace.display().to_string(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        ..crate::harness::HarnessState::default()
+    };
+    crate::session::write_session_state(&state_path, &state).unwrap();
+    state_path
+}
+
+fn scoped_task_event(
+    task: &crate::coordination::Task,
+    scope_changed: bool,
+) -> crate::coordination::types::CoordinationEvent {
+    crate::coordination::types::CoordinationEvent {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        thread_id: task.thread_id.clone(),
+        partition_key: format!("thread:{}", task.thread_id),
+        sequence: 1,
+        event_type: "task.state_updated".into(),
+        actor_kind: "agent".into(),
+        actor_id: crate::lead::SESSION_ID.into(),
+        payload_version: 1,
+        payload: serde_json::json!({
+            "body": if scope_changed { "brief is now: mobile only" } else { "current step is now: tests" },
+            "task_id": task.id,
+            "version": 2,
+            "scope_changed": scope_changed,
+        }),
+        causation_id: None,
+        correlation_id: Some(task.id.clone()),
+        idempotency_key: uuid::Uuid::new_v4().to_string(),
+        created_at: "2026-01-01T00:00:01Z".into(),
+    }
+}
+
+type TestLoopInputs = tokio::sync::mpsc::UnboundedReceiver<LoopInput>;
+
+async fn running_bound_worker(
+    d: &Shared,
+    workspace: &Path,
+) -> (crate::coordination::Task, TestLoopInputs) {
+    let unique = uuid::Uuid::new_v4().to_string().replace('-', "");
+    let session = format!("scopeworker{unique}");
+    let state_path = persist_running_session(&session, workspace);
+    let (live, inputs) = dummy_live_session(state_path);
+    d.sessions.lock().await.insert(session.clone(), live);
+
+    let mut task = crate::coordination::Task::dispatched_to(
+        format!("scope-task-{unique}"),
+        session.clone(),
+        "scoped work".into(),
+        "original scope".into(),
+        Vec::new(),
+        crate::coordination::HandoffMode::Resume,
+        "agent",
+        crate::lead::SESSION_ID,
+        "2026-01-01T00:00:00Z".into(),
+    );
+    task.status = crate::coordination::TaskStatus::InProgress;
+    task.reporting_session = Some(session);
+    d.store.create_task(&task).unwrap();
+    (task, inputs)
+}
+
+async fn expect_scope_interruption(inputs: &mut TestLoopInputs) -> String {
+    let first = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(first, LoopInput::Interrupt),
+        "scope edit first interrupts active work"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            second,
+            LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { .. })
+        ),
+        "the interrupt carries its scope-change reason"
+    );
+    let third = tokio::time::timeout(Duration::from_secs(1), inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let LoopInput::UserMessage(wake) = third else {
+        panic!("scope edit must re-wake the worker for revalidation")
+    };
+    wake
+}
+
+/// The enforcement chain itself: a marked scope edit interrupts active work and
+/// then re-wakes the same worker with revalidation instructions; a progress-only
+/// ledger event takes neither action.
+#[tokio::test]
+async fn scope_updates_interrupt_and_revalidate_worker_but_progress_updates_do_not() {
+    let workspace = tempfile::tempdir().unwrap();
+    let d = Arc::new(test_daemon());
+    let (task, mut inputs) = running_bound_worker(&d, workspace.path()).await;
+
+    coordination::wake_coordination_thread_participants(&d, &scoped_task_event(&task, true)).await;
+    let wake = expect_scope_interruption(&mut inputs).await;
+    assert!(wake.contains("<task_scope_updated"), "{wake}");
+    assert!(
+        wake.contains("revalidate the plan against the updated scope"),
+        "{wake}"
+    );
+    assert!(wake.contains("brief is now: mobile only"), "{wake}");
+
+    coordination::wake_coordination_thread_participants(&d, &scoped_task_event(&task, false)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), inputs.recv())
+            .await
+            .is_err(),
+        "progress-only ledger updates remain ordinary wakes and do not interrupt"
+    );
+}
+
+#[tokio::test]
+async fn http_patch_scope_update_interrupts_worker_when_its_wake_is_processed() {
+    let workspace = tempfile::tempdir().unwrap();
+    let d = Arc::new(test_daemon());
+    let (task, mut inputs) = running_bound_worker(&d, workspace.path()).await;
+    let response = coordination::update_task(
+        State(d.clone()),
+        axum::extract::Path(task.id.clone()),
+        Json(coordination::CoordinationTaskPatch {
+            title: None,
+            description: Some("mobile only now".into()),
+            plan: None,
+            priority: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let event = d
+        .store
+        .recent_events_for_thread(&task.thread_id, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("HTTP PATCH records the scope update");
+    assert_eq!(event.event_type, "task.updated");
+
+    coordination::wake_coordination_thread_participants(&d, &event).await;
+    let wake = expect_scope_interruption(&mut inputs).await;
+    assert!(wake.contains("mobile only now"), "{wake}");
+    assert!(wake.contains("<current_task_description>"), "{wake}");
+}
+
+#[tokio::test]
+async fn task_patch_marks_only_real_description_scope_changes() {
+    let d = authed_daemon();
+    let task = crate::coordination::Task::filed_by_human(
+        "patch-scope".into(),
+        "T".into(),
+        "original scope".into(),
+        "worker".into(),
+        0,
+        "2020-01-01T00:00:00Z".into(),
+    );
+    d.store.create_task(&task).unwrap();
+    let req =
+        |description: Option<&str>, title: Option<&str>| coordination::CoordinationTaskPatch {
+            title: title.map(str::to_string),
+            description: description.map(str::to_string),
+            plan: None,
+            priority: None,
+        };
+    let response = coordination::update_task(
+        State(d.clone()),
+        axum::extract::Path("patch-scope".to_string()),
+        Json(req(Some("mobile only now"), None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = d
+        .store
+        .recent_events_for_thread("task:patch-scope", 10)
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "a real description edit posts one scope event"
+    );
+    assert_eq!(events[0].event_type, "task.updated");
+    assert_eq!(events[0].payload["scope_changed"], true);
+
+    for patch in [
+        req(Some("mobile only now"), None),
+        req(None, Some("new title")),
+    ] {
+        let response = coordination::update_task(
+            State(d.clone()),
+            axum::extract::Path("patch-scope".to_string()),
+            Json(patch),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let events = d
+        .store
+        .recent_events_for_thread("task:patch-scope", 10)
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "an unchanged description or a title-only edit stays wake-only"
+    );
+}
+
 #[test]
 fn the_task_api_exposes_ledger_acceptance_verify_mode_review_and_revision_additively() {
     let store = crate::store::Store::open_in_memory().unwrap();
@@ -463,14 +745,15 @@ async fn message_route_publishes_to_the_live_event_feed() {
 }
 
 #[tokio::test]
-async fn message_route_round_trips_an_attachment() {
+async fn message_route_round_trips_multiple_attachments() {
     let d = authed_daemon();
-    let file = std::env::temp_dir().join(format!(
-        "attach-route-{}.pdf",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&file, b"%PDF").unwrap();
-    let path = file.to_string_lossy().into_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report.pdf");
+    let image = dir.path().join("screen.png");
+    std::fs::write(&report, b"%PDF").unwrap();
+    std::fs::write(&image, b"png").unwrap();
+    let report_path = report.to_string_lossy().into_owned();
+    let image_path = image.to_string_lossy().into_owned();
     let posted = coordination::post_message(
         State(d.clone()),
         axum::extract::Path("attach".to_string()),
@@ -478,31 +761,149 @@ async fn message_route_round_trips_an_attachment() {
             to: Vec::new(),
             body: String::new(),
             idempotency_key: None,
-            attachments: vec![crate::attachments::AttachmentInput {
-                path: path.clone(),
-                name: Some("Q3 report.pdf".into()),
-            }],
+            attachments: vec![
+                crate::attachments::AttachmentInput {
+                    voice_note: false,
+                    path: report_path.clone(),
+                    name: Some("Q3 report.pdf".into()),
+                },
+                crate::attachments::AttachmentInput {
+                    voice_note: false,
+                    path: image_path.clone(),
+                    name: None,
+                },
+            ],
         }),
     )
     .await;
     assert!(posted.status().is_success());
     let events = d.store.events_for_thread("attach", 0, 10).unwrap();
     let payload = &events[0].payload;
-    assert_eq!(
-        payload["body"],
-        format!("[attached file — Q3 report.pdf; read it at this exact path: {path}]")
+    let body = payload["body"].as_str().unwrap();
+    assert!(
+        body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
+        "{body}"
     );
+    assert!(body.contains("[attached file — Q3 report.pdf;"), "{body}");
+    assert!(body.contains("[attached image — call view_image"), "{body}");
     assert_eq!(
         payload["attachments"],
-        serde_json::json!([{
-            "path": path,
-            "name": "Q3 report.pdf",
-            "kind": "file",
-            "mime": "application/pdf",
-            "size": 4
-        }])
+        serde_json::json!([
+            {
+                "path": report_path,
+                "name": "Q3 report.pdf",
+                "kind": "file",
+                "mime": "application/pdf",
+                "size": 4
+            },
+            {
+                "path": image_path,
+                "name": "screen.png",
+                "kind": "image",
+                "mime": "image/png",
+                "size": 3
+            }
+        ])
     );
-    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn message_route_rejects_invalid_attachments_without_posting() {
+    let d = authed_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("valid.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    let input = |path: String| crate::attachments::AttachmentInput {
+        voice_note: false,
+        path,
+        name: None,
+    };
+
+    let missing = coordination::post_message(
+        State(d.clone()),
+        axum::extract::Path("attach-invalid".to_string()),
+        Json(coordination::CoordinationMessageReq {
+            to: Vec::new(),
+            body: "look".into(),
+            idempotency_key: None,
+            attachments: vec![input(
+                dir.path()
+                    .join("missing.pdf")
+                    .to_string_lossy()
+                    .into_owned(),
+            )],
+        }),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+    let too_many = coordination::post_message(
+        State(d.clone()),
+        axum::extract::Path("attach-invalid".to_string()),
+        Json(coordination::CoordinationMessageReq {
+            to: Vec::new(),
+            body: "look".into(),
+            idempotency_key: None,
+            attachments: vec![
+                input(file.to_string_lossy().into_owned());
+                crate::attachments::MAX_PER_MESSAGE + 1
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        d.store
+            .events_for_thread("attach-invalid", 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn message_route_preserves_recorded_identity_without_relabeling_uploads() {
+    let d = authed_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("same.m4a");
+    std::fs::write(&audio, b"synthetic fixture, no audio decoding").unwrap();
+    for voice_note in [true, false] {
+        let attachments = if voice_note {
+            serde_json::json!([{"path":audio,"name":"Take","voice_note":true}])
+        } else {
+            serde_json::json!([{"path":audio,"name":"Take"}])
+        };
+        let req = serde_json::from_value(
+            serde_json::json!({"body":"","to":[],"attachments":attachments}),
+        )
+        .unwrap();
+        let posted = coordination::post_message(
+            State(d.clone()),
+            axum::extract::Path("recorded-attach".to_string()),
+            Json(req),
+        )
+        .await;
+        assert!(posted.status().is_success());
+    }
+    let events = d.store.events_for_thread("recorded-attach", 0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload["attachments"][0]["voice_note"], true);
+    assert!(
+        events[0].payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("Take; recorded voice note: ")
+    );
+    assert!(
+        events[1].payload["attachments"][0]
+            .get("voice_note")
+            .is_none()
+    );
+    assert!(
+        events[1].payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("Take; read it at this exact path: ")
+    );
 }
 
 #[tokio::test]
