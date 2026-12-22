@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use uuid::Uuid;
 
-const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
+pub(super) const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
      AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
           OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))";
 const LATEST_TEXT_LIMIT: usize = 280;
@@ -611,9 +611,19 @@ fn review_candidate_filter_sql() -> &'static str {
     "lo.owner = ?1 AND lo.eligible = 1
      AND be.actor_kind = 'human'
      AND di.resolved_at IS NOT NULL
-     AND di.settled_via IN ('message.send','message.group')
+     AND COALESCE(di.resolution, 'ack') IN ('ack','noop')
      AND di.settled_link IS NULL
+     AND json_extract(be.payload_json, '$.reaction') IS NULL
      AND NOT EXISTS(SELECT 1 FROM open_threads ot WHERE ot.origin_message = lo.message_id)
+     AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.origin_message = lo.message_id)
+     AND NOT EXISTS(SELECT 1 FROM open_threads ask WHERE ask.kind = 'ask' AND ask.ref = lo.message_id
+       AND (ask.state = 'open' OR ask.settled_via IN ('answered','later_post','user_replied','released')))
+     AND NOT EXISTS(SELECT 1 FROM group_replies r JOIN board_events re ON re.event_id = r.reply_event_id
+       WHERE r.post_event_id = lo.message_id AND json_extract(re.payload_json, '$.unsent') IS NULL)
+     AND NOT EXISTS(SELECT 1 FROM board_events re
+       WHERE re.thread_id = be.thread_id AND re.sequence > be.sequence AND re.actor_kind = 'agent'
+         AND json_extract(re.payload_json, '$.reply_to') = be.event_id
+         AND json_extract(re.payload_json, '$.kind') = 'result')
      AND json_extract(be.payload_json, '$.unsent') IS NULL
      AND json_extract(be.payload_json, '$.answers') IS NULL
      AND json_extract(be.payload_json, '$.choice') IS NULL
@@ -1383,6 +1393,8 @@ impl Store {
         let now_dt = DateTime::parse_from_rfc3339(&now)
             .map_err(|_| StoreError::InvalidInput("timestamp must be RFC3339".into()))?
             .to_utc();
+        let older_than = (now_dt - Duration::hours(48)).to_rfc3339();
+        let oldest = (now_dt - Duration::days(7)).to_rfc3339();
         let owners = self.with_connection(|c| {
             let mut stmt = c.prepare("SELECT id FROM agents WHERE status = 'active' UNION SELECT owner FROM loose_origins ORDER BY 1")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1414,12 +1426,6 @@ impl Store {
                 let Some((start_ts, start_id)) = decode_review_cutoff(&cutoff) else {
                     return Err(rusqlite::Error::InvalidQuery);
                 };
-                let start_dt = DateTime::parse_from_rfc3339(&start_ts)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?
-                    .to_utc();
-                let end_dt = (start_dt + Duration::hours(24)).min(now_dt);
-                let end_ts = end_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
                 tx.execute(
                     "UPDATE desk_inbox SET resolved_at=?2,resolution='expired',updated_at=?2
                      WHERE agent_id=?1 AND kind='loose_end_review' AND resolved_at IS NULL",
@@ -1427,18 +1433,20 @@ impl Store {
                 )?;
 
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT lo.message_id,di.resolved_at,be.payload_json
+                    "SELECT DISTINCT lo.message_id,be.created_at,be.payload_json
                      FROM loose_origins lo
                      JOIN desk_inbox di ON di.id = lo.inbox_id AND di.agent_id = lo.owner
                      JOIN board_events be ON be.event_id = lo.message_id
                      WHERE {}
                        AND (di.resolved_at > ?2 OR (di.resolved_at = ?2 AND lo.message_id > ?3))
-                       AND di.resolved_at <= ?4
-                     ORDER BY di.resolved_at,lo.message_id",
+                       AND di.resolved_at <= ?4 AND di.resolved_at >= ?5
+                       AND NOT EXISTS(SELECT 1 FROM loose_reviews lr, json_each(lr.candidates_json) c
+                         WHERE lr.owner = ?1 AND json_extract(c.value, '$.id') = lo.message_id)
+                     ORDER BY be.created_at DESC,lo.message_id",
                     review_candidate_filter_sql()
                 ))?;
                 let rows = stmt
-                    .query_map(params![owner, start_ts, start_id, end_ts], |r| {
+                    .query_map(params![owner, start_ts, start_id, now, oldest], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1448,25 +1456,30 @@ impl Store {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 drop(stmt);
                 let mut candidates = Vec::new();
-                let mut twentieth_position: Option<(String, String)> = None;
-                for (message_id, resolved_at, payload_raw) in rows {
-                    if candidates.len() >= REVIEW_MAX_CANDIDATES {
-                        break;
+                let mut hidden = 0;
+                for (message_id, asked_at, payload_raw) in rows {
+                    let older = asked_at < older_than;
+                    let shown = candidates
+                        .iter()
+                        .filter(|c: &&serde_json::Value| c["older"] == older)
+                        .count();
+                    if shown >= REVIEW_MAX_CANDIDATES {
+                        hidden += 1;
+                        continue;
                     }
                     let payload: serde_json::Value =
                         serde_json::from_str(&payload_raw).unwrap_or_default();
                     candidates.push(serde_json::json!({
                         "id": message_id,
                         "excerpt": review_excerpt(&payload),
+                        "older": older,
                     }));
-                    if candidates.len() == REVIEW_MAX_CANDIDATES {
-                        twentieth_position = Some((resolved_at, message_id.clone()));
-                    }
                 }
-                let new_cutoff = if let Some((resolved_at, inbox_id)) = twentieth_position {
-                    encode_review_cutoff(&resolved_at, &inbox_id)
+                // Anything not listed keeps the cursor back; offered ones never return.
+                let new_cutoff = if hidden > 0 {
+                    encode_review_cutoff(&start_ts, &start_id)
                 } else {
-                    encode_review_cutoff(&end_ts, REVIEW_CURSOR_HIGH)
+                    encode_review_cutoff(&now, REVIEW_CURSOR_HIGH)
                 };
                 let candidates_json = serde_json::to_string(&candidates)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1475,10 +1488,13 @@ impl Store {
                     let raw = Uuid::new_v4().simple().to_string();
                     event_id = format!("ev-{}", &raw[..10]);
                     let count = candidates.len();
-                    let summary = format!(
-                        "Daily Open Thread review: {count} settled human message{} may still be loose ends.",
-                        if count == 1 { "" } else { "s" }
+                    let mut summary = format!(
+                        "Daily review: {count} user message{} closed with no clear answer. Check whether each was dealt with.",
+                        if count == 1 { " was" } else { "s were" }
                     );
+                    if hidden > 0 {
+                        summary.push_str(&format!(" {hidden} more will follow tomorrow."));
+                    }
                     let payload = serde_json::json!({
                         "review_id": event_id,
                         "local_day": local_day,
@@ -1733,8 +1749,24 @@ impl Store {
         let now = norm(now)?;
         self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1 AND (not_before IS NULL OR not_before<=?1)) OR (phase='checking' AND next_check_at<=?1 AND (check_event IS NOT NULL OR (check_inbox_id IS NULL AND check_version IS NULL)))) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
+    pub(crate) fn follow_up_checked_since(
+        &self,
+        owner: &str,
+        since: &str,
+    ) -> Result<bool, StoreError> {
+        let since = norm(since)?;
+        self.with_connection(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE agent_id=?1 AND kind='loose_end'
+                   AND source_ref LIKE 'loose:%' AND created_at>?2)",
+                params![owner, since],
+                |r| r.get(0),
+            )
+        })
+    }
     /// Task reconciliation owns progress and completion. At the deadline, let
     /// the owning desk look once, without making a task, a human ask or a chase.
+    /// Follow-ups waiting on the same task share that look.
     pub(crate) fn check_linked_open_thread_deadlines(
         &self,
         now: &str,
@@ -1755,8 +1787,23 @@ impl Store {
                 q.query_map(params![now, limit.min(100) as i64], row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let mut asked: std::collections::HashMap<(String, Option<String>), String> =
+                std::collections::HashMap::new();
+            let titles: Vec<_> = items
+                .iter()
+                .map(|i| (i.owner.clone(), i.task_id.clone(), format!("‘{}’ ({})", i.title, i.id)))
+                .collect();
             for item in &mut items {
-                let id = format!("de-{}", Uuid::new_v4());
+                let shared = asked.get(&(item.owner.clone(), item.task_id.clone())).cloned();
+                let first = shared.is_none();
+                let id = shared.unwrap_or_else(|| format!("de-{}", Uuid::new_v4()));
+                asked.insert((item.owner.clone(), item.task_id.clone()), id.clone());
+                let title = titles
+                    .iter()
+                    .filter(|(owner, task, _)| *owner == item.owner && *task == item.task_id)
+                    .map(|(_, _, title)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let source = format!("loose-deadline:{}:{}", item.id, item.cycle);
                 let version = item.version + 1;
                 let payload = serde_json::json!({
@@ -1764,14 +1811,16 @@ impl Store {
                     "deadline_at": item.deadline_at, "cycle": item.cycle, "version": version,
                 });
                 let summary = format!(
-                    "Check the linked task for ‘{}’. Its follow-up deadline has arrived. Keep any required review open; only contact the user if there is a new decision for them.",
-                    item.title
+                    "Check the linked task for {}. Its follow-up deadline has arrived. Keep any required review open; only contact the user if there is a new decision for them.",
+                    title
                 );
+                if first {
                 tx.execute(
                     "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,wake,created_at,updated_at)
                      VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,1,?7,?7)",
                     params![id, item.owner, item.thread_id, source, summary, payload.to_string(), now],
                 )?;
+                }
                 tx.execute(
                     "UPDATE open_threads SET deadline_checked_at=?3,check_inbox_id=?4,version=?5,updated_at=?3
                      WHERE id=?1 AND version=?2 AND state='tasked' AND deadline_checked_at IS NULL",

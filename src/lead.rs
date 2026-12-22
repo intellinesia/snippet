@@ -118,8 +118,6 @@ pub struct ControlSettings {
     pub lead_session_id: Option<String>,
     #[serde(default = "default_notification_policy")]
     pub notification_policy: String,
-    #[serde(default)]
-    pub obligation_chase: bool,
 }
 
 fn default_notification_policy() -> String {
@@ -131,7 +129,6 @@ impl Default for ControlSettings {
         Self {
             lead_session_id: None,
             notification_policy: default_notification_policy(),
-            obligation_chase: false,
         }
     }
 }

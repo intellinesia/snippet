@@ -372,6 +372,32 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
             "Only a final threaded group answer can settle a desk event with re=. Omit re for an interim post or reaction.",
         );
     }
+    if !re_ids.is_empty()
+        && let Some(agent) = resolved.context.agent_id()
+    {
+        let group_post = exec_name == "group_thread" && exec_args["action"] == "post";
+        let status_dm = exec_name == "send_agent_message" && exec_args["kind"] == "status";
+        let (check, internal) = d
+            .store
+            .owner_checks_among(agent, &re_ids)
+            .unwrap_or_default();
+        if (check && status_dm) || (internal && group_post) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "An owner check is private. Settle it with loose.update or event.noop. Post only a result, a failure or a decision for the user, without re=.",
+            );
+        }
+        // A post that settles one user message is the answer to it, so say so.
+        if group_post
+            && exec_args["in_reply_to"].as_str().is_none_or(str::is_empty)
+            && exec_args["choices"].is_null()
+            && let Some(thread) = exec_args["thread_id"].as_str()
+            && let Ok(Some(target)) = d.store.settling_reply_target(agent, &re_ids, thread)
+        {
+            exec_args["in_reply_to"] = json!(target);
+            exec_args["reply_stage"] = json!("answer");
+        }
+    }
     if !re_ids.is_empty() && exec_name.starts_with("loose_") {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -424,11 +450,17 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
                     let link = (via == "task.start")
                         .then(|| {
                             value
-                                .pointer("/data/task/id")
+                                .pointer("/data/task_id")
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                         })
                         .flatten();
+                    if let Some(task) = link.as_deref()
+                        && let Err(error) =
+                            d.store.set_task_origin_from_events(task, agent, &re_ids)
+                    {
+                        eprintln!("[tools] task origin for {task}: {error}");
+                    }
                     match d
                         .store
                         .ack_desk_events_via(agent, &re_ids, &via, link.as_deref(), &now)
@@ -1037,6 +1069,186 @@ mod tests {
                 stage == "answer"
             );
         }
+    }
+
+    struct GroupDesk {
+        d: Shared,
+        group: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl GroupDesk {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let d = daemon_with_disk_store(dir.path());
+            d.store
+                .create_agent(&crate::coordination::types::Agent {
+                    id: "scout".into(),
+                    display_name: "scout".into(),
+                    handle: "scout".into(),
+                    kind: crate::coordination::types::AgentKind::Worker,
+                    status: crate::coordination::types::AgentStatus::Active,
+                    capabilities: vec![],
+                })
+                .unwrap();
+            let group = d
+                .store
+                .create_group(
+                    "Release",
+                    ("human", "human"),
+                    &["scout".into()],
+                    Some("scout"),
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .unwrap()
+                .id;
+            Self {
+                d,
+                group,
+                _dir: dir,
+            }
+        }
+
+        /// The user's post and the desk event it wakes the desk with.
+        fn ask(&self, body: &str) -> (String, String) {
+            let now = chrono::Utc::now().to_rfc3339();
+            let ask = self
+                .d
+                .store
+                .post_group_message(&self.group, ("human", "human"), body, &[], None, body, &now)
+                .unwrap()
+                .event_id;
+            let event = self.event(
+                "group",
+                json!({"origin_message_id": ask, "open_thread_eligible": true}),
+            );
+            (ask, event)
+        }
+
+        fn event(&self, kind: &str, payload: Value) -> String {
+            self.d
+                .store
+                .enqueue_desk_event(
+                    &crate::coordination::desk_inbox::NewDeskEvent {
+                        agent_id: "scout".into(),
+                        kind: kind.into(),
+                        thread_id: Some(self.group.clone()),
+                        summary: "wake".into(),
+                        payload: Some(payload),
+                        wake: true,
+                        ..Default::default()
+                    },
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .unwrap()
+                .id
+        }
+
+        async fn run(&self, tool: &str, arguments: Value) -> (StatusCode, Value) {
+            let response = test_router(self.d.clone())
+                .oneshot(
+                    Request::post("/api/tools/run?token=secret-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"session_id": "inbox-scout", "tool": tool, "arguments": arguments})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, body_json(response).await)
+        }
+
+        async fn post(&self, body: &str, re: &str) -> (StatusCode, Value) {
+            self.run(
+                "message.group",
+                json!({"op": "post", "thread_id": self.group, "body": body, "re": re}),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_started_task_keeps_the_message_it_came_from() {
+        let desk = GroupDesk::new();
+        let (ask, event) = desk.ask("Fix the login flicker");
+        let folder = tempfile::tempdir().unwrap();
+        let session = crate::session::create_blank_session(
+            folder.path(),
+            "Warm",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let (status, value) = desk
+            .run(
+                "task.start",
+                json!({"title": "Fix login flicker", "description": "the brief", "session": session.id, "re": event}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let task = value["data"]["task_id"].as_str().unwrap();
+        let (link, origin): (Option<String>, Option<String>) = desk
+            .d
+            .store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT d.settled_link,t.origin_message FROM desk_inbox d,tasks t WHERE d.id=?1 AND t.id=?2",
+                    [event.as_str(), task],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(link.as_deref(), Some(task));
+        assert_eq!(origin.as_deref(), Some(ask.as_str()));
+        assert_eq!(
+            desk.d.store.task_review_origin("scout", task).unwrap(),
+            Some(desk.group.clone())
+        );
+        let post = desk.d.store.event_by_id(&ask).unwrap().unwrap();
+        assert!(desk.d.store.group_post_engaged(&post).unwrap());
+        assert!(!desk.d.store.group_post_answered(&post).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_settling_post_is_threaded_only_when_it_answers_one_message() {
+        let desk = GroupDesk::new();
+        let (ask, event) = desk.ask("Is staging up?");
+        let (status, value) = desk.post("Staging is up.", &event).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["payload"]["in_reply_to"], ask.as_str());
+        assert_eq!(value["data"]["payload"]["reply_stage"], "answer");
+
+        // Two messages coalesce into one wake.
+        let (_, both) = desk.ask("And production?");
+        assert_eq!(desk.ask("What about the app?").1, both);
+        let (status, value) = desk.post("Both are up.", &both).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert!(value["data"]["payload"]["in_reply_to"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_owner_check_reaches_the_chat_only_as_the_answer() {
+        let desk = GroupDesk::new();
+        let internal = desk.event("loose_end", json!({"open_thread_id": "le-none"}));
+        let (status, value) = desk.post("Nothing new yet.", &internal).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(value["error"].as_str().unwrap().contains("private"));
+
+        let (ask, _) = desk.ask("Compare the two");
+        let check = desk.event("obligation", json!({"messages": [ask]}));
+        let (status, _) = desk
+            .run(
+                "message.send",
+                json!({"to": "human", "kind": "status", "body": "Still going.", "re": check}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, value) = desk.post("The first is faster.", &check).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["payload"]["in_reply_to"], ask.as_str());
     }
 
     #[tokio::test]

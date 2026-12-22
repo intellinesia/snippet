@@ -380,6 +380,9 @@ impl Store {
                 }
                 "task_report" | PLAN_FINDING => {
                     let Some(task) = event.payload["task_id"].as_str() else { return Ok(vec![]) };
+                    if let Some((message, thread)) = super::asks::task_origin(c, desk, task)? {
+                        vec![(thread, Some(message), None)]
+                    } else {
                     // A task may report to an alias such as `human`; that is not the original
                     // request. Prefer silence to guessing which message in a mixed batch started it.
                     let mut q = c.prepare(
@@ -390,6 +393,7 @@ impl Store {
                            AND coalesce(json_extract(d.payload_json,'$.count'),1)=1 LIMIT 4")?;
                     q.query_map(params![desk, task], |r| Ok((r.get(0)?,r.get(1)?,None)))?
                         .collect::<rusqlite::Result<_>>()?
+                    }
                 }
                 _ => return Ok(vec![]),
             };

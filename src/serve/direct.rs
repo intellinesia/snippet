@@ -1139,8 +1139,16 @@ pub(crate) fn desk_events_envelope(
                 .cloned()
                 .unwrap_or_default();
             if !candidates.is_empty() {
-                body.push_str("\nCandidates:");
-                for candidate in candidates {
+                let (older, recent): (Vec<_>, Vec<_>) =
+                    candidates.into_iter().partition(|c| c["older"] == true);
+                if !recent.is_empty() {
+                    body.push_str("\nCandidates:");
+                }
+                let recent_count = recent.len();
+                for (n, candidate) in recent.into_iter().chain(older).enumerate() {
+                    if n == recent_count {
+                        body.push_str("\nOlder than two days:");
+                    }
                     let id = candidate
                         .get("id")
                         .and_then(serde_json::Value::as_str)
