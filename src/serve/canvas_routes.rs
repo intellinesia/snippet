@@ -200,6 +200,7 @@ async fn get_canvas(State(d): State<Shared>, Query(q): Query<CanvasQuery>) -> Re
         };
         Ok::<_, CanvasError>(json!({
             "canvas_id": s.canvas_id(),
+            "title": s.title(),
             "rev": s.rev(),
             "frames": frames,
             "tokens": s.tokens(),
@@ -685,14 +686,16 @@ async fn resolve_link(State(d): State<Shared>, Query(q): Query<LinkQuery>) -> Re
     let cid = parsed.canvas_id.clone();
     let fid = parsed.frame_id.clone();
     let rev = parsed.rev;
-    let frame = match tokio::task::spawn_blocking(move || {
+    let (frame, canvas_title) = match tokio::task::spawn_blocking(move || {
         let store = canvas.store(&cid)?;
         let s = store.lock().unwrap_or_else(|e| e.into_inner());
         let found = match rev {
             Some(r) => s.frame_at_rev(&fid, r)?,
             None => s.frame(&fid),
         };
-        found.ok_or(CanvasError::FrameNotFound(fid))
+        found
+            .map(|frame| (frame, s.title()))
+            .ok_or(CanvasError::FrameNotFound(fid))
     })
     .await
     {
@@ -711,6 +714,7 @@ async fn resolve_link(State(d): State<Shared>, Query(q): Query<LinkQuery>) -> Re
     Json(json!({
         "title": frame.title,
         "canvas_id": parsed.canvas_id,
+        "canvas_title": canvas_title,
         "frame_id": frame.id,
         "el_id": parsed.el_id,
         "rev": frame.rev,
@@ -826,6 +830,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(link_json["title"], "Hero");
+        assert_eq!(link_json["canvas_title"], "demo");
         let thumb_url = link_json["thumb_url"].as_str().unwrap();
         assert!(thumb_url.starts_with("/a/canvas/"));
 
@@ -1008,13 +1013,14 @@ mod tests {
     #[tokio::test]
     async fn canvas_lite_snapshot_omits_html_and_is_much_smaller() {
         let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
+        let (app, d) = test_app_with_daemon(dir.path());
+        let id = d.canvas.create_canvas("Design review").unwrap().canvas_id;
         let big_html = format!(
             "<div data-cv-id=\"r\">{}</div>",
             "hello world ".repeat(2000)
         );
         let batch_body = json!({
-            "canvas_id": "big",
+            "canvas_id": id,
             "label": "seed big frame",
             "ops": [{
                 "op": "create_frame",
@@ -1042,7 +1048,7 @@ mod tests {
         let full_resp = app
             .clone()
             .oneshot(
-                Request::get("/canvas?token=test-secret&canvas_id=big")
+                Request::get(format!("/canvas?token=test-secret&canvas_id={id}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1053,12 +1059,13 @@ mod tests {
             .await
             .unwrap();
         let full_json: serde_json::Value = serde_json::from_slice(&full_bytes).unwrap();
+        assert_eq!(full_json["title"], "Design review");
         assert!(full_json["frames"][0]["html"].is_string());
 
         let lite_resp = app
             .clone()
             .oneshot(
-                Request::get("/canvas?token=test-secret&canvas_id=big&lite=1")
+                Request::get(format!("/canvas?token=test-secret&canvas_id={id}&lite=1"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1069,6 +1076,7 @@ mod tests {
             .await
             .unwrap();
         let lite_json: serde_json::Value = serde_json::from_slice(&lite_bytes).unwrap();
+        assert_eq!(lite_json["title"], "Design review");
         let frame = &lite_json["frames"][0];
         assert!(frame.get("html").is_none());
         assert_eq!(frame["id"], "screen-1");
@@ -1088,9 +1096,11 @@ mod tests {
         let lite_frame_resp = app
             .clone()
             .oneshot(
-                Request::get("/canvas/frames/screen-1?token=test-secret&canvas_id=big&lite=1")
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::get(format!(
+                    "/canvas/frames/screen-1?token=test-secret&canvas_id={id}&lite=1"
+                ))
+                .body(Body::empty())
+                .unwrap(),
             )
             .await
             .unwrap();
