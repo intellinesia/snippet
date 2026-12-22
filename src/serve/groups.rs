@@ -832,7 +832,7 @@ async fn deliver_group(
         return Ok(GroupWake::Skipped);
     }
     if pending.recipient_kind == "group_unanswered" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
+        if d.store.group_post_engaged(event).unwrap_or(false) {
             return Ok(GroupWake::Skipped);
         }
         let waiting = chrono::DateTime::parse_from_rfc3339(&event.created_at)
@@ -879,7 +879,7 @@ async fn deliver_group(
         return Ok(GroupWake::Delivered);
     }
     if pending.recipient_kind == "group_deferred" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
+        if d.store.group_post_engaged(event).unwrap_or(false) {
             return Ok(GroupWake::Skipped);
         }
         let age = chrono::DateTime::parse_from_rfc3339(&event.created_at)
@@ -1141,7 +1141,7 @@ async fn check_round_failovers(d: &Shared) {
         let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
             continue;
         };
-        if d.store.group_post_answered(&post).unwrap_or(false) {
+        if d.store.group_post_engaged(&post).unwrap_or(false) {
             continue;
         }
         let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;
@@ -1214,6 +1214,8 @@ async fn check_round_failovers(d: &Shared) {
                         "from_lead": round.lead_agent,
                         "reason": reason,
                         "event_id": post.event_id,
+                        "origin_message_id": post.event_id,
+                        "open_thread_eligible": post.actor_kind == "human",
                     })),
                     wake: true,
                     ..Default::default()

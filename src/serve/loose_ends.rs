@@ -168,10 +168,15 @@ async fn list_loose_ends(State(d): State<Shared>, Query(q): Query<ListQuery>) ->
                     v
                 })
                 .collect();
+            let missed = d
+                .store
+                .missed_items(q.thread_id.as_deref(), q.owner.as_deref())
+                .unwrap_or_default();
             Json(json!({
                 "items": items,
                 "next_cursor": page.next_cursor,
-                "counts": {"open": counts.0, "asked": counts.1},
+                "counts": {"open": counts.0, "asked": counts.1, "missed": missed.len()},
+                "missed": missed,
             }))
             .into_response()
         }

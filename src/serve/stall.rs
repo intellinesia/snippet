@@ -85,9 +85,13 @@ pub(super) fn open_thread_sweep_broadcast(
         }
         Err(error) => eprintln!("[open_threads] reconcile failed: {error}"),
     }
-    match store.check_linked_open_thread_deadlines(&stamp, 100) {
-        Ok(items) => items.iter().for_each(|item| item.emit_update()),
-        Err(error) => eprintln!("[open_threads] linked deadline check failed: {error}"),
+    let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_at_in(store, now);
+    let hold = quiet && !on_call;
+    if !hold {
+        match store.check_linked_open_thread_deadlines(&stamp, 100) {
+            Ok(items) => items.iter().for_each(|item| item.emit_update()),
+            Err(error) => eprintln!("[open_threads] linked deadline check failed: {error}"),
+        }
     }
     let due = match store.due_open_threads(&stamp, 100) {
         Ok(due) => due,
@@ -96,6 +100,9 @@ pub(super) fn open_thread_sweep_broadcast(
             return Vec::new();
         }
     };
+    // One wake an hour at most: everything a desk has due goes out together.
+    let hour_ago = (now - chrono::Duration::minutes(60)).to_rfc3339();
+    let mut waiting = std::collections::HashMap::new();
     for mut item in due {
         if item.phase == "checking" {
             match store.expire_open_thread_check(
@@ -109,9 +116,29 @@ pub(super) fn open_thread_sweep_broadcast(
             }
             continue;
         }
+        if !item.action_requested
+            && (hold
+                || *waiting.entry(item.owner.clone()).or_insert_with(|| {
+                    store
+                        .follow_up_checked_since(&item.owner, &hour_ago)
+                        .unwrap_or(false)
+                }))
+        {
+            continue;
+        }
         let event_id = format!("loose:{}:{}:{}", item.id, item.cycle, item.checks + 1);
+        let evidence = store
+            .owner_check_evidence(
+                &item.owner,
+                item.thread_id.as_deref(),
+                item.origin_message.as_deref(),
+            )
+            .ok()
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(" So far: {e}."))
+            .unwrap_or_default();
         let summary = format!(
-            "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
+            "Follow-up {} is due a private check: {}.{evidence} Decide if it is done, needs a task or a later date, and record that with loose.update and the current version. Post only a result, a failure or a decision for the user.",
             item.id, item.title
         );
         let event = crate::coordination::desk_inbox::NewDeskEvent {
@@ -147,7 +174,6 @@ pub(super) fn open_thread_sweep_broadcast(
     }
 
     let autonomy = crate::mission_autonomy::load_from(store);
-    let (_, on_call) = crate::mission_autonomy::quiet_and_call_at_in(store, now);
     let mut recovery = store.attention_posts_pending_notify().unwrap_or_default();
     let mut fresh = Vec::new();
     match store.dispatch_open_thread_attention(now, &autonomy.settings, on_call) {
@@ -715,6 +741,95 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_checks_share_one_wake_an_hour_and_wait_out_quiet_hours() {
+        let store = Store::open_in_memory().unwrap();
+        crate::mission_autonomy::save_to(
+            &store,
+            &crate::mission_autonomy::AutonomyState {
+                settings: crate::mission_autonomy::AutonomySettings {
+                    quiet_start: Some("22:00".into()),
+                    quiet_end: Some("08:00".into()),
+                    utc_offset_minutes: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (n, due) in ["02:00", "03:00", "08:20"].iter().enumerate() {
+            store
+                .track_open_thread_with_check(
+                    "snippet",
+                    &format!("chore {n}"),
+                    None,
+                    None,
+                    None,
+                    "2026-12-15T00:00:00Z",
+                    &format!("k{n}"),
+                    Some(&format!("2026-12-16T{due}:00Z")),
+                )
+                .unwrap();
+        }
+        let checks = |at: &str| {
+            open_thread_sweep(&store, at.parse().unwrap());
+            store
+                .list_open_desk_events("snippet", 10)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "loose_end")
+                .count()
+        };
+        assert_eq!(checks("2026-12-16T04:00:00Z"), 0);
+        assert_eq!(checks("2026-12-16T08:01:00Z"), 2);
+        let batches = store.due_desk_batches("2026-12-16T08:01:00Z").unwrap();
+        assert_eq!((batches.len(), batches[0].events.len()), (1, 2));
+        assert_eq!(checks("2026-12-16T08:30:00Z"), 2);
+        assert_eq!(checks("2026-12-16T09:02:00Z"), 3);
+    }
+
+    #[test]
+    fn follow_ups_on_one_task_share_its_deadline_check() {
+        let store = Store::open_in_memory().unwrap();
+        let start = "2026-12-15T00:00:00Z";
+        store
+            .create_task(&Task::dispatched_to(
+                "shared".into(),
+                "sess".into(),
+                "shared".into(),
+                "brief".into(),
+                vec![],
+                crate::coordination::HandoffMode::Resume,
+                "agent",
+                "snippet",
+                start.into(),
+            ))
+            .unwrap();
+        let ids: Vec<String> = ["one", "two"]
+            .iter()
+            .map(|t| {
+                store
+                    .track_open_thread("snippet", t, None, None, None, start, t)
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET state='tasked',phase='off',task_id='shared',deadline_at='2026-12-15T12:00:00Z'",
+                    [],
+                )
+            })
+            .unwrap();
+        for at in ["2026-12-16T09:00:00Z", "2026-12-16T11:00:00Z"] {
+            open_thread_sweep(&store, at.parse().unwrap());
+        }
+        let wakes = store.list_open_desk_events("snippet", 10).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(ids.iter().all(|id| wakes[0].summary.contains(id)));
+    }
+
+    #[test]
     fn open_thread_sweep_retries_are_bounded_and_only_legacy_checks_queue_attention() {
         let store = Store::open_in_memory().unwrap();
         let item = store
@@ -740,7 +855,7 @@ mod tests {
                 Some("2026-12-15T12:00:00Z"),
             )
             .unwrap();
-        let mut now = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+        let mut now = DateTime::parse_from_rfc3339("2026-12-16T09:00:00Z")
             .unwrap()
             .to_utc();
         for ordinal in 1..=3 {

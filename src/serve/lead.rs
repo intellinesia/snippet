@@ -1112,11 +1112,6 @@ pub async fn dispatch_loop(daemon: Shared) {
         }
         super::review::drive_reviews(&daemon).await;
         drive_reflection(&daemon).await;
-        let obligation_chase = daemon
-            .store
-            .load_control_settings()
-            .map(|s| s.obligation_chase)
-            .unwrap_or(false);
         let sweep_now = chrono::Utc::now();
         if seat_sweep_due(&SEAT_SWEEP_AT, sweep_now.timestamp()) {
             super::stall::seat_sweep(&daemon.store, sweep_now);
@@ -1144,12 +1139,13 @@ pub async fn dispatch_loop(daemon: Shared) {
             {
                 eprintln!("[lead] obligation projection failed: {error}");
             }
-            if obligation_chase
-                && let Err(error) = daemon
-                    .store
-                    .obligation_sweep(&open_thread_now.to_rfc3339(), 100)
+            let (quiet, on_call) =
+                crate::mission_autonomy::quiet_and_call_at_in(&daemon.store, open_thread_now);
+            if let Err(error) = daemon
+                .store
+                .sweep_asks(&open_thread_now.to_rfc3339(), quiet && !on_call)
             {
-                eprintln!("[lead] obligation sweep failed: {error}");
+                eprintln!("[lead] owed asks sweep failed: {error}");
             }
         }
         deliver_lead_reports(&daemon).await;

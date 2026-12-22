@@ -2263,6 +2263,9 @@ struct StartTaskArgs {
     profile: Option<String>,
     #[serde(default)]
     tool_mode: Option<String>,
+    /// The user message this work serves.
+    #[serde(default)]
+    message_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2355,6 +2358,7 @@ impl Tool for StartTask {
                     "verify_mode": {"type": "string", "enum": ["self", "reviewer", "lead", "user"], "description": "default self"},
                     "profile": {"type": "string", "description": "inference profile for the work: strong for hard or open work, cheap for mechanical chores"},
                     "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"},
+                    "message_id": {"type": "string", "description": "the user message this work serves; omit when the wake holds just that one"},
                 }),
                 &["title", "description"],
             ),
@@ -2481,6 +2485,27 @@ impl Tool for StartTask {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        let mut unlinked = None;
+        if let Ok(store) = db(ctx) {
+            let named = args
+                .message_id
+                .as_deref()
+                .map(|id| id.trim().trim_start_matches("msg:").to_string())
+                .filter(|id| !id.is_empty());
+            let origin = named
+                .clone()
+                .or_else(|| store.wake_origin(&agent_id).ok().flatten());
+            let linked = origin.is_some_and(|id| {
+                store
+                    .set_task_origin(&task_id, &agent_id, &id)
+                    .unwrap_or(false)
+            });
+            if !linked && let Some(id) = named {
+                unlinked = Some(format!(
+                    "`{id}` is not a user message in one of your chats, so the task was started without it."
+                ));
+            }
+        }
         let session_id = data["task"]["session_id"]
             .as_str()
             .unwrap_or_default()
@@ -2534,7 +2559,7 @@ impl Tool for StartTask {
             format!("not started: it waits on {behind}. Chain only for a real dependency; otherwise cancel it and start it in its own session.")
         });
         Ok(ToolResult::success(json!({
-            "warning": warning,
+            "warning": warning.or(unlinked),
             "task_id": task_id,
             "session_id": session_id,
             "status": data["task"]["status"],

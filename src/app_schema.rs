@@ -22,7 +22,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              id INTEGER PRIMARY KEY CHECK (id = 1),
              lead_session_id TEXT,
              notification_policy TEXT NOT NULL,
-             obligation_chase INTEGER NOT NULL DEFAULT 0
+             -- User messages are tracked from here on, never retroactively.
+             asks_since TEXT
          );
 
          CREATE TABLE IF NOT EXISTS mission_autonomy (
