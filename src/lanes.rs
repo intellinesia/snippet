@@ -1651,7 +1651,13 @@ async fn run_lane_once(
     let start_snapshots = if read_only {
         Vec::new()
     } else {
-        snapshot_lane_roots(&workspace_for_grounding, &link.write_scope)
+        let root = workspace_for_grounding.clone();
+        let scope = link.write_scope.clone();
+        crate::checkpoint::spawn(link.origin_session.clone(), move || {
+            snapshot_lane_roots(&root, &scope)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let context = match ToolContext::with_owner(workspace_root, &owner) {
         Ok(context) => {
@@ -1769,15 +1775,20 @@ async fn run_lane_once(
             let _ = log.write_event(event);
         }
     }
-    let changed = if read_only {
-        None
+    let (outcome, changed) = if read_only {
+        (outcome, None)
     } else {
-        summarize_lane_outcome_with_snapshots(
-            &outcome,
-            &workspace_for_grounding,
-            &link.write_scope,
-            &start_snapshots,
-        )
+        crate::checkpoint::spawn(link.origin_session.clone(), move || {
+            let changed = summarize_lane_outcome_with_snapshots(
+                &outcome,
+                &workspace_for_grounding,
+                &link.write_scope,
+                &start_snapshots,
+            );
+            (outcome, changed)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let mut structured = build_structured_report(&outcome, changed);
     let mut grounding_text = structured.summary.clone();
@@ -1881,14 +1892,15 @@ pub(crate) fn format_numstat_line(entries: Vec<(String, u64, u64)>) -> Option<St
 
 fn is_git_root(dir: &Path) -> bool {
     dir.join(".git").exists()
-        || std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .arg("rev-parse")
-            .arg("--is-inside-work-tree")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        || crate::checkpoint::process::run(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .arg("rev-parse")
+                .arg("--is-inside-work-tree"),
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn lane_diff_roots(workspace: &Path, write_scope: &[PathBuf]) -> Vec<PathBuf> {
@@ -1999,19 +2011,17 @@ pub(crate) fn summarize_lane_outcome(
             if !is_git_root(root) {
                 continue;
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args([
+            let output = crate::checkpoint::process::run(
+                std::process::Command::new("git").arg("-C").arg(root).args([
                     "-c",
                     "core.quotepath=off",
                     "diff",
                     "--numstat",
                     "--no-renames",
                     "HEAD",
-                ])
-                .output()
-                .ok();
+                ]),
+            )
+            .ok();
             if let Some(out) = output
                 && out.status.success()
             {

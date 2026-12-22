@@ -400,7 +400,8 @@ impl CodingHarness {
                     &mut pending_inputs,
                 );
                 if interrupted {
-                    self.park_interrupted(&mut state, &mut lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                        .await?;
                     continue;
                 }
                 if wants_compact {
@@ -498,7 +499,8 @@ impl CodingHarness {
                     repair_unanswered_tool_calls(&mut state.messages);
                     trim_spoken_calls(&mut state, evt_mark);
                     state.history_rewritten = true;
-                    self.park_interrupted(&mut state, &mut lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                        .await?;
                     continue;
                 };
 
@@ -615,7 +617,8 @@ impl CodingHarness {
                                         pending_inputs.push(msg);
                                     }
                                 }
-                                self.park_interrupted(&mut state, &mut lanes).await?;
+                                self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                                    .await?;
                                 continue;
                             }
                             Some(RecoveryAction::Retry) => {
@@ -800,7 +803,7 @@ impl CodingHarness {
                                 lane_prompt_shown = false;
                             }
                             self.record_outdated_question(&mut state, &by, &via);
-                            self.park_interrupted(&mut state, &mut lanes).await?;
+                            self.park_interrupted(&mut state, &mut lanes, &mut vars).await?;
                         }
                         Some((LoopInput::SpawnLane(spec), _)) => {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
@@ -960,7 +963,11 @@ impl CodingHarness {
         &self,
         state: &mut HarnessState,
         lanes: &mut LaneManager,
+        vars: &mut LoopVars,
     ) -> Result<(), ToolError> {
+        vars.pending_checkpoint = None;
+        vars.turn_start = None;
+        vars.turn_open = false;
         state.pending_question = None;
         super::events::cancel_lanes_for_interrupt(state, lanes);
         transition(state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
@@ -1185,7 +1192,7 @@ mod outcome_tests {
         let mut state = HarnessState::default();
 
         harness
-            .park_interrupted(&mut state, &mut lanes)
+            .park_interrupted(&mut state, &mut lanes, &mut LoopVars::default())
             .await
             .unwrap();
 

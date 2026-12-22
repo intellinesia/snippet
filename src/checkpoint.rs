@@ -25,24 +25,85 @@ pub fn shadow_dir(workspace: &Path) -> PathBuf {
     crate::scratch::shadow_root().join(format!("{id}.git"))
 }
 
+pub(crate) mod process;
+pub(crate) use process::{cancel_session, shutdown, spawn};
+
+pub(crate) fn validate_workspace(workspace: &Path) -> Result<PathBuf, String> {
+    let state = crate::config::snippet_home();
+    let home = std::env::home_dir().ok_or("cannot resolve home directory")?;
+    validate_roots(workspace, &home, &state, &crate::scratch::shadow_root())
+}
+
+// The shadow root may not exist yet. Resolve every existing prefix, failing closed on broken links.
+fn resolve_root(path: &Path) -> Result<PathBuf, String> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() => {
+            let name = path.file_name().ok_or_else(|| e.to_string())?;
+            Ok(resolve_root(path.parent().unwrap())?.join(name))
+        }
+        Err(e) => Err(format!("cannot resolve {}: {e}", path.display())),
+    }
+}
+
+fn validate_roots(
+    workspace: &Path,
+    home: &Path,
+    state: &Path,
+    shadows: &Path,
+) -> Result<PathBuf, String> {
+    let root = workspace
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace {}: {e}", workspace.display()))?;
+    let shadow = resolve_root(shadows)?;
+    if !root.is_dir()
+        || root.parent().is_none()
+        || resolve_root(home)?.starts_with(&root)
+        || resolve_root(state)?.starts_with(&root)
+        || shadow.starts_with(&root)
+        || root.starts_with(shadow)
+    {
+        return Err(format!(
+            "unsafe workspace {}: choose a project folder separate from home, daemon and shadow roots",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn checked_shadow(workspace: &Path) -> Result<PathBuf, String> {
+    let shadow = shadow_dir(workspace);
+    if shadow.is_symlink() {
+        return Err("refusing symlinked shadow repository".into());
+    }
+    Ok(shadow)
+}
+
 const OWNER_FILE: &str = "snippet-workspace";
 
 /// Run a git command against the shadow repo (its own git-dir, work-tree = the
 /// workspace).
 fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(shadow_dir(workspace))
-        .arg("--work-tree")
-        .arg(workspace)
-        .args(args)
-        .current_dir(workspace)
-        .env("GIT_AUTHOR_NAME", "snippet")
-        .env("GIT_AUTHOR_EMAIL", "snippet@local")
-        .env("GIT_COMMITTER_NAME", "snippet")
-        .env("GIT_COMMITTER_EMAIL", "snippet@local")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let workspace = &validate_workspace(workspace)?;
+    let output = process::run(
+        Command::new("git")
+            .args([
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.autoDetach=false",
+            ])
+            .arg("--git-dir")
+            .arg(checked_shadow(workspace)?)
+            .arg("--work-tree")
+            .arg(workspace)
+            .args(args)
+            .current_dir(workspace)
+            .env("GIT_AUTHOR_NAME", "snippet")
+            .env("GIT_AUTHOR_EMAIL", "snippet@local")
+            .env("GIT_COMMITTER_NAME", "snippet")
+            .env("GIT_COMMITTER_EMAIL", "snippet@local"),
+    )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -86,27 +147,25 @@ fn set_private(path: &Path) {
 }
 
 pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
+    process::run(Command::new("git").arg("--version"))
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
 /// Create the shadow repo on first use and exclude snippet's own dirs.
 fn ensure_init(workspace: &Path) -> Result<(), String> {
-    let shadow = shadow_dir(workspace);
-    let valid_repo = shadow.exists()
-        && Command::new("git")
-            .arg("--git-dir")
-            .arg(&shadow)
-            .arg("rev-parse")
-            .arg("--git-dir")
-            .current_dir(workspace)
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-    if shadow.exists() && !valid_repo {
+    let shadow = checked_shadow(workspace)?;
+    if shadow.exists()
+        && !process::run(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&shadow)
+                .args(["rev-parse", "--git-dir"])
+                .current_dir(workspace),
+        )?
+        .status
+        .success()
+    {
         // This is private checkpoint state, never the user's repository. Remove a
         // stale/partial shadow so checkpointing can self-heal after corruption.
         std::fs::remove_dir_all(&shadow)
@@ -216,6 +275,7 @@ pub fn sweep_shadows(root: &Path, now: std::time::SystemTime, legacy: bool) -> u
 /// Snapshot with a diagnostic error so callers can record why checkpoint creation
 /// was skipped. Keep `snapshot` as the quiet compatibility wrapper for restores.
 pub fn snapshot_diagnostic(workspace: &Path, label: &str) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
     let lock = shadow_lock(workspace);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     snapshot_unlocked(workspace, label)
@@ -316,6 +376,7 @@ fn write_tree_unlocked(workspace: &Path) -> Result<String, String> {
 
 /// A tree object of the current work-tree, with no commit and no ref, so nothing is left to prune.
 pub fn tree_snapshot(workspace: &Path) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
     if !git_available() {
         return Err("git is not available".to_string());
     }
@@ -385,6 +446,9 @@ pub fn summarize_numstat(
 /// this workspace, so "delete whatever isn't in MY keep list" would destroy the
 /// other sessions' rewind points. Best-effort (never errors).
 pub fn prune(workspace: &Path, keep: &[String], dropped: &[String]) {
+    let Ok(ref workspace) = validate_workspace(workspace) else {
+        return;
+    };
     if !git_available() || !shadow_dir(workspace).exists() {
         return;
     }
@@ -412,6 +476,7 @@ pub fn prune(workspace: &Path, keep: &[String], dropped: &[String]) {
 /// so files created since the checkpoint are tracked and get removed cleanly, then
 /// resets index + work-tree to the target tree.
 pub fn restore(workspace: &Path, commit: &str) -> Result<(), String> {
+    let workspace = &validate_workspace(workspace)?;
     if !git_available() {
         return Err("git is not available — checkpoints need git installed.".to_string());
     }
@@ -421,6 +486,68 @@ pub fn restore(workspace: &Path, commit: &str) -> Result<(), String> {
     let _ = snapshot_unlocked(workspace, "pre-restore safety snapshot");
     git(workspace, &["read-tree", "-u", "--reset", commit])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn reject_broad_and_nested_shadow_roots_but_allow_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = home.join(".snippet");
+        let project = state.join("worktrees/app");
+        let shadows = state.join("shadows");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&shadows).unwrap();
+        let check = |p: &Path| validate_roots(p, &home, &state, &shadows);
+        for p in [tmp.path(), &home, &state, &shadows, &project.join("../..")] {
+            assert!(check(p).is_err(), "{}", p.display());
+        }
+        assert_eq!(check(&project).unwrap(), project.canonicalize().unwrap());
+        assert!(validate_roots(&project, &home, &state, &project.join("not/yet/created")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("state-link");
+            std::os::unix::fs::symlink(&state, &alias).unwrap();
+            assert!(check(&alias).is_err());
+            let redirected = tmp.path().join("redirected");
+            std::os::unix::fs::symlink(&project, &redirected).unwrap();
+            assert!(validate_roots(&project, &home, &state, &redirected.join("shadows")).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_entry_points_reject_state_alias_before_git() {
+        // Isolate HOME and PATH so a regression cannot index the machine or touch live shadows.
+        if std::env::var_os("SNIPPET_CHECKPOINT_TEST_CHILD").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path().join(".snippet");
+            std::fs::create_dir(&state).unwrap();
+            std::os::unix::fs::symlink(&state, tmp.path().join("alias")).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("SNIPPET_CHECKPOINT_TEST_CHILD", "1")
+                .env("HOME", tmp.path())
+                .env("PATH", tmp.path())
+                .env_remove(crate::scratch::SHADOW_DIR_ENV)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!state.join("shadows").exists());
+            return;
+        }
+        let alias = std::env::home_dir().unwrap().join("alias");
+        for result in [
+            snapshot_diagnostic(&alias, "unsafe"),
+            tree_snapshot(&alias),
+            restore(&alias, "abc").map(|_| String::new()),
+        ] {
+            assert!(result.unwrap_err().contains("unsafe workspace"));
+        }
+    }
 }
 
 #[cfg(test)]

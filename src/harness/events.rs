@@ -494,7 +494,7 @@ impl CodingHarness {
         let label: String = prompt.chars().take(80).collect();
         let workspace = self.context.workspace_root().to_path_buf();
         let snap_label = label.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = crate::checkpoint::spawn(self.session_id(), move || {
             crate::checkpoint::snapshot_diagnostic(&workspace, &snap_label)
         });
         // A message landing mid-turn must not move the turn's start, or earlier edits go uncounted.
@@ -536,7 +536,7 @@ impl CodingHarness {
         };
         let Some(start) = start else { return };
         let workspace = self.context.workspace_root().to_path_buf();
-        let work = tokio::task::spawn_blocking(move || {
+        let work = crate::checkpoint::spawn(self.session_id(), move || {
             let end = crate::checkpoint::tree_snapshot(&workspace).ok()?;
             crate::checkpoint::numstat(&workspace, &start, &end)
         });
@@ -620,7 +620,9 @@ impl CodingHarness {
         // by every session in the workspace. Runs in the background; the shadow
         // lock keeps it from overlapping the next snapshot.
         let keep: Vec<String> = state.checkpoints.iter().map(|c| c.id.clone()).collect();
-        tokio::task::spawn_blocking(move || crate::checkpoint::prune(&workspace, &keep, &dropped));
+        tokio::spawn(crate::checkpoint::spawn(self.session_id(), move || {
+            crate::checkpoint::prune(&workspace, &keep, &dropped)
+        }));
     }
 
     pub(super) fn new_lane_manager(

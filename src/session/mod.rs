@@ -2192,6 +2192,15 @@ pub fn create_blank_session(
     create_blank_session_in(&store, folder, title, new_conversation, mode)
 }
 
+pub(crate) fn checked_session_workspace(
+    folder: &Path,
+    mode: WorkspaceMode,
+) -> Result<PathBuf, String> {
+    let folder = crate::checkpoint::validate_workspace(folder)?;
+    // Worktree creation can change the root or fall back to the requested folder.
+    crate::checkpoint::validate_workspace(&session_workspace(&folder, mode))
+}
+
 /// [`create_blank_session`] against an explicit store, so tests can use an
 /// in-memory one instead of writing fixtures into the real database.
 pub fn create_blank_session_in(
@@ -2201,17 +2210,7 @@ pub fn create_blank_session_in(
     new_conversation: bool,
     mode: WorkspaceMode,
 ) -> Result<SessionInfo, String> {
-    let mut folder = folder
-        .canonicalize()
-        .map_err(|e| format!("folder is not a directory: {e}"))?;
-    if !folder.is_dir() {
-        return Err("folder is not a directory".into());
-    }
-    // The workspace, not the session's storage — the two are independent.
-    folder = session_workspace(&folder, mode);
-    if let Ok(canonical) = folder.canonicalize() {
-        folder = canonical;
-    }
+    let folder = checked_session_workspace(folder, mode)?;
     let base = crate::config::state_path_for_workspace(&folder);
     let dest = if new_conversation {
         base.join("conversations")
