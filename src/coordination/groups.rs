@@ -1354,7 +1354,9 @@ impl Store {
                     params![event_id, agent, actor_ref("group_deferred", agent), created_at, defer_at],
                 )?;
             }
-            if let (None, Some(lead)) = (poster_agent, lead.as_deref()) {
+            // The nudge goes to whoever owes the reply, not always the group lead.
+            let owes = round_lead.as_ref().map(|(agent, _)| agent.as_str());
+            if let (None, Some(lead)) = (poster_agent, owes.or(lead.as_deref())) {
                 tx.execute(
                     "INSERT OR IGNORE INTO message_deliveries
                      (event_id, recipient_kind, recipient_id, recipient, queued_at, retry_at)
@@ -2335,6 +2337,8 @@ impl Store {
         });
         if post.as_ref().is_some_and(|p| p.actor_kind == "human") {
             payload["awaits_reply"] = serde_json::json!(true);
+            payload["origin_message_id"] = serde_json::json!(round.latest_event_id);
+            payload["open_thread_eligible"] = serde_json::json!(true);
         }
         self.enqueue_desk_event(
             &super::desk_inbox::NewDeskEvent {
@@ -2411,7 +2415,8 @@ impl Store {
         })
     }
 
-    /// An unrelated message, status, reaction or clarification cannot discharge an ask.
+    /// Only an exact answer discharges an ask. Whether to wake someone about it
+    /// is [`Self::group_post_engaged`].
     pub fn group_post_answered(&self, event: &CoordinationEvent) -> Result<bool, StoreError> {
         self.group_has_replies(&event.event_id)
     }
@@ -3531,6 +3536,13 @@ mod round_tests {
         assert_eq!(b[0].kind, "group");
         assert!(b[0].wake && b[0].is_mention);
         assert_eq!(b[0].payload["awaits_reply"], true);
+        assert_eq!(
+            db.settling_reply_target("b", &[b[0].id.clone()], &g)
+                .unwrap()
+                .as_deref(),
+            Some(post.event_id.as_str()),
+            "the assignee's answer lands on the user's message"
+        );
         assert!(
             b[0].summary.contains("assigned to you by a: client UI"),
             "{}",

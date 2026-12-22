@@ -193,6 +193,9 @@ fn plan_finding_origin(
     task: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
     let Some(task) = task else { return Ok(None) };
+    if let Some((_, thread)) = super::asks::task_origin(conn, desk, task)? {
+        return Ok(Some(thread));
+    }
     let mut query = conn.prepare(
         "SELECT DISTINCT b.id FROM desk_inbox d
          LEFT JOIN board_threads canonical ON canonical.id=d.thread_id
@@ -216,6 +219,9 @@ impl Store {
         task: &str,
     ) -> Result<Option<String>, StoreError> {
         self.with_connection(|conn| {
+            if let Some((_, thread)) = super::asks::task_origin(conn, desk, task)? {
+                return Ok(Some(thread));
+            }
             let Some(thread) = plan_finding_origin(conn, desk, Some(task))? else { return Ok(None) };
             let mut stmt = conn.prepare("SELECT e.event_id FROM desk_inbox d
                 JOIN board_events e ON e.event_id=d.source_ref AND e.actor_kind='human' AND e.thread_id=?3

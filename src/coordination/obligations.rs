@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Duration;
 use rusqlite::{OptionalExtension, params};
@@ -7,6 +7,10 @@ use uuid::Uuid;
 
 use super::loose_ends::norm;
 use super::{Store, StoreError};
+
+const CHECK_BATCH_MINUTES: i64 = 60;
+const CHECK_WAIT_MINUTES: i64 = 120;
+const CHECK_BATCH_ITEMS: usize = 10;
 
 const TASK_OPEN_STATUSES: &str = "('todo','in_progress','blocked','in_review')";
 
@@ -43,6 +47,7 @@ pub struct ObligationGaps {
     pub unprojected_tasks: u64,
     pub unprojected_owed_replies: u64,
     pub unprojected_questions: u64,
+    pub unprojected_asks: u64,
     pub open_without_check_time: u64,
 }
 
@@ -51,6 +56,7 @@ impl ObligationGaps {
         self.unprojected_tasks == 0
             && self.unprojected_owed_replies == 0
             && self.unprojected_questions == 0
+            && self.unprojected_asks == 0
             && self.open_without_check_time == 0
     }
 }
@@ -63,9 +69,16 @@ struct SourceItem {
     thread_id: Option<String>,
     next_check_at: String,
     spell: String,
+    reason: Option<&'static str>,
 }
 
-fn plus_minutes(stamp: &str, minutes: i64) -> String {
+#[derive(Default)]
+struct Sources {
+    items: Vec<SourceItem>,
+    closed_asks: HashMap<String, &'static str>,
+}
+
+pub(super) fn plus_minutes(stamp: &str, minutes: i64) -> String {
     chrono::DateTime::parse_from_rfc3339(stamp.trim())
         .map(|v| {
             (v.to_utc() + Duration::minutes(minutes))
@@ -133,31 +146,22 @@ fn settle_reason(
     })
 }
 
-/// A resolved obligation, progress, or a new owner makes every old rung
-/// obsolete, including an older notice that got presented but not settled.
-fn retire_obligation_rungs(
-    tx: &rusqlite::Transaction<'_>,
-    id: &str,
-    cycle: i64,
-    now: &str,
-    resolution: &str,
-) -> rusqlite::Result<()> {
+/// A settled or renewed ask leaves its check; the desk event closes with the last one.
+fn retire_check(tx: &rusqlite::Transaction<'_>, id: &str, now: &str) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE desk_inbox SET resolved_at=?3,resolution=?4,updated_at=?3
-         WHERE kind='obligation' AND resolved_at IS NULL AND source_ref IN (?1,?2)",
-        params![
-            format!("obligation:{id}:{cycle}:0"),
-            format!("obligation:{id}:{cycle}:1"),
-            now,
-            resolution,
-        ],
+        "UPDATE desk_inbox SET resolved_at=?2,resolution='superseded',updated_at=?2
+         WHERE kind='obligation' AND resolved_at IS NULL
+           AND id=(SELECT check_inbox_id FROM open_threads WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM open_threads o
+                          WHERE o.check_inbox_id=desk_inbox.id AND o.id<>?1 AND o.state='open')",
+        params![id, now],
     )?;
     Ok(())
 }
 
 impl Store {
-    fn obligation_sources(&self) -> Result<Vec<SourceItem>, StoreError> {
-        let (mut items, waiting) = self.with_connection(|c| {
+    fn obligation_sources(&self, now: &str) -> Result<Sources, StoreError> {
+        let (mut items, waiting, asks) = self.with_connection(|c| {
             let mut items = Vec::new();
             {
                 let mut q = c.prepare(&format!(
@@ -195,6 +199,7 @@ impl Store {
                         thread_id: Some(thread_id),
                         next_check_at: plus_minutes(&base, 20),
                         spell: base,
+                        reason: None,
                     });
                 }
             }
@@ -223,6 +228,7 @@ impl Store {
                         thread_id: Some(thread_id),
                         next_check_at: plus_minutes(&awaiting, 20),
                         spell: awaiting,
+                        reason: None,
                     });
                 }
             }
@@ -236,7 +242,7 @@ impl Store {
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            Ok((items, waiting))
+            Ok((items, waiting, super::asks::ledger(c, now)?))
         })?;
         // Same visibility predicate as Agent Now. Do not hold the Store lock
         // while calling another Store reader (the in-memory store shares it).
@@ -255,17 +261,38 @@ impl Store {
                     thread_id: None,
                     next_check_at: plus_minutes(started_at, 10),
                     spell: request_id.to_string(),
+                    reason: None,
                 });
             }
         }
-        Ok(items)
+        items.extend(asks.owed.into_iter().map(|ask| SourceItem {
+            kind: "ask",
+            reference: ask.message,
+            owner: ask.owner,
+            title: ask.title,
+            thread_id: Some(ask.thread),
+            next_check_at: ask.due_at,
+            spell: ask.spell,
+            reason: Some(ask.reason),
+        }));
+        Ok(Sources {
+            items,
+            closed_asks: asks.closed,
+        })
     }
 
     pub fn project_obligations(&self, now: &str) -> Result<ObligationSync, StoreError> {
         let now = norm(now)?;
-        let items = self.obligation_sources()?;
+        let Sources { items, closed_asks } = self.obligation_sources(&now)?;
         self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
+            // The owner looked at the check and says nothing is owed.
+            tx.execute(
+                "UPDATE open_threads SET state='dropped',settled_via='owner_noop',updated_at=?1
+                 WHERE kind='ask' AND state='open' AND phase='sent'
+                   AND check_inbox_id IN (SELECT id FROM desk_inbox WHERE kind='obligation' AND resolution='noop')",
+                [&now],
+            )?;
             let mut sync = ObligationSync::default();
             let mut live: HashSet<(&str, &str)> = HashSet::new();
             for item in &items {
@@ -281,7 +308,7 @@ impl Store {
                     None => {
                         let id = format!("le-{}", Uuid::new_v4());
                         tx.execute(
-                            "INSERT INTO open_threads(id,kind,ref,owner,title,thread_id,state,next_check_at,phase,chase_due_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,'scheduled',?8,?9,?9)",
+                            "INSERT INTO open_threads(id,kind,ref,owner,title,thread_id,state,next_check_at,phase,chase_due_at,created_at,updated_at,detail) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,'scheduled',?8,?9,?9,?10)",
                             params![
                                 id,
                                 item.kind,
@@ -291,16 +318,17 @@ impl Store {
                                 item.thread_id,
                                 item.next_check_at,
                                 item.spell,
-                                now
+                                now,
+                                item.reason
                             ],
                         )?;
                         sync.opened += 1;
                     }
-                    Some((id, state, cycle, stored_spell, owner)) if state == "open" => {
+                    Some((id, state, _, stored_spell, owner)) if state == "open" => {
                         if stored_spell.as_deref() != Some(item.spell.as_str()) || owner != item.owner {
-                            retire_obligation_rungs(&tx, &id, cycle, &now, "superseded")?;
+                            retire_check(&tx, &id, &now)?;
                             tx.execute(
-                                "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?6,updated_at=?7,cycle=cycle+1,version=version+1 WHERE id=?1",
+                                "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?6,updated_at=?7,detail=?8,cycle=cycle+1,version=version+1 WHERE id=?1",
                                 params![
                                     id,
                                     item.owner,
@@ -308,7 +336,8 @@ impl Store {
                                     item.thread_id,
                                     item.next_check_at,
                                     item.spell,
-                                    now
+                                    now,
+                                    item.reason
                                 ],
                             )?;
                         } else {
@@ -319,9 +348,13 @@ impl Store {
                         }
                         sync.refreshed += 1;
                     }
+                    // Dropped by its owner: only a new development reopens it.
+                    Some((_, state, _, stored_spell, _))
+                        if state == "dropped"
+                            && stored_spell.as_deref() == Some(item.spell.as_str()) => {}
                     Some((id, _, cycle, _, _)) => {
                         tx.execute(
-                            "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,updated_at=?6,state='open',phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?7,cycle=?8,settled_via=NULL,settled_link=NULL WHERE id=?1",
+                            "UPDATE open_threads SET owner=?2,title=?3,thread_id=?4,next_check_at=?5,updated_at=?6,state='open',phase='scheduled',rung=0,check_inbox_id=NULL,last_error=NULL,chase_due_at=?7,cycle=?8,detail=?9,settled_via=NULL,settled_link=NULL WHERE id=?1",
                             params![
                                 id,
                                 item.owner,
@@ -330,28 +363,32 @@ impl Store {
                                 item.next_check_at,
                                 now,
                                 item.spell,
-                                cycle + 1
+                                cycle + 1,
+                                item.reason
                             ],
                         )?;
                         sync.refreshed += 1;
                     }
                 }
             }
-            let orphans: Vec<(String, String, String, i64)> = {
+            let orphans: Vec<(String, String, String)> = {
                 let mut q = tx.prepare(
-                    "SELECT id,kind,COALESCE(ref,''),cycle FROM open_threads WHERE kind<>'thread' AND state='open'",
+                    "SELECT id,kind,COALESCE(ref,'') FROM open_threads WHERE kind<>'thread' AND state='open'",
                 )?;
                 let rows = q.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for (id, kind, reference, cycle) in orphans {
+            for (id, kind, reference) in orphans {
                 if live.contains(&(kind.as_str(), reference.as_str())) {
                     continue;
                 }
-                let reason = settle_reason(&tx, &kind, &reference)?;
-                retire_obligation_rungs(&tx, &id, cycle, &now, "superseded")?;
+                let reason = match closed_asks.get(&reference) {
+                    Some(reason) if kind == "ask" => reason.to_string(),
+                    _ => settle_reason(&tx, &kind, &reference)?,
+                };
+                retire_check(&tx, &id, &now)?;
                 tx.execute(
                     "UPDATE open_threads SET state='done',settled_via=?2,settled_link=NULL,updated_at=?3 WHERE id=?1",
                     params![id, reason, now],
@@ -364,12 +401,13 @@ impl Store {
     }
 
     pub fn obligation_gaps(&self) -> Result<ObligationGaps, StoreError> {
-        let items = self.obligation_sources()?;
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let items = self.obligation_sources(&now)?.items;
         self.with_connection(|c| {
             let mut gaps = ObligationGaps::default();
             for item in &items {
                 let covered: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM open_threads WHERE kind=?1 AND ref=?2 AND state='open')",
+                    "SELECT EXISTS(SELECT 1 FROM open_threads WHERE kind=?1 AND ref=?2 AND state IN ('open','dropped'))",
                     params![item.kind, item.reference],
                     |r| r.get(0),
                 )?;
@@ -379,6 +417,7 @@ impl Store {
                 match item.kind {
                     "task" => gaps.unprojected_tasks += 1,
                     "owed_reply" => gaps.unprojected_owed_replies += 1,
+                    "ask" => gaps.unprojected_asks += 1,
                     _ => gaps.unprojected_questions += 1,
                 }
             }
@@ -415,205 +454,224 @@ impl Store {
         })
     }
 
-    pub fn obligation_sweep(&self, now: &str, limit: usize) -> Result<ObligationSweep, StoreError> {
+    /// Ask each desk once about every result it owes the user, in one event.
+    /// Whatever is still open afterwards, or never got a reply, is missed and
+    /// shows in the app. `hold` keeps new checks back during quiet hours.
+    pub fn sweep_asks(&self, now: &str, hold: bool) -> Result<AskSweep, StoreError> {
         let now = norm(now)?;
-        let due = self.with_connection(|c| {
-            let mut q = c.prepare(
-                "SELECT id,kind,ref,owner,title,thread_id,rung,phase,cycle,check_inbox_id FROM open_threads WHERE kind<>'thread' AND state='open' AND phase IN ('scheduled','sent') AND next_check_at<=?1 ORDER BY next_check_at,id LIMIT ?2",
-            )?;
-            let rows = q.query_map(params![now, limit.min(100) as i64], |r| {
-                Ok(SweepRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    reference: r.get(2)?,
-                    owner: r.get(3)?,
-                    title: r.get(4)?,
-                    thread_id: r.get(5)?,
-                    rung: r.get(6)?,
-                    phase: r.get(7)?,
-                    cycle: r.get(8)?,
-                    check_inbox_id: r.get(9)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()
-        })?;
-        let mut sweep = ObligationSweep::default();
-        for row in due {
-            match self.sweep_obligation_row(&row, &now) {
-                Ok(SweepOutcome::Sent) => sweep.sent += 1,
-                Ok(SweepOutcome::Retried) => sweep.retried += 1,
-                Ok(SweepOutcome::Digested) => sweep.digested += 1,
-                Ok(SweepOutcome::Superseded) => {}
-                Err(error) => {
-                    let msg: String = error.to_string().chars().take(400).collect();
-                    let _ = self.with_connection(|c| {
-                        c.execute(
-                            "UPDATE open_threads SET last_error=?2,updated_at=?3 WHERE id=?1 AND kind<>'thread'",
-                            params![row.id, msg, now],
-                        )
-                    });
-                }
-            }
-        }
-        Ok(sweep)
-    }
-
-    fn sweep_obligation_row(&self, row: &SweepRow, now: &str) -> Result<SweepOutcome, StoreError> {
         self.with_connection(|c| {
             let tx = c.unchecked_transaction()?;
-            let current: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM open_threads
-                 WHERE id=?1 AND state='open' AND owner=?2 AND cycle=?3 AND rung=?4
-                   AND phase=?5 AND next_check_at<=?6)",
-                params![row.id, row.owner, row.cycle, row.rung, row.phase, now],
-                |r| r.get(0),
-            )?;
-            if !current {
-                tx.commit()?;
-                return Ok(SweepOutcome::Superseded);
-            }
-            if row.phase == "sent" {
-                let receipt = match row.check_inbox_id.as_deref() {
-                    Some(id) => tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE id=?1 AND (delivered_at IS NOT NULL OR presented_at IS NOT NULL OR resolved_at IS NOT NULL))",
-                        [id],
-                        |r| r.get(0),
-                    )?,
-                    None => false,
-                };
-                if !receipt {
+            let due: Vec<DueAsk> = tx
+                .prepare(
+                    "SELECT o.id,o.ref,o.owner,o.title,o.thread_id,COALESCE(o.detail,''),o.phase,
+                            d.delivered_at IS NOT NULL OR d.resolved_at IS NOT NULL,
+                            CASE WHEN d.resolved_at IS NULL THEN d.deadline_at END
+                     FROM open_threads o LEFT JOIN desk_inbox d ON d.id=o.check_inbox_id
+                     WHERE o.kind='ask' AND o.state='open' AND o.phase IN ('scheduled','sent')
+                       AND o.next_check_at<=?1 ORDER BY o.owner,o.next_check_at,o.id",
+                )?
+                .query_map([&now], |r| {
+                    Ok(DueAsk {
+                        id: r.get(0)?,
+                        message: r.get(1)?,
+                        owner: r.get(2)?,
+                        title: r.get(3)?,
+                        thread: r.get(4)?,
+                        reason: r.get(5)?,
+                        sent: r.get::<_, String>(6)? == "sent",
+                        delivered: r.get(7)?,
+                        deferred_to: r.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut sweep = AskSweep::default();
+            let mut batches: Vec<Vec<DueAsk>> = Vec::new();
+            for ask in due {
+                if ask.sent {
+                    let later = match ask.deferred_to.as_deref() {
+                        Some(at) if at > now.as_str() => Some(at),
+                        _ if !ask.delivered => Some(now.as_str()),
+                        _ => None,
+                    };
+                    if let Some(at) = later {
+                        tx.execute(
+                            "UPDATE open_threads SET next_check_at=?2,updated_at=?3 WHERE id=?1",
+                            params![ask.id, plus_minutes(at, 10), now],
+                        )?;
+                        continue;
+                    }
+                }
+                // The nudge already asked about a missing reply, and Lead has no desk.
+                if ask.sent || ask.reason == "no_reply" || ask.owner == crate::lead::SESSION_ID {
                     tx.execute(
-                        "UPDATE open_threads SET last_error='undelivered',next_check_at=?2,updated_at=?3 WHERE id=?1",
-                        params![row.id, plus_minutes(now, 10), now],
+                        "UPDATE open_threads SET phase='digest',version=version+1,updated_at=?2 WHERE id=?1",
+                        params![ask.id, now],
                     )?;
-                    tx.commit()?;
-                    return Ok(SweepOutcome::Retried);
+                    sweep.missed += 1;
+                    continue;
                 }
-                if issue_obligation_rung(&tx, row, (row.rung + 1) as usize, now)? {
-                    tx.commit()?;
-                    return Ok(SweepOutcome::Digested);
+                match batches.last_mut() {
+                    Some(batch) if batch[0].owner == ask.owner => batch.push(ask),
+                    _ => batches.push(vec![ask]),
                 }
-                tx.commit()?;
-                return Ok(SweepOutcome::Sent);
             }
-            if issue_obligation_rung(&tx, row, row.rung as usize, now)? {
-                tx.commit()?;
-                return Ok(SweepOutcome::Digested);
+            if !hold {
+                for mut batch in batches {
+                    batch.truncate(CHECK_BATCH_ITEMS);
+                    let recent: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE agent_id=?1 AND kind='obligation' AND created_at>?2)",
+                        params![batch[0].owner, plus_minutes(&now, -CHECK_BATCH_MINUTES)],
+                        |r| r.get(0),
+                    )?;
+                    if !recent {
+                        issue_check(&tx, &batch, &now)?;
+                        sweep.checks += 1;
+                    }
+                }
             }
             tx.commit()?;
-            Ok(SweepOutcome::Sent)
+            Ok(sweep)
+        })
+    }
+
+    /// What slipped past its owner, one entry per user message, for the app.
+    pub fn missed_items(
+        &self,
+        thread: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<Vec<MissedItem>, StoreError> {
+        self.with_read_connection(|c| {
+            let items: Vec<MissedItem> = c
+                .prepare(&format!(
+                    "SELECT id,kind,reason,title,owner,thread_id,origin,task_id,since FROM (
+                       SELECT id,'follow_up' AS kind,'check_ignored' AS reason,title,owner,thread_id,
+                              origin_message AS origin,task_id,updated_at AS since,0 AS rank
+                       FROM open_threads WHERE {} AND origin_message IS NOT NULL
+                         AND ((state='dormant' AND park_reason='owner_missed')
+                              OR (state='open' AND phase='waiting_evidence'))
+                       UNION ALL
+                       SELECT id,'ask',COALESCE(detail,'no_result'),title,owner,thread_id,ref,NULL,updated_at,1
+                       FROM open_threads WHERE kind='ask' AND state='open' AND phase='digest'
+                       UNION ALL
+                       SELECT t.id,'task','stalled',t.title,t.created_by_id,e.thread_id,t.origin_message,t.id,
+                              COALESCE(t.last_progress_at,t.updated_at),2
+                       FROM tasks t JOIN board_events e ON e.event_id=t.origin_message
+                       WHERE (t.status='in_progress' AND t.stalled_spell=t.last_progress_at)
+                          OR (t.status='blocked' AND COALESCE(json_extract(t.blocked_reason,'$.kind'),'')
+                                NOT IN ('limit','dependency','paths','paused')))
+                     WHERE (?1 IS NULL OR thread_id=?1) AND (?2 IS NULL OR owner=?2)
+                     ORDER BY rank,since",
+                    super::loose_ends::HUMAN_VISIBLE
+                ))?
+                .query_map(params![thread, owner], |r| {
+                    Ok(MissedItem {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        reason: r.get(2)?,
+                        title: r.get(3)?,
+                        owner: r.get(4)?,
+                        thread_id: r.get(5)?,
+                        origin_message: r.get(6)?,
+                        task_id: r.get(7)?,
+                        since: r.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut seen = HashSet::new();
+            Ok(items
+                .into_iter()
+                .filter(|i| seen.insert(i.origin_message.clone()))
+                .collect())
         })
     }
 }
 
+/// `checks` counts desk events, not the asks inside them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct ObligationSweep {
-    pub sent: u64,
-    pub retried: u64,
-    pub digested: u64,
+pub struct AskSweep {
+    pub checks: u64,
+    pub missed: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SweepOutcome {
-    Sent,
-    Retried,
-    Digested,
-    Superseded,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissedItem {
+    pub id: String,
+    pub kind: String,
+    /// `no_reply|no_result|file_not_sent|stalled|check_ignored`.
+    pub reason: String,
+    pub title: String,
+    pub owner: String,
+    pub thread_id: Option<String>,
+    pub origin_message: String,
+    pub task_id: Option<String>,
+    pub since: String,
 }
 
-struct SweepRow {
+struct DueAsk {
     id: String,
-    kind: String,
-    reference: String,
+    message: String,
     owner: String,
     title: String,
-    thread_id: Option<String>,
-    rung: i64,
-    phase: String,
-    cycle: i64,
-    check_inbox_id: Option<String>,
+    thread: Option<String>,
+    reason: String,
+    sent: bool,
+    delivered: bool,
+    deferred_to: Option<String>,
 }
 
-fn obligation_ladder(owner: &str) -> Vec<String> {
-    if owner == "human" {
-        return vec!["digest".to_string()];
-    }
-    let mut ladder = vec![owner.to_string()];
-    if owner != "lead" {
-        ladder.push("lead".to_string());
-    }
-    ladder.push("digest".to_string());
-    ladder
-}
-
-fn obligation_summary(kind: &str, reference: &str, title: &str) -> String {
-    let action = match kind {
-        "task" => "check the task and its session, retry, answer or cancel",
-        "owed_reply" => "reply or say why not",
-        "question" => "answer it or ask the user",
-        _ => "settle it",
-    };
-    format!("Obligation {kind} {reference}: {title} — {action}")
-}
-
-// Returns true when the rung landed on the digest (no desk message, D6).
-fn issue_obligation_rung(
+fn issue_check(
     tx: &rusqlite::Transaction<'_>,
-    row: &SweepRow,
-    rung: usize,
+    batch: &[DueAsk],
     now: &str,
-) -> rusqlite::Result<bool> {
-    let ladder = obligation_ladder(&row.owner);
-    let recipient = ladder
-        .get(rung)
-        .cloned()
-        .unwrap_or_else(|| "digest".to_string());
-    if recipient == "digest" {
-        tx.execute(
-            "UPDATE open_threads SET phase='digest',next_check_at=?2,version=version+1,updated_at=?3 WHERE id=?1",
-            params![row.id, plus_minutes(now, 24 * 60), now],
+) -> rusqlite::Result<()> {
+    let mut summary = String::from(
+        "The user may still be owed these. Reply to the message if you have the result, a failure or a decision for them. Otherwise start it (task.start message_id=) or set a date (loose.track message_id= check_in=). Post nothing about the check itself; event.noop if none of them needs anything.",
+    );
+    for ask in batch {
+        let owed = match ask.reason.as_str() {
+            "file_not_sent" => "the work finished but its file was not shared",
+            _ => "no result yet",
+        };
+        let evidence = super::asks::evidence(
+            tx,
+            &ask.owner,
+            ask.thread.as_deref(),
+            Some(ask.message.as_str()),
         )?;
-        return Ok(true);
+        summary.push_str(&format!(
+            "\n- [msg:{}] in {}: “{}” ({owed}; {evidence})",
+            ask.message,
+            ask.thread.as_deref().unwrap_or("chat"),
+            ask.title
+        ));
     }
-    let source = format!("obligation:{}:{}:{}", row.id, row.cycle, rung);
-    let inbox_id: Option<String> = tx
-        .query_row(
-            "SELECT id FROM desk_inbox WHERE agent_id=?1 AND source_ref=?2",
-            params![recipient, source],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let inbox_id = match inbox_id {
-        Some(id) => id,
-        None => {
-            let id = format!("de-{}", Uuid::new_v4());
-            let payload = serde_json::json!({
-                "obligation_id": row.id,
-                "kind": row.kind,
-                "ref": row.reference,
-                "rung": rung,
-            });
-            tx.execute(
-                "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,deadline_at,wake,created_at,updated_at,attempts) VALUES(?1,?2,'obligation',?3,?3,?4,10,0,?5,?6,NULL,1,?7,?7,0)",
-                params![
-                    id,
-                    recipient,
-                    row.thread_id,
-                    source,
-                    obligation_summary(&row.kind, &row.reference, &row.title),
-                    payload.to_string(),
-                    now
-                ],
-            )?;
-            id
-        }
-    };
-    let wait = if rung == 0 { 20 } else { 30 };
+    let id = format!("de-{}", Uuid::new_v4());
+    let messages: Vec<&str> = batch.iter().map(|a| a.message.as_str()).collect();
+    let first = batch[0].thread.as_deref();
+    let thread = batch
+        .iter()
+        .all(|a| a.thread.as_deref() == first)
+        .then_some(first)
+        .flatten();
     tx.execute(
-        "UPDATE open_threads SET phase='sent',rung=?2,check_inbox_id=?3,last_error=NULL,next_check_at=?4,version=version+1,updated_at=?5 WHERE id=?1",
-        params![row.id, rung as i64, inbox_id, plus_minutes(now, wait), now],
+        "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,wake,created_at,updated_at,attempts)
+         VALUES(?1,?2,'obligation',?3,?3,?1,10,0,?4,?5,1,?6,?6,0)",
+        params![
+            id,
+            batch[0].owner,
+            thread,
+            summary,
+            serde_json::json!({ "messages": messages }).to_string(),
+            now
+        ],
     )?;
-    Ok(false)
+    for ask in batch {
+        tx.execute(
+            "UPDATE open_threads SET phase='sent',checks=checks+1,check_inbox_id=?2,next_check_at=?3,version=version+1,updated_at=?4 WHERE id=?1",
+            params![ask.id, id, plus_minutes(now, CHECK_WAIT_MINUTES), now],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -890,150 +948,246 @@ mod tests {
         assert!(store.obligation_gaps().unwrap().is_healthy());
     }
 
+    struct Room {
+        store: Store,
+        id: String,
+    }
+
+    impl Room {
+        fn new() -> Self {
+            let store = Store::open_in_memory().unwrap();
+            for id in ["a", "b"] {
+                store.create_agent(&worker(id)).unwrap();
+            }
+            let id = store
+                .create_group(
+                    "build",
+                    ("human", "human"),
+                    &["a".into(), "b".into()],
+                    Some("a"),
+                    "2026-12-15T09:00:00Z",
+                )
+                .unwrap()
+                .id;
+            store.project_obligations("2026-12-15T09:00:00Z").unwrap();
+            Self { store, id }
+        }
+
+        fn post(
+            &self,
+            actor: (&str, &str),
+            body: &str,
+            to: Option<(&str, &str)>,
+            at: &str,
+        ) -> String {
+            self.store
+                .post_group_message_ex(
+                    &self.id,
+                    actor,
+                    body,
+                    &[],
+                    to.map(|(id, _)| id),
+                    &format!("{}:{body}:{at}", actor.1),
+                    at,
+                    to.map(|(_, stage)| serde_json::json!({ "reply_stage": stage })),
+                )
+                .unwrap()
+                .event_id
+        }
+
+        fn ask(&self, body: &str, at: &str) -> String {
+            self.post(("human", "human"), body, None, at)
+        }
+
+        fn sweep(&self, at: &str) -> AskSweep {
+            self.store.project_obligations(at).unwrap();
+            self.store.sweep_asks(at, false).unwrap()
+        }
+
+        fn missed(&self) -> Vec<(String, String)> {
+            self.store
+                .missed_items(None, None)
+                .unwrap()
+                .into_iter()
+                .map(|i| (i.origin_message, i.reason))
+                .collect()
+        }
+
+        fn checks(&self) -> Vec<(String, String)> {
+            self.store
+                .with_connection(|c| {
+                    c.prepare(
+                        "SELECT agent_id,id FROM desk_inbox WHERE kind='obligation' ORDER BY rowid",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+                })
+                .unwrap()
+        }
+    }
+
+    const QUIET: AskSweep = AskSweep {
+        checks: 0,
+        missed: 0,
+    };
+
     #[test]
-    fn sweep_climbs_the_ladder_and_a_new_spell_resets_it() {
-        let store = Store::open_in_memory().unwrap();
-        let now = "2026-12-15T10:00:00Z";
+    fn an_ask_nobody_takes_on_shows_as_missed_without_waking_lead() {
+        let room = Room::new();
+        let ask = room.ask("where is the build?", "2026-12-15T10:00:00Z");
+        room.post(("agent", "b"), "unrelated", None, "2026-12-15T10:01:00Z");
+        assert_eq!(room.sweep("2026-12-15T10:29:00Z"), QUIET);
+        assert_eq!(room.sweep("2026-12-15T10:30:00Z").missed, 1);
+        assert_eq!(room.missed(), [(ask.clone(), "no_reply".to_string())]);
+        assert!(room.checks().is_empty());
+
+        room.post(
+            ("agent", "a"),
+            "Here it is.",
+            Some((&ask, "answer")),
+            "2026-12-15T11:00:00Z",
+        );
+        room.sweep("2026-12-15T11:01:00Z");
+        assert!(room.missed().is_empty());
+    }
+
+    #[test]
+    fn owed_results_reach_the_owner_in_one_check_then_the_app() {
+        let room = Room::new();
+        let mut asks = Vec::new();
+        for (n, at) in ["2026-12-15T10:00:00Z", "2026-12-15T10:05:00Z"]
+            .iter()
+            .enumerate()
+        {
+            let ask = room.ask(&format!("ask {n}"), at);
+            room.post(("agent", "a"), "On it.", Some((&ask, "status")), at);
+            asks.push(ask);
+        }
+        assert_eq!(room.sweep("2026-12-15T22:04:00Z").checks, 1);
+        // The second falls due inside the hour and waits for the next batch.
+        assert_eq!(room.sweep("2026-12-15T22:06:00Z"), QUIET);
+        assert_eq!(room.sweep("2026-12-15T23:05:00Z").checks, 1);
+        assert_eq!(
+            room.checks()
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a"]
+        );
+
+        // Not shown to the desk yet, so it cannot have been ignored.
+        assert_eq!(room.sweep("2026-12-16T00:05:00Z"), QUIET);
+        exec(
+            &room.store,
+            "UPDATE desk_inbox SET delivered_at=?1",
+            &[&"2026-12-16T00:06:00Z"],
+        );
+        assert_eq!(room.sweep("2026-12-16T02:00:00Z").missed, 2);
+        assert_eq!(room.missed().len(), 2);
+
+        room.post(
+            ("agent", "a"),
+            "Done.",
+            Some((&asks[0], "answer")),
+            "2026-12-16T02:10:00Z",
+        );
+        room.sweep("2026-12-16T02:11:00Z");
+        assert_eq!(room.missed(), [(asks[1].clone(), "no_result".to_string())]);
+    }
+
+    #[test]
+    fn quiet_hours_hold_a_check_and_a_result_cancels_it() {
+        let room = Room::new();
+        let ask = room.ask("compare the two", "2026-12-15T10:00:00Z");
+        room.post(
+            ("agent", "a"),
+            "On it.",
+            Some((&ask, "status")),
+            "2026-12-15T10:01:00Z",
+        );
+        let due = "2026-12-15T22:30:00Z";
+        room.store.project_obligations(due).unwrap();
+        assert_eq!(room.store.sweep_asks(due, true).unwrap(), QUIET);
+        assert_eq!(room.sweep(due).checks, 1);
+        room.post(
+            ("agent", "a"),
+            "The first is faster.",
+            None,
+            "2026-12-15T22:31:00Z",
+        );
+        room.sweep("2026-12-15T22:32:00Z");
+        let open: i64 = scalar(
+            &room.store,
+            "SELECT COUNT(*) FROM desk_inbox WHERE kind='obligation' AND resolved_at IS NULL",
+            &[],
+        );
+        assert_eq!(open, 0, "the result withdraws the pending check");
+    }
+
+    #[test]
+    fn a_dismissed_check_stays_closed_until_something_new_happens() {
+        let room = Room::new();
+        let ask = room.ask("nice work", "2026-12-15T10:00:00Z");
+        room.post(("agent", "a"), "Thanks.", None, "2026-12-15T10:01:00Z");
+        assert_eq!(room.sweep("2026-12-15T22:30:00Z").checks, 1);
+        let (_, check) = room.checks().remove(0);
+        room.store
+            .resolve_desk_events("a", &[check], "noop", "2026-12-15T22:31:00Z")
+            .unwrap();
+        for at in ["2026-12-15T22:32:00Z", "2026-12-16T12:00:00Z"] {
+            assert_eq!(room.sweep(at), QUIET);
+        }
+        assert!(room.missed().is_empty(), "{ask}");
+        assert_eq!(room.checks().len(), 1);
+    }
+
+    #[test]
+    fn a_live_task_defers_the_check_and_its_unsent_file_is_named() {
+        let room = Room::new();
+        let ask = room.ask("send me the build", "2026-12-15T10:00:00Z");
         let mut task = Task::dispatched_to(
             "task-1".into(),
             "sess-1".into(),
-            "fix the thing".into(),
+            "Build".into(),
             "desc".into(),
             vec![],
             HandoffMode::Resume,
             "agent",
-            "creator",
-            now.into(),
+            "a",
+            "2026-12-15T10:02:00Z".into(),
         );
-        task.last_progress_at = Some(now.into());
-        store.create_task(&task).unwrap();
-        store.create_agent(&worker("w1")).unwrap();
+        task.last_progress_at = Some("2026-12-15T20:00:00Z".into());
+        room.store.create_task(&task).unwrap();
+        assert!(room.store.set_task_origin("task-1", "a", &ask).unwrap());
+        assert_eq!(room.sweep("2026-12-15T23:00:00Z"), QUIET);
+        exec(
+            &room.store,
+            "UPDATE tasks SET status='done',completed_at='2026-12-15T23:10:00Z',
+               result_json='{\"artifacts\":[\"artifact:s/apk@1\"]}' WHERE id='task-1'",
+            &[],
+        );
+        assert_eq!(room.sweep("2026-12-15T23:41:00Z").checks, 1);
+        let summary: String = scalar(
+            &room.store,
+            "SELECT summary FROM desk_inbox WHERE kind='obligation'",
+            &[],
+        );
+        assert!(summary.contains("file was not shared"), "{summary}");
+    }
+
+    #[test]
+    fn messages_from_before_the_first_run_are_left_alone() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_agent(&worker("a")).unwrap();
+        let at = "2026-12-14T10:00:00Z";
+        let g = store
+            .create_group("old", ("human", "human"), &["a".into()], Some("a"), at)
+            .unwrap();
         store
-            .add_task_agent_full("task-1", "w1", "implementer", None, "", "active", now)
+            .post_group_message(&g.id, ("human", "human"), "old", &[], None, "old", at)
             .unwrap();
-        store.project_obligations(now).unwrap();
-
-        let row_state = |store: &Store| {
-            store
-                .with_connection(|c| {
-                    c.query_row(
-                        "SELECT phase,rung,check_inbox_id,chase_due_at FROM open_threads WHERE kind='task' AND ref='task-1'",
-                        [],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                            ))
-                        },
-                    )
-                })
-                .unwrap()
-        };
-
-        // Owner rung goes out at the projected check time.
-        let first = store.obligation_sweep("2026-12-15T10:20:00Z", 10).unwrap();
-        assert_eq!(first.sent, 1);
-        let (phase, rung, inbox, spell) = row_state(&store);
-        assert_eq!((phase.as_str(), rung), ("sent", 0));
-        assert!(inbox.is_some());
-        assert_eq!(spell.as_deref(), Some(now));
-        let owner_inbox: String = scalar(
-            &store,
-            "SELECT agent_id FROM desk_inbox WHERE kind='obligation'",
-            &[],
-        );
-        assert_eq!(owner_inbox, "w1");
-
-        // No receipt: the rung holds and only the check time moves.
-        let retry = store.obligation_sweep("2026-12-15T10:40:00Z", 10).unwrap();
-        assert_eq!(retry.retried, 1);
-        let (phase, rung, inbox, _) = row_state(&store);
-        assert_eq!((phase.as_str(), rung, inbox.is_some()), ("sent", 0, true));
-
-        // Receipt on the owner rung advances to the lead rung.
-        exec(
-            &store,
-            "UPDATE desk_inbox SET delivered_at=?1 WHERE kind='obligation'",
-            &[&"2026-12-15T10:45:00Z"],
-        );
-        let second = store.obligation_sweep("2026-12-15T10:50:00Z", 10).unwrap();
-        assert_eq!(second.sent, 1);
-        let (phase, rung, _, _) = row_state(&store);
-        assert_eq!((phase.as_str(), rung), ("sent", 1));
-        let lead_inbox: String = scalar(
-            &store,
-            "SELECT agent_id FROM desk_inbox WHERE kind='obligation' AND agent_id='lead'",
-            &[],
-        );
-        assert_eq!(lead_inbox, "lead");
-
-        // Receipt on the lead rung lands on the digest, which sends nothing.
-        exec(
-            &store,
-            "UPDATE desk_inbox SET resolved_at=?1 WHERE agent_id='lead' AND kind='obligation'",
-            &[&"2026-12-15T11:00:00Z"],
-        );
-        let third = store.obligation_sweep("2026-12-15T11:20:00Z", 10).unwrap();
-        assert_eq!(third.digested, 1);
-        let (phase, rung, inbox, _) = row_state(&store);
-        assert_eq!((phase.as_str(), rung, inbox.is_some()), ("digest", 1, true));
-        let inbox_count: i64 = scalar(
-            &store,
-            "SELECT COUNT(*) FROM desk_inbox WHERE kind='obligation'",
-            &[],
-        );
-        assert_eq!(inbox_count, 2);
-
-        // Progress under the digest spell restarts the ladder.
-        exec(
-            &store,
-            "UPDATE tasks SET last_progress_at=?1 WHERE id='task-1'",
-            &[&"2026-12-15T12:00:00Z"],
-        );
-        store.project_obligations("2026-12-15T12:05:00Z").unwrap();
-        let (phase, rung, inbox, spell) = row_state(&store);
-        assert_eq!(
-            (phase.as_str(), rung, inbox.is_some(), spell.as_deref()),
-            ("scheduled", 0, false, Some("2026-12-15T12:00:00Z"))
-        );
-        let next: String = scalar(
-            &store,
-            "SELECT next_check_at FROM open_threads WHERE kind='task' AND ref='task-1'",
-            &[],
-        );
-        assert_eq!(next, "2026-12-15T12:20:00Z");
-        assert_eq!(
-            store.obligation_sweep(&next, 10).unwrap().sent,
-            1,
-            "a new stall must send a fresh owner notice, not inherit an old receipt"
-        );
-        let (_, rung, inbox, _) = row_state(&store);
-        assert_eq!(rung, 0);
-        let (new_owner, old_resolution, new_delivered): (String, String, Option<String>) = store
-            .with_connection(|c| {
-                c.query_row(
-                    "SELECT d.agent_id, old.resolution, d.delivered_at
-                 FROM desk_inbox d JOIN desk_inbox old ON old.agent_id='w1'
-                 WHERE d.id=?1 AND old.id<>d.id AND old.kind='obligation'",
-                    [inbox.unwrap()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-            })
-            .unwrap();
-        assert_eq!(new_owner, "w1");
-        assert_eq!(old_resolution, "superseded");
-        assert!(new_delivered.is_none());
-        assert_eq!(
-            store
-                .obligation_sweep("2026-12-15T12:40:00Z", 10)
-                .unwrap()
-                .retried,
-            1,
-            "without a fresh receipt do not prematurely climb to Lead"
-        );
-        let cycle = store.list_obligations(Some("w1"), 10).unwrap()[0].cycle;
-        assert_eq!(cycle, 2);
+        for now in ["2026-12-15T10:00:00Z", "2026-12-15T12:00:00Z"] {
+            assert_eq!(store.project_obligations(now).unwrap().opened, 0);
+        }
     }
 }

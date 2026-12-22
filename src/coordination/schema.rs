@@ -174,7 +174,9 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              expected_minutes INTEGER,
              blocked_reason TEXT,
              stall_entered_at TEXT,
-             stalled_spell TEXT
+             stalled_spell TEXT,
+             -- The user's message this task serves.
+             origin_message TEXT
          );
          CREATE INDEX IF NOT EXISTS tasks_status_priority
              ON tasks(status, priority DESC, created_at);
@@ -182,6 +184,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              ON tasks(session_id) WHERE status IN ('todo','in_progress','blocked','in_review');
          CREATE INDEX IF NOT EXISTS tasks_open_reporter
              ON tasks(reporting_session) WHERE status IN ('todo','in_progress','blocked','in_review');
+         CREATE INDEX IF NOT EXISTS tasks_origin
+             ON tasks(origin_message) WHERE origin_message IS NOT NULL;
          CREATE INDEX IF NOT EXISTS tasks_thread
              ON tasks(thread_id);
 
@@ -496,6 +500,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS group_rounds_thread_status
              ON group_rounds(thread_id, status);
+         CREATE INDEX IF NOT EXISTS group_rounds_latest
+             ON group_rounds(latest_event_id);
          CREATE TABLE IF NOT EXISTS agent_desk_settings (
              agent_id TEXT PRIMARY KEY,
              max_parallel INTEGER NOT NULL,
