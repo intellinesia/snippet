@@ -1,4 +1,4 @@
-//! An exact HTTPS GET selected by the owner. Never runs curl or expands a
+//! A rule-evaluated HTTPS GET. Never runs curl or expands a
 //! shell string. Remote headers and bodies do not enter the agent context.
 use super::*;
 use std::net::{IpAddr, SocketAddr};
@@ -110,7 +110,7 @@ pub(super) async fn pinned_client(url: &reqwest::Url) -> Option<reqwest::Client>
     {
         return None;
     }
-    // TLS still validates the saved hostname. Resolve override prevents a
+    // TLS still validates the requested hostname. Resolve override prevents a
     // second DNS lookup from escaping the checked address set. No connection
     // reuse across requests/scope, proxy, automatic redirects, or retry.
     client_builder()
@@ -149,7 +149,7 @@ fn session(d: &Shared, ctx: &ToolContext, first: bool) -> Option<(&'static str, 
     {
         return None;
     }
-    // A generic exact-URL grant covers eligible native workers, not a named
+    // An HTTPS grant covers eligible native workers, not a named
     // GitHub worker. Establish identity for a first eligible attempt; do not
     // mint on recheck or let a replaced worker reuse a previous verdict.
     let incarnation = d
@@ -182,7 +182,12 @@ pub(super) async fn inspect(
     let Ok(Some(grant)) = store::read_https(&path, &scope, &policy.revision) else {
         return Outcome::Manual(ORDINARY);
     };
-    if !grant.share_context || grant.url != read.url.as_str() {
+    if !grant.share_context
+        || grant
+            .url
+            .as_deref()
+            .is_some_and(|url| url != read.url.as_str())
+    {
         return Outcome::Manual(HTTPS_SCOPE);
     }
     let gate = match store::live_control(&path) {
@@ -196,6 +201,15 @@ pub(super) async fn inspect(
     if !safe_to_share(d, &vault, &policy.rules) {
         return Outcome::Manual(PRIVATE);
     }
+    // Existing grants did not consent to disclosing their destination.
+    let destination = if grant.url.is_some() {
+        json!("matches_exact_owner_selected_https_url")
+    } else {
+        if !safe_to_share(d, &vault, &[read.url.as_str().to_owned()]) {
+            return Outcome::Manual(PRIVATE);
+        }
+        json!({"host": read.url.host_str(), "path": read.url.path()})
+    };
     let Ok(_slot) = SLOTS.try_acquire() else {
         return Outcome::Manual(BUSY);
     };
@@ -224,10 +238,8 @@ pub(super) async fn inspect(
     {
         return Outcome::Manual(STALE);
     }
-    // Only fixed facts and already screened, consented owner rules. No URL,
-    // secret name/values, hostname/path, agent name, shell text or free-form data.
     let state = json!({"owner_rules":policy.rules,"request":{
-        "method":"GET","destination":"matches_exact_owner_selected_https_url",
+        "method":"GET","scheme":"https","destination":destination,
         "public_address":"verified","credential":"bearer_header_only",
         "result":"http_success_status_only","session_kind":role,
         "unknown":"actual remote side effects, user intent, trigger and chat",

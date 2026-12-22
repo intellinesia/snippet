@@ -870,7 +870,7 @@ impl CodingHarness {
                         if value.pointer("/data/executor").and_then(Value::as_str)
                             == Some("vault_exact_https")
                         {
-                            "Exact HTTPS GET (no shell).".into()
+                            "Rule-approved HTTPS GET (no shell).".into()
                         } else {
                             "Scoped Vault request (no shell).".into()
                         },
