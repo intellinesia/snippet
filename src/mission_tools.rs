@@ -2123,6 +2123,7 @@ async fn open_folder_session(
     profile: Option<String>,
 ) -> Result<(crate::session::SessionInfo, String), ToolError> {
     let (folder, moved) = session_folder_outside_lead(folder, title).map_err(ToolError::msg)?;
+    let folder = crate::checkpoint::validate_workspace(&folder).map_err(ToolError::msg)?;
     if !moved && !force_new {
         let candidates = crate::session_resolve::routable_candidates();
         let recent = crate::session_resolve::recent_in_folder(

@@ -884,7 +884,10 @@ struct LoopVars {
 }
 
 struct PendingCheckpoint {
-    snapshot: tokio::task::JoinHandle<Result<String, String>>,
+    snapshot: futures_util::future::BoxFuture<
+        'static,
+        Result<Result<String, String>, tokio::task::JoinError>,
+    >,
     /// The snapshot's result once awaited, so it can be awaited only once.
     resolved: Option<Result<String, String>>,
     label: String,

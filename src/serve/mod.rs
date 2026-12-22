@@ -1100,6 +1100,9 @@ impl Daemon {
         wake: bool,
     ) -> Result<DeliveryOutcome, String> {
         let send = || {
+            if matches!(input.inner(), LoopInput::Interrupt) {
+                crate::checkpoint::cancel_session(id);
+            }
             channel
                 .send(input)
                 .map_err(|_| format!("session `{id}` closed before input delivery"))
@@ -1693,6 +1696,7 @@ pub async fn run_serve(
         },
         _ = shutdown_signal() => Ok(()),
     };
+    crate::checkpoint::shutdown();
     let interrupted = tokio::time::timeout(
         Duration::from_secs(2),
         snapshot_interrupted_sessions(&daemon),
@@ -2051,11 +2055,11 @@ fn default_true() -> bool {
 
 // POST /sessions {folder, resume?} — open a folder, start/resume its session.
 async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Response {
-    let folder = PathBuf::from(&req.folder);
-    if !folder.is_dir() {
-        return api_error(StatusCode::BAD_REQUEST, "not a directory");
-    }
-    let folder = crate::session::session_workspace(&folder, req.workspace);
+    let folder =
+        match crate::session::checked_session_workspace(Path::new(&req.folder), req.workspace) {
+            Ok(folder) => folder,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        };
     let base_state = {
         let c = d.config.lock().unwrap();
         c.for_workspace(folder.clone()).state_path

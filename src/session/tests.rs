@@ -150,6 +150,16 @@ mod create_blank_tests {
     }
 
     #[test]
+    fn broad_workspace_is_rejected_before_worktree_or_session_creation() {
+        let store = Store::open_in_memory().unwrap();
+        let home = std::env::home_dir().unwrap();
+        for mode in [WorkspaceMode::Folder, WorkspaceMode::Worktree] {
+            let result = create_blank_session_in(&store, &home, "unsafe", true, mode);
+            assert!(matches!(result, Err(e) if e.contains("unsafe workspace")));
+        }
+    }
+
+    #[test]
     fn create_blank_session_writes_a_store_row() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

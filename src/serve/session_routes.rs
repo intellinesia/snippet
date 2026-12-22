@@ -180,6 +180,9 @@ pub(crate) async fn rewind_session(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(error) = crate::checkpoint::validate_workspace(&workspace) {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
     let checkpoint_id = req.checkpoint.clone();
 
     // Load current state (store or file — authoritative for history indices).
@@ -218,7 +221,7 @@ pub(crate) async fn rewind_session(
 
     // Restore workspace files to the shadow commit.
     let checkpoint_for_restore = checkpoint_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::checkpoint::spawn(Some(req.session.clone()), move || {
         crate::checkpoint::restore(&workspace, &checkpoint_for_restore)
     })
     .await;
@@ -819,7 +822,7 @@ pub(crate) async fn checkpoint_stats(Json(req): Json<CheckpointStatsReq>) -> Res
         Err(r) => return r,
     };
     let ids = req.ids;
-    let stats = tokio::task::spawn_blocking(move || {
+    let stats = crate::checkpoint::spawn(Some(req.session.clone()), move || {
         let mut out = serde_json::Map::new();
         for (i, id) in ids.iter().enumerate() {
             let next = ids.get(i + 1).map(String::as_str);
