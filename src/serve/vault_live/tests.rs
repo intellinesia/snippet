@@ -69,6 +69,7 @@ struct Fake {
     pause: bool,
     risk_after_first: bool,
     exact_https: bool,
+    unpinned_https: bool,
 }
 impl Fake {
     fn new(dec: Verdict) -> Self {
@@ -81,6 +82,7 @@ impl Fake {
             pause: false,
             risk_after_first: false,
             exact_https: false,
+            unpinned_https: false,
         }
     }
 }
@@ -104,6 +106,13 @@ impl Transport for Fake {
             );
             assert!(!body.to_string().contains("example.org"));
             assert!(!body.to_string().contains("private-state"));
+        } else if self.unpinned_https {
+            assert_eq!(data["owner_rules"].as_array().unwrap().len(), 2);
+            assert_eq!(data["request"]["method"], "GET");
+            assert_eq!(
+                data["request"]["destination"],
+                json!({"host":"example.org","path":"/private-state"})
+            );
         } else {
             assert_eq!(
                 data["request"]["operation"],
@@ -138,11 +147,11 @@ impl Transport for Fake {
         Some((true, false))
     }
     async fn prepare_https(&self, _: &reqwest::Url) -> Option<reqwest::Client> {
-        assert!(self.exact_https);
+        assert!(self.exact_https || self.unpinned_https);
         Some(reqwest::Client::new())
     }
     async fn fetch_https(&self, _: reqwest::Client, url: reqwest::Url, token: &str) -> Option<u16> {
-        assert!(self.exact_https);
+        assert!(self.exact_https || self.unpinned_https);
         assert_eq!(url.as_str(), "https://example.org/private-state");
         assert_eq!(token, "synthetic-access-token");
         self.reads.fetch_add(1, Ordering::SeqCst);
@@ -822,4 +831,56 @@ async fn https_flow() {
         inspect(&d, &ctx, &args, false, &yes).await,
         Outcome::Manual(ORDINARY)
     ));
+
+    vault.set(name, "synthetic-access-token").unwrap();
+    let (_, fresh) = call("GET", get, Value::Null).await;
+    assert_eq!(fresh["evaluation"], Value::Null);
+    let save_unpinned = |rev: &Value| {
+        json!({"name":name,"revision":rev,"rules":["Allow HTTPS status checks on example.org.", "Only read the private state endpoint."],
+       "evaluation":{"provider":"google","share_context":true}})
+    };
+    let mut no_consent = save_unpinned(&fresh["revision"]);
+    no_consent["evaluation"]["share_context"] = json!(false);
+    assert_eq!(
+        call("PUT", edit, no_consent).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, unpinned) = call("PUT", edit, save_unpinned(&fresh["revision"])).await;
+    assert_eq!(status, StatusCode::OK, "{unpinned}");
+    assert_eq!(unpinned["evaluation"]["provider"], "google");
+    assert_eq!(unpinned["evaluation"]["share_context"], true);
+    assert!(unpinned["evaluation"].get("url").is_none());
+    for (decision, reason) in [(Verdict::Unknown, UNCERTAIN), (Verdict::Risk, RISK)] {
+        let ask = Fake {
+            unpinned_https: true,
+            ..Fake::new(decision)
+        };
+        assert!(matches!(
+            inspect(&d, &ctx, &args, false, &ask).await,
+            Outcome::Manual(r) if r == reason
+        ));
+        assert_eq!(ask.judges.load(Ordering::SeqCst), 1);
+        assert_eq!(ask.reads.load(Ordering::SeqCst), 0);
+    }
+    let permitted = Fake {
+        unpinned_https: true,
+        ..Fake::new(Verdict::Match)
+    };
+    let Outcome::Handled(result) = inspect(&d, &ctx, &args, false, &permitted).await else {
+        panic!("unpinned HTTPS request was not dispatched")
+    };
+    assert_eq!(result["data"]["executor"], "vault_exact_https");
+    assert_eq!(permitted.judges.load(Ordering::SeqCst), 1);
+    assert_eq!(permitted.reads.load(Ordering::SeqCst), 1);
+    let credential_path = json!({"command":args["command"].as_str().unwrap().replace("/private-state", "/private-state/synthetic-access-token")});
+    let leak_check = Fake {
+        unpinned_https: true,
+        ..Fake::new(Verdict::Match)
+    };
+    assert!(matches!(
+        inspect(&d, &ctx, &credential_path, false, &leak_check).await,
+        Outcome::Manual(_)
+    ));
+    assert_eq!(leak_check.judges.load(Ordering::SeqCst), 0);
+    assert_eq!(leak_check.reads.load(Ordering::SeqCst), 0);
 }
