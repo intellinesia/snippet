@@ -794,6 +794,38 @@ impl Tool for ListCoordinationAgents {
     }
 }
 
+/// What an agent-managed session, or a lane of one, says to the user goes to
+/// its desk. `None` when the caller speaks to the user itself.
+pub(crate) fn tell_desk_instead(
+    db: &Store,
+    ctx: &ToolContext,
+    kind: &str,
+    body: &str,
+) -> Result<Option<ToolResult>, ToolError> {
+    let Some(session) = ctx
+        .durable_session_id()
+        .or(ctx.lane_origin().map(|(session, _)| session))
+        .filter(|id| crate::coordination::origin::managing_desk(db, id).is_some())
+    else {
+        return Ok(None);
+    };
+    let mut extra = serde_json::Map::new();
+    extra.insert("kind".into(), json!(kind));
+    extra.insert("for_user".into(), json!(true));
+    crate::coordination::origin::tell_managing_desk(
+        db,
+        session,
+        &Uuid::new_v4().to_string(),
+        body,
+        extra,
+    )
+    .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
+    Ok(Some(ToolResult::success(json!({
+        "to": "desk",
+        "note": "your desk decides what reaches the user",
+    }))))
+}
+
 pub(crate) fn identity_summary(identity: &str) -> String {
     let para = identity
         .split("\n\n")
@@ -1192,24 +1224,10 @@ impl Tool for SendAgentMessage {
         // which is exactly what the guidance in the description failed to prevent.
         if requested_kind == "human"
             && reaction.is_none()
-            && let Some(session) = ctx.durable_session_id()
-            && crate::coordination::origin::managing_desk(&db, session).is_some()
+            && let Some(told) =
+                tell_desk_instead(&db, ctx, args.kind.as_deref().unwrap_or("note"), &body)?
         {
-            let mut extra = serde_json::Map::new();
-            extra.insert("kind".into(), json!(args.kind.as_deref().unwrap_or("note")));
-            extra.insert("for_user".into(), json!(true));
-            crate::coordination::origin::tell_managing_desk(
-                &db,
-                session,
-                &Uuid::new_v4().to_string(),
-                &body,
-                extra,
-            )
-            .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
-            return Ok(ToolResult::success(json!({
-                "to": "desk",
-                "note": "your desk decides what reaches the user",
-            })));
+            return Ok(told);
         }
         let (sender_kind, sender_id) = actor(ctx)?;
         let quoted = reply_to

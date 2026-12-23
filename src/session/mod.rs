@@ -983,14 +983,19 @@ pub fn owner_agent_id_for(session_id: &str, agent_id: Option<&str>) -> String {
         .to_string()
 }
 
-/// True when a standard session finished after the user last saw it.
+/// True when a session the user leads finished after they last saw it.
 pub fn compute_came_back(
     id: &str,
+    managed_by: &str,
     status: &str,
     finished_at: Option<i64>,
     user_seen_at: Option<i64>,
 ) -> bool {
-    if crate::lead::is_session_id(id) || is_inbox_session_id(id) || is_lane_session_id(id) {
+    if managed_by == "agent"
+        || crate::lead::is_session_id(id)
+        || is_inbox_session_id(id)
+        || is_lane_session_id(id)
+    {
         return false;
     }
     if matches!(status, "waiting_for_input" | "running") {
@@ -1256,7 +1261,9 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
         .map(|row| {
             let origin = worktree_origin(Path::new(&row.workspace));
             let attention = (row.status == "waiting_for_input")
-                .then(|| store.and_then(|s| s.current_attention(&row.id).ok().flatten()))
+                .then(|| {
+                    store.and_then(|s| crate::coordination::origin::user_attention(s, &row.id))
+                })
                 .flatten();
             let (task_id, parent_session_id, agent_id, members) =
                 if let Some((parent_id, task_id, seated_agent)) = contexts.seats.get(&row.id) {
@@ -1295,8 +1302,13 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
                 wake_db
             };
             let owner_agent_id = owner_agent_id_for(&row.id, agent_id.as_deref());
-            let came_back =
-                compute_came_back(&row.id, &row.status, row.finished_at, row.user_seen_at);
+            let came_back = compute_came_back(
+                &row.id,
+                &row.managed_by,
+                &row.status,
+                row.finished_at,
+                row.user_seen_at,
+            );
             SessionInfo {
                 attention,
                 conversation: conversation_name_from_id(&row.id).to_string(),
@@ -1751,6 +1763,8 @@ pub fn subscribe_device_events() -> broadcast::Receiver<serde_json::Value> {
 #[cfg(test)]
 mod notification_attention_tests;
 #[cfg(test)]
+mod notification_managed_tests;
+#[cfg(test)]
 mod notification_paging_tests;
 #[cfg(test)]
 mod notification_stop_tests;
@@ -1823,6 +1837,7 @@ fn emit_device_event_with_store(
         }
         if let Ok(settings) = store.load_control_settings()
             && notification_allowed(&settings, &notification)
+            && crate::coordination::origin::notifies_user(store, &notification)
         {
             match store.append_notification_event(notification, NOTIFICATION_RETENTION_SECS) {
                 Ok(saved) => {
@@ -1947,6 +1962,16 @@ fn notification_attention_current(store: &crate::store::Store, event: &serde_jso
         .is_some_and(|attention| event["attention"] == attention)
 }
 
+/// Whether the user's notification policy lets this session alert them.
+pub(crate) fn session_may_alert(store: &crate::store::Store, session: &str) -> bool {
+    store.load_control_settings().is_ok_and(|settings| {
+        notification_allowed(
+            &settings,
+            &serde_json::json!({"destination": {"type": "session", "id": session}}),
+        )
+    })
+}
+
 fn notification_allowed(
     settings: &crate::lead::ControlSettings,
     event: &serde_json::Value,
@@ -2054,6 +2079,7 @@ fn notification_tuple_page(
                 .as_i64()
                 .is_some_and(|expiry| expiry > now)
             && notification_allowed(settings, &row)
+            && crate::coordination::origin::notifies_user(store, &row)
             && notification_attention_current(store, &row);
         if eligible && events.len() == limit.clamp(1, 500) {
             has_more = true;
@@ -2092,7 +2118,9 @@ fn notification_page_from_store(
     let rows = rows
         .into_iter()
         .map(|mut row| {
-            if !notification_attention_current(store, &row) {
+            if !crate::coordination::origin::notifies_user(store, &row)
+                || !notification_attention_current(store, &row)
+            {
                 row.as_object_mut()
                     .map(|object| object.remove("notification_id"));
             }

@@ -68,6 +68,36 @@ impl Store {
             .collect())
     }
 
+    /// Whether the daemon still means to post this notice.
+    pub fn desk_fallback_pending(&self, key: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM due_rows
+                 WHERE key = ?1 AND kind = ?2 AND done_at IS NULL)",
+                [key, KIND],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// Whether an agent has asked the user, in their own chat, a question that
+    /// links this session since the notice was scheduled.
+    pub fn user_was_asked(&self, f: &DeskFallback) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM board_events
+                 WHERE event_type = 'direct_message.sent' AND actor_kind = 'agent'
+                   AND thread_id LIKE 'direct:agent:%|human:' || ?1
+                   AND julianday(created_at) >= julianday(?2)
+                   AND json_extract(payload_json, '$.kind') IN ('question', 'blocker')
+                   AND json_extract(payload_json, '$.auto') IS NULL
+                   AND instr(json_extract(payload_json, '$.body'), '(session:' || ?3 || ')') > 0)",
+                [super::LOCAL_HUMAN_ID, &f.created_at, &f.session_id],
+                |row| row.get(0),
+            )
+        })
+    }
+
     pub fn finish_desk_fallback(&self, key: &str, now: &str) -> Result<(), StoreError> {
         self.finish_due(key, now)
     }

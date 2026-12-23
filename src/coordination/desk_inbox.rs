@@ -793,11 +793,7 @@ impl Store {
     ) -> Result<Vec<DeskEvent>, StoreError> {
         let settled = self.resolve_desk_events(agent_id, ids, "ack", now)?;
         for event in &settled {
-            if is_relay_kind(&event.kind)
-                && let Some(key) = event.source_ref.as_deref()
-            {
-                self.finish_desk_fallback(key, &normalize_ts(now)?)?;
-            }
+            self.finish_acked_relay(event, now)?;
         }
         Ok(settled)
     }
@@ -815,13 +811,20 @@ impl Store {
     ) -> Result<Vec<DeskEvent>, StoreError> {
         let settled = self.settle_desk_events_with_provenance(agent_id, ids, via, link, now)?;
         for event in &settled {
-            if is_relay_kind(&event.kind)
-                && let Some(key) = event.source_ref.as_deref()
-            {
-                self.finish_desk_fallback(key, &normalize_ts(now)?)?;
-            }
+            self.finish_acked_relay(event, now)?;
         }
         Ok(settled)
+    }
+
+    /// An ack passes an approval on. A question stays owed until it is answered
+    /// or the user has been asked it.
+    fn finish_acked_relay(&self, event: &DeskEvent, now: &str) -> Result<(), StoreError> {
+        match event.source_ref.as_deref() {
+            Some(key) if is_relay_kind(&event.kind) && event.kind != "question" => {
+                self.finish_desk_fallback(key, &normalize_ts(now)?)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Close the relay events a finished fallback stood for.
@@ -1562,39 +1565,39 @@ mod tests {
     }
 
     #[test]
-    fn ack_finishes_the_fallback_a_relay_stands_for() {
-        let store = Store::open_in_memory().unwrap();
-        store
-            .schedule_desk_fallback(&crate::coordination::desk_fallbacks::DeskFallback {
-                key: "ask:s:1".into(),
-                desk: "a".into(),
-                session_id: "s".into(),
-                what: "question".into(),
-                event_index: 1,
-                body: "b".into(),
-                extra: Default::default(),
-                created_at: T0.into(),
-                due_at: T1.into(),
-            })
-            .unwrap();
-        let relay = NewDeskEvent {
-            agent_id: "a".into(),
-            kind: "question".into(),
-            source_ref: Some("ask:s:1".into()),
-            priority: APPROVAL_PRIORITY,
-            summary: "s asks".into(),
-            wake: true,
-            ..Default::default()
-        };
-        let e = store.enqueue_desk_event(&relay, T0).unwrap();
-        assert_eq!(store.enqueue_desk_event(&relay, T1).unwrap().id, e.id);
-        store.ack_desk_events("a", &[e.id.clone()], T1).unwrap();
-        assert!(
+    fn ack_finishes_an_approvals_fallback_but_not_a_questions() {
+        for (what, owed) in [("approval", false), ("question", true)] {
+            let store = Store::open_in_memory().unwrap();
             store
+                .schedule_desk_fallback(&crate::coordination::desk_fallbacks::DeskFallback {
+                    key: "ask:s:1".into(),
+                    desk: "a".into(),
+                    session_id: "s".into(),
+                    what: what.into(),
+                    event_index: 1,
+                    body: "b".into(),
+                    extra: Default::default(),
+                    created_at: T0.into(),
+                    due_at: T1.into(),
+                })
+                .unwrap();
+            let relay = NewDeskEvent {
+                agent_id: "a".into(),
+                kind: what.into(),
+                source_ref: Some("ask:s:1".into()),
+                priority: APPROVAL_PRIORITY,
+                summary: "s asks".into(),
+                wake: true,
+                ..Default::default()
+            };
+            let e = store.enqueue_desk_event(&relay, T0).unwrap();
+            assert_eq!(store.enqueue_desk_event(&relay, T1).unwrap().id, e.id);
+            store.ack_desk_events("a", &[e.id], T1).unwrap();
+            let due = store
                 .due_desk_fallbacks("2999-01-01T00:00:00Z", 10)
-                .unwrap()
-                .is_empty()
-        );
+                .unwrap();
+            assert_eq!(!due.is_empty(), owed, "{what}");
+        }
     }
 
     #[test]

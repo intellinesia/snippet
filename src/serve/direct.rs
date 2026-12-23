@@ -664,7 +664,9 @@ pub(crate) fn relay_question(
     let Some(question) = state.pending_question.as_ref() else {
         return;
     };
-    let Some(agent_id) = question_desk(store, session_id, state) else {
+    let managing = crate::coordination::origin::managing_desk(store, session_id);
+    let managed = managing.is_some();
+    let Some(agent_id) = managing.or_else(|| question_desk(store, session_id, state)) else {
         return;
     };
     let Some(index) = state
@@ -702,7 +704,7 @@ pub(crate) fn relay_question(
         return;
     }
     let name = relay_agent_name(store, &agent_id, session_id);
-    let key = format!("ask:{session_id}:{index}");
+    let key = crate::coordination::origin::question_key(session_id, index);
     let origin = session_id.starts_with("inbox-").then_some(session_id);
     let task = store.open_task_of_session(session_id).ok().flatten();
     let about_task = task.as_ref().map(|t| t.id.as_str());
@@ -724,8 +726,10 @@ pub(crate) fn relay_question(
     }
     extra.insert("question".into(), question_obj);
     if !crate::session::is_inbox_session_id(session_id) {
-        if question_reaches_desk(store, session_id, state) {
-            tell_desk_of_question(store, &agent_id, session_id, index, question, &body, extra);
+        if managed || question_reaches_desk(state) {
+            tell_desk_of_question(
+                store, &agent_id, session_id, managed, index, question, &body, extra,
+            );
         }
         return;
     }
@@ -744,24 +748,16 @@ pub(crate) fn relay_question(
 }
 
 const DESK_FALLBACK_SECS: i64 = 120;
+/// A managing desk owns its sessions' questions; this bounds a stalled desk.
+const QUESTION_FALLBACK_SECS: i64 = 600;
 
 /// One place per question: a task's origin chat shows it, a session the user
 /// leads shows it, and only a managed or desk-forwarded one goes to the desk.
-fn question_reaches_desk(
-    store: &crate::store::Store,
-    session_id: &str,
-    state: &crate::harness::HarnessState,
-) -> bool {
-    let managed = store
-        .get_session_row(session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.managed_by == "agent");
-    managed
-        || turn_about_thread(&state.events)
-            .as_deref()
-            .and_then(agent_from_thread_id)
-            .is_some()
+fn question_reaches_desk(state: &crate::harness::HarnessState) -> bool {
+    turn_about_thread(&state.events)
+        .as_deref()
+        .and_then(agent_from_thread_id)
+        .is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,6 +766,7 @@ fn schedule_desk_fallback(
     desk: &str,
     session_id: &str,
     what: &str,
+    after_secs: i64,
     key: String,
     index: usize,
     body: String,
@@ -803,7 +800,7 @@ fn schedule_desk_fallback(
         body,
         extra,
         created_at: now.to_rfc3339(),
-        due_at: (now + chrono::Duration::seconds(DESK_FALLBACK_SECS)).to_rfc3339(),
+        due_at: (now + chrono::Duration::seconds(after_secs)).to_rfc3339(),
     };
     if let Err(error) = store.schedule_desk_fallback(&fallback) {
         eprintln!("[relay] schedule fallback for {session_id}: {error}");
@@ -819,7 +816,11 @@ fn schedule_desk_fallback(
         )),
         source_ref: Some(fallback.key.clone()),
         priority: crate::coordination::desk_inbox::APPROVAL_PRIORITY,
-        summary: format!("{label} ({session_id}) waits on the user's {what}"),
+        summary: if after_secs == QUESTION_FALLBACK_SECS {
+            format!("{label} ({session_id}) waits on you for an answer")
+        } else {
+            format!("{label} ({session_id}) waits on the user's {what}")
+        },
         payload: Some(json!({"session": session_id})),
         wake: false,
         ..Default::default()
@@ -831,10 +832,12 @@ fn schedule_desk_fallback(
 
 /// A work session's question goes to its desk, which passes it on in its own
 /// words; the card itself is the fallback when the desk stays silent.
+#[allow(clippy::too_many_arguments)]
 fn tell_desk_of_question(
     store: &crate::store::Store,
     desk: &str,
     session_id: &str,
+    managed: bool,
     index: usize,
     question: &serde_json::Value,
     body: &str,
@@ -842,24 +845,24 @@ fn tell_desk_of_question(
 ) {
     let label = crate::coordination::origin::session_label(store, session_id);
     let refusal = desk_answer_refusal(question);
-    if refusal.is_some() {
+    if managed || refusal.is_some() {
         card.insert("fallback".into(), json!(true));
         schedule_desk_fallback(
             store,
             desk,
             session_id,
             "question",
-            format!("ask:{session_id}:{index}"),
+            if managed {
+                QUESTION_FALLBACK_SECS
+            } else {
+                DESK_FALLBACK_SECS
+            },
+            crate::coordination::origin::question_key(session_id, index),
             index,
             format!("{label} asks:\n{body}"),
             card,
         );
     }
-    let managed = store
-        .get_session_row(session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.managed_by == "agent");
     if managed {
         return;
     }
@@ -974,7 +977,10 @@ pub(super) fn run_desk_fallbacks(
     for row in due {
         let f = crate::coordination::desk_fallbacks::from_due(row.clone());
         let posted = match pending(&f) {
-            Ok(pending) => pending,
+            // Failing to tell means posting: a spare card beats a silent stall.
+            Ok(pending) => {
+                pending && !(f.what == "question" && store.user_was_asked(&f).unwrap_or(false))
+            }
             Err(error) => {
                 retry_desk_fallback(store, row, now, &error.to_string());
                 continue;
@@ -984,6 +990,12 @@ pub(super) fn run_desk_fallbacks(
             let mut extra = f.extra.clone();
             extra.insert("fallback".into(), json!(true));
             extra.insert("session".into(), json!(f.session_id));
+            // A session the user leads already alerted them itself.
+            let push = f.what == "question"
+                && crate::coordination::origin::managing_desk(store, &f.session_id).is_some();
+            if push {
+                extra.insert("notify_key".into(), json!(f.key));
+            }
             if !post_to_human(
                 store,
                 &f.desk,
@@ -996,6 +1008,9 @@ pub(super) fn run_desk_fallbacks(
             ) {
                 retry_desk_fallback(store, row, now, "message not stored");
                 continue;
+            }
+            if push {
+                crate::coordination::reach::push_question(store, &f.desk, &f.body, &f.key);
             }
         }
         let _ = store.finish_desk_fallback(&f.key, now);
@@ -1492,7 +1507,7 @@ pub(crate) fn stop_notifies(status: &str, why: Option<&crate::harness::StatusWhy
     }
 }
 
-/// Held asks reach the user by fallback and idle task holders by the stall sweep, so only these wake.
+/// Approvals reach the user directly and idle task holders by the stall sweep, so only these wake.
 fn stop_wakes_desk(
     store: &crate::store::Store,
     session_id: &str,
@@ -1513,6 +1528,30 @@ fn stop_wakes_desk(
             .unwrap_or(true),
         _ => false,
     }
+}
+
+/// Give `desk` a session the user led. What it already waits on goes to the
+/// desk, which never saw it stop.
+pub(crate) fn take_over_session(
+    store: &crate::store::Store,
+    session_id: &str,
+    desk: &str,
+) -> Result<(), crate::store::StoreError> {
+    let role = crate::session::role_str(crate::session::SessionRole::Standard);
+    store.set_session_role(session_id, role, Some(desk))?;
+    store.set_session_managed_by(session_id, "agent")?;
+    let Some(scalar) = store.load_session_scalar(session_id)? else {
+        return Ok(());
+    };
+    let events = store.load_conversation_events(session_id)?;
+    let Ok(state) = crate::harness::state_from_scalar(&scalar, Vec::new(), events) else {
+        return Ok(());
+    };
+    if state.status == crate::harness::HarnessStatus::WaitingForInput {
+        relay_question(store, session_id, &state);
+        relay_stop(store, session_id, "waiting_for_input", &state);
+    }
+    Ok(())
 }
 
 pub(crate) fn relay_stop(
@@ -1587,7 +1626,12 @@ pub(crate) fn relay_stop(
             .child("held_for_user", "approvals stay with the user");
         {
             note.push_str(&format!(
-                " Do not post prose telling the user to approve it in the session; the daemon forwards the approval after {} minutes if still pending. If the user already authorized this single shell command, task.session session_id={session_id} allow_next_shell=true unblocks it once.",
+                " {}Do not post prose telling them to approve it; the daemon posts it in chat after {} minutes if still pending. If the user already authorized this single shell command, task.session session_id={session_id} allow_next_shell=true unblocks it once.",
+                if crate::session::session_may_alert(store, session_id) {
+                    "The user is alerted directly. "
+                } else {
+                    "The user's notification setting does not alert them for this session. "
+                },
                 DESK_FALLBACK_SECS / 60
             ));
         }
@@ -1600,6 +1644,7 @@ pub(crate) fn relay_stop(
                 &desk,
                 session_id,
                 "approval",
+                DESK_FALLBACK_SECS,
                 format!("desk-approval:{session_id}:{index}"),
                 index,
                 format!("{title} is waiting on your approval: {summary}."),
@@ -1609,12 +1654,10 @@ pub(crate) fn relay_stop(
     }
     if let Some(text) = question.as_deref() {
         envelope = envelope.child("question", text);
-        {
-            note.push_str(&format!(
-                " Answer it with task.answer when you can; if it is held for the user, do not post prose; the daemon forwards the question card after {} minutes if still pending.",
-                DESK_FALLBACK_SECS / 60
-            ));
-        }
+        note.push_str(&format!(
+            " The question is yours to settle and the user was not alerted. The session stays paused until task.answer. If you need the user, ask them yourself with kind=question and link [{title}](session:{session_id}) in it, then pass their reply on with task.answer user_reply=<its event id>. After {} minutes still pending, the daemon posts the question to them unless you asked with that link.",
+            QUESTION_FALLBACK_SECS / 60
+        ));
         match state
             .pending_question
             .as_ref()
@@ -1644,7 +1687,7 @@ pub(crate) fn relay_stop(
             session_id,
             status,
             desk_decides,
-            question.is_some() || approval_pending
+            approval_pending
         )),
     );
     if let Err(error) = store.send_direct_message_typed(
@@ -1749,6 +1792,7 @@ pub(crate) fn desk_answer(
     desk: &str,
     session_id: &str,
     answer: &str,
+    user_reply: Option<&str>,
 ) -> Result<String, String> {
     let answer = answer.trim();
     if answer.is_empty() {
@@ -1781,17 +1825,35 @@ pub(crate) fn desk_answer(
             "session `{session_id}` is not yours to answer: the user leads it or another desk manages it"
         ));
     }
-    if let Some(reason) = desk_answer_refusal(question) {
-        return Err(format!("refused: {reason}. Ask the user."));
+    let request = store
+        .current_attention_request(session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("session `{session_id}` isn't waiting on a question"))?;
+    let (ordinal, asked_at) = request.id.split_once(':').unwrap_or((&request.id, ""));
+    let quoted = user_reply
+        .map(|id| user_reply_text(store, desk, id, asked_at))
+        .transpose()?;
+    if quoted.is_none()
+        && let Some(reason) = desk_answer_refusal(question)
+    {
+        return Err(format!(
+            "refused: {reason}. Ask the user, then pass their reply's event id as user_reply."
+        ));
     }
-    crate::mission_autonomy::queue_answer_in(store, session_id, answer, desk)?;
+    let relayed = match &quoted {
+        Some(words) => format!("{answer}\n\nThe user's own words: {words}"),
+        None => answer.to_string(),
+    };
+    crate::mission_autonomy::queue_answer_in(store, session_id, &relayed, desk)?;
+    // The fallback stays armed in case the queued answer never lands.
+    let _ = store.settle_desk_events_for_source(
+        desk,
+        &crate::coordination::origin::question_key(session_id, ordinal),
+        "ack",
+        &chrono::Utc::now().to_rfc3339(),
+    );
     let question_text = super::autonomy::question_text(question);
     let name = relay_agent_name(store, desk, desk);
-    let index = state
-        .events
-        .iter()
-        .rposition(|e| matches!(e, crate::harness::HarnessEvent::UserQuestion { .. }))
-        .unwrap_or(state.events.len());
     let mut extra = serde_json::Map::new();
     extra.insert("system".into(), json!(true));
     extra.insert("kind".into(), json!("notice"));
@@ -1807,13 +1869,68 @@ pub(crate) fn desk_answer(
         session_id,
         None,
         task.as_ref().map(|t| t.id.as_str()),
-        &format!("desk-answer:{session_id}:{index}"),
+        &format!("desk-answer:{session_id}:{ordinal}"),
         &format!(
             "System audit: desk {name} answered on your behalf: {answer}\nQuestion: {question_text}"
         ),
         extra,
     );
     Ok(question_text)
+}
+
+/// The user's message a desk cites as the answer: theirs, after the question,
+/// in the desk's own chat with them or a group it sits in.
+fn user_reply_text(
+    store: &crate::store::Store,
+    desk: &str,
+    event_id: &str,
+    asked_at: &str,
+) -> Result<String, String> {
+    let event_id = event_id
+        .trim()
+        .trim_start_matches('[')
+        .trim_start_matches("msg:")
+        .trim_end_matches(']');
+    let event = store
+        .event_by_id(event_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no message `{event_id}`"))?;
+    let own_chat = crate::coordination::direct_thread_id(
+        ("agent", desk),
+        ("human", crate::coordination::LOCAL_HUMAN_ID),
+    );
+    let reachable = match event.event_type.as_str() {
+        "direct_message.sent" => event.thread_id == own_chat,
+        "group_message" => store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM board_participants
+                     WHERE thread_id=?1 AND actor_kind='agent' AND actor_id=?2)",
+                    [event.thread_id.as_str(), desk],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(|e| e.to_string())?,
+        _ => false,
+    };
+    let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok();
+    let after = time(&event.created_at)
+        .zip(time(asked_at))
+        .is_some_and(|(reply, asked)| reply >= asked);
+    let words = event.payload["body"].as_str().unwrap_or_default().trim();
+    if event.actor_kind != "human"
+        || !reachable
+        || !after
+        || words.is_empty()
+        || crate::coordination::unsend::is_unsent(&event.payload)
+        || event.payload.get("reaction").is_some()
+        || event.payload["system"] == true
+    {
+        return Err(format!(
+            "`{event_id}` is not the user's reply to this question: cite a message they sent you after it was asked"
+        ));
+    }
+    Ok(crate::attachments::clip(words, 2_000, "…"))
 }
 
 /// The newest relayed `ask_user` question for `session_id`, when its agent's
@@ -4807,6 +4924,15 @@ mod tests {
                 .is_empty()
         );
 
+        let ping = crate::mission_tools::PingUser
+            .execute(
+                &ctx,
+                json!({"title": "Built", "message": "APK ready", "kind": "result"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ping.value["data"]["to"], "desk");
+
         // Ordinary coordination in the same coalesced thread must not inherit the last
         // message's relay flag. The next question is for the worker, not a public update.
         let peer = store
@@ -5954,7 +6080,7 @@ mod tests {
         );
         assert!(
             !wakes("waiting_for_input", false, true),
-            "a held approval or question waits for its fallback"
+            "an approval alerts the user itself"
         );
         assert!(!wakes("interrupted", false, false));
         assert!(
@@ -6274,11 +6400,11 @@ mod tests {
         let store = crate::store::Store::open_in_memory().unwrap();
         for session in [crate::lead::SESSION_ID, "inbox-snippet", "sess-missing"] {
             assert!(
-                super::desk_answer(&store, "snippet", session, "blue").is_err(),
+                super::desk_answer(&store, "snippet", session, "blue", None).is_err(),
                 "{session}"
             );
         }
-        assert!(super::desk_answer(&store, "snippet", "sess-missing", "  ").is_err());
+        assert!(super::desk_answer(&store, "snippet", "sess-missing", "  ", None).is_err());
     }
 
     #[test]
@@ -6330,7 +6456,7 @@ mod tests {
     }
 
     #[test]
-    fn a_desk_ack_or_a_settled_wait_suppresses_the_fallback() {
+    fn a_desk_asking_the_user_or_a_settled_wait_suppresses_the_fallback() {
         let store = crate::store::Store::open_in_memory().unwrap();
         store.create_agent(&agent("a")).unwrap();
         let state = waiting_question_state();
@@ -6361,13 +6487,15 @@ mod tests {
             .send_direct_message_typed(
                 ("agent", "a"),
                 ("human", crate::coordination::LOCAL_HUMAN_ID),
-                "The build session asks whether to ship now.",
+                "[Build](session:sess-1) asks whether to ship now.",
                 "desk-own",
                 &chrono::Utc::now().to_rfc3339(),
                 None,
                 None,
                 None,
-                serde_json::Map::new(),
+                [("kind".to_string(), json!("question"))]
+                    .into_iter()
+                    .collect(),
             )
             .unwrap();
         store
@@ -6405,6 +6533,161 @@ mod tests {
         assert_eq!(events.len(), 2, "the fallback still reaches the user");
         let closed = store.list_open_desk_events("a", 10).unwrap();
         assert!(closed.is_empty(), "a posted fallback closes its event");
+    }
+
+    fn managed_wait(store: &crate::store::Store) -> crate::harness::HarnessState {
+        store.create_agent(&agent("a")).unwrap();
+        let state = waiting_question_state();
+        import_waiting_session(store, "sess-1", "a", &state);
+        store.set_session_managed_by("sess-1", "agent").unwrap();
+        super::relay_question(store, "sess-1", &state);
+        state
+    }
+
+    fn held_pings(store: &crate::store::Store, key: &str) -> usize {
+        let mut held = 0;
+        crate::mission_autonomy::update_in(store, |st| {
+            held = st
+                .held_pings
+                .iter()
+                .filter(|p| p.source_key.as_deref() == Some(key))
+                .count();
+        })
+        .unwrap();
+        held
+    }
+
+    #[test]
+    fn a_stalled_desk_hands_its_sessions_question_to_the_user_once_after_ten_minutes() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        force_quiet_hours(&store, true);
+        managed_wait(&store);
+        let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+        let run = |minutes: i64| {
+            let at = (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339();
+            super::run_desk_fallbacks(&store, &at, |f| super::fallback_still_pending(&store, f));
+        };
+        let relay = store.list_open_desk_events("a", 10).unwrap().remove(0);
+        store
+            .ack_desk_events("a", &[relay.id], &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        run(9);
+        assert!(thread_events(&store, "a").is_empty() && !shown());
+        run(11);
+        run(12);
+        assert_eq!(
+            thread_events(&store, "a").len(),
+            1,
+            "an ack is not an answer"
+        );
+        assert_eq!(held_pings(&store, "ask:sess-1:0"), 1);
+        assert!(shown(), "the question is the user's now");
+    }
+
+    #[test]
+    fn asking_the_user_about_something_else_leaves_a_question_owed() {
+        for (body, named) in [
+            ("[Other](session:sess-10) asks which colour?", false),
+            ("Which release first?", false),
+            ("[Build](session:sess-1) asks: ship now?", true),
+        ] {
+            let store = crate::store::Store::open_in_memory().unwrap();
+            managed_wait(&store);
+            let relay = store.list_open_desk_events("a", 10).unwrap().remove(0);
+            let now = chrono::Utc::now();
+            store
+                .send_direct_message_typed(
+                    ("agent", "a"),
+                    ("human", crate::coordination::LOCAL_HUMAN_ID),
+                    body,
+                    "desk-own",
+                    &now.to_rfc3339(),
+                    None,
+                    None,
+                    None,
+                    [("kind".to_string(), json!("question"))]
+                        .into_iter()
+                        .collect(),
+                )
+                .unwrap();
+            store
+                .ack_desk_events("a", &[relay.id], &now.to_rfc3339())
+                .unwrap();
+            let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+            assert!(!shown());
+            let later = (now + chrono::Duration::minutes(11)).to_rfc3339();
+            super::run_desk_fallbacks(&store, &later, |f| super::fallback_still_pending(&store, f));
+            let cards = thread_events(&store, "a").len() - 1;
+            assert_eq!(cards, usize::from(!named), "{body}");
+            assert!(shown(), "still unanswered, so the user sees it: {body}");
+        }
+    }
+
+    #[test]
+    fn taking_over_a_waiting_session_hands_its_question_to_the_desk() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        import_waiting_session(&store, "sess-1", "b", &waiting_question_state());
+        store.set_session_managed_by("sess-1", "human").unwrap();
+        let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+        assert!(shown());
+        super::take_over_session(&store, "sess-1", "a").unwrap();
+        super::take_over_session(&store, "sess-1", "a").unwrap();
+        assert!(!shown());
+        assert_eq!(store.list_open_desk_events("a", 10).unwrap().len(), 1);
+        let desk_thread =
+            crate::coordination::direct_thread_id(("agent", "a"), ("session", "sess-1"));
+        let told = store.recent_direct_thread_events(&desk_thread, 10).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].payload["wake"], true);
+        let later = (chrono::Utc::now() + chrono::Duration::minutes(11)).to_rfc3339();
+        super::run_desk_fallbacks(&store, &later, |f| super::fallback_still_pending(&store, f));
+        assert_eq!(thread_events(&store, "a").len(), 1);
+        assert!(shown());
+    }
+
+    #[test]
+    fn a_desk_answers_a_user_bound_question_only_with_the_users_own_reply() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let before = human_says(&store, "yes to everything", "early");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        managed_wait(&store);
+        let own = store
+            .send_direct_message(
+                ("agent", "a"),
+                ("human", "local"),
+                "Ship now?",
+                "desk-own",
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let after = store
+            .send_direct_message(
+                ("human", "local"),
+                ("agent", "a"),
+                "ship it",
+                "late",
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let reply = |id: &str| super::user_reply_text(&store, "a", id, &asked_at(&store));
+        assert!(reply(&before.event_id).is_err(), "said before the question");
+        assert!(reply(&own.event_id).is_err(), "the desk's own words");
+        assert!(reply("missing").is_err());
+        assert!(
+            super::user_reply_text(&store, "b", &after.event_id, &asked_at(&store)).is_err(),
+            "another desk's chat"
+        );
+        assert_eq!(reply(&after.event_id).unwrap(), "ship it");
+    }
+
+    fn asked_at(store: &crate::store::Store) -> String {
+        let id = store
+            .current_attention_request("sess-1")
+            .unwrap()
+            .unwrap()
+            .id;
+        id.split_once(':').unwrap().1.to_string()
     }
 
     #[test]

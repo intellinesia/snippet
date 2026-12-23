@@ -555,6 +555,37 @@ pub(crate) fn apply_outbound_human(
     decision
 }
 
+/// Push, or hold for quiet hours, the alert for a question already in chat.
+/// `key` dedupes a retry.
+pub(crate) fn push_question(store: &Store, agent_id: &str, body: &str, key: &str) {
+    let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_in(store);
+    let decision = decide(
+        &load(store, agent_id),
+        Kind::Question,
+        quiet,
+        on_call,
+        false,
+    );
+    let title = store
+        .get_agent(agent_id)
+        .ok()
+        .flatten()
+        .map(|a| a.display_name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| agent_id.to_string());
+    let kind = Kind::Question.ping_kind(false);
+    let sent = if decision.held.contains(&Channel::Push) {
+        crate::mission_autonomy::hold_ping_in(store, agent_id, &title, body, kind, Some(key))
+    } else if decision.used.contains(&Channel::Push) {
+        crate::mission_autonomy::send_ping_in(store, agent_id, &title, body, kind, false, Some(key))
+    } else {
+        Ok(())
+    };
+    if let Err(error) = sent {
+        eprintln!("[reach] push question {key}: {error}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_channel(
     store: &Store,
