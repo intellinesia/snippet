@@ -693,6 +693,25 @@ pub enum LoopInput {
     },
 }
 
+const RULE_VIA: &str = "rule";
+
+impl HarnessEvent {
+    /// Whether this settles the `request` (approval or question) shown before
+    /// it. A call an allow-rule covers can run while another waits, and its
+    /// decision answers nothing that was asked.
+    pub(crate) fn settles(&self, request: &str) -> bool {
+        matches!(self, HarnessEvent::Decision { request: r, via, .. } if r == request && via != RULE_VIA)
+    }
+}
+
+/// Index of the approval request still waiting for an answer in `events`.
+pub(crate) fn pending_approval_index(events: &[HarnessEvent]) -> Option<usize> {
+    let at = events
+        .iter()
+        .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))?;
+    (!events[at + 1..].iter().any(|e| e.settles("approval"))).then_some(at)
+}
+
 /// Who resolved an approval or question, and from which surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionSource {

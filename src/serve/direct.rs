@@ -921,7 +921,7 @@ pub(super) fn fallback_still_pending(
         ("approval", "approval_request") => {
             let (events, _) = store
                 .load_conversation_events_from(&f.session_id, f.event_index.saturating_add(1))?;
-            Ok(!events.iter().any(|e| matches!(e, crate::harness::HarnessEvent::Decision {request, ..} if request == "approval")))
+            Ok(!events.iter().any(|e| e.settles("approval")))
         }
         _ => Ok(false),
     }
@@ -1470,16 +1470,7 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
     if state.status != crate::harness::HarnessStatus::WaitingForInput {
         return None;
     }
-    let index = state
-        .events
-        .iter()
-        .rposition(|e| matches!(e, E::ApprovalRequest { .. }))?;
-    if state.events[index + 1..]
-        .iter()
-        .any(|e| matches!(e, E::Decision { request, .. } if request == "approval"))
-    {
-        return None;
-    }
+    let index = crate::harness::pending_approval_index(&state.events)?;
     let E::ApprovalRequest {
         tool_name,
         summary,

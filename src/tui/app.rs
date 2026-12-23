@@ -534,29 +534,33 @@ impl App {
 
     /// The mutating tool call currently awaiting approval (manual mode), if any.
     pub(crate) fn pending_approval(&self) -> Option<(String, String, usize, usize)> {
-        let s = self.state.as_ref()?;
-        if s.status != HarnessStatus::WaitingForInput {
-            return None;
-        }
-        match s.events.last() {
-            Some(HarnessEvent::ApprovalRequest {
+        match self.pending_approval_event()? {
+            HarnessEvent::ApprovalRequest {
                 tool_name,
                 summary,
                 index,
                 total,
                 ..
-            }) => Some((tool_name.clone(), summary.clone(), *index, *total)),
+            } => Some((tool_name.clone(), summary.clone(), *index, *total)),
             _ => None,
         }
     }
 
+    fn pending_approval_event(&self) -> Option<&HarnessEvent> {
+        let s = self.state.as_ref()?;
+        if s.status != HarnessStatus::WaitingForInput || s.pending_question.is_some() {
+            return None;
+        }
+        s.events
+            .get(crate::harness::pending_approval_index(&s.events)?)
+    }
+
     /// The label of the allow-rule the pending approval offers, if any.
     pub(crate) fn pending_rule_label(&self) -> Option<String> {
-        self.pending_approval()?;
-        match self.state.as_ref()?.events.last() {
-            Some(HarnessEvent::ApprovalRequest {
+        match self.pending_approval_event()? {
+            HarnessEvent::ApprovalRequest {
                 rule: Some(rule), ..
-            }) => Some(rule.label.clone()),
+            } => Some(rule.label.clone()),
             _ => None,
         }
     }
