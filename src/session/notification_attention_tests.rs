@@ -219,3 +219,57 @@ fn notification_waiting_carries_question_text_and_choices() {
         json!({"label":"Ship now","value":"now"})
     );
 }
+
+#[test]
+fn an_approval_alert_carries_the_whole_command_and_never_another_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("notifications.db")).unwrap();
+    let mut settings = crate::lead::ControlSettings::default();
+    settings.notification_policy = "all_sessions".into();
+    store.save_control_settings(&settings).unwrap();
+    let shared = "cd /srv/app/releases/current/service/worker/config && ".repeat(3);
+    let command = format!("{shared}\n  rm -rf build");
+    let flat = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut ask = |stamp: &str, summary: String| {
+        persist_wait(&store, false, stamp);
+        store
+            .append_conversation_events(
+                "worker",
+                &[
+                    HarnessEvent::ToolCall {
+                        tool_name: "bash".into(),
+                        arguments: json!({"command": command, "label": "Clear the build"}),
+                    },
+                    HarnessEvent::ApprovalRequest {
+                        tool_name: "bash".into(),
+                        summary,
+                        index: 1,
+                        total: 1,
+                        title: None,
+                        reason: None,
+                        rule: None,
+                    },
+                ],
+                stamp,
+            )
+            .unwrap();
+        let attention = send_wait(&store)["attention"].clone();
+        resolve(&store);
+        attention
+    };
+
+    for summary in [
+        flat.clone(),
+        format!("⚠ uses vault secret(s) [A, B] — {flat}"),
+    ] {
+        let attention = ask("own", summary);
+        assert_eq!(attention["command"], command);
+        assert_eq!(attention["label"], "Clear the build");
+    }
+    let lane = format!("lane «tidy» · {shared}cargo clean");
+    let attention = ask("lane", lane.clone());
+    assert_eq!(attention["text"], lane);
+    assert!(attention.get("command").is_none());
+    let attention = ask("parallel", format!("{shared}cargo clean"));
+    assert!(attention.get("command").is_none());
+}

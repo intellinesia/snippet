@@ -288,8 +288,8 @@ pub(super) fn clip(s: &str, n: usize) -> String {
 }
 
 /// Render the prior table + the new activity window as plain text for the summarizer.
-/// A short one-line summary of a mutating tool call for the approval prompt:
-/// the shell command for `bash`, otherwise the target path.
+/// One line for the approval prompt: the whole shell command for `bash`,
+/// otherwise the target paths. Never cut: a lane's card has no other source.
 pub(super) fn approval_summary(tool_name: &str, args: &Value) -> String {
     let owned;
     let raw = match tool_name {
@@ -316,12 +316,14 @@ pub(super) fn approval_summary(tool_name: &str, args: &Value) -> String {
         }
         _ => args.get("path").and_then(Value::as_str).unwrap_or(""),
     };
-    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() > 120 {
-        s.chars().take(120).collect::<String>() + "…"
-    } else {
-        s
-    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The short form a decision record keeps. Vault names stay whole because a
+/// denial is matched on them.
+pub(super) fn decided_summary(summary: &str) -> String {
+    let names = summary.find("] — ").map_or(0, |at| at + "] — ".len());
+    format!("{}{}", &summary[..names], clip(&summary[names..], 120))
 }
 
 // A role handed to the model is not evidence of who authored the message.
@@ -656,5 +658,19 @@ mod provenance_compaction_tests {
         assert!(summary.contains("Exact revision c4f4279 and file src/auth.rs:99"));
         assert!(summary.contains("Do not release; verify the stop with task:abc-12"));
         assert!(summary.ends_with("</summary>\n</CONTEXT_SUMMARY>"));
+    }
+
+    #[test]
+    fn an_approval_shows_the_whole_command_and_its_record_stays_short() {
+        let command = format!("echo {} && rm -rf build", "a".repeat(5_000));
+        let asked = approval_summary("bash", &serde_json::json!({"command": command}));
+        assert_eq!(asked, command);
+
+        let names = vec!["LONG_SECRET_NAME"; 20].join(", ");
+        let head = format!("⚠ uses vault secret(s) [{names}] — ");
+        let record = decided_summary(&format!("{head}{asked}"));
+        assert!(record.starts_with(&head));
+        assert_eq!(record.chars().count(), head.chars().count() + 121);
+        assert_eq!(decided_summary("git push"), "git push");
     }
 }

@@ -2295,7 +2295,7 @@ fn clip_keeping_lines(text: &str, max: usize) -> String {
 
 /// The label and real command of the call being approved. A lane's request or a
 /// parallel call has a different call before it, and a wrong one on an approval
-/// misleads, so the call must match the command in the summary.
+/// misleads, so the call must be the whole command in the summary.
 fn approval_call_detail(
     conn: &rusqlite::Connection,
     id: &str,
@@ -2314,11 +2314,12 @@ fn approval_call_detail(
     ).ok()?;
     let call: serde_json::Value = serde_json::from_str(&call).ok()?;
     let command = call["arguments"]["command"].as_str()?;
-    let head = clip(command, 40);
-    if !payload["summary"]
-        .as_str()?
-        .contains(head.trim_end_matches('…'))
-    {
+    let summary = payload["summary"].as_str()?;
+    let asked = summary
+        .strip_prefix("⚠ uses vault secret(s) [")
+        .and_then(|rest| rest.split_once("] — "))
+        .map_or(summary, |(_, command)| command);
+    if !asked.split_whitespace().eq(command.split_whitespace()) {
         return None;
     }
     attention["command"] = clip_keeping_lines(command, 2000).into();
