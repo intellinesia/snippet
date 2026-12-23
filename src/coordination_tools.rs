@@ -765,7 +765,13 @@ impl Tool for ListCoordinationAgents {
             &ctx.lead_root()
                 .unwrap_or_else(|| crate::config::snippet_home().join("lead")),
         );
-        let profiles = db(ctx)?.agent_profiles().unwrap_or_default();
+        let mut profiles = db(ctx)?.agent_profiles().unwrap_or_default();
+        if let Ok(config) =
+            crate::config::SnippetConfig::load(crate::config::default_config_path()).await
+        {
+            let known = config.profile_names();
+            profiles.retain(|_, name| known.contains(name));
+        }
         let agents: Vec<Value> = agents
             .into_iter()
             .map(|agent| {

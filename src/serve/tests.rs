@@ -1627,6 +1627,61 @@ fn a_separate_desk_profile_moves_only_the_desk() {
     assert_eq!(d.routed_profile("inbox-builder").as_deref(), Some("work"));
 }
 
+#[tokio::test]
+async fn agent_listing_hides_removed_profiles_and_reports_leads_running_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = test_daemon();
+    daemon.config_path = dir.path().join("config.toml");
+    let d = Arc::new(daemon);
+    let config: SnippetConfig = toml::from_str(
+        "[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n[setups.old]\nprovider = \"openai\"\nmodel = \"b\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    crate::config::save_config(&config, &d.config_path).unwrap();
+    *d.config.lock().unwrap() = config;
+    for id in ["lead", "builder"] {
+        create_agent(State(d.clone()), Json(create_agent_req(id))).await;
+    }
+    d.store.set_agent_profile("lead", Some("gone")).unwrap();
+    d.store.set_agent_profile("builder", Some("old")).unwrap();
+    d.store
+        .set_agent_desk_profile("builder", Some("old"))
+        .unwrap();
+    let (mut live, _rx) = dummy_live_session(PathBuf::new());
+    live.profile = Some("work".into());
+    d.sessions
+        .lock()
+        .await
+        .insert(crate::lead::SESSION_ID.into(), live);
+
+    let list = || async {
+        let response = list_agents(State(d.clone()), Query(agents_query())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        rows.into_iter()
+            .map(|row| (row["id"].as_str().unwrap().to_string(), row))
+            .collect::<HashMap<_, _>>()
+    };
+    let rows = list().await;
+    assert!(rows["lead"].get("profile").is_none());
+    assert_eq!(rows["lead"]["desk_profile"], "work");
+    assert_eq!(rows["builder"]["profile"], "old");
+    assert_eq!(rows["builder"]["desk_model"], "old");
+
+    let query = axum::http::Uri::from_static("/config/profile?name=old");
+    let removed =
+        config_routes::delete_profile(State(d.clone()), Query::try_from_uri(&query).unwrap()).await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(d.store.agent_profile("builder").unwrap(), None);
+    assert_eq!(d.store.agent_desk_profile("builder").unwrap(), None);
+    assert_eq!(
+        d.store.agent_profile("lead").unwrap().as_deref(),
+        Some("gone")
+    );
+}
+
 fn task_in_review(store: &crate::store::Store, id: &str) {
     let mut task = crate::coordination::Task::filed_by_human(
         id.into(),

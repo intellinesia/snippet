@@ -405,6 +405,9 @@ pub(crate) async fn delete_profile(
     };
     match result {
         Ok(_) => {
+            if let Err(error) = d.store.clear_profile_pins(&q.name) {
+                eprintln!("[agents] clear pins to `{}`: {error}", q.name);
+            }
             notify_models(None);
             Json(serde_json::json!({ "removed": q.name })).into_response()
         }

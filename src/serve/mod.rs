@@ -786,17 +786,32 @@ impl Daemon {
         });
     }
 
-    /// The profile a live desk is running on right now, by agent id.
+    /// The profile each live desk runs on, by agent id. Lead's is reported even
+    /// when its session is not live.
     pub(crate) async fn desk_profiles(&self) -> HashMap<String, String> {
-        self.sessions
+        let mut desks: HashMap<String, String> = self
+            .sessions
             .lock()
             .await
             .iter()
             .filter_map(|(id, live)| {
-                let agent = id.strip_prefix("inbox-")?;
+                let agent = if mc::is_session_id(id) {
+                    crate::lead::SESSION_ID
+                } else {
+                    id.strip_prefix("inbox-")?
+                };
                 Some((agent.to_string(), live.profile.clone()?))
             })
-            .collect()
+            .collect();
+        let lead = crate::lead::SESSION_ID;
+        if !desks.contains_key(lead)
+            && let Some(profile) = self
+                .pinned_session_profile(lead, &crate::lead::session_state_path())
+                .or_else(|| self.routed_profile(lead))
+        {
+            desks.insert(lead.to_string(), profile);
+        }
+        desks
     }
 
     /// The profile an agent is configured to work on, when it names one the
