@@ -1744,6 +1744,35 @@ async fn a_session_settles_when_its_workspace_was_deleted_but_not_when_it_is_unu
     }
 }
 
+#[tokio::test]
+async fn session_list_names_a_start_profile_only_for_a_stopped_session() {
+    let d = Arc::new(test_daemon());
+    *d.config.lock().unwrap() =
+        toml::from_str("[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n")
+            .unwrap();
+    lead::register_builtin_agents(&d);
+    d.store.set_agent_profile("snippet", Some("work")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "list-live-profile/conversations/one";
+    let state_path = persist_running_session(id, dir.path());
+    let listed = || async {
+        let query = ListQuery {
+            folder: Some(dir.path().display().to_string()),
+            limit: None,
+        };
+        let response = list_sessions(State(d.clone()), Query(query)).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        rows.into_iter().find(|row| row["id"] == id).unwrap()["profile"].clone()
+    };
+    assert_eq!(listed().await, "work");
+    let (live, _rx) = dummy_live_session(state_path);
+    d.sessions.lock().await.insert(id.into(), live);
+    assert!(listed().await.is_null(), "it runs on the default model");
+}
+
 fn task_in_review(store: &crate::store::Store, id: &str) {
     let mut task = crate::coordination::Task::filed_by_human(
         id.into(),
@@ -2181,6 +2210,7 @@ fn insert_test_session(
                 result_summary: None,
                 pending_handoff: None,
                 managed_by: "human".into(),
+                taken_over: false,
             },
             &[],
             "[]",
@@ -2670,7 +2700,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(crate::session::compute_came_back(
         &row.id,
-        &row.managed_by,
+        row.managed_by == "agent",
         &row.status,
         row.finished_at,
         row.user_seen_at
@@ -2685,7 +2715,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(!crate::session::compute_came_back(
         &row.id,
-        &row.managed_by,
+        row.managed_by == "agent",
         &row.status,
         row.finished_at,
         row.user_seen_at

@@ -332,6 +332,7 @@ mod tests {
             result_summary: None,
             pending_handoff: None,
             managed_by: "human".into(),
+            taken_over: false,
         }
     }
 
