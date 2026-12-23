@@ -1490,7 +1490,7 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
         return None;
     };
     let line = title.clone().unwrap_or_else(|| summary.clone());
-    let line: String = line.chars().take(200).collect();
+    let line = crate::attachments::clip(&line, 200, "…");
     Some((index, format!("{tool_name}: {line}")))
 }
 
