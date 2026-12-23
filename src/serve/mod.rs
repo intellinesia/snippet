@@ -56,7 +56,7 @@ mod direct;
 mod due;
 pub(crate) use direct::{
     desk_answer, human_dm_thread, post_to_human, relay_desk_reply, relay_question, relay_restart,
-    relay_stop,
+    relay_stop, take_over_session,
 };
 mod artifact_routes;
 pub(crate) mod attention;

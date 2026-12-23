@@ -2539,12 +2539,10 @@ impl Tool for StartTask {
                     .flatten()
                     .is_some_and(|row| row.managed_by == "human")
             {
-                let _ = store.set_session_role(
-                    &session_id,
-                    crate::session::role_str(crate::session::SessionRole::Standard),
-                    Some(&agent_id),
-                );
-                let _ = store.set_session_managed_by(&session_id, "agent");
+                if let Err(error) = crate::serve::take_over_session(&store, &session_id, &agent_id)
+                {
+                    eprintln!("[tasks] take over {session_id} for {agent_id}: {error}");
+                }
             }
             if let Some(mode) = tool_mode.as_deref() {
                 set_work_session_tool_mode(&session_id, mode)?;

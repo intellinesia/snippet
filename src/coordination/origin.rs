@@ -50,7 +50,7 @@ pub fn notifies_user(store: &Store, event: &serde_json::Value) -> bool {
 }
 
 /// The ask a waiting session puts to the user. An agent-managed session's
-/// question is its desk's until the fallback card hands it over.
+/// question is hidden only while the fallback that hands it over is pending.
 pub fn user_attention(store: &Store, session: &str) -> Option<serde_json::Value> {
     let attention = store.current_attention(session).ok().flatten()?;
     let event = serde_json::json!({
@@ -60,9 +60,9 @@ pub fn user_attention(store: &Store, session: &str) -> Option<serde_json::Value>
     });
     let ordinal = attention["id"].as_str()?.split_once(':')?.0;
     (notifies_user(store, &event)
-        || store
-            .question_card_posted(&question_key(session, ordinal))
-            .unwrap_or(true))
+        || !store
+            .desk_fallback_pending(&question_key(session, ordinal))
+            .unwrap_or(false))
     .then_some(attention)
 }
 

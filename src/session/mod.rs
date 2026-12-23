@@ -1962,6 +1962,16 @@ fn notification_attention_current(store: &crate::store::Store, event: &serde_jso
         .is_some_and(|attention| event["attention"] == attention)
 }
 
+/// Whether the user's notification policy lets this session alert them.
+pub(crate) fn session_may_alert(store: &crate::store::Store, session: &str) -> bool {
+    store.load_control_settings().is_ok_and(|settings| {
+        notification_allowed(
+            &settings,
+            &serde_json::json!({"destination": {"type": "session", "id": session}}),
+        )
+    })
+}
+
 fn notification_allowed(
     settings: &crate::lead::ControlSettings,
     event: &serde_json::Value,
