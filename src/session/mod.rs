@@ -885,6 +885,9 @@ pub struct SessionInfo {
     pub came_back: bool,
     /// `human` when the user leads the session, `agent` when its agent runs it.
     pub managed_by: String,
+    /// A desk runs this session, but the user started it.
+    #[serde(skip)]
+    pub taken_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -983,15 +986,15 @@ pub fn owner_agent_id_for(session_id: &str, agent_id: Option<&str>) -> String {
         .to_string()
 }
 
-/// True when a session the user leads finished after they last saw it.
+/// True when a session the user leads or started finished after they last saw it.
 pub fn compute_came_back(
     id: &str,
-    managed_by: &str,
+    desk_led: bool,
     status: &str,
     finished_at: Option<i64>,
     user_seen_at: Option<i64>,
 ) -> bool {
-    if managed_by == "agent"
+    if desk_led
         || crate::lead::is_session_id(id)
         || is_inbox_session_id(id)
         || is_lane_session_id(id)
@@ -1304,7 +1307,7 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
             let owner_agent_id = owner_agent_id_for(&row.id, agent_id.as_deref());
             let came_back = compute_came_back(
                 &row.id,
-                &row.managed_by,
+                row.managed_by == "agent" && !row.taken_over,
                 &row.status,
                 row.finished_at,
                 row.user_seen_at,
@@ -1352,6 +1355,7 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
                 user_seen_at: row.user_seen_at,
                 came_back,
                 managed_by: row.managed_by,
+                taken_over: row.taken_over,
             }
         })
         .collect();
@@ -2327,6 +2331,7 @@ pub fn create_blank_session_in(
         user_seen_at: None,
         came_back: false,
         managed_by: "agent".into(),
+        taken_over: false,
     })
 }
 

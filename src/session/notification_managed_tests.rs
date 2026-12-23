@@ -121,6 +121,43 @@ fn ownership_decides_live_alerts_and_the_replay_of_old_rows() {
 }
 
 #[test]
+fn a_desk_taking_over_silences_only_a_session_a_desk_already_ran() {
+    let store = store();
+    let take = |id: &str| store.take_over_session(id).unwrap();
+    session(&store, "mine", "human", Some(question()));
+    take("mine");
+    take("mine");
+    for kind in ["waiting", "error", "done"] {
+        assert_eq!(alerts(&store, "mine", kind), 1, "{kind}");
+    }
+    assert_eq!(replayed(&store), (3, 3));
+    assert!(crate::coordination::origin::user_attention(&store, "mine").is_some());
+    let mail = json!({
+        "kind": "direct_message.sent",
+        "destination": {"type": "session", "id": "mine"},
+    });
+    assert!(!crate::coordination::origin::notifies_user(&store, &mail));
+
+    session(&store, "desks", "agent", None);
+    store.set_session_managed_by("desks", "human").unwrap();
+    assert_eq!(alerts(&store, "desks", "error"), 1);
+    take("desks");
+    assert_eq!(alerts(&store, "desks", "error"), 0);
+
+    // Rows from before the column was added.
+    session(&store, "old", "agent", None);
+    store
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE sessions SET desk_started = NULL WHERE id = 'old'",
+                [],
+            )
+        })
+        .unwrap();
+    assert_eq!(alerts(&store, "old", "error"), 0);
+}
+
+#[test]
 fn a_session_with_no_working_desk_still_alerts() {
     let store = store();
     session(&store, "s1", "agent", None);

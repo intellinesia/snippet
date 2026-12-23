@@ -20,7 +20,9 @@ pub fn managing_desk(store: &Store, session: &str) -> Option<String> {
 }
 
 /// Whether an event may alert the user. An agent-managed session, and any lane
-/// under it, reports to its desk; only an approval still goes to the user.
+/// under it, reports to its desk; only an approval still goes to the user. One
+/// the user started keeps alerting them after a desk takes it over, except for
+/// messages sent to it.
 /// Fails open: a spare alert beats a session nobody hears.
 pub fn notifies_user(store: &Store, event: &serde_json::Value) -> bool {
     let destination = &event["destination"];
@@ -43,10 +45,27 @@ pub fn notifies_user(store: &Store, event: &serde_json::Value) -> bool {
     let Some(desk) = managing_desk(store, root) else {
         return true;
     };
+    if event["kind"] != "direct_message.sent"
+        && !matches!(store.get_session_row(root), Ok(Some(row)) if !row.taken_over)
+    {
+        return true;
+    }
     !matches!(
         store.get_agent(&desk),
         Ok(Some(agent)) if matches!(agent.status, AgentStatus::Active | AgentStatus::Draining)
     )
+}
+
+/// Whether a question in this session alerted the user when it was asked.
+pub fn question_alerts_user(store: &Store, session: &str) -> bool {
+    notifies_user(
+        store,
+        &serde_json::json!({
+            "kind": "waiting",
+            "attention": {"type": "question"},
+            "destination": {"type": "session", "id": session},
+        }),
+    ) && crate::session::session_may_alert(store, session)
 }
 
 /// The ask a waiting session puts to the user. An agent-managed session's
