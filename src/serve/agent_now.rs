@@ -335,7 +335,8 @@ fn agent_presence_and_items_from(
     for (session_id, status, updated_at, state_json) in rows {
         let since_secs = secs_from_rfc3339(&updated_at);
         if status == "waiting_for_input" {
-            let Some(attention) = visible_session_ask(store, &session_id) else {
+            let Some(attention) = crate::coordination::origin::user_attention(store, &session_id)
+            else {
                 continue;
             };
             let q_detail = extract_question_detail(&state_json);

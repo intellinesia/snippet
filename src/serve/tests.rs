@@ -2553,6 +2553,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(crate::session::compute_came_back(
         &row.id,
+        &row.managed_by,
         &row.status,
         row.finished_at,
         row.user_seen_at
@@ -2567,6 +2568,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(!crate::session::compute_came_back(
         &row.id,
+        &row.managed_by,
         &row.status,
         row.finished_at,
         row.user_seen_at

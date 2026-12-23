@@ -1001,19 +1001,35 @@ mod owner_and_came_back_tests {
         // Waiting or running never shows as came back.
         assert!(!compute_came_back(
             "s1",
+            "human",
             "waiting_for_input",
             info.finished_at,
             None
         ));
-        assert!(!compute_came_back("s1", "running", info.finished_at, None));
+        assert!(!compute_came_back(
+            "s1",
+            "human",
+            "running",
+            info.finished_at,
+            None
+        ));
+        assert!(!compute_came_back(
+            "s1",
+            "agent",
+            "idle",
+            info.finished_at,
+            None
+        ));
         assert!(!compute_came_back(
             crate::lead::SESSION_ID,
+            "human",
             "idle",
             info.finished_at,
             None
         ));
         assert!(!compute_came_back(
             "inbox-rook",
+            "human",
             "idle",
             info.finished_at,
             None

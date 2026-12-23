@@ -1910,9 +1910,13 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                 s.status = "idle".to_string();
             }
             let running = s.status == "running";
-            s.came_back =
-                crate::session::compute_came_back(&s.id, &s.status, s.finished_at, s.user_seen_at)
-                    && !alive;
+            s.came_back = crate::session::compute_came_back(
+                &s.id,
+                &s.managed_by,
+                &s.status,
+                s.finished_at,
+                s.user_seen_at,
+            ) && !alive;
             crate::session_stats::attach_running_since(&mut s);
             let profile = live_s.and_then(|(_, p)| p.clone()).or_else(|| {
                 state_path_for_id(&s.id).and_then(|_| d.listed_profile(&s, &task_profiles))

@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(row.result_summary, None);
         assert!(!crate::session::compute_came_back(
             &row.id,
+            &row.managed_by,
             &row.status,
             row.finished_at,
             row.user_seen_at

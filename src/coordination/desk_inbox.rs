@@ -793,11 +793,7 @@ impl Store {
     ) -> Result<Vec<DeskEvent>, StoreError> {
         let settled = self.resolve_desk_events(agent_id, ids, "ack", now)?;
         for event in &settled {
-            if is_relay_kind(&event.kind)
-                && let Some(key) = event.source_ref.as_deref()
-            {
-                self.finish_desk_fallback(key, &normalize_ts(now)?)?;
-            }
+            self.finish_acked_relay(event, now)?;
         }
         Ok(settled)
     }
@@ -815,13 +811,54 @@ impl Store {
     ) -> Result<Vec<DeskEvent>, StoreError> {
         let settled = self.settle_desk_events_with_provenance(agent_id, ids, via, link, now)?;
         for event in &settled {
-            if is_relay_kind(&event.kind)
-                && let Some(key) = event.source_ref.as_deref()
-            {
-                self.finish_desk_fallback(key, &normalize_ts(now)?)?;
-            }
+            self.finish_acked_relay(event, now)?;
         }
         Ok(settled)
+    }
+
+    /// An acked question keeps its fallback until the desk has asked the user.
+    fn finish_acked_relay(&self, event: &DeskEvent, now: &str) -> Result<(), StoreError> {
+        let Some(key) = event.source_ref.as_deref() else {
+            return Ok(());
+        };
+        if !is_relay_kind(&event.kind)
+            || (event.kind == "question"
+                && !self.desk_asked_user_since(&event.agent_id, &event.created_at)?)
+        {
+            return Ok(());
+        }
+        self.finish_desk_fallback(key, &normalize_ts(now)?)
+    }
+
+    fn desk_asked_user_since(&self, agent_id: &str, since: &str) -> Result<bool, StoreError> {
+        let thread = super::direct_thread_id(("agent", agent_id), ("human", super::LOCAL_HUMAN_ID));
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM board_events
+                 WHERE actor_kind = 'agent' AND actor_id = ?1
+                   AND julianday(created_at) >= julianday(?2)
+                   AND ((event_type = 'direct_message.sent' AND thread_id = ?3
+                         AND json_extract(payload_json, '$.kind') IN ('question', 'blocker')
+                         AND json_extract(payload_json, '$.auto') IS NULL)
+                        OR (event_type = 'group_message' AND EXISTS(
+                            SELECT 1 FROM json_each(payload_json, '$.mentions') WHERE value = 'human'))))",
+                params![agent_id, since, thread],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    pub fn question_card_posted(&self, key: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM due_rows d JOIN board_events e
+                     ON e.thread_id = 'direct:agent:' || d.owner || '|human:' || ?2
+                    AND e.actor_id = d.owner AND e.idempotency_key = d.key
+                 WHERE d.key = ?1)",
+                params![key, super::LOCAL_HUMAN_ID],
+                |row| row.get(0),
+            )
+        })
     }
 
     /// Close the relay events a finished fallback stood for.
@@ -1562,39 +1599,60 @@ mod tests {
     }
 
     #[test]
-    fn ack_finishes_the_fallback_a_relay_stands_for() {
-        let store = Store::open_in_memory().unwrap();
-        store
-            .schedule_desk_fallback(&crate::coordination::desk_fallbacks::DeskFallback {
-                key: "ask:s:1".into(),
-                desk: "a".into(),
-                session_id: "s".into(),
-                what: "question".into(),
-                event_index: 1,
-                body: "b".into(),
-                extra: Default::default(),
-                created_at: T0.into(),
-                due_at: T1.into(),
-            })
-            .unwrap();
-        let relay = NewDeskEvent {
-            agent_id: "a".into(),
-            kind: "question".into(),
-            source_ref: Some("ask:s:1".into()),
-            priority: APPROVAL_PRIORITY,
-            summary: "s asks".into(),
-            wake: true,
-            ..Default::default()
-        };
-        let e = store.enqueue_desk_event(&relay, T0).unwrap();
-        assert_eq!(store.enqueue_desk_event(&relay, T1).unwrap().id, e.id);
-        store.ack_desk_events("a", &[e.id.clone()], T1).unwrap();
-        assert!(
+    fn ack_finishes_a_questions_fallback_only_once_the_desk_asked_the_user() {
+        for (what, asked, owed) in [
+            ("approval", false, false),
+            ("question", false, true),
+            ("question", true, false),
+        ] {
+            let store = Store::open_in_memory().unwrap();
             store
+                .schedule_desk_fallback(&crate::coordination::desk_fallbacks::DeskFallback {
+                    key: "ask:s:1".into(),
+                    desk: "a".into(),
+                    session_id: "s".into(),
+                    what: what.into(),
+                    event_index: 1,
+                    body: "b".into(),
+                    extra: Default::default(),
+                    created_at: T0.into(),
+                    due_at: T1.into(),
+                })
+                .unwrap();
+            let relay = NewDeskEvent {
+                agent_id: "a".into(),
+                kind: what.into(),
+                source_ref: Some("ask:s:1".into()),
+                priority: APPROVAL_PRIORITY,
+                summary: "s asks".into(),
+                wake: true,
+                ..Default::default()
+            };
+            let e = store.enqueue_desk_event(&relay, T0).unwrap();
+            assert_eq!(store.enqueue_desk_event(&relay, T1).unwrap().id, e.id);
+            if asked {
+                store
+                    .send_direct_message_typed(
+                        ("agent", "a"),
+                        ("human", super::super::LOCAL_HUMAN_ID),
+                        "Ship now?",
+                        "asked",
+                        T1,
+                        None,
+                        None,
+                        None,
+                        [("kind".to_string(), json!("question"))]
+                            .into_iter()
+                            .collect(),
+                    )
+                    .unwrap();
+            }
+            store.ack_desk_events("a", &[e.id], T1).unwrap();
+            let due = store
                 .due_desk_fallbacks("2999-01-01T00:00:00Z", 10)
-                .unwrap()
-                .is_empty()
-        );
+                .unwrap();
+            assert_eq!(!due.is_empty(), owed, "{what}, asked: {asked}");
+        }
     }
 
     #[test]

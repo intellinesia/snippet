@@ -256,7 +256,11 @@ impl Store {
                 items.push(SourceItem {
                     kind: "question",
                     reference: id.clone(),
-                    owner: "human".to_string(),
+                    owner: super::origin::user_attention(self, &id)
+                        .is_none()
+                        .then(|| super::origin::managing_desk(self, &id))
+                        .flatten()
+                        .unwrap_or_else(|| "human".to_string()),
                     title: title.filter(|t| !t.trim().is_empty()).unwrap_or(id),
                     thread_id: None,
                     next_check_at: plus_minutes(started_at, 10),

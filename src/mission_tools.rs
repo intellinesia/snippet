@@ -189,6 +189,8 @@ impl Tool for ReadFile {
 struct AnswerWorkerArgs {
     session_id: String,
     answer: String,
+    #[serde(default)]
+    user_reply: Option<String>,
 }
 
 pub struct AnswerWorker;
@@ -241,10 +243,11 @@ impl Tool for AnswerSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "answer_session".into(),
-            description: "Answer, for the user, a pending question in a session you manage or forwarded. Refused for confirm questions and secrets, vault, permissions or destructive actions.".into(),
+            description: "Answer a pending question in a session you manage or forwarded. Confirm questions and secrets, vault, permissions or destructive actions need user_reply, the event id of the user's own reply.".into(),
             input_schema: schema(json!({
                 "session_id": {"type": "string"},
-                "answer": {"type": "string"}
+                "answer": {"type": "string"},
+                "user_reply": {"type": "string"}
             }), &["session_id", "answer"]),
         }
     }
@@ -258,8 +261,14 @@ impl Tool for AnswerSession {
         let desk = crate::session::owner_agent_id_for(caller, ctx.agent_id());
         let session = args.session_id.trim().trim_start_matches("session:");
         let store = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
-        let question = crate::serve::desk_answer(&store, &desk, session, &args.answer)
-            .map_err(ToolError::msg)?;
+        let question = crate::serve::desk_answer(
+            &store,
+            &desk,
+            session,
+            &args.answer,
+            args.user_reply.as_deref(),
+        )
+        .map_err(ToolError::msg)?;
         Ok(ToolResult::success(json!({
             "answered": question,
             "note": "the session receives it within a few seconds; the user's chat shows it as answered by your desk."
@@ -1462,6 +1471,12 @@ impl Tool for PingUser {
         let args: PingUserArgs =
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let kind = args.kind.as_deref().unwrap_or("update");
+        let body = format!("{}\n{}", args.title.trim(), args.message.trim());
+        if let Some(told) =
+            crate::coordination_tools::tell_desk_instead(&open_reach_store(ctx)?, ctx, kind, &body)?
+        {
+            return Ok(told);
+        }
         let agent_id = resolve_reach_agent(ctx);
         if ctx.is_lead() || agent_id == crate::lead::SESSION_ID {
             let outcome =
