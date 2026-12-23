@@ -1682,6 +1682,32 @@ async fn agent_listing_hides_removed_profiles_and_reports_leads_running_one() {
     );
 }
 
+#[tokio::test]
+async fn lead_reports_the_profile_it_runs_on_or_would_start_with() {
+    let d = Arc::new(test_daemon());
+    *d.config.lock().unwrap() = toml::from_str(
+        "[routing]\nlead = [\"work\"]\n[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    let lead = crate::lead::SESSION_ID;
+    let reported = || async { d.desk_profiles().await.get(lead).cloned() };
+    insert_test_session(&d, lead, &d.lead_root, "idle", "lead", "conversation", None);
+    d.store.set_session_profile(lead, Some("gone")).unwrap();
+    assert_eq!(reported().await.as_deref(), Some("work"));
+
+    let (live, _rx) = dummy_live_session(PathBuf::new());
+    d.sessions.lock().await.insert(lead.into(), live);
+    assert_eq!(reported().await, None, "running on the default model");
+    d.sessions.lock().await.remove(lead).unwrap().join.abort();
+
+    for requested in [None, Some("gone".to_string())] {
+        super::lead::open_lead(&d, requested).await.unwrap();
+        let live = d.sessions.lock().await.remove(lead).unwrap();
+        live.join.abort();
+        assert_eq!(live.profile.as_deref(), Some("work"));
+    }
+}
+
 fn task_in_review(store: &crate::store::Store, id: &str) {
     let mut task = crate::coordination::Task::filed_by_human(
         id.into(),
