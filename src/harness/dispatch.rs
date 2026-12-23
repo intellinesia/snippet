@@ -1004,7 +1004,13 @@ impl CodingHarness {
                 Some(StatusWhy::Approval),
             );
             let _ = self.persist(state, lanes).await;
-            let received = approval_rx.recv().await;
+            let received = loop {
+                match approval_rx.recv().await {
+                    Some((_, source)) if !self.answers_pending_approval(state, source.as_ref()) => {
+                    }
+                    received => break received,
+                }
+            };
             transition(state, HarnessStatus::Running, None);
             let (decision, source) = match received {
                 Some((decision, source)) => (Some(decision), source),

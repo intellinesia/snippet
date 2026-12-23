@@ -132,9 +132,9 @@ impl CodingHarness {
             _ => false,
         });
         if let Some(pos) = request_pos
-            && state.events[pos + 1..].iter().any(
-                |event| matches!(event, HarnessEvent::Decision { request: r, .. } if r == request),
-            )
+            && state.events[pos + 1..]
+                .iter()
+                .any(|event| event.settles(request))
         {
             return;
         }
@@ -215,7 +215,7 @@ impl CodingHarness {
             tool_name: Some(tool_name.to_string()),
             summary: Some(super::prompts::decided_summary(&summary)),
             by: "rule".into(),
-            via: "rule".into(),
+            via: RULE_VIA.into(),
             at: Utc::now().timestamp(),
             rule: Some(rule),
         });
@@ -244,16 +244,40 @@ impl CodingHarness {
     }
 
     pub(super) fn has_pending_approval_event(state: &HarnessState) -> bool {
-        let Some(pos) = state
-            .events
-            .iter()
-            .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))
-        else {
-            return false;
+        pending_approval_index(&state.events).is_some()
+    }
+
+    /// Whether a decision may settle the approval waiting now. One that names a
+    /// request settles only that request; checked where decisions are applied
+    /// because the waiting request can change while a decision is in flight.
+    pub(super) fn answers_pending_approval(
+        &self,
+        state: &HarnessState,
+        source: Option<&DecisionSource>,
+    ) -> bool {
+        let Some(wanted) = source.and_then(|source| source.request_id.as_deref()) else {
+            return true;
         };
-        !state.events[pos + 1..]
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::Decision { request, .. } if request == "approval"))
+        let current = self.pending_approval_id(state);
+        if current.as_deref() == Some(wanted) {
+            return true;
+        }
+        eprintln!(
+            "[approval] {}: dropped a decision for {wanted:?}; waiting now: {}",
+            self.session_id().unwrap_or_default(),
+            current.as_deref().unwrap_or("none")
+        );
+        false
+    }
+
+    fn pending_approval_id(&self, state: &HarnessState) -> Option<String> {
+        let at = pending_approval_index(&state.events)?;
+        let stamp = self
+            .store()?
+            .event_stamps(&self.session_id()?, at, at + 1)
+            .ok()?
+            .pop()??;
+        Some(format!("{at}:{stamp}"))
     }
 
     pub(super) fn record_outdated_approval(&self, state: &mut HarnessState, by: &str, via: &str) {
@@ -1792,6 +1816,7 @@ mod d1_decision_record_harness_tests {
                     by: "lead".into(),
                     via: "agent".into(),
                     human_direction: None,
+                    request_id: None,
                 }),
             )
             .await;
@@ -1825,6 +1850,82 @@ mod d1_decision_record_harness_tests {
         assert_eq!(decision.3.as_deref(), Some("Staging"));
         assert_eq!(decision.4, "lead");
         assert_eq!(decision.5, "agent");
+    }
+
+    #[test]
+    fn a_covered_call_does_not_answer_the_approval_waiting_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = crate::store::Store::open(&db_path).unwrap();
+        let rule = crate::harness::allow_rules::AllowRule {
+            id: "bash:git push".into(),
+            label: "pushes".into(),
+        };
+        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
+        state.updated_at = "2026-12-23T16:00:00Z".into();
+        state.events.push(HarnessEvent::ApprovalRequest {
+            tool_name: "bash".into(),
+            summary: "git push".into(),
+            index: 1,
+            total: 1,
+            title: None,
+            reason: None,
+            rule: Some(rule.clone()),
+        });
+        store
+            .import_session("s1", "wk", &state, &Default::default())
+            .unwrap();
+        let harness = CodingHarness::new(
+            HarnessConfig {
+                memory_enabled: false,
+                ..HarnessConfig::default()
+            },
+            ToolRegistry::new(),
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(&db_path)
+                .with_durable_session_id("s1"),
+        );
+        CodingHarness::record_rule_decision(
+            &mut state,
+            "bash",
+            "cargo test".into(),
+            "tests".into(),
+        );
+
+        let answers = |state: &HarnessState, id: Option<&str>| {
+            let source = DecisionSource {
+                by: "human".into(),
+                via: "app".into(),
+                human_direction: None,
+                request_id: id.map(str::to_string),
+            };
+            harness.answers_pending_approval(state, Some(&source))
+        };
+        let waiting = "0:2026-12-23T16:00:00Z";
+        assert!(answers(&state, Some(waiting)));
+        assert!(answers(&state, None));
+        assert!(!answers(&state, Some("0:2026-12-23T15:00:00Z")));
+
+        let granted = CodingHarness::grant_pending_rule(&mut state);
+        assert_eq!(state.allow_rules, [rule]);
+        harness.record_decision_with_rule(
+            &mut state, "approval", "approved", None, "human", "app", granted,
+        );
+        let Some(HarnessEvent::Decision {
+            request_id,
+            summary,
+            by,
+            rule,
+            ..
+        }) = state.events.last()
+        else {
+            panic!("the user's decision is recorded");
+        };
+        assert_eq!(request_id, waiting);
+        assert_eq!(summary.as_deref(), Some("git push"));
+        assert_eq!((by.as_str(), rule.as_deref()), ("human", Some("pushes")));
+        assert!(!answers(&state, Some(waiting)));
     }
 
     #[test]

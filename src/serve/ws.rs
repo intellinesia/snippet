@@ -812,8 +812,10 @@ async fn handle_ws(
                             LoopInput::Approve
                             | LoopInput::ApproveAll
                             | LoopInput::ApproveRule
-                            | LoopInput::Deny
-                            | LoopInput::Answer(_)
+                            | LoopInput::Deny => input
+                                .with_source(by, via)
+                                .with_request_id(named_request(parsed_val.as_ref())),
+                            LoopInput::Answer(_)
                             | LoopInput::UserMessage(_)
                             | LoopInput::Interrupt => input.with_source(by, via),
                             other => other,
@@ -1047,7 +1049,8 @@ fn compute_session_counts(
 /// Adds each wire event's persisted write time (`at_ms`, unix ms) so clients
 /// can time a turn from its events; `start` is the first event's absolute
 /// index. A separate key, because `Decision` and `SessionHandoff` already
-/// carry their own `at` in seconds.
+/// carry their own `at` in seconds. An approval also gets its `request_id`, the
+/// id its alert carries, so a client can say which request it is deciding.
 async fn stamp_event_times(path: &Path, start: usize, events: &mut serde_json::Value) {
     let Some(list) = events.as_array_mut() else {
         return;
@@ -1056,17 +1059,37 @@ async fn stamp_event_times(path: &Path, start: usize, events: &mut serde_json::V
         return;
     }
     let (path, len) = (path.to_path_buf(), list.len());
-    let times =
-        tokio::task::spawn_blocking(move || crate::session::read_event_times(&path, start, len))
+    let stamps =
+        tokio::task::spawn_blocking(move || crate::session::read_event_stamps(&path, start, len))
             .await
             .ok()
             .flatten()
             .unwrap_or_default();
-    for (event, at) in list.iter_mut().zip(times) {
-        if let (Some(o), Some(at)) = (event.as_object_mut(), at) {
+    apply_event_stamps(list, start, stamps);
+}
+
+fn apply_event_stamps(events: &mut [serde_json::Value], start: usize, stamps: Vec<Option<String>>) {
+    for (i, (event, stamp)) in events.iter_mut().zip(stamps).enumerate() {
+        let (Some(o), Some(stamp)) = (event.as_object_mut(), stamp) else {
+            continue;
+        };
+        if o.get("kind").and_then(|k| k.as_str()) == Some("approval_request") {
+            o.insert(
+                "request_id".into(),
+                serde_json::json!(format!("{}:{stamp}", start + i)),
+            );
+        }
+        if let Some(at) = crate::conversations::stamp_millis(&stamp) {
             o.insert("at_ms".into(), serde_json::json!(at));
         }
     }
+}
+
+/// The request a decision names. Any non-null value counts as naming one, so a
+/// malformed id matches nothing instead of deciding whatever is waiting.
+fn named_request(frame: Option<&serde_json::Value>) -> Option<String> {
+    let id = frame?.get("request_id").filter(|id| !id.is_null())?;
+    Some(id.as_str().unwrap_or_default().to_string())
 }
 
 fn load_initial_state(path: &Path) -> Option<(crate::harness::HarnessState, usize)> {
@@ -1218,6 +1241,47 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_events_carry_the_id_their_alert_carries() {
+        use crate::harness::{HarnessEvent, HarnessState, HarnessStatus};
+        let db = crate::store::Store::open_in_memory().unwrap();
+        let mut state = HarnessState::blank("/tmp", None);
+        state.status = HarnessStatus::WaitingForInput;
+        state.events = vec![
+            HarnessEvent::UserInput { text: "go".into() },
+            HarnessEvent::ApprovalRequest {
+                tool_name: "bash".into(),
+                summary: "git push".into(),
+                index: 1,
+                total: 1,
+                title: None,
+                reason: None,
+                rule: None,
+            },
+        ];
+        state.updated_at = "2026-12-23T16:00:00Z".into();
+        db.import_session("s1", "k", &state, &Default::default())
+            .unwrap();
+        let mut window = wire_events_slice(&state.events, 1);
+        apply_event_stamps(
+            window.as_array_mut().unwrap(),
+            1,
+            db.event_stamps("s1", 1, 2).unwrap(),
+        );
+        let alert = db.current_attention("s1").unwrap().unwrap();
+        assert_eq!(window[0]["request_id"], "1:2026-12-23T16:00:00Z");
+        assert_eq!(window[0]["request_id"], alert["id"]);
+
+        let id = |frame: &str| named_request(serde_json::from_str(frame).ok().as_ref());
+        assert_eq!(id(r#"{"kind":"approve"}"#), None);
+        assert_eq!(id(r#"{"kind":"approve","request_id":null}"#), None);
+        assert_eq!(
+            id(r#"{"kind":"deny","request_id":"1:x"}"#).as_deref(),
+            Some("1:x")
+        );
+        assert_eq!(id(r#"{"kind":"deny","request_id":7}"#).as_deref(), Some(""));
+    }
 
     #[test]
     fn attach_state_hides_only_internal_scheduled_wake_entries() {

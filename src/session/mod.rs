@@ -1684,6 +1684,18 @@ pub fn read_event_times(state_path: &Path, start: usize, len: usize) -> Option<V
         .ok()
 }
 
+/// Stored `created_at` of `len` events starting at ordinal `start`, verbatim.
+pub fn read_event_stamps(
+    state_path: &Path,
+    start: usize,
+    len: usize,
+) -> Option<Vec<Option<String>>> {
+    let id = session_id_for_state_path(state_path);
+    store_for_sessions()?
+        .event_stamps(&id, start, start + len)
+        .ok()
+}
+
 /// Open the session store, if one exists at the canonical path.
 pub(crate) fn store_for_sessions() -> Option<crate::store::Store> {
     crate::store::Store::open_cached(crate::store::default_db_path()).ok()

@@ -1542,6 +1542,21 @@ impl Store {
         start: usize,
         end: usize,
     ) -> Result<Vec<Option<i64>>, StoreError> {
+        Ok(self
+            .event_stamps(session_id, start, end)?
+            .into_iter()
+            .map(|at| stamp_millis(&at?))
+            .collect())
+    }
+
+    /// Stored `created_at` of each event ordinal in `[start, end)`, verbatim:
+    /// the second half of a request id.
+    pub fn event_stamps(
+        &self,
+        session_id: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<Option<String>>, StoreError> {
         let mut out = vec![None; end.saturating_sub(start)];
         if out.is_empty() {
             return Ok(out);
@@ -1556,11 +1571,8 @@ impl Store {
             })?;
             for row in rows {
                 let (ordinal, at) = row?;
-                if let (Some(slot), Ok(t)) = (
-                    out.get_mut((ordinal as usize).wrapping_sub(start)),
-                    chrono::DateTime::parse_from_rfc3339(&at),
-                ) {
-                    *slot = Some(t.timestamp_millis());
+                if let Some(slot) = out.get_mut((ordinal as usize).wrapping_sub(start)) {
+                    *slot = Some(at);
                 }
             }
             Ok(out)
@@ -1763,6 +1775,12 @@ impl Store {
         });
         out
     }
+}
+
+pub(crate) fn stamp_millis(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.timestamp_millis())
 }
 
 fn insert_event(
