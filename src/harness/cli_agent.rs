@@ -3315,6 +3315,9 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::Approve | LoopInput::ApproveAll | LoopInput::ApproveRule | LoopInput::Deny => {
+                            if !self.answers_pending_approval(&state, source.as_ref()) {
+                                continue;
+                            }
                             let (by, via) = super::events::decision_origin(source.as_ref(), "");
                             let outcome = match input {
                                 LoopInput::Approve | LoopInput::ApproveRule => "approved",

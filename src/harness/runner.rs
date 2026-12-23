@@ -753,7 +753,10 @@ impl CodingHarness {
                         // Idle: the only thing to approve is a lane's request.
                         // Lane prompts offer no rule, so approve_rule is a plain approve.
                         Some((decision @ (LoopInput::Approve | LoopInput::ApproveAll | LoopInput::ApproveRule | LoopInput::Deny), source)) => {
-                            if lane_prompt_shown && let Some(request) = lane_approvals.pop_front() {
+                            if lane_prompt_shown
+                                && self.answers_pending_approval(&state, source.as_ref())
+                                && let Some(request) = lane_approvals.pop_front()
+                            {
                                 let (by, via) = super::events::decision_origin(source.as_ref(), "");
                                 let outcome = match decision {
                                     LoopInput::Approve | LoopInput::ApproveRule => "approved",

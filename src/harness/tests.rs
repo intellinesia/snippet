@@ -1507,6 +1507,109 @@ mod allow_rule_flow_tests {
     }
 
     #[tokio::test]
+    async fn a_decision_that_names_a_request_settles_only_that_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        tools.insert(FakeBash(ran.clone()));
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                manual_approval: true,
+                ..HarnessConfig::default()
+            },
+            tools,
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        let id = harness.session_id().unwrap();
+        let store = harness.store().unwrap();
+        let mut script = VecDeque::new();
+        for (i, command) in ["one", "two", "three", "four"].into_iter().enumerate() {
+            let [call, done] = bash_turn(command, &format!("c{i}"));
+            script.push_back(call);
+            if i == 3 {
+                script.push_back(done);
+            }
+        }
+        let mut model = Scripted(script);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run_harness = harness.clone();
+        let join = tokio::spawn(async move {
+            run_harness
+                .run_interactive(&mut model, Some("go".into()), rx, None, None)
+                .await
+                .unwrap()
+        });
+        let waiting = async |not: &str| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(at) = store.current_attention(&id).unwrap()
+                        && at["id"] != not
+                    {
+                        return at["id"].as_str().unwrap().to_string();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("an approval is waiting")
+        };
+        let named = |input: LoopInput, id: &str| {
+            input
+                .with_source("human", "notification")
+                .with_request_id(Some(id.into()))
+        };
+
+        let first = waiting("").await;
+        tx.send(named(LoopInput::Approve, &first)).unwrap();
+        // Accepted while the first is live, applied once the second waits.
+        tx.send(named(LoopInput::Deny, &first)).unwrap();
+        let second = waiting(&first).await;
+        for input in [LoopInput::Approve, LoopInput::ApproveRule, LoopInput::Deny] {
+            tx.send(named(input, &first)).unwrap();
+        }
+        tx.send(named(LoopInput::Approve, "")).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(waiting("").await, second);
+        assert_eq!(*ran.lock().unwrap(), ["one"]);
+
+        tx.send(named(LoopInput::ApproveRule, &second)).unwrap();
+        let third = waiting(&second).await;
+        tx.send(LoopInput::Approve).unwrap();
+        let fourth = waiting(&third).await;
+        tx.send(named(LoopInput::Deny, &fourth)).unwrap();
+        wait_status(&store, &id, "idle").await;
+        drop(tx);
+        let state = join.await.unwrap();
+
+        assert_eq!(*ran.lock().unwrap(), ["one", "two", "three"]);
+        let decisions: Vec<_> = state
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::Decision {
+                    outcome,
+                    request_id,
+                    ..
+                } => Some((outcome.as_str(), request_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                ("approved", first.as_str()),
+                ("approved", second.as_str()),
+                ("approved", third.as_str()),
+                ("denied", fourth.as_str()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn surface_dispatch_lowers_rejects_hidden_aliases_and_appends_internal_schema() {
         let dir = tempfile::tempdir().unwrap();
         let mut tools = ToolRegistry::new();

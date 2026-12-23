@@ -256,6 +256,44 @@ impl CodingHarness {
             .any(|e| matches!(e, HarnessEvent::Decision { request, .. } if request == "approval"))
     }
 
+    /// Whether a decision may settle the approval waiting now. One that names a
+    /// request settles only that request; checked where decisions are applied
+    /// because the waiting request can change while a decision is in flight.
+    pub(super) fn answers_pending_approval(
+        &self,
+        state: &HarnessState,
+        source: Option<&DecisionSource>,
+    ) -> bool {
+        let Some(wanted) = source.and_then(|source| source.request_id.as_deref()) else {
+            return true;
+        };
+        let current = self.pending_approval_id(state);
+        if current.as_deref() == Some(wanted) {
+            return true;
+        }
+        self.debug_log(&format!(
+            "dropped a decision for approval {wanted}; waiting now: {}",
+            current.as_deref().unwrap_or("none")
+        ));
+        false
+    }
+
+    fn pending_approval_id(&self, state: &HarnessState) -> Option<String> {
+        if !Self::has_pending_approval_event(state) {
+            return None;
+        }
+        let at = state
+            .events
+            .iter()
+            .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))?;
+        let stamp = self
+            .store()?
+            .event_stamps(&self.session_id()?, at, at + 1)
+            .ok()?
+            .pop()??;
+        Some(format!("{at}:{stamp}"))
+    }
+
     pub(super) fn record_outdated_approval(&self, state: &mut HarnessState, by: &str, via: &str) {
         if Self::has_pending_approval_event(state) {
             self.record_decision(state, "approval", "outdated", None, by, via);
@@ -1792,6 +1830,7 @@ mod d1_decision_record_harness_tests {
                     by: "lead".into(),
                     via: "agent".into(),
                     human_direction: None,
+                    request_id: None,
                 }),
             )
             .await;

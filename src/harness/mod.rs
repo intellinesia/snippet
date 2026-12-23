@@ -689,6 +689,7 @@ pub enum LoopInput {
         by: String,
         via: String,
         human_direction: Option<String>,
+        request_id: Option<String>,
     },
 }
 
@@ -698,6 +699,8 @@ pub struct DecisionSource {
     pub by: String,
     pub via: String,
     pub(crate) human_direction: Option<String>,
+    /// The approval this decision was made for; `None` answers whichever is waiting.
+    pub(crate) request_id: Option<String>,
 }
 
 impl LoopInput {
@@ -709,7 +712,19 @@ impl LoopInput {
                 by: by.into(),
                 via: via.into(),
                 human_direction: None,
+                request_id: None,
             },
+        }
+    }
+
+    pub(crate) fn with_request_id(self, id: Option<String>) -> Self {
+        let (input, source) = self.unwrap_source();
+        match source {
+            Some(source) => input.with_decision_source(DecisionSource {
+                request_id: id,
+                ..source
+            }),
+            None => input,
         }
     }
 
@@ -719,6 +734,7 @@ impl LoopInput {
             by: "human".into(),
             via: via.into(),
             human_direction: Some(text),
+            request_id: None,
         })
     }
 
@@ -729,6 +745,7 @@ impl LoopInput {
             by: String::new(),
             via: String::new(),
             human_direction: Some(text),
+            request_id: None,
         })
     }
 
@@ -740,6 +757,7 @@ impl LoopInput {
                 by: source.by,
                 via: source.via,
                 human_direction: source.human_direction,
+                request_id: source.request_id,
             },
         }
     }
@@ -751,6 +769,7 @@ impl LoopInput {
                 by,
                 via,
                 human_direction,
+                request_id,
             } => {
                 let (inner, nested) = input.unwrap_source();
                 (
@@ -759,6 +778,7 @@ impl LoopInput {
                         by,
                         via,
                         human_direction,
+                        request_id,
                     })),
                 )
             }
