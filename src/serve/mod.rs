@@ -534,6 +534,21 @@ impl Daemon {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .or_else(|| read_session_profile(sp))
+            .filter(|p| self.profile_defined(p))
+    }
+
+    /// Whether the config still defines profile `name`.
+    pub(crate) fn profile_defined(&self, name: &str) -> bool {
+        self.config
+            .lock()
+            .is_ok_and(|c| c.setups.as_ref().is_some_and(|s| s.contains_key(name)))
+    }
+
+    /// The profile Lead starts on: its saved one, else its route.
+    pub(crate) fn lead_start_profile(&self) -> Option<String> {
+        let lead = crate::lead::SESSION_ID;
+        self.pinned_session_profile(lead, &crate::lead::session_state_path())
+            .or_else(|| self.routed_profile(lead))
     }
 
     pub(crate) fn owner_agent_profile(&self, id: &str) -> Option<String> {
@@ -586,6 +601,7 @@ impl Daemon {
                     .filter(|p| !p.is_empty())
                     .map(str::to_string)
                     .or_else(|| state_path_for_id(&s.id).and_then(|sp| read_session_profile(&sp)))
+                    .filter(|p| self.profile_defined(p))
             })
             .or_else(|| self.owner_agent_profile(&s.id))
             .or_else(|| self.routed_profile(&s.id))
@@ -786,17 +802,31 @@ impl Daemon {
         });
     }
 
-    /// The profile a live desk is running on right now, by agent id.
+    /// The profile each live desk runs on, by agent id. A stopped Lead is
+    /// reported on the profile it would start with.
     pub(crate) async fn desk_profiles(&self) -> HashMap<String, String> {
-        self.sessions
-            .lock()
-            .await
+        let lead = crate::lead::SESSION_ID;
+        let sessions = self.sessions.lock().await;
+        let lead_live = sessions
             .iter()
+            .any(|(id, live)| mc::is_session_id(id) && !live.join.is_finished());
+        let mut desks: HashMap<String, String> = sessions
+            .iter()
+            .filter(|(id, _)| lead_live || !mc::is_session_id(id))
             .filter_map(|(id, live)| {
-                let agent = id.strip_prefix("inbox-")?;
+                let agent = if mc::is_session_id(id) {
+                    lead
+                } else {
+                    id.strip_prefix("inbox-")?
+                };
                 Some((agent.to_string(), live.profile.clone()?))
             })
-            .collect()
+            .collect();
+        drop(sessions);
+        if !lead_live && let Some(profile) = self.lead_start_profile() {
+            desks.insert(lead.to_string(), profile);
+        }
+        desks
     }
 
     /// The profile an agent is configured to work on, when it names one the

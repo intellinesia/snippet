@@ -39,12 +39,20 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
             let colors = d.store.agent_colors().unwrap_or_default();
             let characters = d.store.agent_characters().unwrap_or_default();
             let nicknames = d.store.agent_nicknames().unwrap_or_default();
-            let profiles = d.store.agent_profiles().unwrap_or_default();
-            let desk_models = d.store.agent_desk_profiles().unwrap_or_default();
+            let known = d
+                .config
+                .lock()
+                .map(|c| c.profile_names())
+                .unwrap_or_default();
+            let mut profiles = d.store.agent_profiles().unwrap_or_default();
+            profiles.retain(|_, name| known.contains(name));
+            let mut desk_models = d.store.agent_desk_profiles().unwrap_or_default();
+            desk_models.retain(|_, name| known.contains(name));
             let context_limits = d.store.agent_context_limits().unwrap_or_default();
             let overflow = d.store.desk_overflow_policies().unwrap_or_default();
             let mut last_messages = d.store.agent_last_messages().unwrap_or_default();
-            let desks = d.desk_profiles().await;
+            let mut desks = d.desk_profiles().await;
+            desks.retain(|_, name| known.contains(name));
             let mut grouped: HashMap<String, serde_json::Map<String, serde_json::Value>> =
                 HashMap::new();
             for (agent_id, status, count) in counts {

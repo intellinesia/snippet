@@ -14,9 +14,7 @@ use crate::conversations::SessionRow;
 use crate::coordination::{HandoffMode, NotificationMarker, Task, TaskStatus};
 use crate::lead;
 use crate::serve::task_summary;
-use crate::session::{
-    SessionRole, SessionSidecar, read_session_profile, start_lead_session, write_session_sidecar,
-};
+use crate::session::{SessionRole, SessionSidecar, start_lead_session, write_session_sidecar};
 
 pub fn router() -> Router<Shared> {
     Router::new()
@@ -962,8 +960,8 @@ pub(super) async fn open_lead(
     // The conversation lives in the store; its path is only a key.
     let resume = d.store.has_conversation(&id).unwrap_or(false);
     let profile = requested_profile
-        .or_else(|| read_session_profile(&state_path))
-        .or_else(|| d.routed_profile(&id));
+        .filter(|name| d.profile_defined(name))
+        .or_else(|| d.lead_start_profile());
     write_session_sidecar(
         &state_path,
         &SessionSidecar {
