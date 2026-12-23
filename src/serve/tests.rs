@@ -1709,6 +1709,42 @@ async fn lead_reports_the_profile_it_runs_on_or_would_start_with() {
 }
 
 #[tokio::test]
+async fn a_session_settles_when_its_workspace_was_deleted_but_not_when_it_is_unusable() {
+    use settle_routes::{SettleOutcome, settle_session};
+    let d = Arc::new(test_daemon());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    for (id, workspace, settles) in [
+        (
+            "settle-gone/conversations/one",
+            dir.path().join("gone"),
+            true,
+        ),
+        ("settle-file/conversations/one", file, false),
+    ] {
+        persist_running_session(id, &workspace);
+        let store = crate::session::store_for_sessions().unwrap();
+        store
+            .park_session_row(id, &crate::harness::StatusWhy::Stale, None, None)
+            .unwrap();
+        let outcome = settle_session(&d, id).await;
+        assert_eq!(
+            matches!(outcome, SettleOutcome::Settled(_)),
+            settles,
+            "{id}"
+        );
+        assert_eq!(
+            matches!(outcome, SettleOutcome::Failed(_)),
+            !settles,
+            "{id}"
+        );
+        let row = store.get_session_row(id).unwrap().unwrap();
+        assert_eq!(row.settled_at.is_some(), settles, "{id}");
+    }
+}
+
+#[tokio::test]
 async fn session_list_names_a_start_profile_only_for_a_stopped_session() {
     let d = Arc::new(test_daemon());
     *d.config.lock().unwrap() =
