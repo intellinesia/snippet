@@ -1942,14 +1942,16 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
             let running = s.status == "running";
             s.came_back = crate::session::compute_came_back(
                 &s.id,
-                &s.managed_by,
+                s.managed_by == "agent" && !s.taken_over,
                 &s.status,
                 s.finished_at,
                 s.user_seen_at,
             ) && !alive;
             crate::session_stats::attach_running_since(&mut s);
+            // A live session without a profile runs on the default, whatever it would start on now.
             let profile = live_s.and_then(|(_, p)| p.clone()).or_else(|| {
-                state_path_for_id(&s.id).and_then(|_| d.listed_profile(&s, &task_profiles))
+                (!alive).then(|| state_path_for_id(&s.id))??;
+                d.listed_profile(&s, &task_profiles)
             });
             let mut v = serde_json::to_value(&s).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {

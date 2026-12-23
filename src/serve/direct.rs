@@ -990,9 +990,9 @@ pub(super) fn run_desk_fallbacks(
             let mut extra = f.extra.clone();
             extra.insert("fallback".into(), json!(true));
             extra.insert("session".into(), json!(f.session_id));
-            // A session the user leads already alerted them itself.
             let push = f.what == "question"
-                && crate::coordination::origin::managing_desk(store, &f.session_id).is_some();
+                && crate::coordination::origin::managing_desk(store, &f.session_id).is_some()
+                && !crate::coordination::origin::question_alerts_user(store, &f.session_id);
             if push {
                 extra.insert("notify_key".into(), json!(f.key));
             }
@@ -1539,7 +1539,7 @@ pub(crate) fn take_over_session(
 ) -> Result<(), crate::store::StoreError> {
     let role = crate::session::role_str(crate::session::SessionRole::Standard);
     store.set_session_role(session_id, role, Some(desk))?;
-    store.set_session_managed_by(session_id, "agent")?;
+    store.take_over_session(session_id)?;
     let Some(scalar) = store.load_session_scalar(session_id)? else {
         return Ok(());
     };
@@ -1655,7 +1655,12 @@ pub(crate) fn relay_stop(
     if let Some(text) = question.as_deref() {
         envelope = envelope.child("question", text);
         note.push_str(&format!(
-            " The question is yours to settle and the user was not alerted. The session stays paused until task.answer. If you need the user, ask them yourself with kind=question and link [{title}](session:{session_id}) in it, then pass their reply on with task.answer user_reply=<its event id>. After {} minutes still pending, the daemon posts the question to them unless you asked with that link.",
+            " The question is yours to settle and the user was {}alerted. The session stays paused until task.answer. If you need the user, ask them yourself with kind=question and link [{title}](session:{session_id}) in it, then pass their reply on with task.answer user_reply=<its event id>. After {} minutes still pending, the daemon posts the question to them unless you asked with that link.",
+            if crate::coordination::origin::question_alerts_user(store, session_id) {
+                "also "
+            } else {
+                "not "
+            },
             QUESTION_FALLBACK_SECS / 60
         ));
         match state
@@ -6627,13 +6632,16 @@ mod tests {
     fn taking_over_a_waiting_session_hands_its_question_to_the_desk() {
         let store = crate::store::Store::open_in_memory().unwrap();
         store.create_agent(&agent("a")).unwrap();
+        force_quiet_hours(&store, true);
+        let mut settings = crate::lead::ControlSettings::default();
+        settings.notification_policy = "all_sessions".into();
+        store.save_control_settings(&settings).unwrap();
         import_waiting_session(&store, "sess-1", "b", &waiting_question_state());
-        store.set_session_managed_by("sess-1", "human").unwrap();
         let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
         assert!(shown());
         super::take_over_session(&store, "sess-1", "a").unwrap();
         super::take_over_session(&store, "sess-1", "a").unwrap();
-        assert!(!shown());
+        assert!(shown(), "the user started it, so it stays in front of them");
         assert_eq!(store.list_open_desk_events("a", 10).unwrap().len(), 1);
         let desk_thread =
             crate::coordination::direct_thread_id(("agent", "a"), ("session", "sess-1"));
@@ -6643,6 +6651,11 @@ mod tests {
         let later = (chrono::Utc::now() + chrono::Duration::minutes(11)).to_rfc3339();
         super::run_desk_fallbacks(&store, &later, |f| super::fallback_still_pending(&store, f));
         assert_eq!(thread_events(&store, "a").len(), 1);
+        assert_eq!(
+            held_pings(&store, "ask:sess-1:0"),
+            0,
+            "alerted when it asked"
+        );
         assert!(shown());
     }
 

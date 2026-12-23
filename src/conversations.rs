@@ -104,7 +104,10 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              result_summary TEXT,
              -- Queued hand-off JSON ({to_agent, note, by, at}) applied at turn end.
              pending_handoff TEXT,
-             managed_by TEXT NOT NULL DEFAULT 'human'
+             managed_by TEXT NOT NULL DEFAULT 'human',
+             -- 1 when a desk started or already ran the session, 0 when a desk took over
+             -- one the user started, NULL when never recorded.
+             desk_started INTEGER
          );
          CREATE INDEX IF NOT EXISTS sessions_workspace
              ON sessions(workspace_key, updated_at DESC);
@@ -218,6 +221,8 @@ pub struct SessionRow {
     /// Queued hand-off payload JSON while waiting for turn end / input resolution.
     pub pending_handoff: Option<String>,
     pub managed_by: String,
+    /// A desk runs this session, but the user started it.
+    pub taken_over: bool,
 }
 
 /// Session metadata that used to live in sidecar files.
@@ -843,8 +848,24 @@ impl Store {
     pub fn set_session_managed_by(&self, id: &str, managed_by: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             Ok(conn.execute(
-                "UPDATE sessions SET managed_by = ?2 WHERE id = ?1",
+                "UPDATE sessions SET managed_by = ?2,
+                     desk_started = CASE WHEN 'agent' IN (?2, managed_by)
+                         THEN COALESCE(desk_started, 1) ELSE desk_started END
+                 WHERE id = ?1",
                 params![id, managed_by],
+            )? == 1)
+        })
+    }
+
+    /// Hand a session to a desk without the user having asked for that, so it
+    /// keeps alerting them unless a desk ran it before.
+    pub fn take_over_session(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET managed_by = 'agent',
+                     desk_started = COALESCE(desk_started, managed_by = 'agent')
+                 WHERE id = ?1",
+                params![id],
             )? == 1)
         })
     }
@@ -1004,7 +1025,8 @@ impl Store {
 
 const SESSION_COLUMNS: &str = "id, workspace_key, workspace, title, status, created_at, \
      updated_at, last_active, profile, role, agent_id, kind, settled_at, keep_awake, resume_mode, last_changes, total_changes, \
-     user_seen_at, finished_at, result_summary, pending_handoff, managed_by";
+     user_seen_at, finished_at, result_summary, pending_handoff, managed_by, \
+     managed_by = 'agent' AND desk_started IS 0";
 
 impl Store {
     /// Save a session's scalar state, creating the row on first write.
@@ -1788,6 +1810,7 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Err
         result_summary: row.get(19)?,
         pending_handoff: row.get(20)?,
         managed_by: row.get(21)?,
+        taken_over: row.get(22)?,
     })
 }
 
@@ -1853,6 +1876,7 @@ mod tests {
             result_summary: None,
             pending_handoff: None,
             managed_by: "human".into(),
+            taken_over: false,
         }
     }
 
