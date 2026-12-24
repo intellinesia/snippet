@@ -581,6 +581,7 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     tools.insert(crate::mission_tools::StartTask);
     tools.insert(crate::task_checklist_tool::TaskChecklistTool);
     tools.insert(crate::mission_tools::SettleBlockedTask);
+    tools.insert(crate::review_tools::SubmitReview);
     tools.insert(crate::mission_tools::AnswerSession);
     tools.insert(crate::mission_tools::SteerSession);
     tools.insert(crate::mission_tools::SessionState);

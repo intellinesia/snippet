@@ -982,7 +982,7 @@ pub struct CodingHarness {
 
 pub mod allow_rules;
 mod cli_agent;
-pub(crate) use cli_agent::{claude_binary, claude_supported_models};
+pub(crate) use cli_agent::{claude_binary, claude_supported_models, cli_reply_wait};
 mod compactor;
 pub(crate) mod desk_cap;
 mod dispatch;
