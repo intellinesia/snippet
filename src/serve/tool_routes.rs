@@ -632,6 +632,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_owning_desk_records_the_verdict_when_verification_is_with_lead() {
+        use crate::coordination::{StatePatch, Task, TaskStatus, VerifyMode};
+        use crate::tools::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with_disk_store(dir.path());
+        for (session, agent) in [
+            ("inbox-scout", "scout"),
+            ("inbox-other", "other"),
+            ("work-1", "scout"),
+        ] {
+            let state = crate::harness::HarnessState::blank(dir.path().display().to_string(), None);
+            let extras = crate::conversations::SessionExtras {
+                agent_id: Some(agent.into()),
+                ..Default::default()
+            };
+            d.store
+                .import_session(session, "project", &state, &extras)
+                .unwrap();
+        }
+        let mut task = Task::filed_by_human(
+            "rv1".into(),
+            "T".into(),
+            "Brief".into(),
+            "work-1".into(),
+            0,
+            "2026-01-01T00:00:00Z".into(),
+        );
+        task.created_by_kind = "agent".into();
+        task.created_by_id = "scout".into();
+        task.status = TaskStatus::InProgress;
+        task.reporting_session = Some("work-1".into());
+        d.store.create_task(&task).unwrap();
+        let lead_verifies = StatePatch {
+            verify_mode: Some(VerifyMode::Lead),
+            ..Default::default()
+        };
+        d.store
+            .patch_task_state("rv1", &lead_verifies, None, "scout", "2026-01-01T00:00:01Z")
+            .unwrap();
+        let worker = build_session_tools(&d, "work-1").ok().unwrap().context;
+        let report = json!({"task_id":"rv1","status":"done","scope":"a","done":"a","how":"a"});
+        let held = crate::mission_tools::ReportMissionTask
+            .execute(&worker, report)
+            .await
+            .unwrap();
+        assert_eq!(held.value["data"]["in_review"], "lead");
+
+        let app = test_router(d.clone());
+        let approve_as = |session: &str| {
+            let app = app.clone();
+            let body = json!({"session_id":session,"tool":"task.review","arguments":{"task_id":"rv1","verdict":"approve"}});
+            async move {
+                let request = Request::post("/api/tools/run?token=secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(request).await.unwrap();
+                (res.status(), body_json(res).await)
+            }
+        };
+        for session in ["inbox-other", "work-1"] {
+            let (status, body) = approve_as(session).await;
+            assert!(!status.is_success(), "{session}: {body}");
+            let task = d.store.get_task("rv1").unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::InReview, "{session}");
+        }
+        let (status, body) = approve_as("inbox-scout").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let task = d.store.get_task("rv1").unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Done);
+    }
+
+    #[tokio::test]
     async fn track_shorthand_is_rejected_before_tool_execution() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("project");

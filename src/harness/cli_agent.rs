@@ -51,6 +51,15 @@ impl CliKind {
         }
     }
 
+    /// How long a tool call may hold its request open. Devin drops the request
+    /// after 120s and sends the call again, which would run it twice.
+    fn sync_wait(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::Devin => 100,
+            Self::ClaudeCode | Self::Antigravity => 200,
+        })
+    }
+
     fn is_acp(self) -> bool {
         matches!(self, Self::Devin | Self::Antigravity)
     }
@@ -836,6 +845,7 @@ struct McpState {
     served: ServedResults,
     late: LateResults,
     images: bool,
+    sync_wait: std::time::Duration,
 }
 
 struct CliProcess {
@@ -1575,7 +1585,7 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "session ended"}}),
                 );
             }
-            let mut value = match tokio::time::timeout(MCP_SYNC_WAIT, rx.as_mut()).await {
+            let mut value = match tokio::time::timeout(state.sync_wait, rx.as_mut()).await {
                 Ok(Ok(value)) => value,
                 Ok(Err(_)) => error_result("interrupted", "The call was interrupted."),
                 Err(_) => {
@@ -1596,7 +1606,8 @@ async fn mcp_dispatch(state: &McpState, request: Value) -> Option<Value> {
                         }
                     });
                     let pending = format!(
-                        "{name_for_record} is still running after 200s. Its result will be attached to your next tool result as <late_tool_result name=\"{name_for_record}\">. Carry on with other work; do not rerun it."
+                        "{name_for_record} is still running after {}s. Its result will be attached to your next tool result as <late_tool_result name=\"{name_for_record}\">. Carry on with other work; do not rerun it.",
+                        state.sync_wait.as_secs()
                     );
                     // Keeps `served` one entry per call so the next call to this tool records its own value.
                     if let Ok(mut served) = state.served.lock() {
@@ -1759,7 +1770,12 @@ fn custom_tool_definition() -> NativeToolDefinition {
 type StreakCell = std::sync::Arc<std::sync::Mutex<super::guards::FailStreak>>;
 
 const CLI_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-const MCP_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
+
+/// How long a lane on this profile can wait inside one call and still get the
+/// answer back as that call's result.
+pub(crate) fn cli_reply_wait(profile: &InferenceProfileConfig) -> std::time::Duration {
+    CliKind::of(&profile.provider).sync_wait() - std::time::Duration::from_secs(10)
+}
 
 fn cli_stall_watched(state: &HarnessState, process_alive: bool, tools_running: bool) -> bool {
     state.status == HarnessStatus::Running && process_alive && !tools_running
@@ -1784,6 +1800,7 @@ async fn start_mcp_server(
     steers: SteerQueue,
     served: ServedResults,
     images: bool,
+    sync_wait: std::time::Duration,
 ) -> Result<
     (
         String,
@@ -1803,6 +1820,7 @@ async fn start_mcp_server(
         served,
         late: Default::default(),
         images,
+        sync_wait,
     };
     let app = Router::new()
         .route(
@@ -2644,7 +2662,7 @@ impl CodingHarness {
             let input_tx = input_tx.clone();
             tokio::spawn(async move {
                 loop {
-                    for text in mailbox.wait(std::time::Duration::from_secs(3600)).await {
+                    for text in mailbox.steering().await {
                         if input_tx.send(LoopInput::UserMessage(text)).is_err() {
                             return;
                         }
@@ -2743,10 +2761,15 @@ impl CodingHarness {
         let guide = tool_guide(kind, &bridge_tools, &script_tools);
         let steers: SteerQueue = Default::default();
         let served: ServedResults = Default::default();
-        let (mut mcp_url, mut mcp_rx, mut mcp_tx) =
-            start_mcp_server(bridge_tools, steers.clone(), served.clone(), true)
-                .await
-                .map_err(ToolError::msg)?;
+        let (mut mcp_url, mut mcp_rx, mut mcp_tx) = start_mcp_server(
+            bridge_tools,
+            steers.clone(),
+            served.clone(),
+            true,
+            kind.sync_wait(),
+        )
+        .await
+        .map_err(ToolError::msg)?;
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<CliLine>();
         let mut process: Option<CliProcess> = None;
         let mut account_limit: Option<i64> = None;
@@ -2964,8 +2987,14 @@ impl CodingHarness {
                     );
                     let notice = crate::code_mode::runner::switch_notice(wanted, &bridge);
                     let guide = tool_guide(kind, &bridge, &scripts);
-                    if let Ok((url, rx, tx)) =
-                        start_mcp_server(bridge, steers.clone(), parse.served.clone(), true).await
+                    if let Ok((url, rx, tx)) = start_mcp_server(
+                        bridge,
+                        steers.clone(),
+                        parse.served.clone(),
+                        true,
+                        kind.sync_wait(),
+                    )
+                    .await
                     {
                         let full_notice = if kind.is_acp() {
                             session.tool_guide = guide.clone();
@@ -4395,7 +4424,14 @@ impl CodingHarness {
         if let (Some(note), Some(object)) = (note, value.as_object_mut()) {
             object.insert("loop_warning".to_string(), json!(note));
         }
-        let _ = call.reply.send(value);
+        // The client hung up: the answer goes to the next wait, or in as steering.
+        if let Err(unread) = call.reply.send(value)
+            && call.name == "message_parent"
+            && let Some(answer) = unread.pointer("/data/answer").and_then(Value::as_str)
+            && let Some(mailbox) = &self.config.lane_mailbox
+        {
+            mailbox.push(answer.to_string());
+        }
     }
 
     fn flush_devin_text(
@@ -6150,6 +6186,7 @@ mod devinrel_tests {
                 served: Default::default(),
                 late: Default::default(),
                 images: false,
+                sync_wait: CliKind::ClaudeCode.sync_wait(),
             },
             rx,
         )
@@ -6216,6 +6253,86 @@ mod devinrel_tests {
             served[1], "ok",
             "the second call records its own value: {served:?}"
         );
+    }
+
+    /// Runs a 150 second bash call for a client that, like Devin's, drops a
+    /// request after 120 seconds and sends it again. Returns how often it ran.
+    async fn bash_runs_with_a_resending_client(sync_wait: std::time::Duration) -> usize {
+        let (mut state, mut calls) = test_mcp_state("tok");
+        state.sync_wait = sync_wait;
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = ran.clone();
+        let executor = tokio::spawn(async move {
+            while let Some(call) = calls.recv().await {
+                assert_eq!(call.name, "bash");
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(150)).await;
+                    let _ = call.reply.send(json!({"status": "success", "data": {}}));
+                });
+            }
+        });
+        let client_wait = std::time::Duration::from_secs(120);
+        for _ in 0..2 {
+            let request = mcp_dispatch(&state, call_request(1));
+            if tokio::time::timeout(client_wait, request).await.is_ok() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        executor.abort();
+        ran.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_bash_call_runs_once_when_devin_resends_after_120s() {
+        let devin = CliKind::Devin.sync_wait();
+        assert_eq!(bash_runs_with_a_resending_client(devin).await, 1);
+        let too_long = std::time::Duration::from_secs(200);
+        assert_eq!(bash_runs_with_a_resending_client(too_long).await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_message_parent_call_leaves_the_answer_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = std::sync::Arc::new(crate::lanes::LaneMailbox::default());
+        let (tool, mut asked) = crate::lanes::test_message_parent(&mailbox);
+        let mut tools = ToolRegistry::new();
+        tools.insert(tool);
+        let config = HarnessConfig {
+            lane_mailbox: Some(mailbox.clone()),
+            ..Default::default()
+        };
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let harness = CodingHarness::new(config, tools, ctx);
+        let streak = StreakCell::default();
+        let ask = || {
+            let (reply, rx) = oneshot::channel();
+            let call = McpCall {
+                name: "message_parent".into(),
+                arguments: json!({"message": "Which room?", "wait": true}),
+                surface_name: None,
+                uses_op: false,
+                inner: false,
+                reply,
+            };
+            (call, rx)
+        };
+
+        let (abandoned, hung_up) = ask();
+        let (retry, answer) = ask();
+        tokio::join!(harness.execute_cli_call(abandoned, &streak), async {
+            asked.recv().await.unwrap();
+            drop(hung_up);
+            tokio::join!(harness.execute_cli_call(retry, &streak), async {
+                asked.recv().await.unwrap();
+                mailbox.push("room a5171308".into());
+            });
+        });
+        assert_eq!(answer.await.unwrap()["data"]["answer"], "room a5171308");
+        assert!(mailbox.drain().is_empty());
     }
 
     #[tokio::test]
