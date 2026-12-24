@@ -23,7 +23,7 @@ async fn handle_shells_ws(socket: WebSocket, terms: Arc<crate::term::SessionTerm
     // Reconnect support: report what already exists, so a client that
     // reattaches rebuilds its strip instead of showing nothing while the ptys
     // keep running.
-    let hello = term_inventory(&terms).to_string();
+    let hello = term_inventory_frame(&terms).to_string();
     if sender.send(Message::Text(hello.into())).await.is_err() {
         return;
     }
@@ -81,6 +81,7 @@ pub(crate) async fn attach_ws(
 ) -> Response {
     let on = |v: &Option<String>| v.as_deref().is_some_and(|v| v != "0" && v != "false");
     let stream_delta = on(&q.stream_delta);
+    let term_inventory = on(&q.term_inventory);
     let wire_mode = match q.enc.as_deref() {
         Some("zstream") => WireMode::Stream,
         Some("gzip") => WireMode::Gzip,
@@ -110,6 +111,7 @@ pub(crate) async fn attach_ws(
                     read_only: true,
                     wire_mode,
                     resume,
+                    term_inventory: false,
                 },
             )
         });
@@ -135,6 +137,7 @@ pub(crate) async fn attach_ws(
                         read_only: false,
                         wire_mode,
                         resume,
+                        term_inventory,
                     },
                 )
             })
@@ -149,6 +152,7 @@ struct AttachOptions {
     read_only: bool,
     wire_mode: WireMode,
     resume: Option<(usize, i64)>,
+    term_inventory: bool,
 }
 
 async fn handle_ws(
@@ -165,6 +169,7 @@ async fn handle_ws(
         read_only,
         wire_mode,
         resume: resume_request,
+        term_inventory,
     } = options;
     let (mut sender, mut receiver) = socket.split();
     let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<usize>)>();
@@ -178,9 +183,10 @@ async fn handle_ws(
     let push_terms = terms.clone();
     // Taken before client input is read, so a shell this socket is opening is not listed as dead.
     let term_client = terms.as_ref().map(|t| t.subscribe());
-    let inventory = terms.as_ref().map(|t| {
+    // Opt-in: app builds that predate it read a frame without an id as terminal "0".
+    let inventory = terms.as_ref().filter(|_| term_inventory).map(|t| {
         t.pump();
-        term_inventory(t)
+        term_inventory_frame(t)
     });
     let push = tokio::spawn(async move {
         let daemon = push_daemon;
@@ -1146,7 +1152,7 @@ impl AttachSignals {
     }
 }
 
-fn term_inventory(terms: &crate::term::SessionTerms) -> serde_json::Value {
+fn term_inventory_frame(terms: &crate::term::SessionTerms) -> serde_json::Value {
     let shells: Vec<serde_json::Value> = terms
         .list()
         .into_iter()
@@ -1254,84 +1260,112 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 mod tests {
     use super::*;
 
-    async fn first_attach_frame(
-        terms: Option<Arc<crate::term::SessionTerms>>,
-        wire_mode: WireMode,
-    ) -> serde_json::Value {
+    async fn attach_frames(
+        terms: &Arc<crate::term::SessionTerms>,
+        query: &str,
+    ) -> Vec<serde_json::Value> {
+        use futures_util::SinkExt;
         use std::io::Read;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
         let daemon = Arc::new(crate::serve::tests::test_daemon());
         let dir = tempfile::tempdir().unwrap();
-        let state_path = dir.path().join("missing.json");
-        let app = Router::new().route(
-            "/attach",
-            get(move |ws: WebSocketUpgrade| async move {
-                ws.on_upgrade(move |socket| {
-                    handle_ws(
-                        socket,
-                        daemon,
-                        "s1".into(),
-                        state_path,
-                        Default::default(),
-                        terms,
-                        AttachOptions {
-                            stream_delta: false,
-                            read_only: false,
-                            wire_mode,
-                            resume: None,
-                        },
-                    )
-                })
-            }),
+        let (input_tx, _input_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.sessions.lock().await.insert(
+            "s1".into(),
+            LiveSession {
+                input_tx,
+                join: tokio::spawn(std::future::pending()),
+                state_path: dir.path().join("missing.json"),
+                profile: None,
+                stream: Default::default(),
+                terms: terms.clone(),
+            },
         );
+        let app = Router::new()
+            .route("/attach", get(attach_ws))
+            .with_state(daemon);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/attach"))
+        let url = format!("ws://{addr}/attach?session=s1{query}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        ws.send(WsMessage::Text(r#"{"kind":"ping"}"#.into()))
             .await
             .unwrap();
-        let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        server.abort();
-        let raw = message.into_data();
-        if wire_mode != WireMode::Stream {
-            return serde_json::from_slice(&raw).unwrap();
+        let mut frames = Vec::new();
+        let mut packed = Vec::new();
+        let mut inflate = flate2::Decompress::new(false);
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let json = match message {
+                WsMessage::Text(text) => text.as_bytes().to_vec(),
+                WsMessage::Binary(chunk) => {
+                    packed.extend_from_slice(&chunk[1..]);
+                    if chunk[0] & PACK_FLAG_FINAL == 0 {
+                        continue;
+                    }
+                    let packed = std::mem::take(&mut packed);
+                    let mut json = Vec::with_capacity(1 << 20);
+                    if chunk[0] & PACK_FLAG_STREAM != 0 {
+                        inflate
+                            .decompress_vec(&packed, &mut json, flate2::FlushDecompress::Sync)
+                            .unwrap();
+                    } else {
+                        flate2::read::GzDecoder::new(&packed[..])
+                            .read_to_end(&mut json)
+                            .unwrap();
+                    }
+                    json
+                }
+                _ => continue,
+            };
+            let frame: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            if frame["wire"] == "hb" {
+                break;
+            }
+            frames.push(frame);
         }
-        assert_eq!(raw[0], PACK_FLAG_BASE | PACK_FLAG_STREAM | PACK_FLAG_FINAL);
-        let mut json = vec![0; 4096];
-        let n = flate2::read::DeflateDecoder::new(&raw[1..])
-            .read(&mut json)
-            .unwrap();
-        serde_json::from_slice(&json[..n]).unwrap()
+        server.abort();
+        frames
     }
 
     #[tokio::test]
-    async fn attach_opens_with_the_terminal_inventory() {
+    async fn attach_sends_the_terminal_inventory_only_when_asked() {
         let empty = crate::term::SessionTerms::new(std::env::temp_dir());
         let busy = crate::term::SessionTerms::new(std::env::temp_dir());
         busy.get_or_create("7").unwrap().ensure(80, 24).unwrap();
         busy.get_or_create("9").unwrap();
-        for mode in [WireMode::Plain, WireMode::Gzip, WireMode::Stream] {
-            assert_eq!(
-                first_attach_frame(Some(empty.clone()), mode).await,
-                serde_json::json!({ "wire": "term", "op": "list", "shells": [] })
-            );
-            assert_eq!(
-                first_attach_frame(Some(busy.clone()), mode).await,
-                serde_json::json!({ "wire": "term", "op": "list", "shells": [
-                    { "id": "7", "alive": true },
-                    { "id": "9", "alive": false },
-                ] })
-            );
+        let busy_shells = serde_json::json!([
+            { "id": "7", "alive": true },
+            { "id": "9", "alive": false },
+        ]);
+        let is_list = |frame: &&serde_json::Value| frame["op"] == "list";
+        for enc in ["", "&enc=gzip", "&enc=zstream"] {
+            for (terms, shells) in [(&empty, &serde_json::json!([])), (&busy, &busy_shells)] {
+                for flag in ["1", "true"] {
+                    let query = format!("{enc}&term_inventory={flag}");
+                    let frames = attach_frames(terms, &query).await;
+                    assert_eq!(
+                        frames[0],
+                        serde_json::json!({ "wire": "term", "op": "list", "shells": shells }),
+                        "{query}"
+                    );
+                    assert_eq!(frames.iter().filter(is_list).count(), 1, "{query}");
+                }
+                for flag in ["", "&term_inventory=0", "&term_inventory=false"] {
+                    let query = format!("{enc}{flag}");
+                    let frames = attach_frames(terms, &query).await;
+                    assert!(!frames.is_empty(), "{query}");
+                    assert_eq!(frames.iter().filter(is_list).count(), 0, "{query}");
+                }
+            }
         }
         assert!(empty.list().is_empty());
         busy.close("7");
-        assert_ne!(
-            first_attach_frame(None, WireMode::Plain).await["op"],
-            "list"
-        );
     }
 
     #[test]

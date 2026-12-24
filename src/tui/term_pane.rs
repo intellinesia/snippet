@@ -181,10 +181,6 @@ impl App {
             return;
         };
         while let Ok(v) = attach.term_rx.try_recv() {
-            // The inventory has no pane id and would open a phantom pane "0".
-            if v.get("op").and_then(|o| o.as_str()) == Some("list") {
-                continue;
-            }
             let id = v
                 .get("id")
                 .and_then(|s| s.as_str())
