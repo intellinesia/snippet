@@ -23,15 +23,8 @@ async fn handle_shells_ws(socket: WebSocket, terms: Arc<crate::term::SessionTerm
     // Reconnect support: report what already exists, so a client that
     // reattaches rebuilds its strip instead of showing nothing while the ptys
     // keep running.
-    let existing: Vec<serde_json::Value> = terms
-        .list()
-        .into_iter()
-        .map(|(id, alive)| serde_json::json!({ "id": id, "alive": alive }))
-        .collect();
-    let hello = serde_json::json!({ "wire": "term", "op": "list", "shells": existing });
-    if let Ok(json) = serde_json::to_string(&hello)
-        && sender.send(Message::Text(json.into())).await.is_err()
-    {
+    let hello = term_inventory(&terms).to_string();
+    if sender.send(Message::Text(hello.into())).await.is_err() {
         return;
     }
 
@@ -183,6 +176,12 @@ async fn handle_ws(
     let push_state_path = state_path.clone();
     let push_stream = stream.clone();
     let push_terms = terms.clone();
+    // Taken before client input is read, so a shell this socket is opening is not listed as dead.
+    let term_client = terms.as_ref().map(|t| t.subscribe());
+    let inventory = terms.as_ref().map(|t| {
+        t.pump();
+        term_inventory(t)
+    });
     let push = tokio::spawn(async move {
         let daemon = push_daemon;
         let session = push_session;
@@ -190,7 +189,6 @@ async fn handle_ws(
         let stream = push_stream;
         let terms = push_terms;
         let mut history_rx = history_rx;
-        let term_client = terms.as_ref().map(|t| t.subscribe());
         let mut signals = AttachSignals {
             session: crate::conversations::session_changes(),
             stream: crate::llm::StreamBuffer::changes(&stream),
@@ -232,6 +230,11 @@ async fn handle_ws(
                     .map(|(s, off)| (s, false, off))
             }
         };
+        if let Some(frame) = inventory
+            && !send_wire(&mut sender, frame.to_string(), &mut packer).await
+        {
+            return;
+        }
         'attach: loop {
             let check_state = std::mem::take(&mut check_state_next) | signals.mark_seen();
             let queue_revision = daemon.queue_revision.load(Ordering::Acquire);
@@ -1143,6 +1146,15 @@ impl AttachSignals {
     }
 }
 
+fn term_inventory(terms: &crate::term::SessionTerms) -> serde_json::Value {
+    let shells: Vec<serde_json::Value> = terms
+        .list()
+        .into_iter()
+        .map(|(id, alive)| serde_json::json!({ "id": id, "alive": alive }))
+        .collect();
+    serde_json::json!({ "wire": "term", "op": "list", "shells": shells })
+}
+
 fn apply_term_client(terms: &crate::term::SessionTerms, val: &serde_json::Value) {
     use base64::Engine;
     let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -1241,6 +1253,86 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn first_attach_frame(
+        terms: Option<Arc<crate::term::SessionTerms>>,
+        wire_mode: WireMode,
+    ) -> serde_json::Value {
+        use std::io::Read;
+        let daemon = Arc::new(crate::serve::tests::test_daemon());
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("missing.json");
+        let app = Router::new().route(
+            "/attach",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| {
+                    handle_ws(
+                        socket,
+                        daemon,
+                        "s1".into(),
+                        state_path,
+                        Default::default(),
+                        terms,
+                        AttachOptions {
+                            stream_delta: false,
+                            read_only: false,
+                            wire_mode,
+                            resume: None,
+                        },
+                    )
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/attach"))
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let raw = message.into_data();
+        if wire_mode != WireMode::Stream {
+            return serde_json::from_slice(&raw).unwrap();
+        }
+        assert_eq!(raw[0], PACK_FLAG_BASE | PACK_FLAG_STREAM | PACK_FLAG_FINAL);
+        let mut json = vec![0; 4096];
+        let n = flate2::read::DeflateDecoder::new(&raw[1..])
+            .read(&mut json)
+            .unwrap();
+        serde_json::from_slice(&json[..n]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn attach_opens_with_the_terminal_inventory() {
+        let empty = crate::term::SessionTerms::new(std::env::temp_dir());
+        let busy = crate::term::SessionTerms::new(std::env::temp_dir());
+        busy.get_or_create("7").unwrap().ensure(80, 24).unwrap();
+        busy.get_or_create("9").unwrap();
+        for mode in [WireMode::Plain, WireMode::Gzip, WireMode::Stream] {
+            assert_eq!(
+                first_attach_frame(Some(empty.clone()), mode).await,
+                serde_json::json!({ "wire": "term", "op": "list", "shells": [] })
+            );
+            assert_eq!(
+                first_attach_frame(Some(busy.clone()), mode).await,
+                serde_json::json!({ "wire": "term", "op": "list", "shells": [
+                    { "id": "7", "alive": true },
+                    { "id": "9", "alive": false },
+                ] })
+            );
+        }
+        assert!(empty.list().is_empty());
+        busy.close("7");
+        assert_ne!(
+            first_attach_frame(None, WireMode::Plain).await["op"],
+            "list"
+        );
+    }
 
     #[test]
     fn approval_events_carry_the_id_their_alert_carries() {
