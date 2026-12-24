@@ -309,9 +309,18 @@ impl LaneMailbox {
         }
     }
 
-    pub(crate) fn expect_answer(self: &Arc<Self>) -> AnswerWait {
+    /// `take_queued` is for a lane with no steering forwarder: nothing else
+    /// reads the queue until the wait ends, so what is there answers it.
+    pub(crate) fn expect_answer(self: &Arc<Self>, take_queued: bool) -> AnswerWait {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inner.lock().unwrap().waits.push_back(tx);
+        let mut inner = self.inner.lock().unwrap();
+        if take_queued && !inner.steering.is_empty() {
+            let queued: Vec<String> = inner.steering.drain(..).collect();
+            let _ = tx.send(queued.join("\n\n"));
+        } else {
+            inner.waits.push_back(tx);
+        }
+        drop(inner);
         AnswerWait {
             mailbox: self.clone(),
             rx,
@@ -378,13 +387,14 @@ const PARENT_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10
 #[cfg(test)]
 pub(crate) fn test_message_parent(
     mailbox: &Arc<LaneMailbox>,
+    cli_wait: Option<std::time::Duration>,
 ) -> (MessageParent, mpsc::UnboundedReceiver<LaneProgress>) {
     let (progress_tx, asked) = mpsc::unbounded_channel();
     let tool = MessageParent {
         lane_id: "lane-1".into(),
         progress_tx,
         mailbox: mailbox.clone(),
-        reply_wait: PARENT_REPLY_WAIT,
+        cli_wait,
     };
     (tool, asked)
 }
@@ -394,7 +404,8 @@ pub struct MessageParent {
     lane_id: String,
     progress_tx: mpsc::UnboundedSender<LaneProgress>,
     mailbox: Arc<LaneMailbox>,
-    reply_wait: std::time::Duration,
+    /// Set for a CLI lane, whose steering is forwarded while a call waits.
+    cli_wait: Option<std::time::Duration>,
 }
 
 #[derive(Deserialize)]
@@ -434,7 +445,9 @@ impl Tool for MessageParent {
             return Err(ToolError::msg("message must not be empty"));
         }
         // Claimed before asking, so a fast answer cannot arrive as steering.
-        let wait = args.wait.then(|| self.mailbox.expect_answer());
+        let wait = args
+            .wait
+            .then(|| self.mailbox.expect_answer(self.cli_wait.is_none()));
         self.progress_tx
             .send(LaneProgress {
                 id: self.lane_id.clone(),
@@ -475,11 +488,12 @@ impl Tool for MessageParent {
                 "note": "Sent. Carry on; an answer, if one comes, arrives as a <parent_message>.",
             })));
         };
-        let Some(answer) = wait.answer(self.reply_wait).await else {
+        let timeout = self.cli_wait.unwrap_or(PARENT_REPLY_WAIT);
+        let Some(answer) = wait.answer(timeout).await else {
             return Ok(ToolResult::success(serde_json::json!({
                 "sent": true,
                 "answer": null,
-                "note": "No answer yet. Go on with your best judgment and say in your report what you assumed; a later answer arrives as a <parent_message>.",
+                "note": "No answer yet, and that is not approval: don't do anything irreversible or visible outside this workspace on the strength of it. Carry on with the rest using your best judgment and say in your report what you assumed or left undone; a later answer arrives as a <parent_message>.",
             })));
         };
         Ok(ToolResult::success(serde_json::json!({
@@ -1527,7 +1541,7 @@ pub fn role_tool_definitions(
                 lane_id: "lane-1".into(),
                 progress_tx,
                 mailbox: Arc::new(LaneMailbox::default()),
-                reply_wait: PARENT_REPLY_WAIT,
+                cli_wait: None,
             };
             let mut defs = lane_tool_registry(key, None, parent, false).definitions();
             defs.push(crate::meta::terminate_loop_tool());
@@ -1751,9 +1765,7 @@ async fn run_lane_once(
             lane_id: owner.clone(),
             progress_tx: progress_tx.clone(),
             mailbox: link.mailbox.clone(),
-            reply_wait: cli_profile
-                .as_ref()
-                .map_or(PARENT_REPLY_WAIT, crate::harness::cli_reply_wait),
+            cli_wait: cli_profile.as_ref().map(crate::harness::cli_reply_wait),
         },
         read_only,
     );
@@ -3053,7 +3065,8 @@ Open: docs pending
             .unwrap()
             .with_store_path(dir.path().join("snippet.db"));
         let mailbox = Arc::new(LaneMailbox::default());
-        let (tool, mut asked) = test_message_parent(&mailbox);
+        let cli_wait = Some(std::time::Duration::from_secs(90));
+        let (tool, mut asked) = test_message_parent(&mailbox, cli_wait);
         let tool = Arc::new(tool);
         let (steer_tx, mut steered) = mpsc::unbounded_channel();
         let steering = mailbox.clone();
@@ -3089,11 +3102,38 @@ Open: docs pending
         mailbox.push("too late".into());
         assert_eq!(steered.recv().await.unwrap(), "too late");
 
-        let unread = mailbox.expect_answer();
+        let unread = mailbox.expect_answer(false);
         mailbox.push("answered as the call died".into());
         drop(unread);
         assert_eq!(steered.recv().await.unwrap(), "answered as the call died");
         forward.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_lane_question_takes_a_reply_that_is_already_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let mailbox = Arc::new(LaneMailbox::default());
+        let (tool, _asked) = test_message_parent(&mailbox, None);
+        let args = serde_json::json!({"message": "Which room?", "wait": true});
+        mailbox.push("use the staging room".into());
+        mailbox.push("and keep it short".into());
+
+        let started = tokio::time::Instant::now();
+        let reply = tool.execute(&ctx, args.clone()).await.unwrap().value;
+        assert_eq!(
+            reply["data"]["answer"],
+            "use the staging room\n\nand keep it short"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(mailbox.drain().is_empty());
+
+        let reply = tool.execute(&ctx, args).await.unwrap().value;
+        assert!(reply["data"]["answer"].is_null());
+        let note = reply["data"]["note"].as_str().unwrap();
+        assert!(note.contains("not approval"), "{note}");
     }
 
     #[test]

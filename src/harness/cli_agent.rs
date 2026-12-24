@@ -6296,7 +6296,10 @@ mod devinrel_tests {
     async fn an_abandoned_message_parent_call_leaves_the_answer_for_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
         let mailbox = std::sync::Arc::new(crate::lanes::LaneMailbox::default());
-        let (tool, mut asked) = crate::lanes::test_message_parent(&mailbox);
+        let (tool, mut asked) = crate::lanes::test_message_parent(
+            &mailbox,
+            Some(CliKind::Devin.sync_wait() - std::time::Duration::from_secs(10)),
+        );
         let mut tools = ToolRegistry::new();
         tools.insert(tool);
         let config = HarnessConfig {
