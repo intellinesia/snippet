@@ -23,15 +23,8 @@ async fn handle_shells_ws(socket: WebSocket, terms: Arc<crate::term::SessionTerm
     // Reconnect support: report what already exists, so a client that
     // reattaches rebuilds its strip instead of showing nothing while the ptys
     // keep running.
-    let existing: Vec<serde_json::Value> = terms
-        .list()
-        .into_iter()
-        .map(|(id, alive)| serde_json::json!({ "id": id, "alive": alive }))
-        .collect();
-    let hello = serde_json::json!({ "wire": "term", "op": "list", "shells": existing });
-    if let Ok(json) = serde_json::to_string(&hello)
-        && sender.send(Message::Text(json.into())).await.is_err()
-    {
+    let hello = term_inventory_frame(&terms).to_string();
+    if sender.send(Message::Text(hello.into())).await.is_err() {
         return;
     }
 
@@ -88,6 +81,7 @@ pub(crate) async fn attach_ws(
 ) -> Response {
     let on = |v: &Option<String>| v.as_deref().is_some_and(|v| v != "0" && v != "false");
     let stream_delta = on(&q.stream_delta);
+    let term_inventory = on(&q.term_inventory);
     let wire_mode = match q.enc.as_deref() {
         Some("zstream") => WireMode::Stream,
         Some("gzip") => WireMode::Gzip,
@@ -117,6 +111,7 @@ pub(crate) async fn attach_ws(
                     read_only: true,
                     wire_mode,
                     resume,
+                    term_inventory: false,
                 },
             )
         });
@@ -142,6 +137,7 @@ pub(crate) async fn attach_ws(
                         read_only: false,
                         wire_mode,
                         resume,
+                        term_inventory,
                     },
                 )
             })
@@ -156,6 +152,7 @@ struct AttachOptions {
     read_only: bool,
     wire_mode: WireMode,
     resume: Option<(usize, i64)>,
+    term_inventory: bool,
 }
 
 async fn handle_ws(
@@ -172,6 +169,7 @@ async fn handle_ws(
         read_only,
         wire_mode,
         resume: resume_request,
+        term_inventory,
     } = options;
     let (mut sender, mut receiver) = socket.split();
     let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<usize>)>();
@@ -183,6 +181,13 @@ async fn handle_ws(
     let push_state_path = state_path.clone();
     let push_stream = stream.clone();
     let push_terms = terms.clone();
+    // Taken before client input is read, so a shell this socket is opening is not listed as dead.
+    let term_client = terms.as_ref().map(|t| t.subscribe());
+    // Opt-in: app builds that predate it read a frame without an id as terminal "0".
+    let inventory = terms.as_ref().filter(|_| term_inventory).map(|t| {
+        t.pump();
+        term_inventory_frame(t)
+    });
     let push = tokio::spawn(async move {
         let daemon = push_daemon;
         let session = push_session;
@@ -190,7 +195,6 @@ async fn handle_ws(
         let stream = push_stream;
         let terms = push_terms;
         let mut history_rx = history_rx;
-        let term_client = terms.as_ref().map(|t| t.subscribe());
         let mut signals = AttachSignals {
             session: crate::conversations::session_changes(),
             stream: crate::llm::StreamBuffer::changes(&stream),
@@ -232,6 +236,11 @@ async fn handle_ws(
                     .map(|(s, off)| (s, false, off))
             }
         };
+        if let Some(frame) = inventory
+            && !send_wire(&mut sender, frame.to_string(), &mut packer).await
+        {
+            return;
+        }
         'attach: loop {
             let check_state = std::mem::take(&mut check_state_next) | signals.mark_seen();
             let queue_revision = daemon.queue_revision.load(Ordering::Acquire);
@@ -1143,6 +1152,15 @@ impl AttachSignals {
     }
 }
 
+fn term_inventory_frame(terms: &crate::term::SessionTerms) -> serde_json::Value {
+    let shells: Vec<serde_json::Value> = terms
+        .list()
+        .into_iter()
+        .map(|(id, alive)| serde_json::json!({ "id": id, "alive": alive }))
+        .collect();
+    serde_json::json!({ "wire": "term", "op": "list", "shells": shells })
+}
+
 fn apply_term_client(terms: &crate::term::SessionTerms, val: &serde_json::Value) {
     use base64::Engine;
     let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -1241,6 +1259,114 @@ pub(crate) async fn terminal_pump_loop(daemon: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn attach_frames(
+        terms: &Arc<crate::term::SessionTerms>,
+        query: &str,
+    ) -> Vec<serde_json::Value> {
+        use futures_util::SinkExt;
+        use std::io::Read;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let daemon = Arc::new(crate::serve::tests::test_daemon());
+        let dir = tempfile::tempdir().unwrap();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.sessions.lock().await.insert(
+            "s1".into(),
+            LiveSession {
+                input_tx,
+                join: tokio::spawn(std::future::pending()),
+                state_path: dir.path().join("missing.json"),
+                profile: None,
+                stream: Default::default(),
+                terms: terms.clone(),
+            },
+        );
+        let app = Router::new()
+            .route("/attach", get(attach_ws))
+            .with_state(daemon);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://{addr}/attach?session=s1{query}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        ws.send(WsMessage::Text(r#"{"kind":"ping"}"#.into()))
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        let mut packed = Vec::new();
+        let mut inflate = flate2::Decompress::new(false);
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let json = match message {
+                WsMessage::Text(text) => text.as_bytes().to_vec(),
+                WsMessage::Binary(chunk) => {
+                    packed.extend_from_slice(&chunk[1..]);
+                    if chunk[0] & PACK_FLAG_FINAL == 0 {
+                        continue;
+                    }
+                    let packed = std::mem::take(&mut packed);
+                    let mut json = Vec::with_capacity(1 << 20);
+                    if chunk[0] & PACK_FLAG_STREAM != 0 {
+                        inflate
+                            .decompress_vec(&packed, &mut json, flate2::FlushDecompress::Sync)
+                            .unwrap();
+                    } else {
+                        flate2::read::GzDecoder::new(&packed[..])
+                            .read_to_end(&mut json)
+                            .unwrap();
+                    }
+                    json
+                }
+                _ => continue,
+            };
+            let frame: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            if frame["wire"] == "hb" {
+                break;
+            }
+            frames.push(frame);
+        }
+        server.abort();
+        frames
+    }
+
+    #[tokio::test]
+    async fn attach_sends_the_terminal_inventory_only_when_asked() {
+        let empty = crate::term::SessionTerms::new(std::env::temp_dir());
+        let busy = crate::term::SessionTerms::new(std::env::temp_dir());
+        busy.get_or_create("7").unwrap().ensure(80, 24).unwrap();
+        busy.get_or_create("9").unwrap();
+        let busy_shells = serde_json::json!([
+            { "id": "7", "alive": true },
+            { "id": "9", "alive": false },
+        ]);
+        let is_list = |frame: &&serde_json::Value| frame["op"] == "list";
+        for enc in ["", "&enc=gzip", "&enc=zstream"] {
+            for (terms, shells) in [(&empty, &serde_json::json!([])), (&busy, &busy_shells)] {
+                for flag in ["1", "true"] {
+                    let query = format!("{enc}&term_inventory={flag}");
+                    let frames = attach_frames(terms, &query).await;
+                    assert_eq!(
+                        frames[0],
+                        serde_json::json!({ "wire": "term", "op": "list", "shells": shells }),
+                        "{query}"
+                    );
+                    assert_eq!(frames.iter().filter(is_list).count(), 1, "{query}");
+                }
+                for flag in ["", "&term_inventory=0", "&term_inventory=false"] {
+                    let query = format!("{enc}{flag}");
+                    let frames = attach_frames(terms, &query).await;
+                    assert!(!frames.is_empty(), "{query}");
+                    assert_eq!(frames.iter().filter(is_list).count(), 0, "{query}");
+                }
+            }
+        }
+        assert!(empty.list().is_empty());
+        busy.close("7");
+    }
 
     #[test]
     fn approval_events_carry_the_id_their_alert_carries() {

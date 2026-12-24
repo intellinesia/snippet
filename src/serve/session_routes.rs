@@ -808,6 +808,8 @@ pub(crate) struct AttachQuery {
     pub(crate) from: Option<usize>,
     #[serde(default)]
     pub(crate) at: Option<i64>,
+    #[serde(default)]
+    pub(crate) term_inventory: Option<String>,
 }
 
 #[derive(Deserialize)]
