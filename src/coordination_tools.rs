@@ -223,6 +223,15 @@ struct OpenThreadUpdateArgs {
     artifact_session: Option<String>,
 }
 pub struct OpenThreadUpdate;
+
+const LOOSE_UPDATE_SHAPE_ERROR: &str = concat!(
+    "loose.update accepts exactly one operation per call. Working done call: ",
+    "loose.update {\"id\":\"thread-id\",\"version\":3,\"state\":\"done\",\"reason\":\"outcome evidence\"}. ",
+    "Other single operations are check_in, task_id, title/detail, owner, or select_artifact with artifact_version. ",
+    "state=done requires a non-empty reason. Check events must be settled separately with ",
+    "event.ack {\"ids\":\"check-event-id\"} or event.noop {\"ids\":\"check-event-id\"}; do not pass re= on loose tools."
+);
+
 #[async_trait]
 impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
@@ -290,9 +299,7 @@ impl Tool for OpenThreadUpdate {
         if operations != 1
             || (a.state.is_some() && a.reason.as_deref().is_none_or(|r| r.trim().is_empty()))
         {
-            return Ok(ToolResult::error(
-                "loose.update requires exactly one operation; done requires reason, Drop is user-only",
-            ));
+            return Ok(ToolResult::error(LOOSE_UPDATE_SHAPE_ERROR));
         }
         if a.fulfills.is_some() && a.task_id.is_none() {
             return Ok(ToolResult::error("fulfills requires task_id"));
@@ -6276,6 +6283,30 @@ mod tests {
         assert!(bad_chan.contains("supported targets"), "{bad_chan}");
 
         crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn loose_update_validation_error_shows_the_accepted_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "inbox-owner").with_agent_id("owner");
+        let expected = concat!(
+            "loose.update accepts exactly one operation per call. Working done call: ",
+            "loose.update {\"id\":\"thread-id\",\"version\":3,\"state\":\"done\",\"reason\":\"outcome evidence\"}. ",
+            "Other single operations are check_in, task_id, title/detail, owner, or select_artifact with artifact_version. ",
+            "state=done requires a non-empty reason. Check events must be settled separately with ",
+            "event.ack {\"ids\":\"check-event-id\"} or event.noop {\"ids\":\"check-event-id\"}; do not pass re= on loose tools."
+        );
+
+        for args in [
+            json!({"id":"thread-id","version":3}),
+            json!({"id":"thread-id","version":3,"state":"done","reason":"outcome evidence","check_in":"future-RFC3339-time"}),
+            json!({"id":"thread-id","version":3,"state":"done"}),
+            json!({"id":"thread-id","version":3,"state":"done","reason":"  "}),
+        ] {
+            let result = OpenThreadUpdate.execute(&ctx, args).await.unwrap();
+            assert_eq!(result.value["status"], "error");
+            assert_eq!(result.value["error"]["message"], expected);
+        }
     }
 
     #[tokio::test]
