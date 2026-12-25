@@ -1497,7 +1497,11 @@ mod tests {
             settle_args,
             json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
         );
-        assert_eq!(lead_names.len(), 15);
+        // Duplex input never exposes generated playback; historical recordings
+        // still have their archive surface.
+        assert_eq!(lead_names.len(), 14);
+        assert!(lead_names.iter().any(|n| n == "ambient"));
+        assert!(!lead_names.iter().any(|n| n == "speak"));
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));
         assert!(!cli_names.iter().any(|n| n == "update_plan"));

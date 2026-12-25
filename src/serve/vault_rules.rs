@@ -607,8 +607,7 @@ mod surface_tests {
             .merge(super::super::config_routes::classifier_router())
             .route(
                 "/ambient/settings",
-                axum::routing::get(super::super::ambient_routes::get_settings)
-                    .post(super::super::ambient_routes::set_settings),
+                axum::routing::get(super::super::ambient_routes::get_settings),
             )
             .layer(axum::middleware::from_fn_with_state(
                 d.clone(),
@@ -655,16 +654,16 @@ mod surface_tests {
                 json!({"jev_key_set":true,"gemini_key_set":true})
             ),
         );
-        // A read reloads the private daemon config. The old Voice read still
-        // reports the same Jev credential without exposing either key.
+        // A read reloads the private daemon config. The old Ambient endpoint
+        // is now archive-only; keys remain visible only as presence in Accounts.
         assert_eq!(
             call("GET", settings, Value::Null).await.1["gemini_key_set"],
             true
         );
         let (s, voice) = call("GET", "/ambient/settings?token=paired-test", Value::Null).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(voice["watcher_key_set"], true);
-        assert_eq!(voice["watcher_jev_enabled"], true);
+        assert_eq!(voice["capture_available"], false);
+        assert_eq!(voice["enabled"], false);
         let (s, _) = call("PUT", settings, json!({"jev_api_key":legacy_jev})).await;
         assert_eq!(s, StatusCode::OK);
         {
@@ -855,9 +854,9 @@ mod surface_tests {
         };
         assert!(!old_can_find_jev());
         let (_, voice) = call("GET", voice_path, Value::Null).await;
-        assert_eq!(voice["enabled"], true);
-        assert_eq!(voice["watcher_key_set"], true);
-        assert_eq!(voice["watcher_jev_enabled"], false);
+        assert_eq!(voice["enabled"], false);
+        assert_eq!(voice["capture_available"], false);
+        assert_eq!(call("GET", settings, Value::Null).await.1["jev_key_set"], true);
         assert!(d.config.lock().unwrap().voice_jev_key().is_none());
         let text = "A synthetic note, not a voice request.";
         let final_verdict = super::super::ambient_watch::classify(&d, &[], text, vec![]).await;
@@ -866,26 +865,17 @@ mod surface_tests {
         assert_eq!(final_verdict.judge, "rule");
         assert_eq!(partial_verdict.judge, "rule");
 
-        // Configured-but-off and explicit old Voice requests still work.
-        let (s, voice) = call("POST", voice_path, json!({"watcher_jev_enabled":true})).await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(voice["watcher_jev_enabled"], true);
-        assert!(d.config.lock().unwrap().voice_jev_key().is_some());
-        {
-            let mut config = d.config.lock().unwrap();
-            config.typesafe_api_key = Some(legacy_jev.into());
-            config.classifier_jev_api_key = None;
-            config.ambient.watcher_jev_enabled = None;
-            crate::config::save_config(&config, &d.config_path).unwrap();
+        // An old client cannot enable Ambient through an archive-only route.
+        for request in [
+            json!({"enabled":true,"watcher_jev_enabled":true}),
+            json!({"typesafe_api_key":legacy_jev}),
+        ] {
+            assert_eq!(
+                call("POST", voice_path, request).await.0,
+                StatusCode::METHOD_NOT_ALLOWED
+            );
         }
-        assert!(old_can_find_jev());
-        let (_, voice) = call("POST", voice_path, json!({"watcher_jev_enabled":false})).await;
-        assert_eq!(voice["watcher_jev_enabled"], false);
-        assert_eq!(voice["watcher_key_set"], true);
-        assert!(!old_can_find_jev());
-        let (s, voice) = call("POST", voice_path, json!({"typesafe_api_key":legacy_jev})).await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(voice["watcher_jev_enabled"], true);
+        assert!(d.config.lock().unwrap().voice_jev_key().is_none());
         assert!(!old_can_find_jev());
         assert_eq!(
             call("PUT", settings, json!({"gemini_api_key": "  "})).await,

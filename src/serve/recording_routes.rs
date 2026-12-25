@@ -67,6 +67,22 @@ pub(crate) async fn get(State(d): State<Shared>) -> Response {
     .into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchiveRetentionReq {
+    retention_days: u32,
+}
+
+pub(crate) async fn set_archive_retention(
+    State(d): State<Shared>,
+    Json(req): Json<ArchiveRetentionReq>,
+) -> Response {
+    set(State(d), Json(RecordingReq {
+        retention_days: Some(req.retention_days),
+        ..Default::default()
+    })).await
+}
+
 pub(crate) async fn set(State(d): State<Shared>, Json(req): Json<RecordingReq>) -> Response {
     d.reload_config().await;
     let now = crate::recording_policy::now_ms();
