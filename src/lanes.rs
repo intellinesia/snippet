@@ -252,18 +252,27 @@ pub struct LaneMailbox {
 #[derive(Debug, Default)]
 struct MailboxInner {
     steering: VecDeque<String>,
-    waits: VecDeque<tokio::sync::oneshot::Sender<String>>,
+    waits: VecDeque<tokio::sync::oneshot::Sender<LaneAnswer>>,
+}
+
+/// What a waiting `message_parent` call receives. `queued_before_question`
+/// marks steering that was already waiting when the call started, not a reply
+/// written in response to its question.
+#[derive(Debug)]
+struct LaneAnswer {
+    text: String,
+    queued_before_question: bool,
 }
 
 /// A claim on the next message to the lane. Dropped unread, it hands the
 /// message on, so an abandoned call loses nothing.
 pub(crate) struct AnswerWait {
     mailbox: Arc<LaneMailbox>,
-    rx: tokio::sync::oneshot::Receiver<String>,
+    rx: tokio::sync::oneshot::Receiver<LaneAnswer>,
 }
 
 impl AnswerWait {
-    async fn answer(mut self, timeout: std::time::Duration) -> Option<String> {
+    async fn answer(mut self, timeout: std::time::Duration) -> Option<LaneAnswer> {
         tokio::time::timeout(timeout, &mut self.rx)
             .await
             .ok()
@@ -274,8 +283,8 @@ impl AnswerWait {
 impl Drop for AnswerWait {
     fn drop(&mut self) {
         self.rx.close();
-        if let Ok(text) = self.rx.try_recv() {
-            self.mailbox.push(text);
+        if let Ok(answer) = self.rx.try_recv() {
+            self.mailbox.push(answer.text);
         }
     }
 }
@@ -284,9 +293,12 @@ impl LaneMailbox {
     pub fn push(&self, mut text: String) {
         let mut inner = self.inner.lock().unwrap();
         while let Some(wait) = inner.waits.pop_front() {
-            match wait.send(text) {
+            match wait.send(LaneAnswer {
+                text,
+                queued_before_question: false,
+            }) {
                 Ok(()) => return,
-                Err(unread) => text = unread,
+                Err(unread) => text = unread.text,
             }
         }
         inner.steering.push_back(text);
@@ -316,7 +328,10 @@ impl LaneMailbox {
         let mut inner = self.inner.lock().unwrap();
         if take_queued && !inner.steering.is_empty() {
             let queued: Vec<String> = inner.steering.drain(..).collect();
-            let _ = tx.send(queued.join("\n\n"));
+            let _ = tx.send(LaneAnswer {
+                text: queued.join("\n\n"),
+                queued_before_question: true,
+            });
         } else {
             inner.waits.push_back(tx);
         }
@@ -496,10 +511,20 @@ impl Tool for MessageParent {
                 "note": "No answer yet, and that is not approval: don't do anything irreversible or visible outside this workspace on the strength of it. Carry on with the rest using your best judgment and say in your report what you assumed or left undone; a later answer arrives as a <parent_message>.",
             })));
         };
-        Ok(ToolResult::success(serde_json::json!({
+        let queued_before_question = answer.queued_before_question;
+        let mut result = serde_json::json!({
             "sent": true,
-            "answer": answer,
-        })))
+            "answer": answer.text,
+        });
+        if queued_before_question {
+            let object = result.as_object_mut().unwrap();
+            object.insert("answer_predates_question".into(), serde_json::json!(true));
+            object.insert(
+                "note".into(),
+                serde_json::json!("The text in `answer` was already queued before this question was sent. It may be earlier context or a reply to an earlier exchange, not direct approval of this question. If it does not clearly settle what you asked, do not treat it as approval; use your best judgment within the brief or ask again when explicit direction is needed."),
+            );
+        }
+        Ok(ToolResult::success(result))
     }
 }
 
@@ -3127,6 +3152,10 @@ Open: docs pending
             reply["data"]["answer"],
             "use the staging room\n\nand keep it short"
         );
+        assert_eq!(reply["data"]["answer_predates_question"], true);
+        let note = reply["data"]["note"].as_str().unwrap();
+        assert!(note.contains("already queued before"), "{note}");
+        assert!(note.contains("not direct approval"), "{note}");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(mailbox.drain().is_empty());
 
@@ -3134,6 +3163,30 @@ Open: docs pending
         assert!(reply["data"]["answer"].is_null());
         let note = reply["data"]["note"].as_str().unwrap();
         assert!(note.contains("not approval"), "{note}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cli_lane_question_does_not_take_a_message_that_is_already_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let mailbox = Arc::new(LaneMailbox::default());
+        let cli_wait = Some(std::time::Duration::from_secs(90));
+        let (tool, _asked) = test_message_parent(&mailbox, cli_wait);
+        mailbox.push("sent before the question".into());
+
+        let reply = tool
+            .execute(
+                &ctx,
+                serde_json::json!({"message": "Which room?", "wait": true}),
+            )
+            .await
+            .unwrap()
+            .value;
+
+        assert!(reply["data"]["answer"].is_null());
+        assert_eq!(mailbox.drain(), vec!["sent before the question"]);
     }
 
     #[test]
