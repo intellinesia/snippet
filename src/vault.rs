@@ -167,6 +167,17 @@ pub struct Vault {
     harness: Vec<(String, String)>,
 }
 
+#[cfg(test)]
+impl Vault {
+    pub(crate) fn test_with_secrets(secrets: &[(&str, &str)]) -> Self {
+        let mut vault = Self::default();
+        for (name, value) in secrets {
+            vault.secrets.insert((*name).to_string(), (*value).to_string());
+        }
+        vault
+    }
+}
+
 // Keep vault.json a flat JSON string map even on downgrade. A version marker
 // and a bounded non-secret generation map live in legal trailing whitespace;
 // older writers and formatters drop it, which invalidates previews, not secrets.
