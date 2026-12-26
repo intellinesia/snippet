@@ -1156,7 +1156,6 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
         | "task_ledger"
         | "view_task_board"
         | "list_mission_tasks"
-        | "session_state"
         | "desk_questions"
         | "desk_guide"
         | "calls_list"
@@ -1173,7 +1172,6 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
         | "list_profiles"
         | "list_coordination_agents"
         | "ambient_search"
-        | "user_on_call"
         | "wait_for_user" => ToolEffectRisk::ReadOnly,
         "manage_process" => {
             if matches!(
@@ -1189,7 +1187,7 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
             if tool_action(arguments) == Some("list") {
                 ToolEffectRisk::ReadOnly
             } else {
-                ToolEffectRisk::LocalEffect
+                ToolEffectRisk::HighRisk
             }
         }
         "task_checklist" => {
@@ -1217,7 +1215,7 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
             if tool_action(arguments) == Some("list") {
                 ToolEffectRisk::ReadOnly
             } else {
-                ToolEffectRisk::LocalEffect
+                ToolEffectRisk::HighRisk
             }
         }
         "clean_up_sessions" => {
@@ -8102,7 +8100,6 @@ mod devinrel_tests {
             ("tasks", json!({"action": "list"})),
             ("tasks", json!({"action": "inspect"})),
             ("tasks", json!({"action": "ledger"})),
-            ("sessions", json!({"action": "state"})),
             ("sessions", json!({"action": "clean_up", "op": "list"})),
             ("message", json!({"action": "questions"})),
             ("calls", json!({"action": "list"})),
@@ -8118,6 +8115,10 @@ mod devinrel_tests {
             ("task", json!({"action": "checklist", "op": "read"})),
             ("message", json!({"action": "group", "op": "list"})),
             ("message", json!({"action": "group", "op": "read"})),
+            ("process", json!({"action": "list"})),
+            ("process", json!({"action": "log"})),
+            ("process", json!({"action": "wait"})),
+            ("process", json!({"action": "watches"})),
             ("wake", json!({"action": "automation", "op": "show"})),
             ("wake", json!({"action": "every", "op": "show"})),
             ("read", json!({"action": "board"})),
@@ -8144,6 +8145,22 @@ mod devinrel_tests {
         );
         assert_eq!(
             effect_risk("message", &json!({"action": "group", "op": "post"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("sessions", &json!({"action": "state", "settled": true})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("user_on_call", &json!({"state": "on_call"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("canvas", &json!({"action": "pins", "op": "reply", "pin_id": "p1", "reply": "done"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("process", &json!({"action": "watch", "path": "out.log"})),
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
