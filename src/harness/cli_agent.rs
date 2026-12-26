@@ -1823,7 +1823,7 @@ struct McpState {
     served: ServedResults,
     late: LateResults,
     dedupe: DedupeStore,
-    vault: crate::vault::Vault,
+    vault: std::sync::Arc<crate::vault::Vault>,
     images: bool,
     sync_wait: std::time::Duration,
 }
@@ -3044,7 +3044,7 @@ async fn start_mcp_server(
         served,
         late: Default::default(),
         dedupe: Default::default(),
-        vault: crate::vault::Vault::load(),
+        vault: std::sync::Arc::new(crate::vault::Vault::load()),
         images,
         sync_wait,
     };
@@ -7646,7 +7646,10 @@ mod devinrel_tests {
         let secret = "dedupe-test-secret-value-123456789";
         let redacted = "[vault:SNIPPET_DEDUPE_TEST]";
         let (mut state, mut calls) = test_mcp_state("tok");
-        state.vault = crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TEST", secret)]);
+        state.vault = std::sync::Arc::new(crate::vault::Vault::test_with_secrets(&[(
+            "SNIPPET_DEDUPE_TEST",
+            secret,
+        )]));
         state.sync_wait = std::time::Duration::ZERO;
         let state = std::sync::Arc::new(state);
 
