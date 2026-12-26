@@ -888,6 +888,35 @@ fn semantic_key(scope: &str, name: &str, params: &Value, arguments: &Value) -> S
     }
 }
 
+fn explicit_operation_key(
+    scope: &str,
+    name: &str,
+    params: &Value,
+    arguments: &Value,
+) -> Option<(ExplicitKey, String)> {
+    let key = [
+        params.pointer("/_meta/idempotencyKey"),
+        params.pointer("/_meta/idempotency_key"),
+        arguments.get("idempotencyKey"),
+        arguments.get("idempotency_key"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)?
+    .trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((
+        ExplicitKey {
+            scope: scope.to_string(),
+            name: name.to_string(),
+            key: key.to_string(),
+        },
+        stable_json_hash(&operational_payload(params, arguments)),
+    ))
+}
+
 fn curl_writes(tokens: &[&str]) -> bool {
     let Some(curl) = tokens
         .iter()
@@ -925,59 +954,99 @@ fn curl_writes(tokens: &[&str]) -> bool {
         })
 }
 
+fn gh_api_write(words: &[&str]) -> bool {
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        let upper = word.to_ascii_uppercase();
+        if matches!(word, "-X" | "--method") {
+            if words
+                .get(index + 1)
+                .is_none_or(|method| !method.eq_ignore_ascii_case("GET"))
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if upper.starts_with("-X") || upper.starts_with("--METHOD=") {
+            let method = upper
+                .trim_start_matches("-X")
+                .trim_start_matches("--METHOD=")
+                .trim_start_matches('=');
+            if method != "GET" {
+                return true;
+            }
+        }
+        if matches!(
+            word,
+            "-f" | "-F" | "--raw-field" | "--field" | "--input"
+        ) || word.starts_with("--raw-field=")
+            || word.starts_with("--field=")
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn gh_read_only(words: &[&str]) -> bool {
+    match words.first().copied() {
+        Some("status" | "search") => true,
+        Some("auth") => words.get(1) == Some(&"status"),
+        Some("config") => matches!(words.get(1).copied(), Some("list" | "get")),
+        Some("api") => !gh_api_write(&words[1..]),
+        Some("pr") => matches!(
+            words.get(1).copied(),
+            Some("list" | "view" | "status" | "checks" | "diff")
+        ),
+        Some("issue") => matches!(words.get(1).copied(), Some("list" | "view" | "status")),
+        Some("repo" | "release") => matches!(words.get(1).copied(), Some("list" | "view")),
+        Some("run") => matches!(words.get(1).copied(), Some("list" | "view" | "watch")),
+        Some("workflow") => matches!(words.get(1).copied(), Some("list" | "view")),
+        _ => false,
+    }
+}
+
+fn gh_writes(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| **token == "gh")
+        .any(|(index, _)| !gh_read_only(&tokens[index + 1..]))
+}
+
 fn bash_effect_risk(command: &str) -> ToolEffectRisk {
     if command.trim().is_empty() {
         return ToolEffectRisk::ReadOnly;
     }
-    let Some(keys) = crate::harness::allow_rules::bash_keys(command) else {
-        return ToolEffectRisk::HighRisk;
-    };
-    if keys.iter().any(|key| {
-        matches!(
-            key.as_str(),
-            "git push"
-                | "npm publish"
-                | "pnpm publish"
-                | "yarn publish"
-                | "cargo publish"
-                | "docker push"
-                | "kubectl apply"
-                | "kubectl delete"
-                | "helm upgrade"
-                | "helm install"
-                | "flyctl deploy"
-                | "rm"
-                | "ssh"
-                | "scp"
-                | "sftp"
-                | "rsync"
-                | "dd"
-                | "shred"
-        ) || key.starts_with("mkfs")
-    }) {
-        return ToolEffectRisk::HighRisk;
-    }
     let lower = command.to_ascii_lowercase();
-    if lower.contains("git reset --hard")
-        || lower.contains("git clean")
-        || lower.contains("git checkout --")
-        || lower.contains("terraform apply")
-        || lower.contains("terraform destroy")
-        || lower.contains("fly deploy")
-        || lower.contains("vercel deploy")
-        || lower.contains("netlify deploy")
-        || lower.contains("wrangler publish")
-        || lower.contains("wrangler deploy")
-    {
-        return ToolEffectRisk::HighRisk;
-    }
-    if lower.contains("gh ")
-        && [
-            " create", " merge", " comment", " close", " reopen", " edit", " delete", " review",
-            " release", " api",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    if [
+        "git push",
+        "npm publish",
+        "pnpm publish",
+        "yarn publish",
+        "cargo publish",
+        "docker push",
+        "kubectl apply",
+        "kubectl delete",
+        "helm upgrade",
+        "helm install",
+        "flyctl deploy",
+        "terraform apply",
+        "terraform destroy",
+        "fly deploy",
+        "vercel deploy",
+        "netlify deploy",
+        "wrangler publish",
+        "wrangler deploy",
+        "git reset --hard",
+        "git clean",
+        "git checkout --",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         return ToolEffectRisk::HighRisk;
     }
@@ -988,15 +1057,66 @@ fn bash_effect_risk(command: &str) -> ToolEffectRisk {
     if curl_writes(&tokens) {
         return ToolEffectRisk::HighRisk;
     }
-    let read_only = tokens.first().is_some_and(|program| {
-        matches!(
-            *program,
-            "cat" | "head" | "tail" | "ls" | "pwd" | "rg" | "grep" | "find" | "fd" | "sed"
-        )
-    }) || (tokens.first() == Some(&"git")
+    let keys = crate::harness::allow_rules::bash_keys(command);
+    if let Some(keys) = keys.as_ref()
+        && keys.iter().any(|key| {
+            matches!(
+                key.as_str(),
+                "git push"
+                    | "npm publish"
+                    | "pnpm publish"
+                    | "yarn publish"
+                    | "cargo publish"
+                    | "docker push"
+                    | "kubectl apply"
+                    | "kubectl delete"
+                    | "helm upgrade"
+                    | "helm install"
+                    | "flyctl deploy"
+                    | "rm"
+                    | "ssh"
+                    | "scp"
+                    | "sftp"
+                    | "rsync"
+                    | "dd"
+                    | "shred"
+            ) || key.starts_with("mkfs")
+        })
+    {
+        return ToolEffectRisk::HighRisk;
+    }
+    if tokens.first() == Some(&"find")
         && tokens
-            .get(1)
-            .is_some_and(|sub| matches!(*sub, "status" | "log" | "diff" | "show" | "branch")));
+            .iter()
+            .any(|token| matches!(*token, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"))
+    {
+        return ToolEffectRisk::HighRisk;
+    }
+    if keys.as_ref().is_some_and(|keys| {
+        keys.iter().any(|key| key == "gh" || key.starts_with("gh "))
+    }) && gh_writes(&tokens)
+    {
+        return ToolEffectRisk::HighRisk;
+    }
+    let read_only = match tokens.first().copied() {
+        Some("cat" | "head" | "tail" | "ls" | "pwd" | "rg" | "grep" | "fd") => true,
+        Some("sed") => !tokens.iter().any(|token| {
+            *token == "-i" || token.starts_with("-i") || token.starts_with("--in-place")
+        }),
+        Some("find") => true,
+        Some("gh") => gh_read_only(&tokens[1..]),
+        Some("git") => match tokens.get(1).copied() {
+            Some("status" | "log" | "diff" | "show") => true,
+            Some("branch") => !tokens.iter().skip(2).any(|token| {
+                matches!(*token, "-d" | "-D" | "-m" | "-M" | "-c" | "-C")
+                    || token.starts_with("--delete")
+                    || token.starts_with("--move")
+                    || token.starts_with("--copy")
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
     if read_only {
         ToolEffectRisk::ReadOnly
     } else {
@@ -1004,46 +1124,188 @@ fn bash_effect_risk(command: &str) -> ToolEffectRisk {
     }
 }
 
-fn effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
+fn tool_action<'a>(arguments: &'a Value) -> Option<&'a str> {
+    arguments
+        .get("action")
+        .or_else(|| arguments.get("op"))
+        .and_then(Value::as_str)
+}
+
+fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
     match name {
         "bash" => arguments
             .get("command")
             .and_then(Value::as_str)
             .map(bash_effect_risk)
             .unwrap_or(ToolEffectRisk::LocalEffect),
-        "change_files" => ToolEffectRisk::LocalEffect,
-        "custom_tool" | "delegate" | "wake" | "present" | "terminate_loop" => {
-            ToolEffectRisk::HighRisk
-        }
-        "message" | "progress" => ToolEffectRisk::HighRisk,
-        "task" => {
-            let action = arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(action, "ledger" | "inspect" | "list")
-                || (action == "checklist"
-                    && arguments.get("op").and_then(Value::as_str) == Some("read"))
-            {
-                ToolEffectRisk::ReadOnly
-            } else {
-                ToolEffectRisk::HighRisk
-            }
-        }
-        "process" => {
-            let action = arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(action, "list" | "log" | "wait" | "watches") {
+        "change_files" | "canvas_apply" | "canvas_create" | "session_wait" | "update_plan"
+        | "message_parent" => ToolEffectRisk::LocalEffect,
+        "canvas_read"
+        | "canvas_thumbnail"
+        | "canvas_list"
+        | "chats"
+        | "read_chat"
+        | "read_agent_thread"
+        | "read_coordination_thread"
+        | "read_agent_inbox"
+        | "read_coordination_board"
+        | "inspect_session"
+        | "list_sessions"
+        | "inspect_task"
+        | "task_ledger"
+        | "view_task_board"
+        | "list_mission_tasks"
+        | "session_state"
+        | "desk_questions"
+        | "desk_guide"
+        | "calls_list"
+        | "code_describe"
+        | "loose_list"
+        | "desk_event_list"
+        | "web_search"
+        | "web_read"
+        | "search_skills"
+        | "skill"
+        | "read_file"
+        | "read_memory"
+        | "view_image"
+        | "list_profiles"
+        | "list_coordination_agents"
+        | "ambient_search"
+        | "user_on_call"
+        | "wait_for_user" => ToolEffectRisk::ReadOnly,
+        "manage_process" => {
+            if matches!(
+                tool_action(arguments),
+                Some("list" | "log" | "wait" | "watches")
+            ) {
                 ToolEffectRisk::ReadOnly
             } else {
                 ToolEffectRisk::LocalEffect
             }
         }
-        "view_image" | "read" | "skill" | "web" => ToolEffectRisk::ReadOnly,
+        "monitor" => {
+            if tool_action(arguments) == Some("list") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "task_checklist" => {
+            if tool_action(arguments) == Some("read") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "group_thread" => {
+            if matches!(tool_action(arguments), Some("list" | "read")) {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "automated_wakes" => {
+            if tool_action(arguments) == Some("show") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "canvas_pins" => {
+            if tool_action(arguments) == Some("list") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "clean_up_sessions" => {
+            if tool_action(arguments) == Some("list") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "recordings" => {
+            if tool_action(arguments) == Some("list") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "recording_policy" | "reach_policy" => {
+            if tool_action(arguments) == Some("get") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "ambient_tune" => {
+            if tool_action(arguments) == Some("get") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "ambient_room" => {
+            if tool_action(arguments) == Some("get") {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::HighRisk
+            }
+        }
+        "tool_mode" => {
+            if arguments.get("mode").is_none() {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "desk_parallelism" => {
+            if arguments.get("max_parallel").is_none()
+                && arguments.get("auto").and_then(Value::as_bool) != Some(true)
+            {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "desk_overflow" => {
+            if arguments.get("policy").is_none() {
+                ToolEffectRisk::ReadOnly
+            } else {
+                ToolEffectRisk::LocalEffect
+            }
+        }
+        "session_compact" | "session_continue_on" | "lane_retry" | "custom_tool" => {
+            ToolEffectRisk::HighRisk
+        }
         _ => ToolEffectRisk::HighRisk,
     }
+}
+
+fn effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
+    if matches!(name, "web" | "read" | "skill") {
+        return ToolEffectRisk::ReadOnly;
+    }
+    if let Ok(Some((internal, lowered))) = crate::surface::lower(name, arguments) {
+        return internal_effect_risk(&internal, &lowered);
+    }
+    if let Some((surface, action)) = name.split_once('.')
+        && let Some(map) = arguments.as_object()
+    {
+        if matches!(surface, "web" | "read" | "skill") {
+            return ToolEffectRisk::ReadOnly;
+        }
+        let mut surfaced = map.clone();
+        surfaced.insert("action".into(), action.into());
+        if let Ok(Some((internal, lowered))) =
+            crate::surface::lower(surface, &Value::Object(surfaced))
+        {
+            return internal_effect_risk(&internal, &lowered);
+        }
+    }
+    internal_effect_risk(name, arguments)
 }
 
 fn acp_server_request_reply(event: &Value) -> Value {
@@ -1086,8 +1348,9 @@ fn acp_server_request_reply(event: &Value) -> Value {
 
 const WIRE_REPLAY_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const HIGH_RISK_REPLAY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const EXPLICIT_REPLAY_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const MAX_REPLAY_RECORDS: usize = 256;
-const MAX_REPLAY_COMPLETION_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REPLAY_COMPLETION_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolEffectRisk {
@@ -1111,12 +1374,20 @@ struct SemanticKey {
     payload_hash: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ExplicitKey {
+    scope: String,
+    name: String,
+    key: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DedupeRole {
     Leader,
     WireReplay,
     SemanticDuplicate,
     ProtectedReplay,
+    ExplicitReplay,
 }
 
 #[derive(Clone)]
@@ -1161,7 +1432,7 @@ struct DedupeOperation {
     name: String,
     risk: ToolEffectRisk,
     semantic_key: SemanticKey,
-    admitted_at: tokio::time::Instant,
+    explicit_key: Option<ExplicitKey>,
     deadline: tokio::time::Instant,
     meta: std::sync::Arc<std::sync::Mutex<OperationMeta>>,
     completion_tx: tokio::sync::watch::Sender<Option<std::sync::Arc<StoredCompletion>>>,
@@ -1230,8 +1501,24 @@ impl DedupeOperation {
 
 #[derive(Clone)]
 struct ProtectedRecord {
-    operation: std::sync::Arc<DedupeOperation>,
+    operation: Option<std::sync::Arc<DedupeOperation>>,
+    operation_id: u64,
     expires_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct ExplicitRecord {
+    operation: Option<std::sync::Arc<DedupeOperation>>,
+    operation_id: u64,
+    payload_hash: String,
+    expires_at: tokio::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedupeRejection {
+    ExplicitConflict,
+    ExplicitOutcomeUnavailable,
+    ProtectedOutcomeUnavailable,
 }
 
 #[derive(Default)]
@@ -1239,6 +1526,7 @@ struct DedupeInner {
     by_wire: HashMap<WireKey, std::sync::Arc<DedupeOperation>>,
     in_flight: HashMap<SemanticKey, std::sync::Arc<DedupeOperation>>,
     protected: HashMap<SemanticKey, ProtectedRecord>,
+    explicit: HashMap<ExplicitKey, ExplicitRecord>,
     next_id: u64,
 }
 
@@ -1253,13 +1541,32 @@ impl DedupeInner {
     fn remove_operation_indexes(&mut self, operation_id: u64) {
         self.by_wire
             .retain(|_, operation| operation.id != operation_id);
-        self.protected
-            .retain(|_, record| record.operation.id != operation_id);
+        for record in self.protected.values_mut() {
+            if record
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.id == operation_id)
+            {
+                record.operation = None;
+            }
+        }
+        for record in self.explicit.values_mut() {
+            if record.operation_id == operation_id {
+                record.operation = None;
+            }
+        }
     }
 
     fn cleanup(&mut self, now: tokio::time::Instant) {
         self.protected
-            .retain(|_, record| record.expires_at > now && record.operation.completion().is_some());
+            .retain(|_, record| record.expires_at > now);
+        self.explicit.retain(|_, record| {
+            record
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.completion().is_none())
+                || record.expires_at > now
+        });
         let expired: Vec<WireKey> = self
             .by_wire
             .iter()
@@ -1270,76 +1577,55 @@ impl DedupeInner {
             self.by_wire.remove(&key);
         }
 
-        let mut retained: HashMap<u64, (tokio::time::Instant, usize)> = HashMap::new();
+        let protected_ids: std::collections::HashSet<u64> = self
+            .protected
+            .values()
+            .map(|record| record.operation_id)
+            .collect();
+        let mut retained: HashMap<u64, (tokio::time::Instant, usize, bool)> = HashMap::new();
         for operation in self
             .by_wire
             .values()
-            .chain(self.protected.values().map(|record| &record.operation))
+            .chain(
+                self.protected
+                    .values()
+                    .filter_map(|record| record.operation.as_ref()),
+            )
+            .chain(
+                self.explicit
+                    .values()
+                    .filter_map(|record| record.operation.as_ref()),
+            )
         {
             if let Some(completion) = operation.completion() {
-                retained.insert(
-                    operation.id,
-                    (completion.completed_at, completion.approximate_bytes),
-                );
+                let protected = protected_ids.contains(&operation.id);
+                retained
+                    .entry(operation.id)
+                    .and_modify(|entry| entry.2 |= protected)
+                    .or_insert((
+                        completion.completed_at,
+                        completion.approximate_bytes,
+                        protected,
+                    ));
             }
         }
-        let mut replay_bytes: usize = retained.values().map(|(_, bytes)| bytes).sum();
-        if replay_bytes > MAX_REPLAY_COMPLETION_BYTES {
-            let mut oldest: Vec<(u64, tokio::time::Instant, usize)> = retained
-                .into_iter()
-                .map(|(id, (completed_at, bytes))| (id, completed_at, bytes))
-                .collect();
-            oldest.sort_by_key(|(_, completed_at, _)| *completed_at);
-            for (operation_id, _, bytes) in oldest {
-                if replay_bytes <= MAX_REPLAY_COMPLETION_BYTES {
-                    break;
-                }
-                self.remove_operation_indexes(operation_id);
-                replay_bytes = replay_bytes.saturating_sub(bytes);
-            }
-        }
-        if self.protected.len() > MAX_REPLAY_RECORDS {
-            let excess = self.protected.len() - MAX_REPLAY_RECORDS;
-            let mut oldest: Vec<(u64, tokio::time::Instant)> = self
-                .protected
-                .values()
-                .map(|record| (record.operation.id, record.expires_at))
-                .collect();
-            oldest.sort_by_key(|(_, expires_at)| *expires_at);
-            for (operation_id, _) in oldest.into_iter().take(excess) {
-                self.remove_operation_indexes(operation_id);
-            }
-        }
-
-        if self.by_wire.len() <= MAX_REPLAY_RECORDS {
+        let mut replay_count = retained.len();
+        let mut replay_bytes: usize = retained.values().map(|(_, bytes, _)| bytes).sum();
+        if replay_count <= MAX_REPLAY_RECORDS && replay_bytes <= MAX_REPLAY_COMPLETION_BYTES {
             return;
         }
-        let excess = self.by_wire.len() - MAX_REPLAY_RECORDS;
-        let mut completed: Vec<(WireKey, tokio::time::Instant)> = self
-            .by_wire
-            .iter()
-            .filter_map(|(key, operation)| {
-                operation
-                    .completion()
-                    .map(|completion| (key.clone(), completion.completed_at))
-            })
+        let mut oldest: Vec<(u64, tokio::time::Instant, usize, bool)> = retained
+            .into_iter()
+            .map(|(id, (completed_at, bytes, protected))| (id, completed_at, bytes, protected))
             .collect();
-        completed.sort_by_key(|(_, completed_at)| *completed_at);
-        for (key, _) in completed.into_iter().take(excess) {
-            self.by_wire.remove(&key);
-        }
-        if self.by_wire.len() <= MAX_REPLAY_RECORDS {
-            return;
-        }
-        let excess = self.by_wire.len() - MAX_REPLAY_RECORDS;
-        let mut oldest: Vec<(WireKey, tokio::time::Instant)> = self
-            .by_wire
-            .iter()
-            .map(|(key, operation)| (key.clone(), operation.admitted_at))
-            .collect();
-        oldest.sort_by_key(|(_, admitted_at)| *admitted_at);
-        for (key, _) in oldest.into_iter().take(excess) {
-            self.by_wire.remove(&key);
+        oldest.sort_by_key(|(_, completed_at, _, protected)| (*protected, *completed_at));
+        for (operation_id, _, bytes, _) in oldest {
+            if replay_count <= MAX_REPLAY_RECORDS && replay_bytes <= MAX_REPLAY_COMPLETION_BYTES {
+                break;
+            }
+            self.remove_operation_indexes(operation_id);
+            replay_count = replay_count.saturating_sub(1);
+            replay_bytes = replay_bytes.saturating_sub(bytes);
         }
     }
 
@@ -1347,30 +1633,58 @@ impl DedupeInner {
         &mut self,
         wire_key: WireKey,
         semantic_key: SemanticKey,
+        explicit: Option<(ExplicitKey, String)>,
         name: String,
         risk: ToolEffectRisk,
         sync_wait: std::time::Duration,
         batch_replay: Option<std::sync::Arc<DedupeOperation>>,
-    ) -> (std::sync::Arc<DedupeOperation>, DedupeRole) {
+    ) -> Result<(std::sync::Arc<DedupeOperation>, DedupeRole), DedupeRejection> {
         let now = tokio::time::Instant::now();
         self.cleanup(now);
         if let Some(operation) = self.by_wire.get(&wire_key).cloned() {
             if Self::wire_fresh(&operation, now) {
-                return (operation, DedupeRole::WireReplay);
+                return Ok((operation, DedupeRole::WireReplay));
             }
             self.by_wire.remove(&wire_key);
         }
         if let Some(operation) = self.in_flight.get(&semantic_key).cloned() {
-            return (operation, DedupeRole::SemanticDuplicate);
+            return Ok((operation, DedupeRole::SemanticDuplicate));
+        }
+        if let Some((explicit_key, payload_hash)) = explicit.as_ref() {
+            if let Some(record) = self.explicit.get(explicit_key).cloned() {
+                let usable = record
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.completion().is_none())
+                    || record.expires_at > now;
+                if usable {
+                    if record.payload_hash != *payload_hash {
+                        return Err(DedupeRejection::ExplicitConflict);
+                    }
+                    let Some(operation) = record.operation else {
+                        return Err(DedupeRejection::ExplicitOutcomeUnavailable);
+                    };
+                    if operation.completion().is_some() {
+                        return Ok((operation, DedupeRole::ExplicitReplay));
+                    }
+                    return Ok((operation, DedupeRole::SemanticDuplicate));
+                }
+                self.explicit.remove(explicit_key);
+            }
         }
         if let Some(record) = self.protected.get(&semantic_key).cloned() {
-            if record.expires_at > now && record.operation.completion().is_some() {
-                return (record.operation, DedupeRole::ProtectedReplay);
+            if record.expires_at > now {
+                if let Some(operation) = record.operation
+                    && operation.completion().is_some()
+                {
+                    return Ok((operation, DedupeRole::ProtectedReplay));
+                }
+                return Err(DedupeRejection::ProtectedOutcomeUnavailable);
             }
             self.protected.remove(&semantic_key);
         }
         if let Some(operation) = batch_replay {
-            return (operation, DedupeRole::SemanticDuplicate);
+            return Ok((operation, DedupeRole::SemanticDuplicate));
         }
 
         self.next_id = self.next_id.saturating_add(1).max(1);
@@ -1381,7 +1695,7 @@ impl DedupeInner {
             name,
             risk,
             semantic_key: semantic_key.clone(),
-            admitted_at: now,
+            explicit_key: explicit.as_ref().map(|(key, _)| key.clone()),
             deadline: now + sync_wait,
             meta: Default::default(),
             completion_tx,
@@ -1389,7 +1703,18 @@ impl DedupeInner {
         });
         self.by_wire.insert(wire_key, operation.clone());
         self.in_flight.insert(semantic_key, operation.clone());
-        (operation, DedupeRole::Leader)
+        if let Some((explicit_key, payload_hash)) = explicit {
+            self.explicit.insert(
+                explicit_key,
+                ExplicitRecord {
+                    operation: Some(operation.clone()),
+                    operation_id: operation.id,
+                    payload_hash,
+                    expires_at: now + EXPLICIT_REPLAY_TTL,
+                },
+            );
+        }
+        Ok((operation, DedupeRole::Leader))
     }
 
     fn mark_completed(
@@ -1406,11 +1731,18 @@ impl DedupeInner {
         {
             self.in_flight.remove(&operation.semantic_key);
         }
+        if let Some(explicit_key) = operation.explicit_key.as_ref()
+            && let Some(record) = self.explicit.get_mut(explicit_key)
+            && record.operation_id == operation.id
+        {
+            record.expires_at = completed_at + EXPLICIT_REPLAY_TTL;
+        }
         if operation.risk == ToolEffectRisk::HighRisk {
             self.protected.insert(
                 operation.semantic_key.clone(),
                 ProtectedRecord {
-                    operation: operation.clone(),
+                    operation: Some(operation.clone()),
+                    operation_id: operation.id,
                     expires_at: completed_at + HIGH_RISK_REPLAY_TTL,
                 },
             );
@@ -1429,18 +1761,26 @@ impl DedupeStore {
         &self,
         wire_key: WireKey,
         semantic_key: SemanticKey,
+        explicit: Option<(ExplicitKey, String)>,
         name: String,
         risk: ToolEffectRisk,
         sync_wait: std::time::Duration,
         batch_replay: Option<std::sync::Arc<DedupeOperation>>,
-    ) -> (std::sync::Arc<DedupeOperation>, DedupeRole) {
+    ) -> Result<(std::sync::Arc<DedupeOperation>, DedupeRole), DedupeRejection> {
         match self.inner.lock() {
-            Ok(mut inner) => {
-                inner.admit(wire_key, semantic_key, name, risk, sync_wait, batch_replay)
-            }
+            Ok(mut inner) => inner.admit(
+                wire_key,
+                semantic_key,
+                explicit,
+                name,
+                risk,
+                sync_wait,
+                batch_replay,
+            ),
             Err(poisoned) => poisoned.into_inner().admit(
                 wire_key,
                 semantic_key,
+                explicit,
                 name,
                 risk,
                 sync_wait,
@@ -1483,6 +1823,7 @@ struct McpState {
     served: ServedResults,
     late: LateResults,
     dedupe: DedupeStore,
+    vault: crate::vault::Vault,
     images: bool,
     sync_wait: std::time::Duration,
 }
@@ -2204,12 +2545,11 @@ fn normalise_call(name: &str, arguments: Value, known: &[String]) -> (String, Va
     rewritten.unwrap_or_else(|| (name.to_string(), arguments))
 }
 
-fn stored_completion(mut value: Value) -> StoredCompletion {
+fn stored_completion_with_vault(mut value: Value, vault: &crate::vault::Vault) -> StoredCompletion {
     let image_path = value
         .as_object_mut()
         .and_then(|object| object.remove(IMAGE_PATH_KEY))
         .and_then(|value| value.as_str().map(str::to_string));
-    let vault = crate::vault::Vault::load();
     if !vault.is_empty() {
         vault.scrub_value(&mut value);
     }
@@ -2253,7 +2593,7 @@ fn consume_completion(state: &McpState, operation: &DedupeOperation) {
 }
 
 fn complete_operation(state: &McpState, operation: &std::sync::Arc<DedupeOperation>, value: Value) {
-    let completion = std::sync::Arc::new(stored_completion(value));
+    let completion = std::sync::Arc::new(stored_completion_with_vault(value, &state.vault));
     let needs_late = operation
         .meta
         .lock()
@@ -2325,6 +2665,10 @@ fn dedupe_notice(role: DedupeRole) -> Option<(&'static str, &'static str)> {
         DedupeRole::ProtectedReplay => Some((
             "protected_replay",
             "This exact externally visible operation completed recently; its result is replayed instead of running it again.",
+        )),
+        DedupeRole::ExplicitReplay => Some((
+            "explicit_replay",
+            "This idempotency key already ran with the same payload; its stored result is replayed instead of running the tool again.",
         )),
     }
 }
@@ -2448,17 +2792,47 @@ async fn mcp_dispatch_with_batch(
             let risk = effect_risk(&name, &arguments);
             let wire = wire_key(&state.token, method, &id, &params);
             let semantic = semantic_key(&state.token, &name, &params, &arguments);
+            let explicit = explicit_operation_key(&state.token, &name, &params, &arguments);
             let batch_replay = batch
                 .as_ref()
                 .and_then(|seen| seen.operations.get(&semantic).cloned());
-            let (operation, role) = state.dedupe.admit(
+            let admission = state.dedupe.admit(
                 wire,
                 semantic.clone(),
+                explicit,
                 name.clone(),
                 risk,
                 state.sync_wait,
                 batch_replay,
             );
+            let (operation, role) = match admission {
+                Ok(admitted) => admitted,
+                Err(rejection) => {
+                    let (message, dedupe_role) = match rejection {
+                        DedupeRejection::ExplicitConflict => (
+                            "this idempotency key already belongs to a different request payload",
+                            "explicit_conflict",
+                        ),
+                        DedupeRejection::ExplicitOutcomeUnavailable => (
+                            "this idempotency key already ran, but its stored outcome is unavailable; not running it again",
+                            "explicit_outcome_unavailable",
+                        ),
+                        DedupeRejection::ProtectedOutcomeUnavailable => (
+                            "this externally visible operation completed recently, but its stored outcome is unavailable; not running it again",
+                            "protected_outcome_unavailable",
+                        ),
+                    };
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": message,
+                            "data": {"dedupe": {"role": dedupe_role, "state": "rejected"}},
+                        }
+                    }));
+                }
+            };
             if let Some(seen) = batch.as_mut() {
                 seen.operations
                     .entry(semantic)
@@ -2670,6 +3044,7 @@ async fn start_mcp_server(
         served,
         late: Default::default(),
         dedupe: Default::default(),
+        vault: crate::vault::Vault::load(),
         images,
         sync_wait,
     };
@@ -7037,6 +7412,7 @@ mod devinrel_tests {
                 served: Default::default(),
                 late: Default::default(),
                 dedupe: Default::default(),
+                vault: Default::default(),
                 images: false,
                 sync_wait: CliKind::ClaudeCode.sync_wait(),
             },
@@ -7225,6 +7601,411 @@ mod devinrel_tests {
         );
     }
 
+    fn idempotent_bash_request(id: u64, command: &str, key: &str) -> Value {
+        let mut request = bash_request(id, command);
+        request["params"]["_meta"] = json!({"idempotencyKey": key});
+        request
+    }
+
+    fn test_wire_key(seed: usize) -> WireKey {
+        WireKey {
+            scope: "scope".into(),
+            method: "tools/call".into(),
+            id: seed.to_string(),
+            params_hash: format!("wire-{seed}"),
+        }
+    }
+
+    fn test_semantic_key(seed: usize) -> SemanticKey {
+        SemanticKey {
+            scope: "scope".into(),
+            name: "bash".into(),
+            payload_hash: format!("semantic-{seed}"),
+        }
+    }
+
+    fn test_explicit_key(seed: usize) -> ExplicitKey {
+        ExplicitKey {
+            scope: "scope".into(),
+            name: "bash".into(),
+            key: format!("explicit-{seed}"),
+        }
+    }
+
+    fn test_completion(approximate_bytes: usize) -> std::sync::Arc<StoredCompletion> {
+        std::sync::Arc::new(StoredCompletion {
+            value: success_value("done"),
+            image_path: None,
+            completed_at: tokio::time::Instant::now(),
+            approximate_bytes,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replayed_and_late_results_are_vault_scrubbed() {
+        let secret = "dedupe-test-secret-value-123456789";
+        let redacted = "[vault:SNIPPET_DEDUPE_TEST]";
+        let (mut state, mut calls) = test_mcp_state("tok");
+        state.vault = crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TEST", secret)]);
+        state.sync_wait = std::time::Duration::ZERO;
+        let state = std::sync::Arc::new(state);
+
+        let seed_request = bash_request(1, "cat seed.txt");
+        let seed_pending = mcp_dispatch(state.as_ref(), seed_request.clone()).await;
+        assert!(seed_pending.is_some(), "seed dispatch returned pending");
+        let seed_call = calls.recv().await.expect("seed execution enqueued");
+        seed_call
+            .reply
+            .send(success_value("seed output"))
+            .expect("seed reply channel open");
+        for _ in 0..200 {
+            if state
+                .dedupe
+                .inner
+                .lock()
+                .expect("dedupe lock")
+                .by_wire
+                .values()
+                .any(|operation| operation.completion().is_some())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let seed_replay = mcp_dispatch(state.as_ref(), seed_request.clone())
+            .await
+            .expect("completed seed replayed");
+        assert!(
+            result_texts(&seed_replay)
+                .iter()
+                .any(|text| text.contains("seed output")),
+            "seed completion is retained: {seed_replay}"
+        );
+
+        let secret_request = bash_request(2, "cat vault.txt");
+        let secret_pending = mcp_dispatch(state.as_ref(), secret_request.clone()).await;
+        assert!(secret_pending.is_some(), "secret dispatch returned pending");
+        let secret_call = calls.recv().await.expect("secret execution enqueued");
+        secret_call
+            .reply
+            .send(success_value(&format!("prefix {secret} suffix")))
+            .expect("secret reply channel open");
+        for _ in 0..200 {
+            let completed = state
+                .dedupe
+                .inner
+                .lock()
+                .expect("dedupe lock")
+                .by_wire
+                .values()
+                .filter(|operation| operation.completion().is_some())
+                .count();
+            if completed == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let carrier = mcp_dispatch(state.as_ref(), seed_request)
+            .await
+            .expect("seed replay carries queued late results");
+        let carrier_text = result_texts(&carrier).join("\n");
+        assert!(
+            carrier_text.contains("<late_tool_result name=\"bash\">"),
+            "seed replay carries the timed-out secret result: {carrier}"
+        );
+        assert!(
+            !carrier_text.contains(secret),
+            "late delivery must not expose the vault value: {carrier_text}"
+        );
+        assert!(
+            carrier_text.contains(redacted),
+            "late delivery uses the vault redaction: {carrier_text}"
+        );
+
+        let secret_replay = mcp_dispatch(state.as_ref(), secret_request)
+            .await
+            .expect("secret exact wire replay returned");
+        let replay_text = result_texts(&secret_replay).join("\n");
+        assert!(
+            !replay_text.contains(secret),
+            "stored replay must not expose the vault value: {replay_text}"
+        );
+        assert!(
+            replay_text.contains(redacted),
+            "stored replay uses the vault redaction: {replay_text}"
+        );
+        assert_eq!(
+            replay_text.matches("<late_tool_result").count(),
+            0,
+            "a late result already drained onto another response is not duplicated: {replay_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_idempotency_key_replays_and_conflicts_on_payload_mismatch() {
+        let (state, mut calls) = test_mcp_state("tok");
+        let state = std::sync::Arc::new(state);
+        let first = idempotent_bash_request(1, "cat Cargo.toml", "client-op-1");
+        let first_reply =
+            dispatch_and_complete(state.clone(), &mut calls, first, "first output").await;
+        assert_eq!(first_reply["id"], 1);
+
+        let replay = mcp_dispatch(
+            state.as_ref(),
+            idempotent_bash_request(2, "cat Cargo.toml", "client-op-1"),
+        )
+        .await
+        .expect("explicit replay returned a response");
+        assert!(
+            calls.try_recv().is_err(),
+            "explicit same-payload retry must not execute again"
+        );
+        assert_eq!(replay["id"], 2);
+        assert!(
+            result_texts(&replay)
+                .iter()
+                .any(|text| text.contains("first output")),
+            "replay carries the original result: {replay}"
+        );
+        assert_eq!(
+            replay.pointer("/result/_meta/dedupe/role").and_then(Value::as_str),
+            Some("explicit_replay")
+        );
+
+        let conflict = mcp_dispatch(
+            state.as_ref(),
+            idempotent_bash_request(3, "cat Cargo.lock", "client-op-1"),
+        )
+        .await
+        .expect("explicit conflict returned a response");
+        assert!(
+            calls.try_recv().is_err(),
+            "explicit payload mismatch must not execute"
+        );
+        assert_eq!(conflict["id"], 3);
+        assert_eq!(conflict.pointer("/error/code").and_then(Value::as_i64), Some(-32000));
+        assert_eq!(
+            conflict
+                .pointer("/error/data/dedupe/role")
+                .and_then(Value::as_str),
+            Some("explicit_conflict")
+        );
+    }
+
+    #[tokio::test]
+    async fn input_responses_and_request_state_do_not_collapse_in_flight_operations() {
+        let (state, mut calls) = test_mcp_state("tok");
+        let state = std::sync::Arc::new(state);
+        let mut handles = Vec::new();
+        for (id, field, value) in [
+            (1, "inputResponses", json!({"answer": "one"})),
+            (2, "inputResponses", json!({"answer": "two"})),
+            (3, "requestState", json!({"step": 1})),
+            (4, "requestState", json!({"step": 2})),
+        ] {
+            let mut request = bash_request(id, "sleep 999");
+            request["params"][field] = value;
+            let st = state.clone();
+            handles.push(tokio::spawn(async move { mcp_dispatch(&st, request).await }));
+        }
+        let mut executions = Vec::new();
+        for _ in 0..4 {
+            executions.push(
+                tokio::time::timeout(std::time::Duration::from_secs(2), calls.recv())
+                    .await
+                    .expect("distinct request state admitted its own execution")
+                    .expect("execution channel open"),
+            );
+        }
+        assert!(
+            calls.try_recv().is_err(),
+            "exactly four distinct request-state operations should execute"
+        );
+        for call in executions {
+            call.reply
+                .send(success_value("done"))
+                .expect("execution reply channel open");
+        }
+        for handle in handles {
+            handle.await.expect("dispatch joined");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_retention_is_capped_without_evicting_in_flight_records() {
+        let mut inner = DedupeInner::default();
+        let in_flight_wire = test_wire_key(0);
+        let in_flight_semantic = test_semantic_key(0);
+        let (in_flight, role) = inner
+            .admit(
+                in_flight_wire.clone(),
+                in_flight_semantic.clone(),
+                None,
+                "bash".into(),
+                ToolEffectRisk::LocalEffect,
+                std::time::Duration::from_secs(200),
+                None,
+            )
+            .expect("in-flight admission succeeds");
+        assert_eq!(role, DedupeRole::Leader);
+
+        for seed in 1..=(MAX_REPLAY_RECORDS + 20) {
+            let (operation, role) = inner
+                .admit(
+                    test_wire_key(seed),
+                    test_semantic_key(seed),
+                    None,
+                    "bash".into(),
+                    ToolEffectRisk::LocalEffect,
+                    std::time::Duration::from_secs(200),
+                    None,
+                )
+                .expect("completed operation admission succeeds");
+            assert_eq!(role, DedupeRole::Leader);
+            inner.mark_completed(&operation, test_completion(1));
+        }
+
+        assert!(inner.by_wire.contains_key(&in_flight_wire));
+        assert!(inner.in_flight.contains_key(&in_flight_semantic));
+        assert!(in_flight.completion().is_none());
+        let completed_ids: std::collections::HashSet<u64> = inner
+            .by_wire
+            .values()
+            .filter(|operation| operation.completion().is_some())
+            .map(|operation| operation.id)
+            .collect();
+        assert!(
+            completed_ids.len() <= MAX_REPLAY_RECORDS,
+            "completed replay records are capped: {}",
+            completed_ids.len()
+        );
+        assert!(!completed_ids.contains(&in_flight.id));
+    }
+
+    #[tokio::test]
+    async fn evicted_high_risk_completion_fails_closed_instead_of_rerunning() {
+        let mut inner = DedupeInner::default();
+        let semantic = test_semantic_key(40);
+        let (operation, role) = inner
+            .admit(
+                test_wire_key(40),
+                semantic.clone(),
+                None,
+                "bash".into(),
+                ToolEffectRisk::HighRisk,
+                std::time::Duration::from_secs(200),
+                None,
+            )
+            .expect("high-risk admission succeeds");
+        assert_eq!(role, DedupeRole::Leader);
+        inner.mark_completed(&operation, test_completion(MAX_REPLAY_COMPLETION_BYTES + 1));
+        let record = inner
+            .protected
+            .get(&semantic)
+            .expect("high-risk protection survives outcome eviction");
+        assert!(record.operation.is_none());
+
+        let rejection = inner.admit(
+            test_wire_key(41),
+            semantic,
+            None,
+            "bash".into(),
+            ToolEffectRisk::HighRisk,
+            std::time::Duration::from_secs(200),
+            None,
+        );
+        assert!(matches!(
+            rejection,
+            Err(DedupeRejection::ProtectedOutcomeUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn evicted_explicit_completion_fails_closed_and_conflicts_without_rerun() {
+        let mut inner = DedupeInner::default();
+        let explicit_key = test_explicit_key(50);
+        let payload = "payload-a".to_string();
+        let (operation, role) = inner
+            .admit(
+                test_wire_key(50),
+                test_semantic_key(50),
+                Some((explicit_key.clone(), payload.clone())),
+                "bash".into(),
+                ToolEffectRisk::LocalEffect,
+                std::time::Duration::from_secs(200),
+                None,
+            )
+            .expect("explicit admission succeeds");
+        assert_eq!(role, DedupeRole::Leader);
+        inner.mark_completed(&operation, test_completion(MAX_REPLAY_COMPLETION_BYTES + 1));
+        let record = inner
+            .explicit
+            .get(&explicit_key)
+            .expect("explicit memory survives outcome eviction");
+        assert!(record.operation.is_none());
+
+        let same_payload = inner.admit(
+            test_wire_key(51),
+            test_semantic_key(50),
+            Some((explicit_key.clone(), payload)),
+            "bash".into(),
+            ToolEffectRisk::LocalEffect,
+            std::time::Duration::from_secs(200),
+            None,
+        );
+        assert!(matches!(
+            same_payload,
+            Err(DedupeRejection::ExplicitOutcomeUnavailable)
+        ));
+        let different_payload = inner.admit(
+            test_wire_key(52),
+            test_semantic_key(51),
+            Some((explicit_key, "payload-b".to_string())),
+            "bash".into(),
+            ToolEffectRisk::LocalEffect,
+            std::time::Duration::from_secs(200),
+            None,
+        );
+        assert!(matches!(
+            different_payload,
+            Err(DedupeRejection::ExplicitConflict)
+        ));
+        assert!(
+            inner.by_wire.is_empty(),
+            "explicit outcome failures must not insert new operations"
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_outcome_unavailable_returns_an_error_without_execution() {
+        let (state, mut calls) = test_mcp_state("tok");
+        let request = bash_request(1, "git push origin main");
+        let params = request.get("params").cloned().expect("params");
+        let arguments = params.get("arguments").cloned().expect("arguments");
+        let semantic = semantic_key(&state.token, "bash", &params, &arguments);
+        state.dedupe.inner.lock().expect("dedupe lock").protected.insert(
+            semantic,
+            ProtectedRecord {
+                operation: None,
+                operation_id: 999,
+                expires_at: tokio::time::Instant::now() + HIGH_RISK_REPLAY_TTL,
+            },
+        );
+
+        let reply = mcp_dispatch(&state, request)
+            .await
+            .expect("protection returned a response");
+        assert!(calls.try_recv().is_err(), "protected duplicate did not execute");
+        assert_eq!(reply.pointer("/error/code").and_then(Value::as_i64), Some(-32000));
+        assert_eq!(
+            reply
+                .pointer("/error/data/dedupe/role")
+                .and_then(Value::as_str),
+            Some("protected_outcome_unavailable")
+        );
+    }
+
     #[test]
     fn effect_risk_marks_reads_local_writes_and_irreversible_or_external_effects() {
         assert_eq!(bash_effect_risk("cat README.md"), ToolEffectRisk::ReadOnly);
@@ -7233,8 +8014,17 @@ mod devinrel_tests {
             bash_effect_risk("printf hi > local.tmp"),
             ToolEffectRisk::LocalEffect
         );
+        assert_eq!(
+            bash_effect_risk("sh -c 'printf opaque'"),
+            ToolEffectRisk::LocalEffect,
+            "opaque ordinary shell stays local-effect; false negatives are accepted in v1"
+        );
+        assert_eq!(bash_effect_risk("gh pr list"), ToolEffectRisk::ReadOnly);
+        assert_eq!(bash_effect_risk("gh api user"), ToolEffectRisk::ReadOnly);
         for command in [
             "git push origin main",
+            "gh pr merge 374 --squash",
+            "gh api repos/intellinesia/snippet/dispatches -X POST",
             "rm -rf build",
             "git reset --hard HEAD",
             "curl -X POST https://example.invalid/hook",
@@ -7258,6 +8048,61 @@ mod devinrel_tests {
         assert_eq!(
             effect_risk("change_files", &json!({})),
             ToolEffectRisk::LocalEffect
+        );
+        for (name, args) in [
+            ("tasks", json!({"action": "list"})),
+            ("tasks", json!({"action": "inspect"})),
+            ("tasks", json!({"action": "ledger"})),
+            ("sessions", json!({"action": "state"})),
+            ("sessions", json!({"action": "clean_up", "op": "list"})),
+            ("message", json!({"action": "questions"})),
+            ("calls", json!({"action": "list"})),
+            ("calls", json!({"action": "mode"})),
+            ("event", json!({"action": "list"})),
+            ("loose", json!({"action": "list"})),
+            ("desk", json!({"action": "guide"})),
+            ("desk", json!({"action": "parallelism"})),
+            ("canvas", json!({"action": "read"})),
+            ("canvas", json!({"action": "list"})),
+            ("canvas", json!({"action": "thumbnail"})),
+            ("canvas", json!({"action": "pins", "op": "list"})),
+            ("task", json!({"action": "checklist", "op": "read"})),
+            ("message", json!({"action": "group", "op": "list"})),
+            ("message", json!({"action": "group", "op": "read"})),
+            ("wake", json!({"action": "automation", "op": "show"})),
+            ("read", json!({"action": "board"})),
+            ("web", json!({"action": "search"})),
+            ("skill", json!({"action": "load"})),
+        ] {
+            assert_eq!(
+                effect_risk(name, &args),
+                ToolEffectRisk::ReadOnly,
+                "{name} {args} is read-only"
+            );
+        }
+        assert_eq!(
+            effect_risk("canvas", &json!({"action": "apply"})),
+            ToolEffectRisk::LocalEffect
+        );
+        assert_eq!(
+            effect_risk("calls", &json!({"action": "mode", "mode": "code"})),
+            ToolEffectRisk::LocalEffect
+        );
+        assert_eq!(
+            effect_risk("tasks", &json!({"action": "create"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("message", &json!({"action": "group", "op": "post"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("wake", &json!({"action": "automation", "op": "set"})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
+            effect_risk("sessions", &json!({"action": "clean_up", "op": "delete"})),
+            ToolEffectRisk::HighRisk
         );
         assert_eq!(
             effect_risk("never_seen_tool", &json!({})),
@@ -7348,6 +8193,11 @@ mod devinrel_tests {
             shared, 6,
             "one leader and six shared duplicates: {replies:?}"
         );
+        assert_eq!(
+            state.served.lock().expect("served lock")["bash"].len(),
+            7,
+            "each distinct logical semantic duplicate gets its own served entry"
+        );
     }
 
     #[tokio::test]
@@ -7412,6 +8262,11 @@ mod devinrel_tests {
             "the exact wire replay must not execute again"
         );
         assert_eq!(
+            state.served.lock().expect("served lock")["bash"].len(),
+            1,
+            "exact wire replay does not leave a stale extra served entry"
+        );
+        assert_eq!(
             result_texts(&first).first(),
             result_texts(&second).first(),
             "wire replay preserves the original result text"
@@ -7468,6 +8323,49 @@ mod devinrel_tests {
                 "ordinary fresh execution is not annotated as a replay: {second}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn completed_read_only_surface_semantic_retry_executes_again() {
+        let (mut state, mut calls) = test_mcp_state("tok");
+        state.tools.push(NativeToolDefinition {
+            name: "tasks".into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        let state = std::sync::Arc::new(state);
+        let arguments = json!({"action": "list"});
+        let first = dispatch_and_complete(
+            state.clone(),
+            &mut calls,
+            tool_request(1, "tasks", arguments.clone()),
+            "first task list",
+        )
+        .await;
+        assert!(
+            result_texts(&first)
+                .first()
+                .is_some_and(|text| text.contains("first task list")),
+            "{first}"
+        );
+
+        let second = dispatch_and_complete(
+            state.clone(),
+            &mut calls,
+            tool_request(2, "tasks", arguments),
+            "second task list",
+        )
+        .await;
+        assert!(
+            result_texts(&second)
+                .first()
+                .is_some_and(|text| text.contains("second task list")),
+            "a completed read-only surface call must run again: {second}"
+        );
+        assert!(
+            second.pointer("/result/_meta/dedupe").is_none(),
+            "read-only surface reruns are not replayed: {second}"
+        );
     }
 
     #[tokio::test]
@@ -7571,6 +8469,48 @@ mod devinrel_tests {
                 .first()
                 .is_some_and(|text| text.contains("batch output")),
             "{items:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_numeric_id_with_different_params_is_not_semantically_deduped() {
+        let (state, mut calls) = test_mcp_state("tok");
+        let state = std::sync::Arc::new(state);
+        let st = state.clone();
+        let first = tokio::spawn(async move {
+            mcp_dispatch(&st, bash_request(1, "sleep 999")).await
+        });
+        let first_call = calls.recv().await.expect("first request executed");
+        let st = state.clone();
+        let second = tokio::spawn(async move {
+            mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await
+        });
+        let second_call = tokio::time::timeout(std::time::Duration::from_secs(2), calls.recv())
+            .await
+            .expect("same id with different params executes independently")
+            .expect("second execution channel open");
+        assert_eq!(second_call.arguments["command"], "cat Cargo.toml");
+        first_call
+            .reply
+            .send(success_value("first output"))
+            .expect("first reply channel open");
+        second_call
+            .reply
+            .send(success_value("second output"))
+            .expect("second reply channel open");
+        let first_reply = first.await.expect("first joined").expect("first replied");
+        let second_reply = second.await.expect("second joined").expect("second replied");
+        assert!(
+            result_texts(&first_reply)
+                .first()
+                .is_some_and(|text| text.contains("first output")),
+            "{first_reply}"
+        );
+        assert!(
+            result_texts(&second_reply)
+                .first()
+                .is_some_and(|text| text.contains("second output")),
+            "{second_reply}"
         );
     }
 
