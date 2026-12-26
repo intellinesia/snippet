@@ -1138,8 +1138,9 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
             .and_then(Value::as_str)
             .map(bash_effect_risk)
             .unwrap_or(ToolEffectRisk::LocalEffect),
-        "change_files" | "canvas_apply" | "canvas_create" | "session_wait" | "update_plan"
-        | "message_parent" => ToolEffectRisk::LocalEffect,
+        "change_files" | "canvas_apply" | "canvas_create" | "session_wait" | "update_plan" => {
+            ToolEffectRisk::LocalEffect
+        }
         "canvas_read"
         | "canvas_thumbnail"
         | "canvas_list"
@@ -1205,7 +1206,7 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
                 ToolEffectRisk::HighRisk
             }
         }
-        "automated_wakes" => {
+        "automated_wakes" | "wake_schedule" => {
             if tool_action(arguments) == Some("show") {
                 ToolEffectRisk::ReadOnly
             } else {
@@ -1823,7 +1824,7 @@ struct McpState {
     served: ServedResults,
     late: LateResults,
     dedupe: DedupeStore,
-    vault: std::sync::Arc<crate::vault::Vault>,
+    vault: std::sync::Arc<dyn Fn() -> crate::vault::Vault + Send + Sync>,
     images: bool,
     sync_wait: std::time::Duration,
 }
@@ -2593,7 +2594,8 @@ fn consume_completion(state: &McpState, operation: &DedupeOperation) {
 }
 
 fn complete_operation(state: &McpState, operation: &std::sync::Arc<DedupeOperation>, value: Value) {
-    let completion = std::sync::Arc::new(stored_completion_with_vault(value, &state.vault));
+    let vault = (state.vault)();
+    let completion = std::sync::Arc::new(stored_completion_with_vault(value, &vault));
     let needs_late = operation
         .meta
         .lock()
@@ -3044,7 +3046,7 @@ async fn start_mcp_server(
         served,
         late: Default::default(),
         dedupe: Default::default(),
-        vault: std::sync::Arc::new(crate::vault::Vault::load()),
+        vault: std::sync::Arc::new(crate::vault::Vault::load),
         images,
         sync_wait,
     };
@@ -7412,7 +7414,7 @@ mod devinrel_tests {
                 served: Default::default(),
                 late: Default::default(),
                 dedupe: Default::default(),
-                vault: Default::default(),
+                vault: std::sync::Arc::new(crate::vault::Vault::default),
                 images: false,
                 sync_wait: CliKind::ClaudeCode.sync_wait(),
             },
@@ -7646,10 +7648,8 @@ mod devinrel_tests {
         let secret = "dedupe-test-secret-value-123456789";
         let redacted = "[vault:SNIPPET_DEDUPE_TEST]";
         let (mut state, mut calls) = test_mcp_state("tok");
-        state.vault = std::sync::Arc::new(crate::vault::Vault::test_with_secrets(&[(
-            "SNIPPET_DEDUPE_TEST",
-            secret,
-        )]));
+        let vault = crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TEST", secret)]);
+        state.vault = std::sync::Arc::new(move || vault.clone());
         state.sync_wait = std::time::Duration::ZERO;
         let state = std::sync::Arc::new(state);
 
@@ -7743,6 +7743,48 @@ mod devinrel_tests {
             0,
             "a late result already drained onto another response is not duplicated: {replay_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn completion_scrubbing_uses_current_vault_state() {
+        let secret_one = "first-rotated-dedupe-secret-123456789";
+        let secret_two = "second-rotated-dedupe-secret-123456789";
+        let (mut state, mut calls) = test_mcp_state("tok");
+        let vault = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_ONE", secret_one)]),
+        ));
+        let vault_provider = vault.clone();
+        state.vault = std::sync::Arc::new(move || {
+            vault_provider
+                .lock()
+                .expect("test vault lock")
+                .clone()
+        });
+        let state = std::sync::Arc::new(state);
+
+        let first = dispatch_and_complete(
+            state.clone(),
+            &mut calls,
+            bash_request(1, "cat one.txt"),
+            &format!("first {secret_one}"),
+        )
+        .await;
+        let first_text = result_texts(&first).join("\n");
+        assert!(!first_text.contains(secret_one), "{first_text}");
+        assert!(first_text.contains("[vault:SNIPPET_DEDUPE_ONE]"), "{first_text}");
+
+        *vault.lock().expect("test vault lock") =
+            crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TWO", secret_two)]);
+        let second = dispatch_and_complete(
+            state.clone(),
+            &mut calls,
+            bash_request(2, "cat two.txt"),
+            &format!("second {secret_two}"),
+        )
+        .await;
+        let second_text = result_texts(&second).join("\n");
+        assert!(!second_text.contains(secret_two), "{second_text}");
+        assert!(second_text.contains("[vault:SNIPPET_DEDUPE_TWO]"), "{second_text}");
     }
 
     #[tokio::test]
@@ -8045,6 +8087,10 @@ mod devinrel_tests {
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
+            effect_risk("message_parent", &json!({"message": "status", "wait": true})),
+            ToolEffectRisk::HighRisk
+        );
+        assert_eq!(
             effect_risk("task", &json!({"action": "ledger"})),
             ToolEffectRisk::ReadOnly
         );
@@ -8073,6 +8119,7 @@ mod devinrel_tests {
             ("message", json!({"action": "group", "op": "list"})),
             ("message", json!({"action": "group", "op": "read"})),
             ("wake", json!({"action": "automation", "op": "show"})),
+            ("wake", json!({"action": "every", "op": "show"})),
             ("read", json!({"action": "board"})),
             ("web", json!({"action": "search"})),
             ("skill", json!({"action": "load"})),
