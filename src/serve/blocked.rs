@@ -339,6 +339,7 @@ mod tests {
                 why: None,
                 question: Some("which?".into()),
                 last_said: None,
+                ..Default::default()
             })
         };
         assert!(blocked_sweep(&store, at(13), asking).is_empty());
