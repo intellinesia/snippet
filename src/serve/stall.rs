@@ -87,13 +87,13 @@ fn active_process_watch(session_id: &str, session: &SessionProbe) -> bool {
     })
 }
 
-fn active_scheduled_wait(
+fn active_scheduled_watch_wait(
     store: &Store,
     session_id: &str,
     session: &SessionProbe,
     now: DateTime<Utc>,
 ) -> bool {
-    if session.status != "idle" {
+    if session.status != "idle" || session.watches.is_empty() {
         return false;
     }
     store
@@ -312,7 +312,7 @@ pub(super) fn sweep(
         if session.as_ref().is_some_and(|s| {
             active_declared_wait(&s.why, now)
                 || active_process_watch(&watched, s)
-                || active_scheduled_wait(store, &watched, s, now)
+                || active_scheduled_watch_wait(store, &watched, s, now)
         }) {
             continue;
         }
@@ -1779,9 +1779,16 @@ mod tests {
     }
 
     #[test]
-    fn a_future_scheduled_wake_bounds_a_dormant_wait() {
+    fn a_future_scheduled_wake_bounds_only_a_file_watch_wait() {
+        let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
-        for id in ["bounded-wake", "expired-wake", "no-wake", "attempted-wake"] {
+        for id in [
+            "bounded-wake",
+            "expired-wake",
+            "wake-only",
+            "watch-only",
+            "attempted-wake",
+        ] {
             running_task(&store, id, 25, None);
         }
         let now = Utc::now();
@@ -1791,6 +1798,7 @@ mod tests {
         for (session, due) in [
             ("s-bounded-wake", future.clone()),
             ("s-expired-wake", past),
+            ("s-wake-only", future.clone()),
             ("s-attempted-wake", future),
         ] {
             store
@@ -1805,15 +1813,28 @@ mod tests {
                 )?)
             })
             .unwrap();
-        let probe = move |_session: &str| {
+        let watched_file = dir.path().join("external.log");
+        std::fs::write(&watched_file, "waiting\n").unwrap();
+        let workspace = dir.path().display().to_string();
+        let probe = move |session: &str| {
+            let watches = if session == "s-wake-only" {
+                Vec::new()
+            } else {
+                vec![file_watch(&watched_file)]
+            };
             Some(SessionProbe {
                 status: "idle".into(),
+                workspace: workspace.clone(),
+                watches,
                 ..Default::default()
             })
         };
         let mut flagged = sweep(&store, now, probe);
         flagged.sort();
-        assert_eq!(flagged, vec!["attempted-wake", "expired-wake", "no-wake"]);
+        assert_eq!(
+            flagged,
+            vec!["attempted-wake", "expired-wake", "wake-only", "watch-only"]
+        );
         assert!(
             store
                 .get_task("bounded-wake")
