@@ -441,7 +441,7 @@ impl CodingHarness {
                                             "watch_id": record.id,
                                             "label": record.label,
                                             "path": record.path,
-                                            "note": "Tailing from the current end of file. Appended text arrives as a <file_watch> message (debounced per burst); ending your turn is how you wait for it.",
+                                            "note": "Tailing from the current end of file. Appended text arrives as a <file_watch> message (debounced per burst); ending your turn is how you wait for it. If this is not the log of one of your background processes, pair it with wake.once as the deadline.",
                                         }
                                     }),
                                     MetaControl::Continue,
