@@ -548,6 +548,7 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(HashMap::new()),
             queue_hidden: std::sync::Mutex::new(HashMap::new()),
             queue_revision: AtomicU64::new(0),
+            drain: crate::serve::DrainControl::default(),
             lead_root: lead_root,
             store,
             coordination_events: tokio::sync::broadcast::channel(32).0,

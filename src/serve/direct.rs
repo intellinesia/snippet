@@ -4128,6 +4128,7 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
+            drain: crate::serve::DrainControl::default(),
             lead_root: tempfile::tempdir().expect("tempdir").keep(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
@@ -4447,6 +4448,7 @@ mod tests {
             state_path: std::path::PathBuf::new(),
             profile: None,
             stream: std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default())),
+            last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
             terms: crate::term::SessionTerms::new(std::env::temp_dir()),
         };
         d.sessions.lock().await.insert(id.to_string(), live);
@@ -5542,6 +5544,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
+                last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );

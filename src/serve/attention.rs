@@ -502,6 +502,7 @@ mod tests {
             seen_nonces: Mutex::new(HashMap::new()),
             queue_hidden: Mutex::new(HashMap::new()),
             queue_revision: AtomicU64::new(0),
+            drain: crate::serve::DrainControl::default(),
             lead_root: tempfile::tempdir().unwrap().keep(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,

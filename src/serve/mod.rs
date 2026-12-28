@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -119,6 +119,10 @@ pub(crate) struct LiveSession {
     /// harness so /attach can push partial answer/thinking without waiting for
     /// the next state write.
     stream: crate::llm::StreamHandle,
+    /// Nanosecond timestamp of the latest admitted input capable of starting
+    /// work. Restart scans compare it with the persisted state's `updated_at`
+    /// so a just-admitted turn cannot hide behind scheduling latency.
+    last_start_admission_ns: AtomicI64,
     /// Interactive human PTYs for this session (not used by the agent bash tool).
     terms: Arc<SessionTerms>,
 }
@@ -147,6 +151,7 @@ pub(crate) fn live_from_handle(
         stream: handle.stream.unwrap_or_else(|| {
             std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default()))
         }),
+        last_start_admission_ns: AtomicI64::new(0),
         terms: SessionTerms::new(cwd),
     }
 }
@@ -209,6 +214,9 @@ pub(crate) struct Daemon {
     /// for every connected client; the harness later persists the real removal.
     queue_hidden: std::sync::Mutex<HashMap<String, Vec<String>>>,
     queue_revision: AtomicU64,
+    /// Deploy/restart admission lease. Acquisition is serialized with
+    /// `sessions` so no work can slip between the drain check and the lease.
+    drain: DrainControl,
     lead_root: PathBuf,
     store: crate::store::Store,
     coordination_events:
@@ -235,6 +243,9 @@ type Shared = Arc<Daemon>;
 #[derive(Debug, PartialEq, Eq)]
 enum DeliveryOutcome {
     Delivered,
+    /// Accepted durably while the daemon drains for restart; the drain-start
+    /// flusher owns exactly one later delivery attempt.
+    Held,
     Stale,
 }
 
@@ -289,7 +300,50 @@ pub(crate) fn wakes_settled(input: &LoopInput) -> bool {
     )
 }
 
+fn input_starts_work(input: &LoopInput) -> bool {
+    matches!(
+        input.inner(),
+        LoopInput::UserMessage(_)
+            | LoopInput::Answer(_)
+            | LoopInput::Queue(_)
+            | LoopInput::SteerQueued(_)
+            | LoopInput::Compact
+            | LoopInput::ContinueLean
+            | LoopInput::Rewind { .. }
+            | LoopInput::SpawnLane(_)
+            | LoopInput::RetryLane { .. }
+    )
+}
+
 impl Daemon {
+    /// Acquire the daemon-wide drain lease while holding the session-admission
+    /// mutex. Callers that check the lease under the same mutex cannot race the
+    /// lease's creation; this ordering is the core final-check race fix.
+    pub(crate) async fn begin_daemon_drain(
+        &self,
+        lease_id: Option<String>,
+        owner: &str,
+        reason: &str,
+        timeout_secs: u64,
+    ) -> Result<DrainLease, String> {
+        let _admission = self.sessions.lock().await;
+        match self.drain.begin(lease_id, owner, reason, timeout_secs)? {
+            DrainBegin::Acquired(lease) => Ok(lease),
+            DrainBegin::Busy(lease) => Err(format!(
+                "drain lease `{}` is already active for `{}`",
+                lease.id, lease.owner
+            )),
+        }
+    }
+
+    pub(crate) fn release_daemon_drain(&self, lease_id: &str) -> bool {
+        self.drain.release(lease_id).unwrap_or(false)
+    }
+
+    pub(crate) fn daemon_draining(&self) -> bool {
+        self.drain.admission_closed()
+    }
+
     fn authed(&self, token: &Option<String>) -> bool {
         token
             .as_deref()
@@ -366,6 +420,13 @@ impl Daemon {
         // database has no state file, and reading the file directly would make
         // every such session unopenable.
         let state = read_session_meta(&sp)?;
+        // Passive opens/websocket attaches must not resurrect a parked session
+        // while the daemon is draining: resurrection is a process start too.
+        // Durable deliveries are already captured before this point and flush
+        // after the restart.
+        if self.daemon_draining() {
+            return None;
+        }
         let folder = PathBuf::from(&state.workspace);
         if state.workspace.is_empty() || !folder.is_dir() {
             return None;
@@ -948,6 +1009,9 @@ impl Daemon {
             w
         };
         let mut sessions = self.sessions.lock().await;
+        if self.daemon_draining() {
+            return Err("daemon is draining; restart request deferred".to_string());
+        }
         if let Some(old) = sessions.remove(session) {
             old.join.abort();
         }
@@ -957,15 +1021,21 @@ impl Daemon {
                 .append_conversation_events(session, &[ev], &now)
                 .map_err(|e| e.to_string())?;
         }
-        // Role-aware restart keeps Lead and agent identities intact.
+        // Role-aware restart keeps Lead and agent identities intact. An argv
+        // initial prompt bypasses the channel send path, so stamp the same
+        // admission epoch the restart scan uses to close the process-start race.
+        let initial_admission_ns = initial
+            .as_ref()
+            .map(|_| crate::serve::maintenance::timestamp_ns(chrono::Utc::now()));
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         if persist && let Some(name) = profile {
             crate::session::write_session_profile_in(&self.store, &sp, name);
         }
-        sessions.insert(
-            session.to_string(),
-            live_from_handle(handle, profile.map(str::to_string)),
-        );
+        let live = live_from_handle(handle, profile.map(str::to_string));
+        if let Some(ns) = initial_admission_ns {
+            live.last_start_admission_ns.store(ns, Ordering::Release);
+        }
+        sessions.insert(session.to_string(), live);
         Ok(())
     }
 
@@ -1004,6 +1074,9 @@ impl Daemon {
     /// A busy session is left alone (returns Busy) so a running turn isn't cut off.
     async fn rebuild_session_model(&self, id: &str) -> RebuildOutcome {
         let mut sessions = self.sessions.lock().await;
+        if self.daemon_draining() {
+            return RebuildOutcome::Busy;
+        }
         let Some(existing) = sessions.get(id) else {
             return RebuildOutcome::Gone;
         };
@@ -1124,18 +1197,34 @@ impl Daemon {
     fn send_delivery_input(
         &self,
         id: &str,
-        channel: &tokio::sync::mpsc::UnboundedSender<LoopInput>,
+        live: &LiveSession,
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
         wake: bool,
     ) -> Result<DeliveryOutcome, String> {
+        let starts_work = input_starts_work(&input);
         let send = || {
             if matches!(input.inner(), LoopInput::Interrupt) {
                 crate::checkpoint::cancel_session(id);
             }
-            channel
-                .send(input)
-                .map_err(|_| format!("session `{id}` closed before input delivery"))
+            // Mark before the send. If the harness is scheduled immediately it
+            // may persist Running before this critical section ends; the scan
+            // must still see the admission as older than that acknowledgement.
+            if starts_work {
+                live.last_start_admission_ns.store(
+                    crate::serve::maintenance::timestamp_ns(chrono::Utc::now()),
+                    Ordering::Release,
+                );
+            }
+            match live.input_tx.send(input) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    if starts_work {
+                        live.last_start_admission_ns.store(0, Ordering::Release);
+                    }
+                    Err(format!("session `{id}` closed before input delivery"))
+                }
+            }
         };
         if let Some(task) = guard {
             let Some(sent) = self
@@ -1160,6 +1249,28 @@ impl Daemon {
         id: &str,
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
+    ) -> Result<DeliveryOutcome, String> {
+        self.deliver_guarded_inner(id, input, guard, false).await
+    }
+
+    /// Replay one already-durable drain row. If another drain starts before the
+    /// replay is admitted, the row must stay pending as-is; enrolling a second
+    /// copy through ordinary drain admission would duplicate the same start.
+    async fn deliver_drain_replay(
+        &self,
+        id: &str,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+    ) -> Result<DeliveryOutcome, String> {
+        self.deliver_guarded_inner(id, input, guard, true).await
+    }
+
+    async fn deliver_guarded_inner(
+        &self,
+        id: &str,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+        drain_replay: bool,
     ) -> Result<DeliveryOutcome, String> {
         if let Some(task) = guard
             && !self
@@ -1212,10 +1323,25 @@ impl Daemon {
         {
             return Ok(DeliveryOutcome::Stale);
         }
+        // This check is intentionally inside the sessions mutex. Drain lease
+        // acquisition takes the same mutex, so a start cannot pass this check
+        // in the gap between the deployer's final idle check and the swap.
+        let target_live = sessions
+            .get(id)
+            .is_some_and(|session| !session.join.is_finished() && !session.input_tx.is_closed());
+        if drain_replay {
+            if self.daemon_draining() {
+                return Ok(DeliveryOutcome::Held);
+            }
+        } else if let Some(outcome) =
+            self.admit_input_for_drain_locked(id, &input, guard, target_live)?
+        {
+            return Ok(outcome);
+        }
         if let Some(s) = sessions.get(id)
             && !s.join.is_finished()
         {
-            return self.send_delivery_input(id, &s.input_tx, input, guard, wake);
+            return self.send_delivery_input(id, s, input, guard, wake);
         }
         // The resident loop isn't alive — e.g. after a daemon restart, before this
         // session has been activated this run. Revive it, then deliver the input.
@@ -1265,13 +1391,22 @@ impl Daemon {
         // an agent's inbox got bash and workspace tools it must never have, and a
         // specialized agent lost its identity. The role is a property of the
         // session, and a delivery is not a reason to change it.
+        let initial_admission_ns = initial
+            .as_ref()
+            .map(|_| crate::serve::maintenance::timestamp_ns(chrono::Utc::now()))
+            .unwrap_or(0);
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         // Control inputs weren't consumed as the first turn — hand them to the
         // freshly-parked loop so it acts on them (idle-arm compaction, goal, etc.).
-        let delivery = handle.input_tx.clone();
-        sessions.insert(id.to_string(), live_from_handle(handle, profile));
+        let live = live_from_handle(handle, profile);
+        if !forward && initial_admission_ns != 0 {
+            live.last_start_admission_ns
+                .store(initial_admission_ns, Ordering::Release);
+        }
+        sessions.insert(id.to_string(), live);
         if forward {
-            return self.send_delivery_input(id, &delivery, input, guard, wake);
+            let live = sessions.get(id).expect("newly revived session is present");
+            return self.send_delivery_input(id, live, input, guard, wake);
         }
         Ok(DeliveryOutcome::Delivered)
     }
@@ -1377,6 +1512,7 @@ pub async fn run_serve(
         seen_nonces: std::sync::Mutex::new(HashMap::new()),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
+        drain: DrainControl::default(),
         lead_root: mc::LeadStore::default_root(None),
         store,
         coordination_events: tokio::sync::broadcast::channel(256).0,
@@ -1480,6 +1616,10 @@ pub async fn run_serve(
     }
     {
         let d = daemon.clone();
+        tokio::spawn(async move { drain_start_flush_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
         tokio::spawn(async move { settle_routes::settle_loop(d).await });
     }
     {
@@ -1498,6 +1638,9 @@ pub async fn run_serve(
     const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_FILE_BYTES / 3 * 4 + 64 * 1024;
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/build", get(build_info))
+        .route("/drain", get(drain_status).post(begin_drain))
+        .route("/drain/release", post(release_drain))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{agent_id}/now", get(agent_now::agent_now))
         .route("/agents/{agent_id}/board", get(agent_board))
@@ -2171,6 +2314,16 @@ async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Resp
 
     let mut sessions = d.sessions.lock().await;
     if !sessions.contains_key(&id) {
+        if d.daemon_draining() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "daemon is draining for restart; new session admission is closed",
+                    "draining": true
+                })),
+            )
+                .into_response();
+        }
         let handle = if resume {
             d.start_role_aware(&cfg, sp.clone(), None).await
         } else {

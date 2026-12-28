@@ -977,6 +977,9 @@ pub(super) async fn open_lead(
     };
     let mut sessions = d.sessions.lock().await;
     let alive = sessions.get(&id).is_some_and(|s| !s.join.is_finished());
+    if !alive && d.daemon_draining() {
+        return Err("daemon is draining; lead start deferred".to_string());
+    }
     if !alive {
         let handle = start_lead_session(
             &cfg,

@@ -32,6 +32,7 @@ pub mod coordination_tools;
 pub mod devin;
 pub mod devin_usage;
 pub mod doctor;
+pub mod drain;
 pub mod envelope;
 pub mod followup_tool;
 pub mod gemini;

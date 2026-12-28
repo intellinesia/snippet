@@ -176,16 +176,20 @@ impl Daemon {
             {
                 return Err("recovery requires an idle or failed work session".into());
             }
+            if self.daemon_draining() {
+                return Err("daemon is draining; recovery start held and retryable".into());
+            }
             if let Some(old) = sessions.remove(session) {
                 old.join.abort();
             }
+            let admission_ns = crate::serve::maintenance::timestamp_ns(chrono::Utc::now());
             let handle = self
                 .start_role_aware(&cfg, sp.clone(), Some(request.clone()))
                 .await;
-            sessions.insert(
-                session.to_owned(),
-                live_from_handle(handle, Some(profile.to_owned())),
-            );
+            let live = live_from_handle(handle, Some(profile.to_owned()));
+            live.last_start_admission_ns
+                .store(admission_ns, std::sync::atomic::Ordering::Release);
+            sessions.insert(session.to_owned(), live);
         }
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

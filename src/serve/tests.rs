@@ -12,6 +12,7 @@ pub(super) fn test_daemon() -> Daemon {
         seen_nonces: std::sync::Mutex::new(HashMap::new()),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
+        drain: DrainControl::default(),
         lead_root: tempfile::tempdir().expect("temporary directory").keep(),
         store: crate::store::Store::open_in_memory().unwrap(),
         coordination_events: tokio::sync::broadcast::channel(256).0,
@@ -390,7 +391,7 @@ async fn desk_limits_follow_assigned_profiles_not_the_global_default() {
     );
 }
 
-fn dummy_live_session(
+pub(super) fn dummy_live_session(
     state_path: PathBuf,
 ) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<LoopInput>) {
     let (input_tx, receiver) = tokio::sync::mpsc::unbounded_channel();

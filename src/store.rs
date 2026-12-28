@@ -179,6 +179,20 @@ impl Store {
         Ok(f(&connection)?)
     }
 
+    /// Connection access for mutations whose validation failure is a domain
+    /// error rather than SQLite's. Keep the critical section short, exactly as
+    /// with `with_connection`.
+    pub(crate) fn with_connection_store<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        f(&connection)
+    }
+
     pub fn with_read_connection<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>,
@@ -350,6 +364,7 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;
     crate::reflection::ensure_schema(connection)?;
+    crate::drain::ensure_schema(connection)?;
     Ok(())
 }
 
