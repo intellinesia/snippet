@@ -41,6 +41,7 @@ pub(super) fn tool_activity_text(name: &str, args: &Value) -> String {
             }
         }
         "view_image" => arg("path").map(|p| format!("Viewing {}", base(p))),
+        "read_output" => arg("handle").map(|h| format!("Reading output {h}")),
         "web_search" => arg("query").map(|q| format!("Searching: {q}")),
         "web_read" => arg("url").map(|u| {
             let host = u

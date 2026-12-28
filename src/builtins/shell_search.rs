@@ -231,68 +231,79 @@ impl Tool for BashTool {
                 return Ok(ToolResult::success(res));
             }
         };
-        let output = std::process::Output {
-            status,
-            stdout: std::fs::read(&out_path).unwrap_or_default(),
-            stderr: std::fs::read(&err_path).unwrap_or_default(),
-        };
         let end_dir = std::fs::read_to_string(&pwd_file)
             .ok()
             .map(|s| std::path::PathBuf::from(s.trim()))
             .filter(|p| p.is_dir());
+
+        let stdout_stats = stream_stats(&out_path)?;
+        let stderr_stats = stream_stats(&err_path)?;
+        let total_lines = stdout_stats.lines + stderr_stats.lines;
+        let total_bytes = stdout_stats.bytes + stderr_stats.bytes;
+
+        const MAX_BASH_BYTES: usize = 512 * 1024;
+        let byte_budget = args.max_bytes.clamp(4000, MAX_BASH_BYTES);
+        let stderr_budget = stderr_stats.bytes.min((byte_budget / 4) as u64) as usize;
+        let stdout_budget = byte_budget.saturating_sub(stderr_budget);
+        let line_ceiling = args.max_lines.unwrap_or(400).max(1) as u64;
+        let stdout_would_truncate =
+            stdout_stats.lines > line_ceiling || stdout_stats.bytes > stdout_budget as u64;
+        let stderr_would_truncate =
+            stderr_stats.lines > line_ceiling || stderr_stats.bytes > stderr_budget as u64;
+        let should_save = stdout_would_truncate || stderr_would_truncate;
+
+        let exit_code = status.code();
+        let mut saved_output = None;
+        let mut output_save_error = None;
+        if should_save {
+            match crate::output_handles::store_shell_output(
+                ctx.workspace_root(),
+                crate::output_handles::access_scopes(ctx),
+                label,
+                &args.command,
+                exit_code,
+                status.success(),
+                &out_path,
+                &err_path,
+                stdout_stats.lines,
+                stderr_stats.lines,
+            ) {
+                Ok(saved) => saved_output = Some(saved),
+                Err(error) => output_save_error = Some(error.to_string()),
+            }
+        }
+
+        let log_ref = saved_output
+            .as_ref()
+            .map(|saved| saved.relative_path.as_str());
+        let stdout_preview = preview_stream(
+            &out_path,
+            stdout_stats,
+            args.max_lines,
+            stdout_budget,
+            log_ref,
+        )?;
+        let stderr_preview = preview_stream(
+            &err_path,
+            stderr_stats,
+            args.max_lines,
+            stderr_budget,
+            log_ref,
+        )?;
+        let is_truncated = stdout_preview.truncated || stderr_preview.truncated;
+        // The immutable object has either been fully written or honestly reported as
+        // failed at this point; temporary capture files are no longer needed.
         drop(capture);
         if let Some(dir) = end_dir.as_ref() {
             ctx.set_current_dir(dir.clone());
         }
 
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-
-        // Always save the full, unabridged execution log to disk
-        let logs_dir = ctx.workspace_root().join(".snippet").join("logs");
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let file_name = format!(
-            "bash_{}_{}.log",
-            chrono::Utc::now().format("%Y%m%dT%H%M%S"),
-            &uuid::Uuid::new_v4().to_string()[..8]
-        );
-        let log_path = logs_dir.join(&file_name);
-        let full_raw = format!(
-            "=== LABEL ===\n{}\n\n=== COMMAND ===\n{}\n\n=== EXIT CODE: {} (success: {}) ===\n\n=== STDOUT ===\n{}\n\n=== STDERR ===\n{}",
-            label.unwrap_or(""),
-            args.command,
-            output.status.code().unwrap_or(-1),
-            output.status.success(),
-            stdout_str,
-            stderr_str,
-        );
-        let _ = std::fs::write(&log_path, &full_raw);
-        let rel_log_path = format!(".snippet/logs/{file_name}");
-
-        let total_stdout_lines = stdout_str.lines().count();
-        let total_stderr_lines = stderr_str.lines().count();
-        let total_lines = total_stdout_lines + total_stderr_lines;
-        let total_bytes = stdout_str.len() + stderr_str.len();
-
-        const MAX_BASH_BYTES: usize = 512 * 1024;
-        let byte_budget = args.max_bytes.clamp(4000, MAX_BASH_BYTES);
-        let stderr_budget = stderr_str.len().min(byte_budget / 4);
-        let (stdout_display, stdout_truncated) = format_output_preview(
-            &stdout_str,
-            args.max_lines,
-            byte_budget - stderr_budget,
-            &rel_log_path,
-        );
-        let (stderr_display, stderr_truncated) =
-            format_output_preview(&stderr_str, args.max_lines, stderr_budget, &rel_log_path);
-        let is_truncated = stdout_truncated || stderr_truncated;
-
         let mut value = json!({
-            "exit_code": output.status.code(),
-            "stdout": stdout_display,
+            "exit_code": exit_code,
+            "stdout": stdout_preview.display,
         });
-        if !stderr_display.trim().is_empty() {
-            value["stderr"] = json!(stderr_display);
+        if !stderr_preview.display.trim().is_empty() {
+            value["stderr"] = json!(stderr_preview.display);
         }
         if let Some(lbl) = label {
             value["label"] = json!(lbl);
@@ -303,12 +314,38 @@ impl Tool for BashTool {
 
         if is_truncated {
             value["truncated"] = json!(true);
-            value["saved_output_path"] = json!(rel_log_path);
             value["total_lines"] = json!(total_lines);
             value["total_bytes"] = json!(total_bytes);
-            value["hint"] = json!(format!(
-                "Output exceeded display limit; full output ({total_lines} lines, {total_bytes} bytes) saved to `{rel_log_path}`. Read the part you need with `sed -n`, `rg`, `head` or `tail`."
-            ));
+            if let Some(saved) = saved_output.as_ref() {
+                let rel_log_path = saved.relative_path.clone();
+                value["saved_output_path"] = json!(rel_log_path);
+                let preview = json!({
+                    "stdout": stream_preview_metadata(&stdout_preview),
+                    "stderr": stream_preview_metadata(&stderr_preview),
+                    "range_note": "ranges and resume_offset are stream-relative bytes already visible in this clipped result",
+                });
+                value["output_handle"] = saved.summary(Some(preview));
+                value["output_save"] = json!({
+                    "status": "saved",
+                    "expires_at": saved.meta.expires_at,
+                    "write_complete": true,
+                });
+                value["hint"] = json!(format!(
+                    "Output exceeded display limit; full output ({total_lines} lines, {total_bytes} bytes) saved to `{rel_log_path}` as immutable output handle `{}` until `{}`. Use `read_output` with that handle, stream `stdout` or `stderr`, `offset` and `max_bytes` for byte ranges without rerunning; existing shell readers can use `sed -n`, `rg`, `head` or `tail` on the compatibility log.",
+                    saved.meta.id, saved.meta.expires_at
+                ));
+            } else {
+                let error = output_save_error
+                    .unwrap_or_else(|| "output did not require retention".to_string());
+                value["output_save"] = json!({
+                    "status": "failed",
+                    "write_complete": false,
+                    "error": error,
+                });
+                value["hint"] = json!(format!(
+                    "Output exceeded display limit ({total_lines} lines, {total_bytes} bytes), but saving the full output failed: {error}. No saved output path or output handle is available; narrow the command output or filters."
+                ));
+            }
         }
 
         Ok(ToolResult::success(value))
@@ -352,67 +389,425 @@ fn agent_env(ctx: &ToolContext) -> Vec<(String, String)> {
 const PATH_PRELUDE: &str =
     "[ -n \"$SNIPPET_BIN_DIR\" ] && export PATH=\"$SNIPPET_BIN_DIR:$PATH\"\n";
 
-fn format_output_preview(
-    text: &str,
+#[derive(Clone, Copy)]
+struct StreamStats {
+    bytes: u64,
+    lines: u64,
+}
+
+struct StreamPreview {
+    display: String,
+    truncated: bool,
+    head_bytes: u64,
+    tail_offset: u64,
+    tail_bytes: u64,
+}
+
+fn stream_stats(path: &std::path::Path) -> std::io::Result<StreamStats> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut bytes = 0u64;
+    let mut newlines = 0u64;
+    let mut last = None;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        bytes = bytes.saturating_add(available.len() as u64);
+        newlines =
+            newlines.saturating_add(available.iter().filter(|byte| **byte == b'\n').count() as u64);
+        last = available.last().copied();
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+    let lines = if bytes == 0 {
+        0
+    } else {
+        newlines + u64::from(last != Some(b'\n'))
+    };
+    Ok(StreamStats { bytes, lines })
+}
+
+fn byte_line_count(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+    newlines + u64::from(bytes.last() != Some(&b'\n'))
+}
+
+fn read_head_lines(
+    path: &std::path::Path,
+    line_count: u64,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::BufRead;
+    if line_count == 0 || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut lines = 0u64;
+    while out.len() < max_bytes {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let remaining = max_bytes - out.len();
+        let scan_len = available.len().min(remaining);
+        let newline = available[..scan_len].iter().position(|byte| *byte == b'\n');
+        let take = newline.map(|pos| pos + 1).unwrap_or(scan_len);
+        out.extend_from_slice(&available[..take]);
+        let had_newline = newline.is_some();
+        reader.consume(take);
+        if had_newline {
+            lines += 1;
+            if lines >= line_count {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_tail_lines(
+    path: &std::path::Path,
+    line_count: u64,
+    max_bytes: usize,
+    stream_bytes: u64,
+) -> std::io::Result<(u64, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if line_count == 0 || max_bytes == 0 || stream_bytes == 0 {
+        return Ok((stream_bytes, Vec::new()));
+    }
+    let start = stream_bytes.saturating_sub(max_bytes as u64);
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((stream_bytes - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let mut offset = start;
+
+    // Keep the last logical lines when enough line boundaries are present in this
+    // bounded tail window. If a single line is larger than the window, the byte tail
+    // is still shown (matching the old size-based clip behavior).
+    let mut starts = vec![0usize];
+    for (index, byte) in buf.iter().enumerate() {
+        if *byte == b'\n' && index + 1 < buf.len() {
+            starts.push(index + 1);
+        }
+    }
+    if starts.len() as u64 > line_count {
+        let skip = starts[starts.len() - line_count as usize];
+        buf = buf.split_off(skip);
+        offset = offset.saturating_add(skip as u64);
+    }
+    Ok((offset, buf))
+}
+
+fn preview_stream(
+    path: &std::path::Path,
+    stats: StreamStats,
     max_lines: Option<usize>,
     max_bytes: usize,
-    log_ref: &str,
-) -> (String, bool) {
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
-    let total_bytes = text.len();
-
-    let line_ceiling = max_lines.unwrap_or(400);
-    if total_lines <= line_ceiling && total_bytes <= max_bytes {
-        return (text.to_string(), false);
+    log_ref: Option<&str>,
+) -> std::io::Result<StreamPreview> {
+    let line_ceiling = max_lines.unwrap_or(400).max(1);
+    if stats.lines <= line_ceiling as u64 && stats.bytes <= max_bytes as u64 {
+        let bytes = read_head_lines(path, stats.lines, max_bytes)?;
+        if bytes.len() as u64 == stats.bytes {
+            return Ok(StreamPreview {
+                display: String::from_utf8_lossy(&bytes).into_owned(),
+                truncated: false,
+                head_bytes: stats.bytes,
+                tail_offset: stats.bytes,
+                tail_bytes: 0,
+            });
+        }
     }
 
-    // Keep head and tail lines so start of command and ending errors are both visible
-    let half = (line_ceiling / 2).max(10);
-    let head_count = half.min(total_lines);
-    let tail_count = half.min(total_lines.saturating_sub(head_count));
-    let omitted = total_lines.saturating_sub(head_count + tail_count);
-
-    let head = &lines[..head_count];
-    let tail = &lines[total_lines.saturating_sub(tail_count)..];
+    // Keep head and tail lines so the start of the command and ending errors are both visible.
+    let half = (line_ceiling / 2).max(10) as u64;
+    let head_count = half.min(stats.lines);
+    let tail_count = half.min(stats.lines.saturating_sub(head_count));
     let half_bytes = (max_bytes / 2).max(1);
-    let head_text = clip_head(&head.join("\n"), half_bytes);
-    let tail_text = clip_tail(&tail.join("\n"), half_bytes);
+    let head = read_head_lines(path, head_count, half_bytes)?;
+    let (tail_offset, tail) = read_tail_lines(path, tail_count, half_bytes, stats.bytes)?;
+    let shown_lines = byte_line_count(&head).saturating_add(byte_line_count(&tail));
+    let omitted = stats.lines.saturating_sub(shown_lines);
 
-    let mut result = String::new();
-    result.push_str(&head_text);
-    if omitted > 0 {
-        result.push_str(&format!(
-            "\n\n… <truncated {omitted} lines; full output ({total_lines} lines, {total_bytes} bytes) saved to {log_ref}> …\n\n"
-        ));
-    } else {
-        result.push_str(&format!(
-            "\n\n… <truncated to size limit; full output saved to {log_ref}> …\n\n"
-        ));
-    }
-    result.push_str(&tail_text);
-
-    (result, true)
+    let marker = match (omitted > 0, log_ref) {
+        (true, Some(log_ref)) => format!(
+            "\n\n… <truncated {omitted} lines; full output ({} lines, {} bytes) saved to {log_ref}> …\n\n",
+            stats.lines, stats.bytes
+        ),
+        (true, None) => format!(
+            "\n\n… <truncated {omitted} lines; full output ({} lines, {} bytes) unavailable> …\n\n",
+            stats.lines, stats.bytes
+        ),
+        (false, Some(log_ref)) => {
+            format!("\n\n… <truncated to size limit; full output saved to {log_ref}> …\n\n")
+        }
+        (false, None) => {
+            "\n\n… <truncated to size limit; full output unavailable> …\n\n".to_string()
+        }
+    };
+    let mut raw = Vec::with_capacity(head.len() + marker.len() + tail.len());
+    raw.extend_from_slice(&head);
+    raw.extend_from_slice(marker.as_bytes());
+    raw.extend_from_slice(&tail);
+    Ok(StreamPreview {
+        display: String::from_utf8_lossy(&raw).into_owned(),
+        truncated: true,
+        head_bytes: head.len() as u64,
+        tail_offset,
+        tail_bytes: tail.len() as u64,
+    })
 }
 
-fn clip_head(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
+fn stream_preview_metadata(preview: &StreamPreview) -> Value {
+    let mut ranges = Vec::new();
+    if preview.head_bytes > 0 {
+        ranges.push(json!({
+            "offset": 0,
+            "byte_length": preview.head_bytes,
+        }));
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    if preview.tail_bytes > 0 {
+        ranges.push(json!({
+            "offset": preview.tail_offset,
+            "byte_length": preview.tail_bytes,
+        }));
     }
-    format!("{}…", &text[..end])
+    json!({
+        "truncated": preview.truncated,
+        "ranges": ranges,
+        "resume_offset": preview.head_bytes,
+    })
 }
 
-fn clip_tail(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::ReadOutputTool;
+
+    fn find_after(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+        haystack
+            .get(start..)?
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|pos| start + pos)
     }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
+
+    #[tokio::test]
+    async fn large_mixed_utf8_output_gets_handle_and_middle_range_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path()).unwrap();
+        let command = r#"i=0
+while [ $i -lt 700 ]; do
+  if [ $i -eq 350 ]; then printf 'stdout-MIDDLE-SENTINEL-é🙂\n'; fi
+  printf 'stdout-%03d-é🙂-xxxxxxxxxxxxxxxx\n' "$i"
+  printf 'stderr-%03d-é🙂-xxxxxxxxxxxxxxxx\n' "$i" >&2
+  i=$((i+1))
+done"#;
+        let result = BashTool
+            .execute(
+                &ctx,
+                json!({"command": command, "label": "mixed large output", "max_bytes": 12000, "max_lines": 50}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.value["status"], "success", "{}", result.value);
+        let data = &result.value["data"];
+        assert_eq!(data["truncated"], true);
+        assert!(data["stdout"].as_str().unwrap().contains("<truncated"));
+        assert!(data.get("stderr").is_some(), "{data}");
+        let saved_rel = data["saved_output_path"].as_str().unwrap();
+        let object = std::fs::read(dir.path().join(saved_rel)).unwrap();
+        let handle = data["output_handle"].clone();
+        let handle_id = handle["id"].as_str().unwrap().to_string();
+        assert!(handle_id.starts_with("out_"));
+        assert_eq!(handle["save_status"], "saved");
+        assert!(handle["expires_at"].as_str().unwrap().len() > 10);
+        let streams = handle["streams"].as_array().unwrap();
+        let stdout_meta = streams
+            .iter()
+            .find(|stream| stream["name"] == "stdout")
+            .unwrap();
+        let stderr_meta = streams
+            .iter()
+            .find(|stream| stream["name"] == "stderr")
+            .unwrap();
+        assert!(stdout_meta["byte_length"].as_u64().unwrap() > 12_000);
+        assert!(stderr_meta["byte_length"].as_u64().unwrap() > 1_000);
+        assert!(
+            handle["preview"]["stdout"]["ranges"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2,
+            "{handle}"
+        );
+
+        let meta_text = std::fs::read_to_string(
+            dir.path()
+                .join(".snippet/scratch/output")
+                .join(&handle_id)
+                .join("meta.json"),
+        )
+        .unwrap();
+        let meta: Value = serde_json::from_str(&meta_text).unwrap();
+        let stdout_object_offset =
+            meta["streams"]["stdout"]["object_offset"].as_u64().unwrap() as usize;
+        let needle = "stdout-MIDDLE-SENTINEL-é🙂\n".as_bytes();
+        let object_pos = find_after(&object, needle, stdout_object_offset).unwrap();
+        let stream_pos = object_pos - stdout_object_offset;
+        let range_offset = stream_pos.saturating_sub(12) as u64;
+
+        let read = ReadOutputTool
+            .execute(
+                &ctx,
+                json!({
+                    "handle": handle_id,
+                    "stream": "stdout",
+                    "offset": range_offset,
+                    "max_bytes": 160,
+                    "encoding": "base64",
+                }),
+            )
+            .await
+            .unwrap();
+        let read_data = &read.value["data"];
+        assert_eq!(read_data["offset"], range_offset);
+        assert_eq!(read_data["stream"], "stdout");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(read_data["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            bytes.windows(needle.len()).any(|window| window == needle),
+            "middle sentinel missing from range: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let object_start = stdout_object_offset + range_offset as usize;
+        assert_eq!(
+            bytes,
+            object[object_start..object_start + bytes.len()].to_vec(),
+            "range bytes must exactly match the immutable object"
+        );
+
+        let stderr_read = ReadOutputTool
+            .execute(
+                &ctx,
+                json!({
+                    "handle": handle_id,
+                    "stream": "stderr",
+                    "offset": 0,
+                    "max_bytes": 48,
+                    "encoding": "base64",
+                }),
+            )
+            .await
+            .unwrap();
+        let stderr_bytes = base64::engine::general_purpose::STANDARD
+            .decode(stderr_read.value["data"]["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            stderr_bytes.starts_with(b"stderr-000"),
+            "unexpected stderr prefix: {}",
+            String::from_utf8_lossy(&stderr_bytes)
+        );
     }
-    format!("…{}", &text[start..])
+
+    #[tokio::test]
+    async fn failed_output_object_write_is_not_advertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path()).unwrap();
+        let command = r#"mkdir -p .snippet/scratch
+rm -rf .snippet/scratch/output
+printf blocked > .snippet/scratch/output
+i=0
+while [ $i -lt 240 ]; do
+  printf 'line-%03d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"
+  i=$((i+1))
+done"#;
+        let result = BashTool
+            .execute(&ctx, json!({"command": command, "max_bytes": 4000}))
+            .await
+            .unwrap();
+        let data = &result.value["data"];
+        assert_eq!(data["exit_code"], 0);
+        assert_eq!(data["truncated"], true);
+        assert!(data.get("saved_output_path").is_none(), "{data}");
+        assert!(data.get("output_handle").is_none(), "{data}");
+        assert_eq!(data["output_save"]["status"], "failed");
+        assert_eq!(data["output_save"]["write_complete"], false);
+        let hint = data["hint"].as_str().unwrap();
+        assert!(hint.contains("saving the full output failed"), "{hint}");
+        assert!(!hint.contains("saved to `"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn clipped_output_gets_ranges_while_boundary_output_stays_unretained() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path()).unwrap();
+        let clipped = BashTool
+            .execute(
+                &ctx,
+                json!({
+                    "command": "i=0; while [ $i -lt 30 ]; do echo line-$i; i=$((i+1)); done",
+                    "max_lines": 6,
+                    "max_bytes": 20000,
+                }),
+            )
+            .await
+            .unwrap();
+        let data = &clipped.value["data"];
+        assert_eq!(data["truncated"], true);
+        assert!(data.get("output_handle").is_some(), "{data}");
+        assert!(
+            data["output_handle"]["preview"]["stdout"]["ranges"][0]["offset"]
+                .as_u64()
+                .unwrap()
+                == 0
+        );
+
+        let boundary = BashTool
+            .execute(
+                &ctx,
+                json!({"command": "printf 'abc'", "max_lines": 6, "max_bytes": 20000}),
+            )
+            .await
+            .unwrap();
+        let small = &boundary.value["data"];
+        assert_eq!(small["stdout"], "abc");
+        assert!(small.get("truncated").is_none(), "{small}");
+        assert!(small.get("output_handle").is_none(), "{small}");
+        assert!(small.get("saved_output_path").is_none(), "{small}");
+
+        let exact = BashTool
+            .execute(
+                &ctx,
+                json!({"command": "head -c 4000 /dev/zero | tr '\\0' 'a'", "max_lines": 6, "max_bytes": 4000}),
+            )
+            .await
+            .unwrap();
+        let exact_data = &exact.value["data"];
+        assert_eq!(exact_data["stdout"].as_str().unwrap().len(), 4000);
+        assert!(exact_data.get("truncated").is_none(), "{exact_data}");
+        assert!(exact_data.get("output_handle").is_none(), "{exact_data}");
+
+        let over = BashTool
+            .execute(
+                &ctx,
+                json!({"command": "head -c 4001 /dev/zero | tr '\\0' 'a'", "max_lines": 6, "max_bytes": 4000}),
+            )
+            .await
+            .unwrap();
+        let over_data = &over.value["data"];
+        assert_eq!(over_data["truncated"], true);
+        assert!(over_data.get("output_handle").is_some(), "{over_data}");
+    }
 }

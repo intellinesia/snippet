@@ -668,20 +668,29 @@ fn keep_for(role: SeatRole) -> &'static [&'static str] {
             "bash",
             "change_files",
             "view_image",
+            "read_output",
             "ask_user",
             "custom_tool",
         ],
-        SeatRole::Desk => &["bash", "view_image"],
+        SeatRole::Desk => &["bash", "view_image", "read_output"],
         SeatRole::Lane => &[
             "bash",
             "change_files",
             "view_image",
+            "read_output",
             "message_parent",
             "terminate_loop",
             "submit_review",
             "custom_tool",
         ],
-        SeatRole::Lead => &["bash", "view_image", "ask_user", "speak", "update_brief"],
+        SeatRole::Lead => &[
+            "bash",
+            "view_image",
+            "read_output",
+            "ask_user",
+            "speak",
+            "update_brief",
+        ],
     }
 }
 
@@ -906,7 +915,10 @@ pub fn desk_cli_definitions(internal: &[NativeToolDefinition]) -> Vec<NativeTool
         }
     }
     for def in internal {
-        if matches!(def.name.as_str(), "bash" | "change_files" | "view_image")
+        if matches!(
+            def.name.as_str(),
+            "bash" | "change_files" | "view_image" | "read_output"
+        )
             || seen_internal.contains(def.name.as_str())
         {
             continue;
@@ -1453,7 +1465,7 @@ mod tests {
             lead_names
         );
 
-        assert_eq!(desk_names.len(), 2);
+        assert_eq!(desk_names.len(), 3);
         let desk_cli: Vec<String> = desk_cli_definitions(
             &crate::session::coordination_tool_registry(key.clone()).definitions(),
         )
@@ -1497,7 +1509,7 @@ mod tests {
             settle_args,
             json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
         );
-        assert_eq!(lead_names.len(), 15);
+        assert_eq!(lead_names.len(), 16);
         assert!(cli_names.iter().any(|n| n == "custom_tool"));
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));
         assert!(!cli_names.iter().any(|n| n == "update_plan"));

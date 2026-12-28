@@ -48,6 +48,7 @@ pub mod mission_autonomy;
 pub mod mission_tools;
 pub mod openai;
 pub mod ownership;
+pub mod output_handles;
 pub mod profiles;
 pub mod progress;
 pub mod prompts;
