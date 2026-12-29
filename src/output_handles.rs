@@ -12,8 +12,8 @@
 //! Security tradeoff: shell bytes are stored exactly as the process wrote them. That
 //! is required for trustworthy byte-range reads, but output can contain anything the
 //! command printed, including a secret the command itself exposed. The harness still
-//! applies its existing best-effort Vault scrubbing to tool results, but it cannot
-//! rewrite these immutable bytes without making the handle dishonest. Retention is
+//! applies its best-effort Vault scrubbing to tool results and range reads, but it
+//! cannot rewrite these immutable bytes without making the handle dishonest. Retention is
 //! therefore limited to clipped output, bounded in time and total size, and stored with
 //! owner-only filesystem permissions. Session authorization is enforced at the
 //! service/tool boundary; it is not a sandbox against shell commands running as the
@@ -243,6 +243,8 @@ pub struct RangeRead {
     pub stream_byte_length: u64,
     pub bytes: Vec<u8>,
     pub truncated: bool,
+    /// `bytes` carries markers in place of vault values, so it is not byte-exact.
+    pub redacted: bool,
     pub expires_at: String,
 }
 
@@ -893,13 +895,15 @@ fn load_meta(workspace: &Path, id: &str) -> Result<(OutputMeta, PathBuf), Output
 }
 
 /// Read at most `max_bytes` (hard-capped at [`MAX_RANGE_BYTES`]) from a stream in an
-/// immutable object. Memory use is proportional to the capped range, never the object.
-pub fn read_range(
+/// immutable object, vault values redacted. Offsets count stored bytes, not redacted
+/// ones. Memory use is proportional to the capped range, never the object.
+pub fn read_range_redacted(
     ctx: &ToolContext,
     id: &str,
     stream: Option<&str>,
     offset: u64,
     max_bytes: usize,
+    vault: &crate::vault::Vault,
 ) -> Result<RangeRead, OutputError> {
     let (meta, dir) = load_meta(ctx.workspace_root(), id)?;
     if !caller_identity(ctx).is_some_and(|id| meta.readers.contains(&id)) {
@@ -955,20 +959,27 @@ pub fn read_range(
             stream_byte_length: stream_meta.byte_length,
             bytes: Vec::new(),
             truncated: false,
+            redacted: false,
             expires_at: meta.expires_at,
         });
     }
     let available = stream_meta.byte_length - offset;
     let wanted = available.min(capped);
+    let context = vault.context_len() as u64;
+    let lead = offset.min(context);
+    let tail = (available - wanted).min(context);
     let object_offset = stream_meta
         .object_offset
-        .checked_add(offset)
+        .checked_add(offset - lead)
         .ok_or_else(|| OutputError::Modified(id.to_string()))?;
     let mut file = std::fs::File::open(&object_path)?;
     file.seek(SeekFrom::Start(object_offset))?;
-    let mut bytes = Vec::with_capacity(wanted as usize);
-    file.take(wanted).read_to_end(&mut bytes)?;
-    let end_offset = offset.saturating_add(bytes.len() as u64);
+    let mut window = Vec::with_capacity((lead + wanted + tail) as usize);
+    file.take(lead + wanted + tail).read_to_end(&mut window)?;
+    let start = (lead as usize).min(window.len());
+    let end = ((lead + wanted) as usize).min(window.len());
+    let end_offset = offset.saturating_add((end - start) as u64);
+    let (bytes, redacted) = vault.redact_range(&window, start..end);
     Ok(RangeRead {
         handle: id.to_string(),
         stream: stream_name,
@@ -977,8 +988,21 @@ pub fn read_range(
         stream_byte_length: stream_meta.byte_length,
         bytes,
         truncated: end_offset < stream_meta.byte_length,
+        redacted,
         expires_at: meta.expires_at,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn read_range(
+    ctx: &ToolContext,
+    id: &str,
+    stream: Option<&str>,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<RangeRead, OutputError> {
+    let vault = crate::vault::Vault::default();
+    read_range_redacted(ctx, id, stream, offset, max_bytes, &vault)
 }
 
 #[cfg(test)]
@@ -1132,6 +1156,67 @@ mod tests {
             &object[stderr_start..stderr_start + stderr.byte_length as usize],
             b"err-one\n"
         );
+    }
+
+    #[test]
+    fn small_pages_cannot_be_joined_back_into_a_secret() {
+        let secret = "synthetic-secret-1234";
+        let vault = crate::vault::Vault::test_with_secrets(&[("KEY", secret), ("PIN", "q7#z")]);
+        let dir = tempfile::tempdir().unwrap();
+        let stdout_path = dir.path().join("stdout.bin");
+        let stderr_path = dir.path().join("stderr.bin");
+        let out_raw = [b"out \xff ", secret.as_bytes(), b" q7#z end\n"].concat();
+        let err_raw = format!("err {secret}\n");
+        std::fs::write(&stdout_path, &out_raw).unwrap();
+        std::fs::write(&stderr_path, &err_raw).unwrap();
+        let saved = store_shell_output(
+            dir.path(),
+            readers(),
+            None,
+            "x",
+            Some(0),
+            true,
+            &stdout_path,
+            &stderr_path,
+            1,
+            1,
+        )
+        .unwrap();
+        let ctx = ToolContext::new(dir.path()).unwrap();
+        for stream in ["stdout", "stderr", "combined"] {
+            for page in [1usize, 3, 7, 13, 4096] {
+                let mut joined = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let read = read_range_redacted(
+                        &ctx,
+                        &saved.meta.id,
+                        Some(stream),
+                        offset,
+                        page,
+                        &vault,
+                    )
+                    .unwrap();
+                    joined.extend_from_slice(&read.bytes);
+                    offset = read.end_offset;
+                    if !read.truncated {
+                        assert_eq!(offset, read.stream_byte_length);
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&joined)
+                    .replace("[vault:KEY]", "")
+                    .replace("[vault:PIN]", "");
+                let expected = match stream {
+                    "stdout" => "out \u{fffd}   end\n".to_string(),
+                    "stderr" => "err \n".to_string(),
+                    _ => String::from_utf8_lossy(&std::fs::read(&saved.path).unwrap())
+                        .replace(secret, "")
+                        .replace("q7#z", ""),
+                };
+                assert_eq!(text, expected, "{stream} in pages of {page}");
+            }
+        }
     }
 
     #[test]

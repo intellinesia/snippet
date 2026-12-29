@@ -353,20 +353,31 @@ pub(crate) async fn bg_log(Query(req): Query<BgReq>) -> Response {
     if !crate::bg::valid_id(id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let vault = match crate::vault::Vault::load_strict() {
+        Ok(vault) => vault,
+        Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, e),
+    };
     const MAX_LOG_WINDOW: u64 = 256 * 1024;
     let mut sought = false;
     let text = match std::fs::File::open(crate::bg::log_path(&dir, id)) {
         Ok(mut f) => {
             use std::io::{Read, Seek, SeekFrom};
+            let mut lead = 0;
             if let Ok(meta) = f.metadata()
                 && meta.len() > MAX_LOG_WINDOW
-                && f.seek(SeekFrom::End(-(MAX_LOG_WINDOW as i64))).is_ok()
             {
-                sought = true;
+                let start = meta.len() - MAX_LOG_WINDOW;
+                let context = start.min(vault.context_len() as u64);
+                if f.seek(SeekFrom::Start(start - context)).is_ok() {
+                    sought = true;
+                    lead = context;
+                }
             }
             let mut buf = Vec::new();
-            let _ = f.take(MAX_LOG_WINDOW + 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+            let _ = f.take(lead + MAX_LOG_WINDOW + 1024).read_to_end(&mut buf);
+            let start = (lead as usize).min(buf.len());
+            let (redacted, _) = vault.redact_range(&buf, start..buf.len());
+            String::from_utf8_lossy(&redacted).into_owned()
         }
         Err(_) => String::new(),
     };
@@ -1230,5 +1241,137 @@ mod wire_surface_tests {
             stop_decision(None, None, "done"),
             ("stopped".to_string(), "Stopped: done".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::tools::Tool;
+
+    const SECRET: &str = "synthetic-secret-for-this-test";
+
+    // Runs in a child process with its own HOME, away from any real vault.
+    #[test]
+    fn command_output_is_redacted_or_withheld() {
+        if std::env::var_os("SNIPPET_REDACTION_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::session_routes::redaction_tests::command_output_is_redacted_or_withheld",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("SNIPPET_REDACTION_FIXTURE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check());
+    }
+
+    async fn log(ws: &Path, tail: Option<usize>) -> (StatusCode, serde_json::Value) {
+        let response = bg_log(Query(BgReq {
+            session: ws.display().to_string(),
+            id: Some("proc1".into()),
+            tail,
+        }))
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn check() {
+        use base64::Engine;
+        let vault_file = crate::vault::vault_path();
+        let ws = tempfile::tempdir().unwrap();
+        let ws = ws.path();
+        std::fs::create_dir_all(crate::bg::bg_dir(ws)).unwrap();
+        let log_file = crate::bg::log_path(ws, "proc1");
+        std::fs::write(&log_file, format!("one\nkey={SECRET}\nthree\n")).unwrap();
+        let saved = crate::output_handles::store_bytes_output(
+            ws,
+            vec!["session:main".into()],
+            "shell",
+            "payload",
+            &[b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let ctx = crate::tools::ToolContext::new(ws).unwrap();
+        let read = |encoding: &str| {
+            crate::builtins::output::ReadOutputTool.execute(
+                &ctx,
+                serde_json::json!({"handle": saved.meta.id, "encoding": encoding}),
+            )
+        };
+        let decode = |value: &serde_json::Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value["data"]["bytes_base64"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // No vault file: nothing is secret, output is untouched.
+        assert!(!vault_file.exists());
+        let (status, body) = log(ws, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["log"], format!("one\nkey={SECRET}\nthree"));
+        assert_eq!(body["truncated"], false);
+        let raw = read("base64").await.unwrap().value;
+        assert_eq!(decode(&raw), [b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat());
+        assert!(raw["data"].get("redacted").is_none());
+
+        let mut vault = crate::vault::Vault::load();
+        vault.set("KEY", SECRET).unwrap();
+        let (_, body) = log(ws, Some(2)).await;
+        assert_eq!(body["log"], "key=[vault:KEY]\nthree");
+        assert_eq!(body["truncated"], true);
+        let clean = read("base64").await.unwrap().value;
+        assert_eq!(decode(&clean), b"\xff\x00[vault:KEY]\xfe");
+        assert_eq!(clean["data"]["redacted"], true);
+        assert_eq!(clean["data"]["returned_bytes"], SECRET.len() + 3);
+
+        // The window opens four bytes before the end of a multi-line value.
+        let multiline = "synthetic-first-line\nabc";
+        vault.set("PEM", multiline).unwrap();
+        let mut big = format!("early {multiline}").into_bytes();
+        big.push(b'\n');
+        big.resize(big.len() + 256 * 1024 - 5, b'.');
+        std::fs::write(&log_file, &big).unwrap();
+        let (_, body) = log(ws, None).await;
+        assert_eq!(body["truncated"], true);
+        assert!(!body["log"].as_str().unwrap().contains("abc"));
+
+        // A vault that exists but cannot be used withholds output and is not overwritten.
+        std::fs::write(&log_file, SECRET).unwrap();
+        for unreadable in [false, true] {
+            std::fs::remove_file(&vault_file).unwrap();
+            if unreadable {
+                std::fs::create_dir(&vault_file).unwrap();
+            } else {
+                std::fs::write(&vault_file, format!("{{\"KEY\": \"{SECRET}")).unwrap();
+            }
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!body.to_string().contains(SECRET));
+            for encoding in ["text", "base64"] {
+                let error = read(encoding).await.unwrap_err().to_string();
+                assert!(error.contains("redaction is unavailable"), "{error}");
+            }
+            assert!(vault.set("OTHER", "another-synthetic").is_err());
+        }
     }
 }

@@ -989,7 +989,10 @@ impl CodingHarness {
         };
         // Watched files can carry vault secrets too (a process logging its env) —
         // scrub the appended text like any tool result.
-        let appended = crate::vault::Vault::load().scrub_str(event.appended.trim_end());
+        let appended = match crate::vault::Vault::load_strict() {
+            Ok(vault) => vault.scrub_str(event.appended.trim_end()),
+            Err(e) => format!("[appended text withheld: {e}]"),
+        };
         state.messages.push(HarnessMessage::User {
             human_direction: None,
             content: crate::envelope::Envelope::new("file_watch")

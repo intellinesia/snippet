@@ -155,7 +155,7 @@ fn clean_comment_text(text: &str) -> Result<String, CanvasError> {
             "comment text exceeds {MAX_PIN_TEXT_CHARS} characters"
         )));
     }
-    secrets::check_text("comment text", text, &secrets::vault_scrubber())?;
+    secrets::check_text("comment text", text, &secrets::vault_scrubber()?)?;
     Ok(text.to_string())
 }
 
@@ -839,7 +839,7 @@ impl CanvasStore {
 
         // Inverses must run in reverse order to undo the batch.
         inverses.reverse();
-        secrets::check_batch(&label, &concrete_ops, &secrets::vault_scrubber())?;
+        secrets::check_batch(&label, &concrete_ops, &secrets::vault_scrubber()?)?;
 
         let batch = Batch {
             format_version: CANVAS_FORMAT_VERSION,

@@ -1822,7 +1822,9 @@ struct McpState {
     served: ServedResults,
     late: LateResults,
     dedupe: DedupeStore,
-    vault: std::sync::Arc<dyn Fn() -> crate::vault::Vault + Send + Sync>,
+    vault: std::sync::Arc<
+        dyn Fn() -> Result<crate::vault::Vault, crate::vault::VaultUnavailable> + Send + Sync,
+    >,
     images: bool,
     sync_wait: std::time::Duration,
 }
@@ -2592,7 +2594,18 @@ fn consume_completion(state: &McpState, operation: &DedupeOperation) {
 }
 
 fn complete_operation(state: &McpState, operation: &std::sync::Arc<DedupeOperation>, value: Value) {
-    let vault = (state.vault)();
+    let (value, vault) = match (state.vault)() {
+        Ok(vault) => (value, vault),
+        Err(e) => (
+            error_result(
+                "redaction_unavailable",
+                &format!(
+                    "The call finished, but its result is withheld because {e}. Ask the user to repair the vault file."
+                ),
+            ),
+            crate::vault::Vault::default(),
+        ),
+    };
     let completion = std::sync::Arc::new(stored_completion_with_vault(value, &vault));
     let needs_late = operation
         .meta
@@ -3061,7 +3074,7 @@ async fn start_mcp_server(
         served,
         late: Default::default(),
         dedupe: Default::default(),
-        vault: std::sync::Arc::new(crate::vault::Vault::load),
+        vault: std::sync::Arc::new(crate::vault::Vault::load_strict),
         images,
         sync_wait,
     };
@@ -7507,7 +7520,7 @@ mod devinrel_tests {
                 served: Default::default(),
                 late: Default::default(),
                 dedupe: Default::default(),
-                vault: std::sync::Arc::new(crate::vault::Vault::default),
+                vault: std::sync::Arc::new(|| Ok(crate::vault::Vault::default())),
                 images: false,
                 sync_wait: CliKind::ClaudeCode.sync_wait(),
             },
@@ -7742,7 +7755,7 @@ mod devinrel_tests {
         let redacted = "[vault:SNIPPET_DEDUPE_TEST]";
         let (mut state, mut calls) = test_mcp_state("tok");
         let vault = crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TEST", secret)]);
-        state.vault = std::sync::Arc::new(move || vault.clone());
+        state.vault = std::sync::Arc::new(move || Ok(vault.clone()));
         state.sync_wait = std::time::Duration::ZERO;
         let state = std::sync::Arc::new(state);
 
@@ -7839,6 +7852,22 @@ mod devinrel_tests {
     }
 
     #[tokio::test]
+    async fn a_broken_vault_withholds_the_result() {
+        let (mut state, mut calls) = test_mcp_state("tok");
+        state.vault = std::sync::Arc::new(|| Err(crate::vault::VaultUnavailable::Invalid));
+        let response = dispatch_and_complete(
+            std::sync::Arc::new(state),
+            &mut calls,
+            bash_request(1, "cat one.txt"),
+            "synthetic raw output",
+        )
+        .await;
+        let text = result_texts(&response).join("\n");
+        assert!(!text.contains("synthetic raw output"), "{text}");
+        assert!(text.contains("redaction is unavailable"), "{text}");
+    }
+
+    #[tokio::test]
     async fn completion_scrubbing_uses_current_vault_state() {
         let secret_one = "first-rotated-dedupe-secret-123456789";
         let secret_two = "second-rotated-dedupe-secret-123456789";
@@ -7848,10 +7877,10 @@ mod devinrel_tests {
         ));
         let vault_provider = vault.clone();
         state.vault = std::sync::Arc::new(move || {
-            vault_provider
+            Ok(vault_provider
                 .lock()
                 .expect("test vault lock")
-                .clone()
+                .clone())
         });
         let state = std::sync::Arc::new(state);
 
