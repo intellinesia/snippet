@@ -293,6 +293,7 @@ const READ: Surface = Surface {
             "read",
             "newest group posts.",
         ),
+        act("mark", "mark_channel_read", "bookmark a group."),
         act(
             "session",
             "inspect_session",

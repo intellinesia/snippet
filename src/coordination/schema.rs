@@ -109,6 +109,8 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
              actor_id TEXT NOT NULL,
              actor_kind TEXT NOT NULL,
+             read_through INTEGER,
+             opened_through INTEGER,
              PRIMARY KEY (thread_id, actor_id)
          );
          CREATE INDEX IF NOT EXISTS board_participants_actor

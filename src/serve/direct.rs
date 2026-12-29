@@ -1400,6 +1400,41 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 batch.agent_id
             );
         }
+        log_unread_shadow(d, &batch, now);
+    }
+}
+
+/// Measures what an unread list would have said at this steer. Nothing is shown.
+fn log_unread_shadow(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, now: &str) {
+    let showing = batch
+        .events
+        .iter()
+        .filter(|e| e.kind == "group")
+        .map(|e| e.id.clone())
+        .collect();
+    let groups = match d.store.group_unread(&batch.agent_id, &showing) {
+        Ok(groups) => groups,
+        Err(error) => {
+            eprintln!("[unread shadow] {}: {error}", batch.agent_id);
+            return;
+        }
+    };
+    let secs = |at: &str| {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        let now = chrono::DateTime::parse_from_rfc3339(now).ok()?;
+        Some((now - at).num_seconds().max(0))
+    };
+    let user_waiting = batch.events.iter().any(awaits_user_reply);
+    for g in groups {
+        eprintln!(
+            "[unread shadow] agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
+            batch.agent_id,
+            g.thread_id,
+            g.posts,
+            g.from_user,
+            g.opened,
+            secs(&g.oldest_at).unwrap_or(-1),
+        );
     }
 }
 
@@ -5191,6 +5226,55 @@ mod tests {
             .unwrap();
         super::present_desk_batches(&d, &later).await;
         assert!(desk_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missed_group_posts_neither_wake_a_desk_nor_show_in_its_steer() {
+        let d = test_daemon();
+        for id in ["a", "b"] {
+            d.store.create_agent(&agent(id)).unwrap();
+        }
+        let group = d
+            .store
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                None,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap()
+            .id;
+        let mut desk_rx = fake_session(&d, "inbox-a").await;
+        for n in 0..100 {
+            d.store
+                .post_group_message(
+                    &group,
+                    ("agent", "b"),
+                    &format!("missed {n}"),
+                    &[],
+                    None,
+                    &format!("k{n}"),
+                    "2026-01-01T00:00:00Z",
+                )
+                .unwrap();
+        }
+        let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
+        super::present_desk_batches(&d, &after).await;
+        assert!(desk_rx.try_recv().is_err(), "unread wakes nobody");
+
+        let event = human_says(&d.store, "how is it going", "k1");
+        super::enqueue_direct_for_desk(&d.store, "a", &event).unwrap();
+        super::present_desk_batches(&d, &after).await;
+        let LoopInput::UserMessage(text) = desk_rx.try_recv().expect("the message wakes the desk")
+        else {
+            panic!("expected a steer");
+        };
+        assert!(!text.contains("unread"), "{text}");
+        assert!(!text.contains("missed"), "{text}");
+        assert!(desk_rx.try_recv().is_err());
+        let unread = d.store.group_unread("a", &Default::default()).unwrap();
+        assert_eq!(unread[0].posts, 100);
     }
 
     #[tokio::test]
