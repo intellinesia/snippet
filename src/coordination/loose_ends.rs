@@ -1178,6 +1178,9 @@ impl Store {
             Ok(Some(item))
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
                 "only an open, asked or tasked Open Thread can be marked done".into(),
             ),
@@ -1245,6 +1248,12 @@ impl Store {
             let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(out))
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
+            other => other,
         })
     }
     pub fn track_open_thread_origin_with_check(
@@ -1372,6 +1381,9 @@ impl Store {
             Ok(item)
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
                 StoreError::InvalidInput(
                     "origin is unavailable, ineligible, already owned by another desk, or check_in is not in the future".into(),

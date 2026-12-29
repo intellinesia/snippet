@@ -159,6 +159,12 @@ pub enum BlockedReason {
 #[derive(Clone, Copy, PartialEq)]
 enum TransitionGrant<'a> {
     Normal,
+    Cancel {
+        worker: Option<&'a str>,
+        sender: &'a str,
+        body: &'a str,
+        superseded_by: Option<&'a str>,
+    },
     ReopenCancelled,
     Report {
         session: Option<&'a str>,
@@ -1473,6 +1479,11 @@ impl Store {
             if let Some(expected) = expected_attempt && (attempt != expected || task.status != TaskStatus::InProgress) {
                 return Ok(Ok((task, attempt)));
             }
+            if let TransitionGrant::Cancel { worker, .. } = grant
+                && !task.status.is_terminal() && task.bound_worker_session().as_deref() != worker
+            {
+                return Ok(Err(StoreError::InvalidInput("Worker changed. Inspect the task before cancelling.".into())));
+            }
             let previous_target = task.session_id.clone();
             let previous_worker = task.reporting_session.clone();
             let from = task.status.clone();
@@ -1556,6 +1567,19 @@ impl Store {
                     ],
                 )?;
                 attempt = tx.last_insert_rowid();
+                // A committed cancellation must not lose its worker notice on retry.
+                if let TransitionGrant::Cancel { worker: Some(session), sender, body, .. } = grant {
+                    let from = ("agent", sender);
+                    let to = ("session", session);
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("notice".into(), "task_cancelled".into());
+                    extra.insert("notice_task".into(), id.into());
+                    super::direct::append_attention_direct_tx(
+                        &tx, from, to, &super::direct::direct_thread_id(from, to), body,
+                        &uuid::Uuid::new_v4().to_string(),
+                        &format!("task_cancelled:{id}:{session}:{now}"), now, extra,
+                    )?;
+                }
                 if from == TaskStatus::Blocked && task.status == TaskStatus::InProgress {
                     super::checklist_notice::enqueue_resumed(&tx, &task, now)?;
                 }
@@ -1685,6 +1709,29 @@ impl Store {
         now: &str,
     ) -> Result<Task, StoreError> {
         self.complete_with_grant(id, status, result, now, TransitionGrant::Normal)
+    }
+
+    pub(crate) fn cancel_with_notice(
+        &self,
+        before: &Task,
+        result: TaskResult,
+        sender: &str,
+        body: &str,
+        superseded_by: Option<&str>,
+        now: &str,
+    ) -> Result<Task, StoreError> {
+        self.complete_with_grant(
+            &before.id,
+            TaskStatus::Cancelled,
+            result,
+            now,
+            TransitionGrant::Cancel {
+                worker: before.bound_worker_session().as_deref(),
+                sender,
+                body,
+                superseded_by,
+            },
+        )
     }
 
     /// Hold (or replace) the report and move its task together; a rejected
@@ -1843,6 +1890,13 @@ impl Store {
         let (task, was, moved) = self.transition_task_inner(id, now, mv, grant, |task| {
             task.completed_at = Some(now.to_string());
             task.result = Some(result.clone());
+            if let TransitionGrant::Cancel {
+                superseded_by: Some(next),
+                ..
+            } = grant
+            {
+                task.superseded_by = Some(next.to_owned());
+            }
             task.owned_paths.clear();
             task.reporting_session = None;
             let target = task.notification_target();

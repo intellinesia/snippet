@@ -511,6 +511,19 @@ fn tool_error_status(error: &Value) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_domain_errors_are_bad_requests() {
+        let error = crate::actionable::store_error(
+            crate::store::StoreError::InvalidInput("Use present.share".into()),
+            "loose.update",
+            None,
+        );
+        assert_eq!(
+            tool_error_status(&error.error_json()),
+            StatusCode::BAD_REQUEST
+        );
+    }
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request;

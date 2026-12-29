@@ -28,7 +28,7 @@ fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
     let path = ctx
         .store_path()
         .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| ToolError::msg(format!("open store: {e}")))
+    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 fn now_rfc3339() -> String {
@@ -1536,7 +1536,8 @@ fn open_reach_store(ctx: &ToolContext) -> Result<crate::store::Store, ToolError>
     let path = ctx
         .store_path()
         .unwrap_or_else(crate::store::default_db_path);
-    crate::store::Store::open(path).map_err(|e| ToolError::msg(format!("open store: {e}")))
+    crate::store::Store::open(path)
+        .map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 fn resolve_reach_agent(ctx: &ToolContext) -> String {
@@ -2301,12 +2302,18 @@ fn cancel_task_action(task_id: &str, reason: &str) -> Value {
 }
 
 fn task_contract(store: &Store, task: &Task, actor: &str) -> Value {
-    let owner = store.blocked_task_owner(task).ok().flatten();
-    let state = store
-        .peek_task_state(&task.id)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| crate::coordination::TaskState::seeded(task));
+    let unavailable = |error| {
+        let error = crate::actionable::store_error(error, "read task contract", None);
+        json!({"available": false, "error": error.error_json()})
+    };
+    let owner = match store.blocked_task_owner(task) {
+        Ok(owner) => owner,
+        Err(error) => return unavailable(error),
+    };
+    let state = match store.peek_task_state(&task.id) {
+        Ok(state) => state.unwrap_or_else(|| crate::coordination::TaskState::seeded(task)),
+        Err(error) => return unavailable(error),
+    };
     let is_owner = owner.as_deref() == Some(actor);
     let mut allowed = Vec::new();
     if task.status.is_terminal() {
@@ -2340,8 +2347,8 @@ fn task_contract(store: &Store, task: &Task, actor: &str) -> Value {
         "actor": actor,
         "is_owner": is_owner,
         "allowed_actions": allowed,
-        "expected_revision": state.checklist.revision,
-        "expected_version": state.version,
+        "current_revision": state.checklist.revision,
+        "current_version": state.version,
         "status": task.status,
     })
 }
@@ -2548,11 +2555,6 @@ impl Tool for SettleBlockedTask {
                     "task_id": id,
                     "owner": owner,
                     "actor": desk,
-                    "expected_revision": store
-                        .peek_task_state(id)
-                        .ok()
-                        .flatten()
-                        .map_or(0, |state| state.checklist.revision),
                 })),
             ));
         }
@@ -2570,14 +2572,12 @@ impl Tool for SettleBlockedTask {
         if args.action == "retry"
             && matches!(task.status, TaskStatus::Todo | TaskStatus::InProgress)
         {
-            return Ok(task_action_success(
-                &store,
-                &task,
-                "retry",
-                &desk,
-                true,
-                "Already requeued; replaying the retry receipt without interrupting active work.",
-            ));
+            return Ok(ToolResult::success(json!({
+                "task": task_view(&task),
+                "contract": task_contract(&store, &task, &desk),
+                "changed": false,
+                "note": "Already open; nothing changed.",
+            })));
         }
         if args.action == "retry" && task.status != TaskStatus::Blocked {
             return Err(ToolError::actionable(
@@ -4558,35 +4558,6 @@ impl Tool for CancelMissionTask {
                 )
             })?;
         let now = now_rfc3339();
-        let mut task = store
-            .complete_task(
-                task_id,
-                TaskStatus::Cancelled,
-                TaskResult {
-                    summary: reason.to_string(),
-                    artifacts: Vec::new(),
-                    authoritative: true,
-                },
-                &now,
-            )
-            .map_err(|error| {
-                ToolError::actionable(crate::actionable::store_error(
-                    error,
-                    "cancel task",
-                    Some(json!({"task_id": task_id})),
-                ))
-            })?;
-        if let Some(next) = superseded_by {
-            task = store
-                .update_task_in(task_id, &now, |t| t.superseded_by = Some(next.to_string()))
-                .map_err(|error| {
-                    ToolError::actionable(crate::actionable::store_error(
-                        error,
-                        "record cancellation supersession",
-                        Some(json!({"task_id": task_id, "superseded_by": next})),
-                    ))
-                })?;
-        }
         let actor = match args
             .actor
             .as_deref()
@@ -4597,22 +4568,33 @@ impl Tool for CancelMissionTask {
             None => StopActor::Lead,
         };
         let worker = cancelled_worker(&before);
+        let (sender, actor_name) = match actor {
+            StopActor::Lead => (crate::lead::SESSION_ID, "Lead"),
+            StopActor::Desk(id) => (id, "your desk"),
+        };
+        let body = cancelled_envelope(&before, reason, superseded_by, actor_name);
+        let task = store
+            .cancel_with_notice(
+                &before,
+                TaskResult {
+                    summary: reason.to_string(),
+                    artifacts: Vec::new(),
+                    authoritative: true,
+                },
+                sender,
+                &body,
+                superseded_by,
+                &now,
+            )
+            .map_err(|error| {
+                crate::actionable::store_tool_error(
+                    error,
+                    "cancel task and notify worker",
+                    Some(json!({"task_id": task_id})),
+                )
+            })?;
         let mut stopped = Value::Null;
         if let Some(session) = worker.as_deref() {
-            let (sender, actor_name) = match actor {
-                StopActor::Lead => (("agent", crate::lead::SESSION_ID), "Lead"),
-                StopActor::Desk(id) => (("agent", id), "your desk"),
-            };
-            let body = cancelled_envelope(&before, reason, superseded_by, actor_name);
-            store
-                .send_task_notice(sender, session, task_id, "task_cancelled", &body, &now)
-                .map_err(|error| {
-                    ToolError::actionable(crate::actionable::store_error(
-                        error,
-                        "notify cancelled worker",
-                        Some(json!({"task_id": task_id, "session": session})),
-                    ))
-                })?;
             // Sessions may be reused. Cancelling one task is not permission to
             // stop a different task that now owns the running session.
             let other_work = store
@@ -6320,6 +6302,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_notice_failure_rolls_back_and_retry_queues_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippet.db");
+        let db = Store::open(&path).unwrap();
+        db.create_agent(&worker("design")).unwrap();
+        let mut task = Task::dispatched_to(
+            "work".into(),
+            "worker-work".into(),
+            "work".into(),
+            "do it".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "design",
+            "2026-01-01T00:00:00Z".into(),
+        );
+        task.status = TaskStatus::InProgress;
+        task.reporting_session = Some("bound-worker".into());
+        db.create_task(&task).unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("inbox-design")
+            .with_agent_id("design")
+            .with_store_path(path);
+        let open = SettleBlockedTask
+            .execute(&ctx, json!({"task_id":"work","action":"retry"}))
+            .await
+            .unwrap();
+        assert_eq!(open.value["data"]["changed"], false);
+        assert!(open.value["data"].get("action_receipt").is_none());
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_notice BEFORE INSERT ON board_events
+             WHEN json_extract(NEW.payload_json, '$.notice') = 'task_cancelled'
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+            )
+        })
+        .unwrap();
+        let args = json!({"task_id":"work","action":"cancel","reason":"scope changed"});
+        let failure = SettleBlockedTask
+            .execute(&ctx, args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error_value()["error"]["retryable"], true);
+        let current = db.get_task("work").unwrap().unwrap();
+        assert_eq!(current.status, TaskStatus::InProgress);
+        assert_eq!(current.reporting_session, task.reporting_session);
+        db.with_connection(|conn| conn.execute_batch("DROP TRIGGER fail_notice"))
+            .unwrap();
+        let retry = SettleBlockedTask.execute(&ctx, args.clone()).await.unwrap();
+        assert_eq!(retry.value["data"]["worker_notified"], "bound-worker");
+        assert_eq!(retry.value["data"]["action_receipt"]["replayed"], false);
+        let replay = SettleBlockedTask.execute(&ctx, args).await.unwrap();
+        assert_eq!(replay.value["data"]["action_receipt"]["replayed"], true);
+        let notices = db
+            .list_pending_direct_deliveries(10, "2099-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|m| m.recipient_id == "bound-worker"
+                    && m.event.payload["notice"] == "task_cancelled")
+                .count(),
+            1
+        );
+        db.with_connection(|conn| conn.execute_batch("DROP TABLE task_state"))
+            .unwrap();
+        let contract = task_contract(&db, &current, "design");
+        assert_eq!(contract["available"], false);
+        assert!(contract.get("current_version").is_none());
+    }
+
+    #[tokio::test]
     async fn desk_can_cancel_its_queued_work_without_touching_another_desks_task() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snippet.db");
@@ -6471,8 +6526,8 @@ mod tests {
         assert_eq!(retried.value["data"]["action_receipt"]["action"], "retry");
         assert_eq!(retried.value["data"]["action_receipt"]["replayed"], false);
         assert_eq!(retried.value["data"]["contract"]["owner"], "design");
-        assert!(retried.value["data"]["contract"]["expected_revision"].is_u64());
-        assert_eq!(retried.value["data"]["contract"]["expected_version"], 1);
+        assert!(retried.value["data"]["contract"]["current_revision"].is_u64());
+        assert_eq!(retried.value["data"]["contract"]["current_version"], 1);
         assert!(
             retried.value["data"]["contract"]["is_owner"]
                 .as_bool()
@@ -6486,11 +6541,8 @@ mod tests {
                 .any(|action| action["tool"] == "task.cancel")
         );
         let replayed = SettleBlockedTask.execute(&ctx, retry_args).await.unwrap();
-        assert_eq!(replayed.value["data"]["action_receipt"]["replayed"], true);
-        assert_eq!(
-            replayed.value["data"]["action_receipt"]["status"],
-            retried.value["data"]["action_receipt"]["status"]
-        );
+        assert_eq!(replayed.value["data"]["changed"], false);
+        assert!(replayed.value["data"].get("action_receipt").is_none());
 
         // The first-class cancellation surface must lower to an owned cancellation,
         // even if a caller tries to supply a different action.

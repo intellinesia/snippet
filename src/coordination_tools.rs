@@ -725,7 +725,7 @@ fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
     let path = ctx
         .store_path()
         .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| ToolError::msg(format!("open store: {e}")))
+    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 /// The board identity of the current session. The model never supplies this: a
@@ -7128,6 +7128,97 @@ mod tests {
         crate::artifacts::delete_session(&session);
     }
 
+    fn assert_loose_invalid_input(result: ToolResult, instruction: &str) {
+        assert_eq!(result.value["status"], "error", "{:?}", result.value);
+        let error = &result.value["error"];
+        assert_eq!(error["code"], "coordination_invalid_input");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["message"], instruction);
+    }
+
+    #[tokio::test]
+    async fn loose_track_requires_a_human_chat_for_artifact_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let ctx = context(dir.path(), "inbox-owner").with_agent_id("owner");
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,eligible)
+                 VALUES('event','origin','owner',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let result = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Send report", "message_id":"origin", "require_artifact_delivery":true}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "Artifact delivery requires an open request from a human group chat or direct chat",
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_update_preserves_artifact_selection_and_fulfilling_task_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let session = format!("inbox-{}", Uuid::new_v4());
+        let owner = session.trim_start_matches("inbox-");
+        let ctx = context(dir.path(), &session).with_agent_id(owner);
+        let tracked = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Check report", "request_key":"report"}),
+            )
+            .await
+            .unwrap();
+        let id = tracked.value["data"]["id"].as_str().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::write(&path, "report").unwrap();
+        let report = crate::artifacts::present(&session, &path, None, None, None).unwrap();
+        let selection = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":1, "select_artifact":report.artifact.id,
+                       "artifact_version":report.version}),
+            )
+            .await
+            .unwrap();
+        crate::artifacts::delete_session(&session);
+        assert_loose_invalid_input(selection, "not an artifact request");
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let task = crate::coordination::Task::filed_by_human(
+            "report".into(),
+            "Check report".into(),
+            "Verify figures".into(),
+            "work-report".into(),
+            0,
+            now.clone(),
+        );
+        db.create_task(&task).unwrap();
+        let linked = db
+            .link_open_thread_task(id, owner, 1, &task.id, true, &now)
+            .unwrap()
+            .unwrap();
+        let result = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":linked.version, "state":"done", "reason":"checked"}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "The fulfilling task must finish with any required review before closing this follow-up",
+        );
+    }
+
     #[tokio::test]
     async fn loose_update_validation_error_shows_the_accepted_shapes() {
         let dir = tempfile::tempdir().unwrap();
@@ -7223,20 +7314,16 @@ mod tests {
         assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
         let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
         assert_eq!(open.state, "open");
-        assert!(
-            db.update_open_thread(
-                request,
-                &owner,
-                open.version,
-                Some("done"),
-                None,
-                None,
-                Some("worker done"),
-                &owner,
-                "incorrect-close",
-                now
+        let premature_close = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":request, "version":open.version, "state":"done", "reason":"worker done"}),
             )
-            .is_err()
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            premature_close,
+            "This request stays open until present.share records the artifact delivery",
         );
 
         let worker = format!("build-{}", Uuid::new_v4());
