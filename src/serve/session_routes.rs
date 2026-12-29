@@ -277,6 +277,7 @@ pub(crate) async fn exec_in_session(Json(req): Json<ExecReq>) -> Response {
     if req.command.trim().is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "empty command");
     }
+    let _build = crate::build_cache::enter_shell(&[&dir]).await;
     let fut = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(&req.command)

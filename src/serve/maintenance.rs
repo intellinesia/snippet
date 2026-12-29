@@ -576,6 +576,35 @@ fn inspect_restart_row(
     }
 }
 
+/// Why a stored session is not provably idle, by the same rules as a restart.
+pub(crate) fn session_blocker(
+    id: &str,
+    status: &str,
+    state_json: Option<String>,
+) -> Option<String> {
+    let mut scan = RestartScan::default();
+    inspect_restart_row(id.into(), status.into(), state_json, &mut scan);
+    (!scan.idle()).then(|| scan.blockers())
+}
+
+/// Live sessions that hold input their stored row may not show yet. Never waits.
+pub(crate) fn admitted_sessions(
+    daemon: &Daemon,
+) -> Result<std::collections::HashSet<String>, String> {
+    if daemon.drain.restores.load(Ordering::Acquire) != 0 {
+        return Err("checkpoint restore in progress".into());
+    }
+    let sessions = daemon
+        .sessions
+        .try_lock()
+        .map_err(|_| "live sessions are changing".to_string())?;
+    Ok(sessions
+        .iter()
+        .filter(|(_, live)| !live.join.is_finished() && !live.parking.check(None))
+        .map(|(id, _)| id.clone())
+        .collect())
+}
+
 #[cfg(test)]
 async fn scan_restart_state(daemon: &Daemon) -> Result<RestartScan, crate::store::StoreError> {
     let sessions = daemon.sessions.lock().await;
