@@ -343,12 +343,46 @@ fn hash_path(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-fn stored_hash(dir: &Path, entry: &str) -> Option<String> {
-    Some(format!(
-        "{}-{}",
-        hash_path(&dir.join(entry)).ok()?,
-        hash_path(dir).ok()?
-    ))
+/// Every file in a version folder, with none of the source filters `collect`
+/// applies: bundled page files can sit in folders it skips. None when anything
+/// is unreadable or is not a plain file or folder, such as a symlink.
+fn stored_hash(dir: &Path) -> Option<String> {
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Option<()> {
+        if !fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), files)?;
+            } else if kind.is_file() {
+                files.push(entry.path());
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let name = path.strip_prefix(dir).ok()?.as_os_str().as_encoded_bytes();
+        let mut file = fs::File::open(&path).ok()?;
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name);
+        let size = std::io::copy(&mut file, &mut hasher).ok()?;
+        hasher.update(size.to_le_bytes());
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 /// Whether a version still holds what was presented. None when it was stored
@@ -356,7 +390,7 @@ fn stored_hash(dir: &Path, entry: &str) -> Option<String> {
 pub fn version_intact(session: &str, id: &str, version: &Version) -> Option<bool> {
     let dir = version_dir(&session_dir_name(session), id, version.n)?;
     match &version.stored_hash {
-        Some(stored) => Some(stored_hash(&dir, &version.entry).as_ref() == Some(stored)),
+        Some(stored) => Some(stored_hash(&dir).as_ref() == Some(stored)),
         None => (hash_path(&dir.join(&version.entry)).ok()? == version.hash).then_some(true),
     }
 }
@@ -475,10 +509,10 @@ pub fn present(
                 .collect()
         }
     };
-    // A damaged copy is stored again, so the caller gets a version that holds.
+    // A damaged or uncheckable copy is stored again, so the caller gets one that holds.
     if let Some(last) = artifact
         .latest()
-        .filter(|v| v.hash == hash && version_intact(session, &artifact.id, v) != Some(false))
+        .filter(|v| v.hash == hash && version_intact(session, &artifact.id, v) == Some(true))
     {
         let version = last.n;
         return Ok(Presented {
@@ -539,7 +573,7 @@ pub fn present(
     artifact.versions.push(Version {
         n,
         created_at: chrono::Utc::now().timestamp(),
-        stored_hash: stored_hash(&dest, &entry),
+        stored_hash: stored_hash(&dest),
         entry,
         hash,
         source: source.display().to_string(),

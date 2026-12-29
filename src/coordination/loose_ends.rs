@@ -766,7 +766,7 @@ impl ExactShare {
             None => refuse(
                 "artifact_version_unverifiable",
                 "version",
-                "This version was stored before content checks existed. Open it, bind it with loose.update, then share without request_version.",
+                "This version was stored before content checks existed. Present it again and share the new version, or check it yourself, bind it with loose.update and share without request_version.",
                 next_action(
                     "loose.update",
                     bind,

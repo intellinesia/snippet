@@ -7954,31 +7954,109 @@ mod tests {
     }
 
     #[test]
-    fn stored_content_checks_cover_folders_and_bundled_pages() {
+    fn stored_content_checks_cover_every_stored_file() {
         let dir = tempfile::tempdir().unwrap();
         let session = format!("test-intact-{}", Uuid::new_v4());
-        std::fs::write(dir.path().join("style.css"), "a{}").unwrap();
-        std::fs::write(
-            dir.path().join("page.html"),
-            r#"<link href="style.css"><p>hi</p>"#,
-        )
-        .unwrap();
-        for source in [dir.path().join("page.html"), dir.path().to_path_buf()] {
+        let assets = [
+            "style.css",
+            "node_modules/app.js",
+            "target/app.js",
+            ".hidden/app.js",
+        ];
+        let mut page = String::new();
+        for asset in assets {
+            let path = dir.path().join(asset);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "original").unwrap();
+            page.push_str(&format!("<link href=\"{asset}\">"));
+        }
+        std::fs::write(dir.path().join("page.html"), page).unwrap();
+        // A presented folder leaves out the last three; a page brings what it refers to.
+        for (source, stored_assets) in [
+            (dir.path().join("page.html"), &assets[..]),
+            (dir.path().to_path_buf(), &assets[..1]),
+        ] {
             let made =
                 crate::artifacts::present(&session, &source, Some("Page"), None, None).unwrap();
             let version = made.artifact.latest().unwrap();
             let check = || crate::artifacts::version_intact(&session, &made.artifact.id, version);
-            assert_eq!(check(), Some(true));
             let stored = crate::artifacts::version_dir(
                 &crate::artifacts::session_dir_name(&session),
                 &made.artifact.id,
                 version.n,
             )
             .unwrap();
-            std::fs::write(stored.join("style.css"), "b{}").unwrap();
-            assert_eq!(check(), Some(false));
+            assert_eq!(check(), Some(true));
+            for asset in stored_assets {
+                let path = stored.join(asset);
+                std::fs::write(&path, "changed!").unwrap();
+                assert_eq!(check(), Some(false), "changed {asset}");
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(check(), Some(false), "deleted {asset}");
+                std::os::unix::fs::symlink(dir.path().join(asset), &path).unwrap();
+                assert_eq!(check(), Some(false), "symlinked {asset}");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, "original").unwrap();
+                assert_eq!(check(), Some(true), "restored {asset}");
+            }
+            for extra in ["extra.js", "node_modules/extra.js"] {
+                let path = stored.join(extra);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "added").unwrap();
+                assert_eq!(check(), Some(false), "added {extra}");
+                std::fs::remove_file(&path).unwrap();
+            }
         }
         crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn an_old_artifact_presented_again_becomes_shareable() {
+        for damage in ["none", "changed", "deleted"] {
+            let owed = OwedFile::new().await;
+            let dir = crate::artifacts::version_dir(
+                &crate::artifacts::session_dir_name(&owed.session),
+                &owed.artifact,
+                1,
+            )
+            .unwrap();
+            let manifest = dir.parent().unwrap().join("manifest.json");
+            let mut old: Value =
+                serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            old["versions"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("stored_hash")
+                .unwrap();
+            std::fs::write(&manifest, old.to_string()).unwrap();
+            let present = || {
+                crate::artifacts::present(
+                    &owed.session,
+                    &owed.file,
+                    None,
+                    Some(&owed.artifact),
+                    None,
+                )
+                .unwrap()
+            };
+            match damage {
+                "changed" => {
+                    std::fs::write(dir.join("report.txt"), "tampered").unwrap();
+                    owed.refuses(json!({}), "artifact_version_unverifiable")
+                        .await;
+                }
+                "deleted" => {
+                    std::fs::remove_file(dir.join("report.txt")).unwrap();
+                    owed.refuses(json!({}), "artifact_version_unreadable").await;
+                }
+                _ => {}
+            }
+            let version = if damage == "none" { 1 } else { 2 };
+            assert_eq!(present().version, version, "{damage}");
+            assert!(present().unchanged, "{damage}: the good copy is reused");
+            let sent = owed.share(json!({"version": version})).await.unwrap();
+            assert_eq!(sent["artifact"]["version"], version, "{damage}");
+        }
     }
 
     #[tokio::test]
