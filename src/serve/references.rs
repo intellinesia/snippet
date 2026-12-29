@@ -862,6 +862,7 @@ mod tests {
                     entry: "index.md".into(),
                     hash: String::new(),
                     source: "agent".into(),
+                    stored_hash: None,
                 })
                 .collect(),
         })
