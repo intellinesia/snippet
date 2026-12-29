@@ -58,6 +58,8 @@ pub enum StoreError {
     AppDecode(String),
     #[error("{0}")]
     InvalidInput(String),
+    #[error("{}", .0.message)]
+    Refused(Box<crate::tools::ActionableError>),
 }
 
 /// Canonical location of the snippet database.

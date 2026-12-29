@@ -399,10 +399,21 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         }
     }
     if !re_ids.is_empty() && exec_name.starts_with("loose_") {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "re= coupling for loose_* tools is deferred to PR2; call the loose tool first, then settle the event explicitly",
-        );
+        let refusal = crate::tools::ActionableError::new(
+            "loose_event_coupling_unsupported",
+            format!("`{tool_name}` does not take re=. Nothing ran and no event was settled. Call `{tool_name}` without re=, then event.ack with the event ids."),
+        )
+        .field("re")
+        .allowed_next_actions(vec![
+            json!({"tool": tool_name, "reason": "first, the same call with the same arguments but without re="}),
+            crate::actionable::next_action(
+                "event.ack",
+                json!({"ids": re_ids}),
+                "then, once that succeeds, settle the event",
+            ),
+        ])
+        .correlation_id(crate::actionable::new_correlation_id());
+        return actionable_api_error(StatusCode::BAD_REQUEST, &refusal.error_json());
     }
     let is_allowed = if resolved.seat == Seat::Desk {
         !matches!(
@@ -474,7 +485,27 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
                                 map.insert("re_acked".into(), json!(acked));
                             }
                         }
-                        Err(error) => eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}"),
+                        Err(error) => {
+                            eprintln!("[tools] ack re={re_ids:?} for {agent}: {error}");
+                            // The events may have closed before the failure, so report only those still open.
+                            let open: Vec<&String> = re_ids
+                                .iter()
+                                .filter(|id| {
+                                    d.store.get_desk_event(agent, id).map_or(true, |e| {
+                                        e.is_some_and(|e| e.resolved_at.is_none())
+                                    })
+                                })
+                                .collect();
+                            if !open.is_empty()
+                                && let Some(map) = value.as_object_mut()
+                            {
+                                map.insert("re_failed".into(), json!(open));
+                                map.insert(
+                                    "re_failed_note".into(),
+                                    json!("The action succeeded. Do not repeat it. Settle these events with event.ack."),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -820,6 +851,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let refusal = body_json(response).await;
+        assert_eq!(refusal["code"], "loose_event_coupling_unsupported");
+        assert_eq!(refusal["allowed_next_actions"][0]["tool"], "loose.track");
+        assert_eq!(refusal["allowed_next_actions"][1]["tool"], "event.ack");
+        assert_eq!(
+            refusal["allowed_next_actions"][1]["arguments"]["ids"],
+            json!(["de-1"])
+        );
         assert!(
             d.store
                 .list_open_threads(Some("scout"), None)
@@ -1077,10 +1116,18 @@ mod tests {
         }
         let wrong_quote = json!({"id":first.event_id,"evidence":format!("message:{}",answer.event_id),
             "quote":"The reference was uploaded.","reason":"Received the reference."});
-        assert_ne!(
-            call("inbox-scout", "message.withdraw", wrong_quote).await.0,
-            StatusCode::OK
-        );
+        let (status, refusal) = call("inbox-scout", "message.withdraw", wrong_quote).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal["code"], "question_quote_mismatch");
+        let next = &refusal["allowed_next_actions"][0];
+        let (status, read) = call(
+            "inbox-scout",
+            next["tool"].as_str().unwrap(),
+            next["arguments"].clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["data"]["messages"][0]["event_id"], answer.event_id);
         let before = d
             .store
             .recent_direct_thread_events(&first.thread_id, 20)
@@ -1283,6 +1330,73 @@ mod tests {
             )
             .await
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_answer_points_at_the_first() {
+        let desk = GroupDesk::new();
+        let (ask, event) = desk.ask("Compare the two");
+        let answer = json!({"op": "post", "thread_id": desk.group, "body": "The first is faster.",
+            "in_reply_to": ask, "reply_stage": "answer", "re": event});
+        let (status, first) = desk.run("message.group", answer.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, refusal) = desk.run("message.group", answer).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal["code"], "group_reply_exists");
+        let earlier = &first["data"]["event_id"];
+        assert_eq!(&refusal["details"]["reply_event_id"], earlier);
+        let next = &refusal["allowed_next_actions"][0];
+        let (status, read) = desk
+            .run(next["tool"].as_str().unwrap(), next["arguments"].clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            read["data"]["messages"].as_array().unwrap().len(),
+            1,
+            "{read}"
+        );
+        assert_eq!(&read["data"]["messages"][0]["event_id"], earlier);
+    }
+
+    #[tokio::test]
+    async fn a_failed_settle_after_the_action_is_visible_and_leaves_the_event_open() {
+        let desk = GroupDesk::new();
+        let (ask, event) = desk.ask("Compare the two");
+        desk.d
+            .store
+            .with_connection(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_settle BEFORE UPDATE OF resolved_at ON desk_inbox
+                     BEGIN SELECT RAISE(ABORT, 'forced'); END",
+                )
+            })
+            .unwrap();
+        let (status, value) = desk.post("The first is faster.", &event).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["re_failed"], json!([event]));
+        assert!(value.get("re_acked").is_none());
+        let note = value["re_failed_note"].as_str().unwrap();
+        assert!(note.contains("Do not repeat it"), "{note}");
+        assert!(desk.d.store.group_has_replies(&ask).unwrap());
+        let posts: i64 = desk
+            .d
+            .store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM board_events WHERE thread_id=?1 AND actor_id='scout'",
+                    [&desk.group],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(posts, 1);
+        let open = desk
+            .d
+            .store
+            .get_desk_event("scout", &event)
+            .unwrap()
+            .unwrap();
+        assert!(open.resolved_at.is_none());
     }
 
     #[tokio::test]
@@ -1504,6 +1618,7 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         let body = body_json(ok).await;
         assert_eq!(body["re_acked"], json!([relay.id]));
+        assert!(body.get("re_failed").is_none() && body.get("re_failed_note").is_none());
         let settled = d.store.get_desk_event("scout", &relay.id).unwrap().unwrap();
         assert_eq!(settled.resolution.as_deref(), Some("ack"));
         assert!(
