@@ -314,9 +314,6 @@ pub(crate) async fn send_reset(
         return Ok(());
     }
     let sessions = d.sessions.lock().await;
-    if d.daemon_draining() {
-        return Err("reset deferred during drain".into());
-    }
     if let Some(live) = sessions
         .get(session)
         .filter(|live| !live.join.is_finished() && !live.input_tx.is_closed())
@@ -476,6 +473,10 @@ async fn resume_group(d: &Shared, session: &str, pending: Vec<Pending>, now: Dat
 }
 
 pub(crate) async fn sweep(d: &Shared, now: DateTime<Utc>) {
+    // Every attempt is counted and pushed back, so none is made while sealed.
+    let Some(_pass) = d.queue_pass().await else {
+        return;
+    };
     let rows = match d.store.claim_due(KIND, &now.to_rfc3339(), 100) {
         Ok(rows) => rows,
         Err(error) => {

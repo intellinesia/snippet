@@ -907,7 +907,7 @@ impl CodingHarness {
                 false
             }
             LoopInput::SteerQueued(id) => {
-                if let Some(text) = take_steerable_queued(state, &id) {
+                if let Some(QueuedInput { text, .. }) = take_steerable_queued(state, &id) {
                     state
                         .messages
                         .push(HarnessMessage::user(steer_message(&text)));

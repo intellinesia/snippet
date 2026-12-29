@@ -450,6 +450,10 @@ pub(crate) fn apply_pending_handoff<'a>(
 
 async fn apply_pending_handoff_inner(d: &Shared, session: &str, force_at: Option<i64>) {
     let _guard = APPLY_LOCK.lock().await;
+    // The pending row is the queue; `sweep_pending` finds it again.
+    let Some(_pass) = d.queue_pass().await else {
+        return;
+    };
     let Ok(Some(row)) = d.store.get_session_row(session) else {
         return;
     };
@@ -501,6 +505,22 @@ async fn apply_pending_handoff_inner(d: &Shared, session: &str, force_at: Option
             row.id,
             err.message()
         );
+    }
+}
+
+/// Hand-offs whose turn end or brief timeout met a restart: nothing else would
+/// come back for them.
+pub(super) async fn sweep_pending(d: &Shared) {
+    let Ok(rows) = d.store.pending_handoffs() else {
+        return;
+    };
+    let overdue = crate::session::now_unix_secs() - BRIEF_TIMEOUT_SECS as i64;
+    for (session, raw) in rows {
+        let force_at = serde_json::from_str::<PendingHandoff>(&raw)
+            .ok()
+            .map(|pending| pending.at)
+            .filter(|at| *at < overdue);
+        apply_pending_handoff(d, &session, force_at).await;
     }
 }
 

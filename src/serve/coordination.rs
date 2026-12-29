@@ -53,6 +53,9 @@ async fn drain_room_wakes(d: &Shared) {
         }
     };
     for event in pending {
+        let Some(_pass) = d.queue_pass().await else {
+            return;
+        };
         let stale = chrono::DateTime::parse_from_rfc3339(&event.created_at).is_ok_and(|t| {
             (now - t.with_timezone(&chrono::Utc)).num_seconds() > ROOM_WAKE_MAX_AGE_SECS
         });

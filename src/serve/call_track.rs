@@ -1063,6 +1063,8 @@ async fn deliver_ended(
     ended_at: i64,
     lines: &[Heard],
 ) {
+    // An unsummarised row is the queue: `recover` picks it up after a restart.
+    let _pass = d.next_queue_pass().await;
     let saved = crate::recordings::write(
         &crate::recordings::dir(),
         id,

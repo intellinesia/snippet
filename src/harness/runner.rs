@@ -250,7 +250,8 @@ impl CodingHarness {
                             self.apply_input(&mut state, other);
                         }
                         LoopInput::SteerQueued(id) => {
-                            if let Some(text) = take_steerable_queued(&mut state, &id) {
+                            if let Some(item) = take_steerable_queued(&mut state, &id) {
+                                let (text, source) = (item.text, item.source.or(source));
                                 had_user_msg = true;
                                 if was_running {
                                     state
@@ -797,7 +798,8 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         Some((LoopInput::SteerQueued(id), source)) => {
-                            if let Some(text) = take_steerable_queued(&mut state, &id) {
+                            if let Some(item) = take_steerable_queued(&mut state, &id) {
+                                let (text, source) = (item.text, item.source.or(source));
                                 if lane_prompt_shown {
                                     let (by, via) = super::events::decision_origin(source.as_ref(), &text);
                                     self.record_outdated_approval(&mut state, &by, &via);

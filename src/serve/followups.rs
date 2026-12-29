@@ -62,12 +62,12 @@ pub(super) async fn deliver_due(d: &Shared) {
         }
     };
     for f in due {
+        let Some(_pass) = d.queue_pass().await else {
+            return;
+        };
         let prepared = prepare(d, &f).await;
         let at = crate::coordination::followups::now_rfc3339();
         let sessions = d.sessions.lock().await;
-        if d.daemon_draining() {
-            continue;
-        }
         let mut accepted = false;
         match d.store.attempt_followup(&f.id, &at, || {
             let (tx, input) = prepared?;

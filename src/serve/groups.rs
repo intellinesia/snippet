@@ -218,9 +218,6 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
                 continue;
             }
             let session_id = super::direct::recipient_session_id(&agent_id);
-            if d.ensure_live(&session_id).await.is_none() {
-                continue;
-            }
             if let Err(error) = super::direct::deliver_by_urgency(
                 &d,
                 &session_id,
@@ -1296,6 +1293,9 @@ pub async fn group_dispatch_loop(d: Shared) {
         {
             Ok(pending) => {
                 for message in pending {
+                    let Some(_pass) = d.queue_pass().await else {
+                        break;
+                    };
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_group(&d, &message).await {
                         Ok(GroupWake::Postponed) => {}
@@ -1577,6 +1577,34 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn group_posts_wait_in_their_own_queue_through_a_seal() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        d.store.create_agent(&worker("a")).unwrap();
+        let thread = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap()
+            .id;
+        let lease = d.advance_drain(None, "test", "deploy", 60).await.unwrap();
+        assert!(d.daemon_draining());
+        let req = serde_json::from_value(serde_json::json!({"body": "Which build?"})).unwrap();
+        saved_post(super::post_group(State(d.clone()), axum::extract::Path(thread), Json(req)).await)
+            .await;
+        let pending = || {
+            let now = chrono::Utc::now().to_rfc3339();
+            d.store.list_pending_group_deliveries(10, &now).unwrap().len()
+        };
+        let events = || d.store.list_open_desk_events("a", 10).unwrap().len();
+        let dispatch = tokio::spawn(super::group_dispatch_loop(d.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!((pending(), events()), (1, 0));
+        assert!(d.release_daemon_drain(&lease.id).await);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        dispatch.abort();
+        assert_eq!((pending(), events()), (0, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

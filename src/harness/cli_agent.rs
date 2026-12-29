@@ -4683,10 +4683,11 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::SteerQueued(id) => {
-                            let Some(text) = take_steerable_queued(&mut state, &id) else {
+                            let Some(item) = take_steerable_queued(&mut state, &id) else {
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
                             };
+                            let (text, source) = (item.text, item.source.or(source));
                             if state.status == HarnessStatus::Running && process.is_some() {
                                 Self::note_human_wait(&mut state, &text, true);
                                 if !crate::envelope::is(&text, "daemon_restart") {

@@ -1450,8 +1450,12 @@ async fn a_self_started_task_is_never_offered_back() {
     // Contrast: a task filed the old way (offered roster) IS offered back.
     let routed_folder = tempfile::tempdir().unwrap();
     let routed_session = crate::session::create_blank_session(
-        routed_folder.path(), "Routed work", true, crate::session::WorkspaceMode::Folder,
-    ).unwrap();
+        routed_folder.path(),
+        "Routed work",
+        true,
+        crate::session::WorkspaceMode::Folder,
+    )
+    .unwrap();
     let lead_ctx = crate::tools::ToolContext::lead(dir.path())
         .unwrap()
         .with_store_path(dir.path().join("snippet.db"))
@@ -2626,16 +2630,24 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
             .is_some()
     );
 
-    // Transitioning to idle applies the latest pending hand-off.
+    // Idle under a restart seal: the hand-off stays queued for the sweep.
+    let idle = crate::harness::HarnessState::blank(ws.path().display().to_string(), None);
     d.store
         .with_connection(|c| {
             c.execute(
-                "UPDATE sessions SET status = 'idle' WHERE id = 's-pend'",
-                [],
+                "UPDATE sessions SET status = 'idle', state_json = ?1 WHERE id = 's-pend'",
+                [crate::harness::scalar_json(&idle).unwrap()],
             )
         })
         .unwrap();
+    let lease = d.advance_drain(None, "test", "deploy", 60).await.unwrap();
+    assert!(d.daemon_draining());
     handoff::apply_pending_handoff(&d, "s-pend", None).await;
+    let waiting = d.store.get_session_row("s-pend").unwrap().unwrap();
+    assert!(waiting.pending_handoff.is_some());
+    assert_ne!(waiting.agent_id.as_deref(), Some("sage"));
+    assert!(d.release_daemon_drain(&lease.id).await);
+    handoff::sweep_pending(&d).await;
 
     let row = d.store.get_session_row("s-pend").unwrap().unwrap();
     assert_eq!(row.pending_handoff, None);

@@ -83,9 +83,9 @@ pub async fn autonomy_loop(daemon: Shared) {
     loop {
         tokio::time::sleep(TICK).await;
         // Everything below takes work off a queue; leave it there through a restart seal.
-        if daemon.daemon_draining() {
+        let Some(_pass) = daemon.queue_pass().await else {
             continue;
-        }
+        };
         for w in crate::ambient::take_quick_wakes() {
             spawn_quick_wake(daemon.clone(), w);
         }
@@ -154,20 +154,24 @@ pub async fn autonomy_loop(daemon: Shared) {
         let waiting = waiting_on(&daemon, &tasks);
         let envelope = round_envelope(&tasks, &state, &due, &offers, &waiting, now);
         let summary = round_summary(&tasks, &state, &due);
-        let _ = mission_autonomy::update(|s| {
+        let notes = mission_autonomy::update(|s| {
             s.last_round_at = now;
             s.last_digest = digest;
             s.last_round_summary = Some(summary);
-            s.run_notes.clear();
             if !mission_autonomy::in_quiet_hours(&s.settings) {
                 s.day_opened = mission_autonomy::user_now(&s.settings)
                     .format("%Y-%m-%d")
                     .to_string();
             }
-        });
+            std::mem::take(&mut s.run_notes)
+        })
+        .unwrap_or_default();
         eprintln!("[autonomy] round fired");
         if deliver_to_lead(&daemon, envelope).await.is_err() {
-            let _ = mission_autonomy::update(|s| s.followups.extend(due));
+            let _ = mission_autonomy::update(|s| {
+                s.followups.extend(due);
+                s.run_notes.splice(0..0, notes);
+            });
         }
     }
 }
@@ -248,15 +252,9 @@ pub(super) fn resume_after_barge_in(daemon: Shared) {
 pub(super) async fn deliver_to_lead(daemon: &Shared, text: String) -> Result<(), ()> {
     note_input();
     super::attention::delivered(crate::ambient::run_generation());
-    let sent = match super::lead::open_lead(daemon, None).await {
-        // A seal refuses to start Lead, but still holds a message for it.
-        Err(error) if !daemon.daemon_draining() => Err(error),
-        _ => daemon
-            .deliver_wake(SESSION_ID, LoopInput::UserMessage(text))
-            .await
-            .map(drop),
-    };
-    sent.map_err(|error| eprintln!("[autonomy] message did not reach Lead: {error}"))
+    super::lead::wake_lead(daemon, text)
+        .await
+        .map_err(|error| eprintln!("[autonomy] message did not reach Lead: {error}"))
 }
 
 pub(super) async fn interrupt_lead(daemon: &Shared) -> bool {

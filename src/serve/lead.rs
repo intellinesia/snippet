@@ -303,6 +303,14 @@ async fn tasks(State(d): State<Shared>, Query(q): Query<MissionListQuery>) -> Re
 
 pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<Task, String> {
     let now = chrono::Utc::now().to_rfc3339();
+    // A sealed daemon leaves the task queued: no claim, so nothing to count as a failure.
+    let Some(_pass) = d.queue_pass().await else {
+        return d
+            .store
+            .get_task(task_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("unknown task {task_id}"));
+    };
     // Checked before the claim so a task waiting on someone else's paths stays
     // queued without being claimed and released every tick.
     if let Some(offered) = await_claim(d, task_id, &now)? {
@@ -1002,6 +1010,16 @@ pub(super) async fn open_lead(
     Ok((id, home))
 }
 
+/// Open Lead if needed and hand it `text`. A seal refuses to start Lead but
+/// still holds the message, so only the delivery decides the result.
+pub(super) async fn wake_lead(d: &Shared, text: String) -> Result<(), String> {
+    let opened = open_lead(d, None).await;
+    d.deliver_wake(lead::SESSION_ID, LoopInput::UserMessage(text))
+        .await
+        .map(drop)
+        .map_err(|error| opened.err().unwrap_or(error))
+}
+
 pub fn register_builtin_agents(d: &Shared) {
     let coordinator = crate::coordination::types::Agent {
         id: crate::lead::SESSION_ID.to_string(),
@@ -1164,6 +1182,9 @@ async fn drive_reflection(daemon: &Shared) {
     if now - last < 300 {
         return;
     }
+    let Some(_pass) = daemon.queue_pass().await else {
+        return;
+    };
     REFLECTION_SWEEP_AT.store(now, std::sync::atomic::Ordering::Relaxed);
     let root = crate::coordination::agents_root(&daemon.lead_root);
     for agent in daemon.store.list_agents().unwrap_or_default() {
@@ -1261,7 +1282,7 @@ async fn drive_reflection(daemon: &Shared) {
         else {
             continue;
         };
-        if daemon.daemon_draining() || inbox_busy(&agent.id) {
+        if inbox_busy(&agent.id) {
             continue;
         }
         let envelope = crate::reflection::review_envelope(home.root(), &input, mark.last_at, now);
@@ -1359,9 +1380,9 @@ fn is_outcome_report(kind: &str) -> bool {
 
 async fn deliver_lead_reports(daemon: &Shared) {
     // Undelivered markers are the queue; leave them there through a restart seal.
-    if daemon.daemon_draining() {
+    let Some(_pass) = daemon.queue_pass().await else {
         return;
-    }
+    };
     let awaiting = lead::awaiting_user();
     let Ok(tasks) = daemon.store.list_tasks(None, None) else {
         return;

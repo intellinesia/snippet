@@ -22,6 +22,8 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), rusqlite::Err
              payload_json TEXT NOT NULL,
              state TEXT NOT NULL DEFAULT 'pending',
              state_reason TEXT,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             retry_at TEXT,
              created_at TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
@@ -30,27 +32,13 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), rusqlite::Err
     )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct HeldTaskGuard {
-    pub(crate) task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) attempt: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) brief_event: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) brief_recipient: Option<String>,
-}
-
 /// The durable shape of one input held by drain admission. `LoopInput::Sourced`
-/// is process-only and skipped by serde, so its source and task-delivery guard
-/// travel beside the input instead.
+/// is process-only and skipped by serde, so its source travels beside the input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HeldInput {
     pub(crate) input: LoopInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<crate::harness::DecisionSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) guard: Option<HeldTaskGuard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,6 +47,8 @@ pub(crate) struct DrainStartStatus {
     pub(crate) session_id: String,
     pub(crate) state: String,
     pub(crate) state_reason: Option<String>,
+    pub(crate) attempts: u32,
+    pub(crate) retry_at: Option<String>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
 }
@@ -68,7 +58,8 @@ pub(crate) struct DrainStartRow {
     pub(crate) id: String,
     pub(crate) session_id: String,
     pub(crate) payload_json: String,
-    pub(crate) created_at: String,
+    pub(crate) attempts: u32,
+    pub(crate) retry_at: Option<String>,
 }
 
 impl Store {
@@ -99,7 +90,7 @@ impl Store {
     ) -> Result<Vec<DrainStartRow>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, payload_json, created_at
+                "SELECT id, session_id, payload_json, attempts, retry_at
                  FROM drain_starts WHERE state = 'pending'
                  ORDER BY created_at, id LIMIT ?1",
             )?;
@@ -108,7 +99,8 @@ impl Store {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
                     payload_json: row.get(2)?,
-                    created_at: row.get(3)?,
+                    attempts: row.get(3)?,
+                    retry_at: row.get(4)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -124,7 +116,8 @@ impl Store {
     ) -> Result<Vec<DrainStartStatus>, StoreError> {
         self.with_read_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, state, state_reason, created_at, updated_at
+                "SELECT id, session_id, state, state_reason, attempts, retry_at,
+                        created_at, updated_at
                  FROM drain_starts ORDER BY created_at DESC, id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map([limit as i64], |row| {
@@ -133,8 +126,10 @@ impl Store {
                     session_id: row.get(1)?,
                     state: row.get(2)?,
                     state_reason: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    attempts: row.get(4)?,
+                    retry_at: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -162,6 +157,25 @@ impl Store {
             )
             .map(|count| count as usize)
             .map_err(Into::into)
+        })
+    }
+
+    /// Keep the row pending and record why this attempt did not deliver it.
+    pub(crate) fn retry_drain_start(
+        &self,
+        id: &str,
+        reason: &str,
+        retry_at: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE drain_starts SET attempts = attempts + 1, state_reason = ?2,
+                        retry_at = ?3, updated_at = ?4
+                 WHERE id = ?1 AND state = 'pending'",
+                params![id, reason, retry_at, now],
+            )?;
+            Ok(())
         })
     }
 

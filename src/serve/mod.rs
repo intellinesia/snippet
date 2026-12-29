@@ -1210,23 +1210,11 @@ impl Daemon {
             LoopInput::Unqueue(queued) | LoopInput::SteerQueued(queued) => Some(queued.clone()),
             _ => None,
         };
-        let outcome = self.deliver_guarded_inner(id, input, guard, false).await?;
+        let outcome = self.deliver_guarded_inner(id, input, guard).await?;
         if let Some(queued) = hide {
             self.hide_queued(id, &queued).await;
         }
         Ok(outcome)
-    }
-
-    /// Replay one already-durable drain row. If another drain starts before the
-    /// replay is admitted, the row must stay pending as-is; enrolling a second
-    /// copy through ordinary drain admission would duplicate the same start.
-    async fn deliver_drain_replay(
-        &self,
-        id: &str,
-        input: LoopInput,
-        guard: Option<TaskDeliveryGuard<'_>>,
-    ) -> Result<DeliveryOutcome, String> {
-        self.deliver_guarded_inner(id, input, guard, true).await
     }
 
     async fn deliver_guarded_inner(
@@ -1234,7 +1222,6 @@ impl Daemon {
         id: &str,
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
-        drain_replay: bool,
     ) -> Result<DeliveryOutcome, String> {
         if let Some(task) = guard
             && !self
@@ -1284,11 +1271,7 @@ impl Daemon {
         // This check is intentionally inside the sessions mutex. Drain lease
         // acquisition takes the same mutex, so a start cannot pass this check
         // in the gap between the deployer's final idle check and the swap.
-        if drain_replay {
-            if self.daemon_draining() {
-                return Ok(DeliveryOutcome::Held);
-            }
-        } else if let Some(outcome) = self.admit_input_for_drain_locked(id, &input, guard)? {
+        if let Some(outcome) = self.admit_input_for_drain_locked(id, &input, guard.is_some())? {
             return Ok(outcome);
         }
         if let Some(s) = sessions.get(id)
@@ -1674,6 +1657,10 @@ pub async fn run_serve(
     let _ = LIVE_DAEMON.set(daemon.clone());
     // Register the built-in agents before anything can address them.
     lead::register_builtin_agents(&daemon);
+    // Before any loop runs: an event this process presents must not be requeued.
+    if let Err(error) = daemon.store.requeue_inflight_desk_events() {
+        eprintln!("[restart] requeue inflight desk events failed: {error}");
+    }
     ambient_routes::resume(daemon.clone());
     ambient_room::init(daemon.clone());
     call_track::recover(daemon.clone());

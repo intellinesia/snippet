@@ -14,6 +14,8 @@ const RESTART_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 const EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(90);
 /// Backstop for a committed seal whose owner never got to reopen it.
 const COMMITTED_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long one sealing attempt waits for queue passes already under way.
+const PASS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One claim on the next restart. It WAITS with admission open for as long as
 /// work or a human answer is outstanding, and SEALS (closes admission) only in
@@ -70,11 +72,46 @@ impl DrainLease {
 #[derive(Default)]
 pub(crate) struct DrainControl {
     lease: std::sync::Mutex<Option<DrainLease>>,
+    /// Read by a step that takes work off its own durable queue, written by a
+    /// seal. Lock order: passes, then sessions, then the lease.
+    passes: tokio::sync::RwLock<()>,
+    pending: std::sync::Mutex<Option<PendingRestart>>,
     flushing: tokio::sync::Mutex<HashMap<String, std::sync::Weak<()>>>,
     pub(super) restores: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// The daemon's own wait for a restart, so its blocker is visible.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PendingRestart {
+    owner: String,
+    since: String,
+    blocked_by: String,
+}
+
 impl DrainControl {
+    async fn passes_settled(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, String> {
+        tokio::time::timeout(PASS_WAIT, self.passes.write())
+            .await
+            .map_err(|_| "a queued delivery is still being handed over".to_string())
+    }
+
+    fn pending_slot(&self) -> std::sync::MutexGuard<'_, Option<PendingRestart>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_pending(&self, owner: &str, blocked_by: &str) {
+        let mut slot = self.pending_slot();
+        let since = match slot.take() {
+            Some(pending) if pending.owner == owner => pending.since,
+            _ => chrono::Utc::now().to_rfc3339(),
+        };
+        *slot = Some(PendingRestart {
+            owner: owner.to_string(),
+            since,
+            blocked_by: blocked_by.to_string(),
+        });
+    }
+
     /// The lease slot with an expired lease already cleared.
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<DrainLease>> {
         let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,6 +528,7 @@ async fn try_commit_restart(daemon: &Shared, owner: &str) -> Result<RestartCommi
             "{in_flight} session(s) working or waiting on the user"
         ));
     }
+    let _passes = daemon.drain.passes_settled().await?;
     let sessions = daemon.sessions.lock().await;
     let lease = daemon
         .drain
@@ -512,14 +550,14 @@ async fn try_commit_restart(daemon: &Shared, owner: &str) -> Result<RestartCommi
 }
 
 /// Wait for an idle instant with admission open, then run `restart`. A restart
-/// that works never returns; the result says why this process is still here.
+/// that works never returns: `Ok` is why it failed, `Err` what blocked it.
 async fn restart_when_idle<F, Fut>(
     daemon: &Shared,
     owner: &str,
     wait: std::time::Duration,
     poll: std::time::Duration,
     restart: F,
-) -> String
+) -> Result<String, String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = String>,
@@ -530,33 +568,25 @@ where
             Ok(commit) => {
                 let why = restart().await;
                 drop(commit);
-                return why;
+                daemon.drain.note_pending(owner, &why);
+                return Ok(why);
             }
-            Err(blocked) if started.elapsed() >= wait => {
-                return format!("still blocked by {blocked}");
+            Err(blocked) => {
+                daemon.drain.note_pending(owner, &blocked);
+                if started.elapsed() >= wait {
+                    return Err(blocked);
+                }
+                tokio::time::sleep(poll).await;
             }
-            Err(_) => tokio::time::sleep(poll).await,
         }
     }
 }
 
 // --- drain admission policy ---------------------------------------------------
 
-fn held_input_payload(
-    input: &LoopInput,
-    guard: Option<TaskDeliveryGuard<'_>>,
-) -> crate::drain::HeldInput {
+fn held_input_payload(input: &LoopInput) -> crate::drain::HeldInput {
     let (input, source) = input.clone().unwrap_source();
-    crate::drain::HeldInput {
-        input,
-        source,
-        guard: guard.map(|guard| crate::drain::HeldTaskGuard {
-            task_id: guard.task_id.to_string(),
-            attempt: guard.attempt,
-            brief_event: guard.brief.map(|(event, _)| event.to_string()),
-            brief_recipient: guard.brief.map(|(_, recipient)| recipient.to_string()),
-        }),
-    }
+    crate::drain::HeldInput { input, source }
 }
 
 impl Daemon {
@@ -570,6 +600,7 @@ impl Daemon {
         reason: &str,
         timeout_secs: u64,
     ) -> Result<DrainLease, String> {
+        let passes = self.drain.passes_settled().await;
         let sessions = self.sessions.lock().await;
         let lease = self
             .drain
@@ -580,7 +611,9 @@ impl Daemon {
                     held.id, held.owner
                 )
             })?;
-        let _ = seal_if_idle(self, &sessions, &lease);
+        if passes.is_ok() {
+            let _ = seal_if_idle(self, &sessions, &lease);
+        }
         Ok(self.drain.active().unwrap_or(lease))
     }
 
@@ -591,6 +624,25 @@ impl Daemon {
 
     pub(crate) fn daemon_draining(&self) -> bool {
         self.drain.admission_closed()
+    }
+
+    /// Every step that takes work off its own durable queue holds a pass while
+    /// it does. `None` while sealed: the work stays queued, untouched. No seal
+    /// can land while a pass is held, so a step never sees a refusal, or a
+    /// drain-held second copy, halfway through. Never nest passes.
+    pub(crate) async fn queue_pass(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let pass = self.drain.passes.read().await;
+        (!self.daemon_draining()).then_some(pass)
+    }
+
+    /// `queue_pass` for a one-off step that no loop would try again.
+    pub(crate) async fn next_queue_pass(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        loop {
+            if let Some(pass) = self.queue_pass().await {
+                return pass;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 
     /// The sessions lock, taken once admission is open. For state changes that
@@ -613,19 +665,20 @@ impl Daemon {
     /// final restart scan. A seal only exists while every receiver is parked and
     /// nobody is being waited on, so there is no turn, question or approval an
     /// input could belong to: text is held as new work, and anything else is
-    /// refused before the caller records it.
+    /// refused before the caller records it. Task deliveries have their own
+    /// queue and run under a `queue_pass`, so one arriving here is refused too.
     pub(super) fn admit_input_for_drain_locked(
         &self,
         id: &str,
         input: &LoopInput,
-        guard: Option<TaskDeliveryGuard<'_>>,
+        queued_elsewhere: bool,
     ) -> Result<Option<DeliveryOutcome>, String> {
         if !self.daemon_draining() {
             return Ok(None);
         }
         match input.inner() {
             LoopInput::Interrupt => return Ok(Some(DeliveryOutcome::Stale)),
-            LoopInput::UserMessage(_) | LoopInput::Queue(_) => {}
+            LoopInput::UserMessage(_) | LoopInput::Queue(_) if !queued_elsewhere => {}
             _ => return Err("snippet is restarting; try again in a moment".into()),
         }
         if self
@@ -640,7 +693,7 @@ impl Daemon {
             .store
             .enqueue_drain_start(
                 id,
-                &held_input_payload(input, guard),
+                &held_input_payload(input),
                 &chrono::Utc::now().to_rfc3339(),
             )
             .map_err(|error| format!("durable drain hold failed for `{id}`: {error}"))?;
@@ -697,18 +750,61 @@ async fn admit_queue_if_not_live(
         .admit_drain_start_to_session_queue(drain_id, session_id, item, now)
 }
 
-/// Flush durable starts after the lease ends (normally in the fresh process
-/// after a restart). Unguarded text for a non-live session is admitted to that
-/// session's durable queue and marked complete in ONE SQLite transaction. That
-/// is the exact-once core: a crash either leaves both facts absent or both
-/// present, never a duplicated start. Guarded task deliveries still go through
-/// `admit_task_delivery`, because their ownership/cancellation transaction is
-/// part of the delivery contract.
-pub(crate) async fn flush_drain_starts(daemon: &Shared, limit: usize) -> usize {
-    if daemon.daemon_draining() {
-        return 0;
+const MAX_REPLAY_ATTEMPTS: u32 = 10;
+
+fn replay_backoff(attempts: u32) -> chrono::Duration {
+    chrono::Duration::seconds((1i64 << attempts.min(6)).min(60))
+}
+
+/// Record a replay that did not happen. The input was accepted, so an error
+/// is retried for a few minutes before it is final, and a final one is told to
+/// the user rather than left in a table.
+fn replay_failed(daemon: &Daemon, row: &crate::drain::DrainStartRow, error: &str, last: bool) {
+    let now = chrono::Utc::now();
+    let stamp = now.to_rfc3339();
+    eprintln!(
+        "[drain] replay {} for `{}`: {error}",
+        row.id, row.session_id
+    );
+    if !last && row.attempts + 1 < MAX_REPLAY_ATTEMPTS {
+        let retry_at = (now + replay_backoff(row.attempts)).to_rfc3339();
+        let _ = daemon
+            .store
+            .retry_drain_start(&row.id, error, &retry_at, &stamp);
+        return;
     }
+    if daemon
+        .store
+        .fail_drain_start(&row.id, error, &stamp)
+        .is_err()
+    {
+        return;
+    }
+    crate::coordination::reach::reach(
+        &daemon.store,
+        crate::lead::SESSION_ID,
+        crate::coordination::reach::Kind::Blocker,
+        "Message not delivered",
+        &format!(
+            "A message accepted while Snippet was restarting did not reach [this session](session:{}): {error}. Please send it again.",
+            row.session_id
+        ),
+        false,
+        None,
+        None,
+    );
+}
+
+/// Flush durable starts after the lease ends (normally in the fresh process
+/// after a restart). Text for a non-live session is admitted to that session's
+/// durable queue and marked complete in ONE SQLite transaction. That is the
+/// exact-once core: a crash either leaves both facts absent or both present,
+/// never a duplicated start.
+pub(crate) async fn flush_drain_starts(daemon: &Shared, limit: usize) -> usize {
     let mut inflight = daemon.drain.flushing.lock().await;
+    let Some(_pass) = daemon.queue_pass().await else {
+        return 0;
+    };
     inflight.retain(|_, receipt| receipt.strong_count() > 0);
     let rows = match daemon.store.pending_drain_starts(limit + inflight.len()) {
         Ok(rows) => rows,
@@ -718,92 +814,69 @@ pub(crate) async fn flush_drain_starts(daemon: &Shared, limit: usize) -> usize {
         }
     };
     let mut flushed = 0;
+    // A session's later inputs wait behind one that is being retried.
+    let mut waiting = std::collections::HashSet::new();
     for row in rows {
-        if inflight.contains_key(&row.id) {
+        if inflight.contains_key(&row.id) || waiting.contains(&row.session_id) {
             continue;
         }
-        let now = chrono::Utc::now().to_rfc3339();
-        let held = match serde_json::from_str::<crate::drain::HeldInput>(&row.payload_json) {
-            Ok(held) => held,
+        let now = chrono::Utc::now();
+        if row
+            .retry_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at > now)
+        {
+            waiting.insert(row.session_id);
+            continue;
+        }
+        let item = serde_json::from_str::<crate::drain::HeldInput>(&row.payload_json)
+            .map_err(|error| format!("the held input is unreadable: {error}"))
+            .and_then(|held| {
+                restore_held_input(held, &row.id)
+                    .ok_or_else(|| "a control cannot be replayed safely".to_string())
+            });
+        let item = match item {
+            Ok(item) => item,
             Err(error) => {
-                let _ = daemon.store.fail_drain_start(
-                    &row.id,
-                    &format!("held input payload is corrupt: {error}"),
-                    &now,
-                );
+                replay_failed(daemon, &row, &error, true);
                 continue;
             }
         };
-        let Some(item) = restore_held_input(held.clone(), &row.id) else {
-            let _ =
-                daemon
-                    .store
-                    .fail_drain_start(&row.id, "control cannot be replayed safely", &now);
-            continue;
-        };
-        let guard = held.guard.as_ref().map(|guard| TaskDeliveryGuard {
-            task_id: guard.task_id.as_str(),
-            attempt: guard.attempt,
-            brief: match (
-                guard.brief_event.as_deref(),
-                guard.brief_recipient.as_deref(),
-            ) {
-                (Some(event), Some(recipient)) => Some((event, recipient)),
-                _ => None,
-            },
-        });
-
-        if guard.is_none() {
-            match admit_queue_if_not_live(daemon, &row.id, &row.session_id, &item, &now).await {
-                Ok(true) => {
-                    // Start the parked loop best-effort. If startup itself is not
-                    // possible yet, the durable queue entry remains and a later
-                    // ordinary open/resume consumes it exactly once.
-                    let _ = daemon.ensure_live(&row.session_id).await;
-                    flushed += 1;
-                    continue;
-                }
-                Ok(false) => {
-                    // A live writer already exists; use its input channel below.
-                }
-                Err(error) => {
-                    let _ = daemon.store.fail_drain_start(
-                        &row.id,
-                        &format!("atomic queue admission failed closed: {error}"),
-                        &now,
-                    );
-                    continue;
-                }
+        match admit_queue_if_not_live(daemon, &row.id, &row.session_id, &item, &now.to_rfc3339())
+            .await
+        {
+            Ok(true) => {
+                // Start the parked loop best-effort. If startup itself is not
+                // possible yet, the durable queue entry remains and a later
+                // ordinary open/resume consumes it exactly once.
+                let _ = daemon.ensure_live(&row.session_id).await;
+                flushed += 1;
+                continue;
+            }
+            // A live writer already exists; use its input channel below.
+            Ok(false) => {}
+            Err(error) => {
+                replay_failed(daemon, &row, &error.to_string(), false);
+                waiting.insert(row.session_id);
+                continue;
             }
         }
 
         let receipt = Arc::new(());
-        inflight.insert(row.id.clone(), Arc::downgrade(&receipt));
         let delivery = LoopInput::DrainQueue {
             id: row.id.clone(),
             item,
-            receipt,
+            receipt: receipt.clone(),
         };
-        match daemon
-            .deliver_drain_replay(&row.session_id, delivery, guard)
-            .await
-        {
-            Ok(DeliveryOutcome::Delivered) => flushed += 1,
-            Ok(DeliveryOutcome::Stale) => {
-                let _ = daemon
-                    .store
-                    .fail_drain_start(&row.id, "stale task guard", &now);
-            }
-            Ok(DeliveryOutcome::Held) => {
-                // Another drain was acquired concurrently. Leave the row pending;
-                // it will flush when that lease ends too.
+        match daemon.deliver(&row.session_id, delivery).await {
+            Ok(_) => {
+                inflight.insert(row.id, Arc::downgrade(&receipt));
+                flushed += 1;
             }
             Err(error) => {
-                let _ = daemon.store.fail_drain_start(
-                    &row.id,
-                    &format!("resume delivery failed closed: {error}"),
-                    &now,
-                );
+                replay_failed(daemon, &row, &error, false);
+                waiting.insert(row.session_id);
             }
         }
     }
@@ -815,9 +888,7 @@ pub(crate) async fn flush_drain_starts(daemon: &Shared, limit: usize) -> usize {
 /// daemon after the process that accepted the start has exited.
 pub(crate) async fn drain_start_flush_loop(daemon: Shared) {
     loop {
-        if !daemon.daemon_draining() {
-            let _ = flush_drain_starts(&daemon, 64).await;
-        }
+        let _ = flush_drain_starts(&daemon, 64).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
@@ -944,6 +1015,7 @@ pub(crate) async fn drain_status_json(daemon: &Daemon) -> serde_json::Value {
         "lease": lease.as_ref().map(DrainLease::view),
         "scan": scan_json,
         "held_starts": held,
+        "pending_restart": *daemon.drain.pending_slot(),
         "safe_to_restart": safe,
     })
 }
@@ -1189,6 +1261,7 @@ pub(crate) async fn binary_watch_loop(daemon: Shared, supervised: bool) {
     loop {
         tokio::time::sleep(CHECK_EVERY).await;
         let Some(current) = stamp().filter(|current| *current != initial) else {
+            daemon.drain.pending_slot().take();
             continue;
         };
         if current != tried {
@@ -1197,7 +1270,7 @@ pub(crate) async fn binary_watch_loop(daemon: Shared, supervised: bool) {
         } else if std::time::Instant::now() < not_before {
             continue;
         }
-        let why = restart_when_idle(
+        let outcome = restart_when_idle(
             &daemon,
             "binary-watch",
             std::time::Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
@@ -1212,9 +1285,14 @@ pub(crate) async fn binary_watch_loop(daemon: Shared, supervised: bool) {
             },
         )
         .await;
-        failures += 1;
-        not_before = std::time::Instant::now() + restart_backoff(failures);
-        eprintln!("[restart] new binary not picked up, attempt {failures}: {why}");
+        match outcome {
+            Ok(why) => {
+                failures += 1;
+                not_before = std::time::Instant::now() + restart_backoff(failures);
+                eprintln!("[restart] new binary not picked up, attempt {failures}: {why}");
+            }
+            Err(blocked) => eprintln!("[restart] new binary is waiting for {blocked}"),
+        }
     }
 }
 
@@ -1332,8 +1410,14 @@ mod tests {
 
     fn publish_metadata(id: &str, state: &HarnessState) -> std::path::PathBuf {
         let path = crate::session::state_path_for_id(id).unwrap();
-        crate::session::write_session_state(&path, state).unwrap();
-        path
+        // Parallel tests can race the shared store's first open.
+        for _ in 0..50 {
+            if crate::session::write_session_state(&path, state).is_ok() {
+                return path;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the shared session store never opened");
     }
 
     fn lane(status: crate::lanes::LaneStatus) -> crate::lanes::LaneRecord {
@@ -1514,7 +1598,6 @@ mod tests {
         let held = crate::drain::HeldInput {
             input: LoopInput::UserMessage("resume me once".into()),
             source: None,
-            guard: None,
         };
         let now = chrono::Utc::now().to_rfc3339();
         let drain_id = daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();
@@ -1557,7 +1640,7 @@ mod tests {
             .store
             .enqueue_drain_start(
                 &id,
-                &held_input_payload(&LoopInput::Queue(item.clone()), None),
+                &held_input_payload(&LoopInput::Queue(item.clone())),
                 &now,
             )
             .unwrap();
@@ -1575,7 +1658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_target_state_marks_atomic_resume_failed_closed() {
+    async fn a_failing_replay_is_retried_in_order_then_reported() {
         let daemon = Arc::new(test_daemon());
         let id = unique("drain-corrupt-resume");
         save_row(&daemon, &id, &state(HarnessStatus::Idle, None));
@@ -1589,34 +1672,65 @@ mod tests {
         let held = crate::drain::HeldInput {
             input: LoopInput::UserMessage("do not replay corruptly".into()),
             source: None,
-            guard: None,
         };
         let now = chrono::Utc::now().to_rfc3339();
-        daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();
-
-        assert_eq!(flush_drain_starts(&daemon, 4).await, 0);
-        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
-        assert_eq!(daemon.store.count_failed_drain_starts().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn drain_replay_under_a_new_lease_stays_one_pending_row() {
-        let daemon = test_daemon();
+        let first = daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();
+        let later = chrono::Utc::now().to_rfc3339();
         daemon
-            .advance_drain(None, "test", "deploy", 60)
-            .await
+            .store
+            .enqueue_drain_start(&id, &held, &later)
             .unwrap();
-        let input = LoopInput::Queue(crate::harness::QueuedInput {
-            id: format!("{}original", crate::drain::DRAIN_QUEUE_PREFIX),
-            text: "already durable".into(),
-            source: None,
-        });
-        let outcome = daemon
-            .deliver_drain_replay("missing-target", input, None)
-            .await
-            .unwrap();
-        assert_eq!(outcome, DeliveryOutcome::Held);
+        let due_now = || {
+            daemon
+                .store
+                .with_connection(|conn| conn.execute("UPDATE drain_starts SET retry_at=NULL", []))
+                .unwrap()
+        };
+
+        // Neither the backoff nor the row behind it counts as an attempt.
+        assert_eq!(flush_drain_starts(&daemon, 4).await, 0);
+        assert_eq!(flush_drain_starts(&daemon, 4).await, 0);
+        let rows = daemon.store.pending_drain_starts(4).unwrap();
+        let attempts: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id == first, r.attempts, r.retry_at.is_some()))
+            .collect();
+        assert_eq!(attempts, [(true, 1, true), (false, 0, false)]);
+        let status = drain_status_json(&daemon).await;
+        assert!(status["held_starts"]["recent"][1]["state_reason"].is_string());
+
+        // Repaired in time: both arrive, in order.
+        save_row(&daemon, &id, &state(HarnessStatus::Idle, None));
+        due_now();
+        assert_eq!(flush_drain_starts(&daemon, 4).await, 2);
         assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
+
+        // Never repaired: final, and the user is told.
+        daemon
+            .store
+            .with_connection(|conn| {
+                conn.execute("UPDATE sessions SET state_json='{}bad' WHERE id=?1", [&id])
+            })
+            .unwrap();
+        daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();
+        for _ in 0..MAX_REPLAY_ATTEMPTS {
+            assert_eq!(daemon.store.count_failed_drain_starts().unwrap(), 0);
+            due_now();
+            flush_drain_starts(&daemon, 4).await;
+        }
+        assert_eq!(daemon.store.count_failed_drain_starts().unwrap(), 1);
+        let told: i64 = daemon
+            .store
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM board_events
+                     WHERE json_extract(payload_json,'$.body') LIKE '%Please send it again%'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(told, 1);
     }
 
     #[tokio::test]
@@ -1760,7 +1874,7 @@ mod tests {
         save_row(&d, &id, &idle);
         let (live, mut rx) = dummy_live_session(PathBuf::new());
         d.sessions.lock().await.insert(id.clone(), live);
-        let payload = held_input_payload(&LoopInput::UserMessage("once".into()), None);
+        let payload = held_input_payload(&LoopInput::UserMessage("once".into()));
         let row = d.store.enqueue_drain_start(&id, &payload, "now").unwrap();
         assert_eq!(flush_drain_starts(&d, 8).await, 1);
         let LoopInput::DrainQueue { item, .. } = rx.try_recv().unwrap() else {
@@ -1844,7 +1958,8 @@ mod tests {
         let why = restart_when_idle(&daemon, "test", QUICK, QUICK, || async {
             panic!("restarted on an unreadable store")
         })
-        .await;
+        .await
+        .unwrap_err();
         assert!(why.contains("unreadable"), "{why}");
         assert!(!daemon.daemon_draining());
         let lease = daemon
@@ -1900,7 +2015,10 @@ mod tests {
                 assert!(!daemon.daemon_draining());
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            assert!(waiter.await.unwrap().contains("still blocked"));
+            let blocked = waiter.await.unwrap().unwrap_err();
+            let status = drain_status_json(&daemon).await;
+            assert_eq!(status["pending_restart"]["owner"], "binary-watch");
+            assert_eq!(status["pending_restart"]["blocked_by"], blocked);
 
             // The same lease id seals once the blocker is gone.
             let waiting = daemon
@@ -1941,7 +2059,8 @@ mod tests {
                 );
                 exec_binary(&broken, &[])
             })
-            .await;
+            .await
+            .unwrap();
             assert!(why.contains("could not exec"), "{why}");
             assert!(!daemon.daemon_draining());
             assert!(daemon.drain.active().is_none());
@@ -2043,6 +2162,303 @@ mod tests {
         assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
         assert_eq!(flush_drain_starts(&daemon, 8).await, 0);
         assert!(rx.try_recv().is_err());
+    }
+
+    const STAMP: &str = "2026-01-01T00:00:00Z";
+    /// Longer than the 500ms dispatch tick, so a real loop has gone round.
+    const LOOP_PASS: std::time::Duration = std::time::Duration::from_millis(900);
+
+    fn texts(rx: &mut tokio::sync::mpsc::UnboundedReceiver<LoopInput>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|input| match input.unwrap_source().0 {
+                LoopInput::UserMessage(text) => text,
+                LoopInput::Queue(item) | LoopInput::DrainQueue { item, .. } => item.text,
+                other => panic!("unexpected input {other:?}"),
+            })
+            .collect()
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn task_for(
+        daemon: &Daemon,
+        session: &str,
+        profile: Option<&str>,
+    ) -> crate::coordination::Task {
+        let mut task = crate::coordination::Task::dispatched_to(
+            unique("task"),
+            session.into(),
+            "Work".into(),
+            "do the work".into(),
+            Vec::new(),
+            crate::coordination::HandoffMode::Resume,
+            "lead",
+            "lead",
+            STAMP.into(),
+        );
+        task.profile = profile.map(str::to_string);
+        daemon.store.create_task(&task).unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn a_seal_waits_for_a_queue_pass_and_closes_the_next_one() {
+        let daemon = Arc::new(test_daemon());
+        let pass = daemon.queue_pass().await.unwrap();
+        let waiting = daemon
+            .advance_drain(Some("mine".into()), "test", "deploy", 60)
+            .await
+            .unwrap();
+        assert!(waiting.seal.is_none());
+        let blocked = try_commit_restart(&daemon, "self").await.err().unwrap();
+        assert!(blocked.contains("handed over"), "{blocked}");
+
+        // One that finishes in time is waited for rather than polled around.
+        let sealing = tokio::spawn({
+            let daemon = daemon.clone();
+            async move {
+                daemon
+                    .advance_drain(Some("mine".into()), "test", "deploy", 60)
+                    .await
+            }
+        });
+        tokio::time::sleep(QUICK).await;
+        assert!(!daemon.daemon_draining());
+        drop(pass);
+        assert!(sealing.await.unwrap().unwrap().seal.is_some());
+        assert!(daemon.queue_pass().await.is_none());
+
+        let next = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { drop(daemon.next_queue_pass().await) }
+        });
+        tokio::time::sleep(QUICK).await;
+        assert!(!next.is_finished());
+        assert!(daemon.release_daemon_drain("mine").await);
+        next.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_brief_sent_under_a_seal_reaches_the_worker_once() {
+        let daemon = Arc::new(test_daemon());
+        let (id, mut rx, _) = parked(&daemon, "drain-brief").await;
+        let task = task_for(&daemon, &id, None);
+        let (_, attempt) = daemon
+            .store
+            .claim_task_for_dispatch_with_attempt(&task.id, STAMP)
+            .unwrap();
+        let lease = seal(&daemon).await;
+        daemon
+            .store
+            .send_task_brief(
+                ("agent", "a"),
+                &id,
+                &task.id,
+                attempt.unwrap(),
+                "the brief",
+                STAMP,
+            )
+            .unwrap();
+        let receipt = || {
+            daemon
+                .store
+                .with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT delivered_at IS NOT NULL, attempts FROM message_deliveries
+                         WHERE recipient_kind = 'session'",
+                        [],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                })
+                .unwrap()
+        };
+        let dispatch = tokio::spawn(crate::serve::direct::direct_dispatch_loop(daemon.clone()));
+        tokio::time::sleep(LOOP_PASS).await;
+        assert_eq!(receipt(), (false, 0));
+        assert!(rx.is_empty());
+        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
+
+        assert!(daemon.release_daemon_drain(&lease.id).await);
+        until("the brief", || receipt().0).await;
+        tokio::time::sleep(LOOP_PASS).await;
+        dispatch.abort();
+        assert_eq!(flush_drain_starts(&daemon, 8).await, 0);
+        assert_eq!(texts(&mut rx), ["the brief"]);
+    }
+
+    #[tokio::test]
+    async fn a_seal_never_counts_against_a_queued_task() {
+        let daemon = Arc::new(test_daemon());
+        daemon.config.lock().unwrap().setups =
+            Some([("fast".to_string(), Default::default())].into());
+        let (id, mut rx, _) = parked(&daemon, "drain-dispatch").await;
+        // The live session has no profile, so dispatching needs a switch.
+        let task = task_for(&daemon, &id, Some("fast"));
+        let lease = seal(&daemon).await;
+        let dispatch = tokio::spawn(crate::serve::lead::dispatch_loop(daemon.clone()));
+        tokio::time::sleep(LOOP_PASS).await;
+        for _ in 0..6 {
+            crate::serve::lead::dispatch_mission_task(&daemon, &task.id)
+                .await
+                .unwrap();
+        }
+        let queued = daemon.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(queued.status, crate::coordination::TaskStatus::Todo);
+        assert_eq!(queued.dispatch_failures, 0);
+        assert!(queued.notifications.is_empty());
+        assert!(rx.is_empty());
+
+        daemon.sessions.lock().await.get_mut(&id).unwrap().profile = Some("fast".into());
+        assert!(daemon.release_daemon_drain(&lease.id).await);
+        until("the dispatch", || !rx.is_empty()).await;
+        dispatch.abort();
+        assert_eq!(flush_drain_starts(&daemon, 8).await, 0);
+        let sent = texts(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains(&task.id), "{}", sent[0]);
+    }
+
+    #[tokio::test]
+    async fn desk_events_under_a_seal_arrive_once_after_the_restart() {
+        let daemon = Arc::new(test_daemon());
+        let agent = unique("desk");
+        daemon
+            .store
+            .upsert_agent(&crate::coordination::types::Agent {
+                id: agent.clone(),
+                display_name: agent.clone(),
+                handle: agent.clone(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: crate::coordination::types::AgentStatus::Active,
+                capabilities: Vec::new(),
+            })
+            .unwrap();
+        let desk = crate::session::inbox_session_id(&agent);
+        let idle = state(HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        save_row(&daemon, &desk, &idle);
+        let (live, mut rx) = dummy_live_session(publish_metadata(&desk, &idle));
+        live.parking.park(&rx, true);
+        daemon.sessions.lock().await.insert(desk, live);
+        let lease = seal(&daemon).await;
+        daemon
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: agent,
+                    kind: "question".into(),
+                    wake: true,
+                    summary: "Pick the target".into(),
+                    payload: Some(serde_json::json!({"awaits_reply": true})),
+                    ..Default::default()
+                },
+                STAMP,
+            )
+            .unwrap();
+        let due = tokio::spawn(crate::serve::due::due_loop(daemon.clone()));
+        tokio::time::sleep(LOOP_PASS).await;
+        assert!(rx.is_empty());
+        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
+
+        // What a fresh process does before its loops start.
+        assert_eq!(daemon.store.requeue_inflight_desk_events().unwrap(), 0);
+        assert!(daemon.release_daemon_drain(&lease.id).await);
+        until("the desk event", || !rx.is_empty()).await;
+        tokio::time::sleep(LOOP_PASS * 2).await;
+        due.abort();
+        assert_eq!(flush_drain_starts(&daemon, 8).await, 0);
+        let sent = texts(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("Pick the target"));
+    }
+
+    #[tokio::test]
+    async fn wakes_and_limit_resumes_stay_in_their_own_queue_under_a_seal() {
+        let daemon = Arc::new(test_daemon());
+        let (id, mut rx, _) = parked(&daemon, "drain-queues").await;
+        let now = chrono::Utc::now();
+        let stamp = now.to_rfc3339();
+        daemon
+            .store
+            .schedule_followup(&id, None, &stamp, "check the deploy", &stamp)
+            .unwrap();
+        let task = task_for(&daemon, &id, None);
+        daemon
+            .store
+            .claim_task_for_dispatch(&task.id, &stamp)
+            .unwrap();
+        daemon
+            .store
+            .block_tasks_for_session(
+                &id,
+                "limited",
+                crate::coordination::BlockedReason::Limit {
+                    resets_at: Some(now.timestamp() - 600),
+                    profile: Some("fast".into()),
+                },
+                &stamp,
+            )
+            .unwrap();
+        let limit_rows = || {
+            daemon
+                .store
+                .with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT group_concat(due_at || payload_json) FROM due_rows
+                         WHERE claimed_until IS NULL AND done_at IS NULL",
+                        [],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                })
+                .unwrap()
+        };
+        let before = limit_rows();
+        assert!(before.is_some());
+        let lease = seal(&daemon).await;
+        crate::serve::followups::deliver_due(&daemon).await;
+        crate::serve::limit_resume::sweep(&daemon, now + chrono::Duration::hours(1)).await;
+        assert!(rx.is_empty());
+        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
+        assert_eq!(limit_rows(), before);
+
+        assert!(daemon.release_daemon_drain(&lease.id).await);
+        crate::serve::followups::deliver_due(&daemon).await;
+        crate::serve::followups::deliver_due(&daemon).await;
+        let sent = texts(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("check the deploy"));
+    }
+
+    #[tokio::test]
+    async fn a_guarded_task_delivery_is_refused_rather_than_held() {
+        let daemon = Arc::new(test_daemon());
+        let (id, rx, _) = parked(&daemon, "drain-guarded").await;
+        let task = task_for(&daemon, &id, None);
+        let (_, attempt) = daemon
+            .store
+            .claim_task_for_dispatch_with_attempt(&task.id, STAMP)
+            .unwrap();
+        seal(&daemon).await;
+        let guard = TaskDeliveryGuard {
+            task_id: &task.id,
+            attempt,
+            brief: None,
+        };
+        assert!(
+            daemon
+                .deliver_guarded(&id, LoopInput::UserMessage("work".into()), Some(guard))
+                .await
+                .is_err()
+        );
+        assert!(rx.is_empty());
+        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
     }
 
     #[tokio::test]

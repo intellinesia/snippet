@@ -29,14 +29,13 @@ pub async fn tick_loop(daemon: Shared) {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        // Jobs stay due until they are fired, so a restart seal only postpones them.
-        let due = if daemon.daemon_draining() {
-            Vec::new()
-        } else {
-            recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default()
-        };
+        let due = recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default();
         let mut started = HashSet::new();
         for job in due {
+            // Jobs stay due until they are fired, so a restart seal only postpones them.
+            let Some(_pass) = daemon.queue_pass().await else {
+                break;
+            };
             if let Some(wake) = &job.wake
                 && !wake_may_fire(&daemon, &job, wake, now)
             {
@@ -51,10 +50,6 @@ pub async fn tick_loop(daemon: Shared) {
             if let Some(wake) = &job.wake
                 && let Err(error) = open_owner(&daemon, wake).await
             {
-                // An error disables a one-shot wake; a seal only means later.
-                if daemon.daemon_draining() {
-                    break;
-                }
                 let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
                 continue;
             }
@@ -394,15 +389,10 @@ async fn report_wake(
                     "A scheduled wake finished. No reply is expected.",
                 )
                 .render();
-            if super::lead::open_lead(daemon, None).await.is_ok() {
-                daemon
-                    .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
-                    .await
-                    .map(|_| "lead".into())
-                    .map_err(|error| format!("lead: {error}"))
-            } else {
-                Err("lead: unavailable".into())
-            }
+            super::lead::wake_lead(daemon, text)
+                .await
+                .map(|_| "lead".into())
+                .map_err(|error| format!("lead: {error}"))
         }
         ReportTo::Group => {
             let thread = wake.report.group.clone().unwrap_or_default();
@@ -558,11 +548,7 @@ async fn report_run_to_lead(
             "Recurring run report. The report is the run's outcome; no reply is expected.",
         )
         .render();
-    if super::lead::open_lead(daemon, None).await.is_err() {
-        return Err("lead: unavailable".into());
-    }
-    daemon
-        .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
+    super::lead::wake_lead(daemon, text)
         .await
         .map(|_| "lead".into())
         .map_err(|error| format!("lead: {error}"))

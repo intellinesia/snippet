@@ -124,9 +124,9 @@ pub(super) enum ReviewDue {
 /// to Lead.
 pub(super) async fn drive_reviews(d: &Shared) {
     // Every step here records that it told someone, so wait out a restart seal.
-    if d.daemon_draining() {
+    let Some(_pass) = d.queue_pass().await else {
         return;
-    }
+    };
     let Ok(tasks) = d.store.list_tasks(None, Some(&TaskStatus::InReview)) else {
         return;
     };
@@ -399,8 +399,7 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
     review_started(d, task, now, sent);
 }
 
-/// Start the review clock only for a reviewer that was reached. A request
-/// refused by a restart seal stays unstarted, so the next sweep sends it again.
+/// Start the review clock only for a reviewer that was reached.
 fn review_started(
     d: &Daemon,
     task: &Task,
@@ -413,7 +412,6 @@ fn review_started(
                 .store
                 .modify_task_state(&task.id, now, |s| s.review_started_at = now.to_string());
         }
-        Err(_) if d.daemon_draining() => {}
         Err(error) => crate::review_tools::escalate(
             &d.store,
             &task.id,

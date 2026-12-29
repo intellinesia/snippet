@@ -1303,6 +1303,10 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
         }
     };
     for mut batch in due {
+        // Presenting is this queue's receipt, so a sealed daemon leaves the batch due.
+        let Some(_pass) = d.queue_pass().await else {
+            return;
+        };
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
             continue;
         }
@@ -1401,14 +1405,12 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
 
 const RESTART_SETTLE_SECS: u64 = 3;
 
-/// After a restart, re-queue in-flight desk events, notify owning desks about
-/// interrupted agent-managed tasks, and auto-resume every session (desk,
-/// agent-managed, or human-managed) that was actively running at shutdown.
+/// After a restart, notify owning desks about interrupted agent-managed tasks,
+/// and auto-resume every session (desk, agent-managed, or human-managed) that
+/// was actively running at shutdown.
 pub(crate) async fn restart_continuation(d: Shared) {
     tokio::time::sleep(std::time::Duration::from_secs(RESTART_SETTLE_SECS)).await;
-    if let Err(error) = d.store.requeue_inflight_desk_events() {
-        eprintln!("[restart] requeue inflight desk events failed: {error}");
-    }
+    let _pass = d.next_queue_pass().await;
     let now_dt = chrono::Utc::now();
     let now = now_dt.to_rfc3339();
     let cutoff_dt = now_dt - chrono::Duration::minutes(5);
@@ -2962,6 +2964,9 @@ pub(super) async fn direct_dispatch_loop(d: Shared) {
         match d.store.list_pending_direct_deliveries(DELIVER_BATCH, &now) {
             Ok(pending) => {
                 for message in pending {
+                    let Some(_pass) = d.queue_pass().await else {
+                        break;
+                    };
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_direct(&d, &message).await {
                         Ok(())
