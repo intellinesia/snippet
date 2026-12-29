@@ -12,7 +12,9 @@ pub(crate) fn bucket_ago(secs: i64) -> &'static str {
 }
 
 fn redact(text: &str) -> String {
-    let vault = crate::vault::Vault::load();
+    let Ok(vault) = crate::vault::Vault::load_strict() else {
+        return "<redacted/>".into();
+    };
     let scrubbed = vault.scrub_str(text);
     scrubbed
         .split_whitespace()

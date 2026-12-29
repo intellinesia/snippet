@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{expect_object, object_schema};
 use crate::llm::NativeToolDefinition;
-use crate::output_handles::{MAX_RANGE_BYTES, read_range};
+use crate::output_handles::{MAX_RANGE_BYTES, read_range_redacted};
 use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
 
 pub struct ReadOutputTool;
@@ -39,7 +39,7 @@ impl Tool for ReadOutputTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "read_output".to_string(),
-            description: "Read a byte range from an immutable output handle (`output_handle` in clipped results). Offsets are stream-relative bytes. Reads are session-authorized and memory-bounded, never rerun the producer, and are not live streaming. Handles expire or may be evicted. `base64` is byte-exact."
+            description: "Read a byte range from an immutable output handle (`output_handle` in clipped results). Offsets are stream-relative bytes. Reads are session-authorized and memory-bounded, never rerun the producer, and are not live streaming. Handles expire or may be evicted. Vault values are redacted."
                 .to_string(),
             input_schema: object_schema(
                 json!({
@@ -62,12 +62,16 @@ impl Tool for ReadOutputTool {
                 "invalid encoding `{encoding}`; expected `text` or `base64`"
             )));
         }
-        let read = read_range(
+        // Redact before encoding: later scrubbing cannot see a value inside base64.
+        let vault = crate::vault::Vault::load_strict()
+            .map_err(|error| ToolError::msg(error.to_string()))?;
+        let read = read_range_redacted(
             ctx,
             args.handle.trim(),
             args.stream.as_deref(),
             args.offset,
             args.max_bytes,
+            &vault,
         )
         .map_err(|error| ToolError::msg(error.to_string()))?;
         let mut data = json!({
@@ -76,12 +80,15 @@ impl Tool for ReadOutputTool {
             "offset": read.offset,
             "end_offset": read.end_offset,
             "stream_byte_length": read.stream_byte_length,
-            "returned_bytes": read.bytes.len(),
+            "returned_bytes": read.end_offset - read.offset,
             "truncated": read.truncated,
             "next_offset": if read.truncated { Value::from(read.end_offset) } else { Value::Null },
             "expires_at": read.expires_at,
             "encoding": encoding,
         });
+        if read.redacted {
+            data["redacted"] = json!(true);
+        }
         if encoding == "base64" {
             use base64::Engine;
             data["bytes_base64"] =

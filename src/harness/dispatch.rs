@@ -173,9 +173,13 @@ fn tool_activity_uses_precise_labels_and_preserves_unknown_names() {
 const PARALLEL_SAFE_TOOLS: [&str; 3] = ["view_image", "web_search", "web_read"];
 
 fn scrub_vault(result: &mut Value) {
-    let vault = crate::vault::Vault::load();
-    if !vault.is_empty() {
-        vault.scrub_value(result);
+    match crate::vault::Vault::load_strict() {
+        Ok(vault) => vault.scrub_value(result),
+        Err(e) => {
+            *result = execution_error(ToolError::msg(format!(
+                "The call finished, but its result is withheld because {e}. Ask the user to repair the vault file."
+            )))
+        }
     }
 }
 
