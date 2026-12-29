@@ -708,15 +708,57 @@ mod tests {
 /// in the query like every other call here.
 /// The message from a daemon error body `{"error": ...}`, or the trimmed body.
 pub fn error_detail(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.as_str())
-                .or_else(|| v.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| body.trim().to_string())
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.trim().to_string();
+    };
+    let Some(message) = value
+        .get("error")
+        .and_then(|e| e.as_str())
+        .or_else(|| value.as_str())
+    else {
+        return body.trim().to_string();
+    };
+    let mut detail = message.to_string();
+    let mut facts = Vec::new();
+    for key in ["code", "field", "retryable", "correlation_id"] {
+        if let Some(found) = value.get(key) {
+            let rendered = match found {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            facts.push(format!("{key}={rendered}"));
+        }
+    }
+    if !facts.is_empty() {
+        detail.push_str(&format!(" [{}]", facts.join(", ")));
+    }
+    if let Some(actions) = value.get("allowed_next_actions").and_then(|v| v.as_array())
+        && !actions.is_empty()
+    {
+        let rendered: Vec<String> = actions
+            .iter()
+            .filter_map(|action| {
+                if let Some(tool) = action.get("tool").and_then(|v| v.as_str()) {
+                    let args = action
+                        .get("arguments")
+                        .map(|v| serde_json::to_string(v).unwrap_or_default())
+                        .filter(|s| s != "{}");
+                    return Some(match args {
+                        Some(args) => format!("{tool} {args}"),
+                        None => tool.to_string(),
+                    });
+                }
+                action
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        if !rendered.is_empty() {
+            detail.push_str(&format!(". Next: {}", rendered.join("; ")));
+        }
+    }
+    detail
 }
 
 pub async fn api_json(

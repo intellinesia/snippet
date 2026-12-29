@@ -5121,7 +5121,11 @@ impl CodingHarness {
                     let Some(mut call) = call else { continue };
                     last_heard = tokio::time::Instant::now();
                     if is_desk_inbox && !call.inner {
-                        match desk_cap.on_call(&call.name, &call.arguments) {
+                        let review_active = crate::review_limits::active(&self.context)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        match desk_cap.on_call_in_review(&call.name, &call.arguments, review_active) {
                             super::desk_cap::CapStep::Run => {}
                             super::desk_cap::CapStep::RunWithWarning => {
                                 self.mark_desk_cap_pressure(&session_key, true);
@@ -5628,7 +5632,14 @@ impl CodingHarness {
                     ),
                     None => error.to_string(),
                 };
-                error_result("tool_error", &message)
+                let mut failure = error.error_value();
+                if let Some(object) = failure.get_mut("error").and_then(Value::as_object_mut) {
+                    object.insert("message".into(), Value::String(message));
+                    if object.get("code").and_then(Value::as_str) == Some("tool_execution_error") {
+                        object.insert("code".into(), Value::String("tool_error".into()));
+                    }
+                }
+                failure
             }
         };
         let mut value = value;

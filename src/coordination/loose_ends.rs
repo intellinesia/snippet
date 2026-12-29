@@ -1178,6 +1178,9 @@ impl Store {
             Ok(Some(item))
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
                 "only an open, asked or tasked Open Thread can be marked done".into(),
             ),
@@ -1245,6 +1248,12 @@ impl Store {
             let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(out))
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
+            other => other,
         })
     }
     pub fn track_open_thread_origin_with_check(
@@ -1372,6 +1381,9 @@ impl Store {
             Ok(item)
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
                 StoreError::InvalidInput(
                     "origin is unavailable, ineligible, already owned by another desk, or check_in is not in the future".into(),
@@ -3804,6 +3816,58 @@ mod tests {
             .items
             .iter()
             .chain(&second.items)
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn list_page_keyset_remains_stable_when_check_times_tie() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let same_check = "2026-12-15T12:00:00Z";
+        let mut ids = Vec::new();
+        for title in ["one", "two", "three"] {
+            ids.push(
+                store
+                    .track_open_thread_with_check(
+                        "a",
+                        title,
+                        None,
+                        None,
+                        None,
+                        now,
+                        &format!("tie-{title}"),
+                        Some(same_check),
+                    )
+                    .unwrap()
+                    .id,
+            );
+        }
+        ids.sort();
+
+        let first = store
+            .list_open_threads_page("a", None, None, None, 1)
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, ids[0]);
+        let cursor = first.next_cursor.clone().unwrap();
+        let second = store
+            .list_open_threads_page("a", None, None, Some(&cursor), 1)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, ids[1]);
+        let third = store
+            .list_open_threads_page("a", None, None, second.next_cursor.as_deref(), 10)
+            .unwrap();
+        assert_eq!(third.items.len(), 1);
+        assert_eq!(third.items[0].id, ids[2]);
+        assert!(third.next_cursor.is_none());
+        let seen: Vec<_> = first
+            .items
+            .iter()
+            .chain(&second.items)
+            .chain(&third.items)
             .map(|item| item.id.clone())
             .collect();
         assert_eq!(seen, ids);

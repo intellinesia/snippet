@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::llm::NativeToolDefinition;
-use crate::serve::{Daemon, Shared, api_error};
+use crate::serve::{Daemon, Shared, actionable_api_error, api_error};
 use crate::session::{
     SessionRole, read_session_meta, read_session_sidecar, read_session_sidecar_in,
     session_id_for_state_path, state_path_for_id,
@@ -438,12 +438,12 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
     {
         Ok(result) => {
             if result.value.get("status").and_then(Value::as_str) == Some("error") {
-                let message = result
+                let error = result
                     .value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool execution failed");
-                return api_error(StatusCode::BAD_REQUEST, message);
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"message":"tool execution failed"}));
+                return actionable_api_error(tool_error_status(&error), &error);
             }
             let mut value = result.value;
             if let Some(agent) = resolved.context.agent_id() {
@@ -480,13 +480,50 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
             }
             (StatusCode::OK, Json(value)).into_response()
         }
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+        Err(err) => {
+            let wire = err.error_value();
+            let error = wire
+                .get("error")
+                .cloned()
+                .unwrap_or_else(|| json!({"message": err.to_string()}));
+            actionable_api_error(tool_error_status(&error), &error)
+        }
+    }
+}
+
+fn tool_error_status(error: &Value) -> StatusCode {
+    match error
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "coordination_store_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        code if code.ends_with("_not_found") || code == "task_not_found" => StatusCode::NOT_FOUND,
+        code if code.ends_with("_forbidden") || code == "task_forbidden" => StatusCode::FORBIDDEN,
+        "task_owner_mismatch" | "coordination_thread_access_denied" => StatusCode::FORBIDDEN,
+        "task_stale_revision" | "task_checklist_conflict" | "task_already_terminal" => {
+            StatusCode::CONFLICT
+        }
+        _ => StatusCode::BAD_REQUEST,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_domain_errors_are_bad_requests() {
+        let error = crate::actionable::store_error(
+            crate::store::StoreError::InvalidInput("Use present.share".into()),
+            "loose.update",
+            None,
+        );
+        assert_eq!(
+            tool_error_status(&error.error_json()),
+            StatusCode::BAD_REQUEST
+        );
+    }
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request;

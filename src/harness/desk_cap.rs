@@ -19,6 +19,7 @@ pub(super) const WRAPUP_TOOLS: &[&str] = &[
     "task.decline",
     "task.answer",
     "task.cancel",
+    "task.retry",
     "task.update",
     "present.share",
 ];
@@ -36,6 +37,7 @@ pub(super) enum CapStep {
 pub(super) struct DeskCap {
     rounds: u32,
     wrapups: u32,
+    review_reports: u32,
 }
 
 impl DeskCap {
@@ -47,8 +49,23 @@ impl DeskCap {
         self.rounds >= SOFT_CAP
     }
 
+    #[cfg(test)]
     pub(super) fn on_call(&mut self, tool_name: &str, args: &Value) -> CapStep {
+        self.on_call_in_review(tool_name, args, false)
+    }
+
+    pub(super) fn on_call_in_review(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+        review_active: bool,
+    ) -> CapStep {
         self.rounds = self.rounds.saturating_add(1);
+        let review_escape =
+            review_active && self.review_reports == 0 && is_review_plan_command(tool_name, args);
+        if review_escape {
+            self.review_reports += 1;
+        }
         if self.rounds == SOFT_CAP {
             return CapStep::RunWithWarning;
         }
@@ -57,11 +74,14 @@ impl DeskCap {
         }
         let wrapup = is_wrapup_command(tool_name, args);
         if self.rounds <= HARD_CAP {
-            return if wrapup {
+            return if wrapup || review_escape {
                 CapStep::Run
             } else {
                 CapStep::Block(route_now_message())
             };
+        }
+        if review_escape {
+            return CapStep::Run;
         }
         if !wrapup {
             return CapStep::Block(blocked_message(WRAPUP_BUDGET.saturating_sub(self.wrapups)));
@@ -76,20 +96,53 @@ impl DeskCap {
 
 fn route_now_message() -> String {
     format!(
-        "Route now: past the desk soft limit ({SOFT_CAP} rounds) reads and investigation are refused. Answer, delegate (`session.create` + `task.start`), `event.defer` or `event.release assign=`, calling `bash` with only `snippet tool <name> key=value ...` commands, then end your turn."
+        "Route now: past the desk soft limit ({SOFT_CAP} rounds) reads and investigation are refused. Answer, delegate (`session.create` + `task.start`), `event.defer` or `event.release assign=`, calling `bash` with only `snippet tool <name> key=value ...` commands, then end your turn. During a daemon self-review, one bounded `snippet tool progress.report summary='plan: ...'` remains allowed."
     )
 }
 
 fn blocked_message(left: u32) -> String {
     if left == 0 {
         return format!(
-            "Desk turn cap reached ({HARD_CAP} tool rounds) and all {WRAPUP_BUDGET} wrap-up calls are used. End this turn now; open events come back next turn."
+            "Desk turn cap reached ({HARD_CAP} tool rounds) and all {WRAPUP_BUDGET} wrap-up calls are used. End this turn now; open events come back next turn. During a daemon self-review, one bounded `snippet tool progress.report summary='plan: ...'` still runs."
         );
     }
     format!(
-        "Desk turn cap reached ({HARD_CAP} tool rounds). Investigation is blocked; end this turn now. To wrap up ({left} calls left), call `bash` with only `snippet tool <name> key=value ...` commands, chained with `&&` or `;` if needed, and nothing else: no reads, pipes, redirects, `$(...)` or other programs. <name> is one of: {}, or task.session session_id=... profile=... [resume=true re=...].",
+        "Desk turn cap reached ({HARD_CAP} tool rounds). Investigation is blocked; end this turn now. To wrap up ({left} calls left), call `bash` with only `snippet tool <name> key=value ...` commands, chained with `&&` or `;` if needed, and nothing else: no reads, pipes, redirects, `$(...)` or other programs. <name> is one of: {}, or task.session session_id=... profile=... [resume=true re=...]. During a daemon self-review, one bounded `snippet tool progress.report summary='plan: ...'` still runs.",
         WRAPUP_TOOLS.join(", ")
     )
+}
+
+fn is_review_plan_command(tool_name: &str, args: &Value) -> bool {
+    if tool_name != "bash" {
+        return false;
+    }
+    let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(commands) = split_commands(cmd) else {
+        return false;
+    };
+    commands.len() == 1 && is_review_plan_words(&commands[0])
+}
+
+fn is_review_plan_words(words: &[String]) -> bool {
+    let [program, tool, name, summary] = words else {
+        return false;
+    };
+    if !(program == "snippet" || program.ends_with("/snippet"))
+        || tool != "tool"
+        || name != "progress.report"
+    {
+        return false;
+    }
+    let Some(summary) = summary.strip_prefix("summary=") else {
+        return false;
+    };
+    let summary = summary.trim();
+    summary.starts_with("plan:")
+        && !summary[5..].trim().is_empty()
+        && summary.len() <= 400
+        && !summary.contains('\n')
 }
 
 pub(super) fn is_wrapup_command(tool_name: &str, args: &Value) -> bool {
@@ -369,6 +422,74 @@ mod tests {
         assert!(!cap.under_pressure());
         assert_eq!(cap.on_call("bash", &bash("cat x")), CapStep::RunWithWarning);
         assert!(cap.under_pressure());
+    }
+
+    #[test]
+    fn self_review_plan_escapes_the_cap_once_without_opening_investigation() {
+        let plan = "snippet tool progress.report summary='plan: verify the fix and file follow-up'";
+        let mut cap = past_cap();
+        for _ in 0..WRAPUP_BUDGET {
+            assert_eq!(
+                cap.on_call("bash", &bash("snippet tool event.noop ids=e4")),
+                CapStep::Run
+            );
+        }
+        assert!(matches!(
+            cap.on_call("bash", &bash("snippet tool event.noop ids=e5")),
+            CapStep::Block(_)
+        ));
+        assert!(matches!(
+            cap.on_call_in_review("bash", &bash(plan), false),
+            CapStep::Block(_)
+        ));
+        assert_eq!(
+            cap.on_call_in_review("bash", &bash(plan), true),
+            CapStep::Run
+        );
+        assert!(matches!(
+            cap.on_call_in_review("bash", &bash(plan), true),
+            CapStep::Block(_)
+        ));
+        assert!(matches!(
+            cap.on_call_in_review("bash", &bash("rg -n review src"), true),
+            CapStep::Block(_)
+        ));
+
+        let mut cap = DeskCap::default();
+        for _ in 1..SOFT_CAP {
+            cap.on_call_in_review("bash", &bash("cat notes"), true);
+        }
+        assert_eq!(
+            cap.on_call_in_review("bash", &bash(plan), true),
+            CapStep::RunWithWarning
+        );
+        assert!(matches!(
+            cap.on_call_in_review("bash", &bash(plan), true),
+            CapStep::Block(_)
+        ));
+        assert!(matches!(
+            cap.on_call_in_review("bash", &bash("cat more-notes"), true),
+            CapStep::Block(_)
+        ));
+    }
+
+    #[test]
+    fn review_escape_requires_the_bounded_plan_shape() {
+        let mut cap = past_cap();
+        for cmd in [
+            "snippet tool progress.report summary='ordinary progress'",
+            "snippet tool progress.report summary='plan:'",
+            "snippet tool progress.report summary='plan: ok' extra=yes",
+            "snippet tool progress.report summary='plan: ok' && cat notes",
+        ] {
+            assert!(
+                matches!(
+                    cap.on_call_in_review("bash", &bash(cmd), true),
+                    CapStep::Block(_),
+                ),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

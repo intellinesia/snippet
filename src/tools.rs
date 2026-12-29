@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -12,8 +13,83 @@ use crate::llm::NativeToolDefinition;
 // in `builtins`); lanes.rs imports it via this path.
 pub use crate::builtins::coding_tools;
 
+/// A machine-actionable tool failure. `message` remains the human-readable
+/// text; the surrounding fields are stable enough for a caller to correct and
+/// retry without probing schemas or parsing prose.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActionableError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_next_actions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ActionableError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            field: None,
+            retryable: false,
+            allowed_next_actions: Vec::new(),
+            correlation_id: None,
+            details: None,
+        }
+    }
+
+    pub fn field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub fn allowed_next_actions(mut self, actions: Vec<Value>) -> Self {
+        self.allowed_next_actions = actions;
+        self
+    }
+
+    pub fn correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn error_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| {
+            json!({"code":"tool_execution_error","message":self.message,"retryable":self.retryable})
+        })
+    }
+
+    pub fn into_result(self) -> ToolResult {
+        ToolResult::actionable_error(self)
+    }
+}
+
+impl std::fmt::Display for ActionableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ToolError {
+    #[error("{0}")]
+    Actionable(Box<ActionableError>),
     #[error("{0}")]
     Message(String),
     #[error("io error: {0}")]
@@ -47,6 +123,45 @@ pub enum ToolError {
 impl ToolError {
     pub fn msg(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    pub fn actionable(error: ActionableError) -> Self {
+        Self::Actionable(Box::new(error))
+    }
+
+    /// The canonical wire envelope for this failure. Generic errors keep the
+    /// legacy shape; actionable errors retain their machine-readable fields.
+    pub fn error_value(&self) -> Value {
+        if let Self::Actionable(error) = self {
+            return json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": error.error_json(),
+            });
+        }
+        if let Self::PolicyRejected {
+            message,
+            user_message,
+        } = self
+        {
+            return json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": {
+                    "code": "policy_rejected",
+                    "message": message,
+                    "user_message": user_message,
+                }
+            });
+        }
+        json!({
+            "schema_version": 1,
+            "status": "error",
+            "error": {
+                "code": "tool_execution_error",
+                "message": self.to_string(),
+            }
+        })
     }
 
     pub fn policy(message: impl Into<String>, user_message: impl Into<String>) -> Self {
@@ -100,6 +215,7 @@ impl ToolError {
     pub fn retryable(&self) -> bool {
         match self {
             Self::ModelRequest { retryable, .. } => *retryable,
+            Self::Actionable(error) => error.retryable,
             _ => true,
         }
     }
@@ -411,6 +527,16 @@ impl ToolResult {
             }),
         }
     }
+
+    pub fn actionable_error(error: ActionableError) -> Self {
+        Self {
+            value: json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": error.error_json(),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -699,6 +825,35 @@ mod tests {
         let rendered = serde_json::to_string_pretty(&value).expect("render payload");
         assert_eq!(rendered.chars().count(), target);
         (value, rendered)
+    }
+
+    #[test]
+    fn actionable_error_envelope_preserves_machine_fields() {
+        let error = ActionableError::new("task_stale_revision", "ledger is at version 2, not 1")
+            .field("expected_version")
+            .retryable(false)
+            .allowed_next_actions(vec![
+                json!({"tool":"task.ledger","arguments":{"task_id":"t1"},"reason":"read current"}),
+            ])
+            .correlation_id("err-test")
+            .details(json!({"expected":1,"actual":2}));
+        let wire = ToolError::actionable(error).error_value();
+        assert_eq!(wire["status"], "error");
+        assert_eq!(wire["error"]["code"], "task_stale_revision");
+        assert_eq!(wire["error"]["field"], "expected_version");
+        assert_eq!(wire["error"]["retryable"], false);
+        assert_eq!(wire["error"]["correlation_id"], "err-test");
+        assert_eq!(wire["error"]["details"]["actual"], 2);
+        assert_eq!(
+            wire["error"]["allowed_next_actions"][0]["tool"],
+            "task.ledger"
+        );
+        assert!(
+            wire["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("version 2")
+        );
     }
 
     #[test]

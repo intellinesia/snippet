@@ -7,7 +7,130 @@ use crate::coordination::{
     NotificationMarker, Store, StoreError, TaskStatus, types::CoordinationEvent,
 };
 use crate::llm::NativeToolDefinition;
-use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::tools::{ActionableError, Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadDetail {
+    Compact,
+    All,
+}
+
+impl ReadDetail {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "summary",
+            Self::All => "all",
+        }
+    }
+}
+
+fn read_detail(
+    raw: Option<&str>,
+    retry_tool: &str,
+    retry_args: Value,
+) -> Result<ReadDetail, ToolError> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("compact" | "summary") => Ok(ReadDetail::Compact),
+        Some("all" | "full" | "detail") => Ok(ReadDetail::All),
+        Some(other) => Err(crate::actionable::invalid_input(
+            "coordination_invalid_detail",
+            format!(
+                "unknown detail `{other}`; use summary, or all for the compatibility projection"
+            ),
+            "detail",
+            vec![crate::actionable::next_action(
+                retry_tool,
+                retry_args,
+                "detail=all preserves the legacy full rows",
+            )],
+        )),
+    }
+}
+
+fn clip_chars(text: &str, limit: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let clipped: String = chars.by_ref().take(limit).collect();
+    (clipped, chars.next().is_some())
+}
+
+const COMPACT_READ_BYTES: usize = 7_500;
+
+fn take_within_budget(rows: &[Value], byte_budget: usize) -> (Vec<Value>, usize) {
+    // Conservative allowance for the page envelope, cursor and metadata. The
+    // first row is always kept so a caller can make progress even with a tight
+    // explicit budget; compact projections are expected to fit comfortably.
+    let mut used = 256usize;
+    let mut out = Vec::new();
+    for row in rows {
+        let cost = serde_json::to_vec(row).map(|v| v.len() + 1).unwrap_or(1024);
+        if !out.is_empty() && used.saturating_add(cost) > byte_budget {
+            break;
+        }
+        used = used.saturating_add(cost);
+        out.push(row.clone());
+    }
+    let consumed = out.len();
+    (out, consumed)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let value = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((value(pair[0])? << 4) | value(pair[1])?);
+    }
+    Some(out)
+}
+
+fn encode_keyset_cursor(parts: &[&str]) -> String {
+    hex_encode(serde_json::to_string(&parts).unwrap_or_default().as_bytes())
+}
+
+fn decode_keyset_cursor(raw: &str, len: usize) -> Result<Vec<String>, ToolError> {
+    let invalid = || {
+        crate::actionable::invalid_input(
+            "coordination_invalid_cursor",
+            "invalid cursor; omit it for the first page or pass the exact next_cursor returned by the previous page",
+            "cursor",
+            vec![crate::actionable::simple_action(
+                "restart_without_cursor",
+                "start again without cursor when the saved cursor is not trusted",
+            )],
+        )
+    };
+    let Some(bytes) = hex_decode(raw) else {
+        return Err(invalid());
+    };
+    let parts: Vec<String> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if parts.len() != len {
+        return Err(invalid());
+    }
+    Ok(parts)
+}
+
+fn actionable_result(error: ActionableError) -> ToolResult {
+    ToolResult::actionable_error(error)
+}
 
 #[derive(Deserialize)]
 struct OpenThreadTrackArgs {
@@ -79,7 +202,11 @@ impl Tool for OpenThreadTrack {
                     "settled": true,
                     "outcomes": outcomes,
                 }))),
-                Err(e) => Ok(ToolResult::error(e.to_string())),
+                Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                    error,
+                    "loose.track review acceptance",
+                    Some(json!({"review_id": review_id, "ids": a.ids})),
+                ))),
             };
         }
         if !a.ids.is_empty() {
@@ -144,7 +271,11 @@ impl Tool for OpenThreadTrack {
                 item.emit_update();
                 Ok(ToolResult::success(json!(item)))
             }
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+            Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                error,
+                "loose.track",
+                Some(json!({"title": title, "request_key": key})),
+            ))),
         }
     }
 }
@@ -158,28 +289,83 @@ struct OpenThreadListArgs {
     cursor: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    byte_budget: Option<usize>,
 }
+
+fn open_thread_summary(item: &crate::coordination::loose_ends::OpenThread, now: &str) -> Value {
+    let (title, title_clipped) = clip_chars(&item.title, 96);
+    let due = chrono::DateTime::parse_from_rfc3339(&item.next_check_at)
+        .ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(now).ok())
+        .is_some_and(|(at, now)| at <= now);
+    let mut row = json!({
+        "id": item.id,
+        "title": title,
+        "state": item.state,
+        "phase": item.phase,
+        "next_check_at": item.next_check_at,
+        "due": due,
+        "version": item.version,
+        "cycle": item.cycle,
+        "action_requested": item.action_requested,
+        "allowed_actions": crate::coordination::loose_ends::allowed_open_thread_actions(item),
+    });
+    if let Some(object) = row.as_object_mut() {
+        for (key, value) in [
+            ("thread_id", item.thread_id.as_deref()),
+            ("deadline_at", item.deadline_at.as_deref()),
+            ("not_before", item.not_before.as_deref()),
+            ("task_id", item.task_id.as_deref()),
+            ("check_event", item.check_inbox_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                object.insert(key.into(), json!(value));
+            }
+        }
+        if title_clipped {
+            object.insert("title_clipped".into(), json!(true));
+        }
+        if item.require_artifact_delivery {
+            object.insert("require_artifact_delivery".into(), json!(true));
+        }
+    }
+    row
+}
+
 pub struct OpenThreadList;
 #[async_trait]
 impl Tool for OpenThreadList {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_list".into(),
-            description: "List Open Threads owned by your desk.".into(),
+            description: "List your Open Threads. Default is bounded actionable rows; detail=all returns legacy rows. next_cursor is keyset.".into(),
             input_schema: schema(
-                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100}}),
+                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100},"detail":{"type":"string","enum":["summary","compact","full","all"],"description":"summary default; all preserves legacy rows"},"byte_budget":{"type":"integer","minimum":512,"maximum":65536}}),
                 &[],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let a: OpenThreadListArgs = serde_json::from_value(args)?;
+        let detail = read_detail(a.detail.as_deref(), "loose.list", json!({"detail":"all"}))?;
         let Some(owner) = ctx.agent_id() else {
-            return Ok(ToolResult::error(
-                "Open Threads require an owning agent desk",
+            return Ok(actionable_result(
+                ActionableError::new(
+                    "coordination_desk_required",
+                    "Open Threads require an owning agent desk",
+                )
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::simple_action(
+                    "call_from_owning_desk",
+                    "loose.list is scoped to the owning desk",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id()),
             ));
         };
-        match ctx.store().and_then(|s| {
+        let result = ctx.store().and_then(|s| {
             s.list_open_threads_page(
                 owner,
                 a.state.as_deref(),
@@ -187,10 +373,72 @@ impl Tool for OpenThreadList {
                 a.cursor.as_deref(),
                 a.limit.unwrap_or(50),
             )
-        }) {
-            Ok(page) => Ok(ToolResult::success(json!(page))),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+        });
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                let mut error = crate::actionable::store_error(
+                    error,
+                    "loose.list",
+                    Some(json!({"owner": owner, "state": a.state, "thread_id": a.thread_id})),
+                );
+                if error.message.contains("state") {
+                    error.field = Some("state".into());
+                } else if a.cursor.is_some() {
+                    error.field = Some("cursor".into());
+                    if error.message.contains("cursor") || error.message.contains("timestamp") {
+                        error.code = "coordination_invalid_cursor".into();
+                        error.allowed_next_actions = vec![crate::actionable::simple_action(
+                            "restart_without_cursor",
+                            "start again without cursor when the saved cursor is not trusted",
+                        )];
+                    }
+                }
+                return Err(ToolError::actionable(error));
+            }
+        };
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let rows: Vec<Value> = match detail {
+            ReadDetail::Compact => page
+                .items
+                .iter()
+                .map(|item| open_thread_summary(item, &now))
+                .collect(),
+            ReadDetail::All => page
+                .items
+                .iter()
+                .map(|item| serde_json::to_value(item).unwrap_or_default())
+                .collect(),
+        };
+        let explicit_budget = a.byte_budget.map(|budget| budget.clamp(512, 65_536));
+        let budget = match (detail, explicit_budget) {
+            (_, Some(budget)) => Some(budget),
+            (ReadDetail::Compact, None) => Some(COMPACT_READ_BYTES),
+            (ReadDetail::All, None) => None,
+        };
+        let (items, consumed) = match budget {
+            Some(budget) => take_within_budget(&rows, budget),
+            None => (rows, page.items.len()),
+        };
+        let budget_truncated = consumed < page.items.len();
+        let next_cursor = if budget_truncated {
+            page.items
+                .get(consumed.saturating_sub(1))
+                .map(|item| format!("{}|{}", item.next_check_at, item.id))
+        } else {
+            page.next_cursor
+        };
+        let mut out = json!({
+            "items": items,
+            "next_cursor": next_cursor,
+            "detail": detail.as_str(),
+            "returned": consumed,
+        });
+        if let (Some(object), Some(budget)) = (out.as_object_mut(), budget) {
+            object.insert("byte_budget".into(), json!(budget));
+            object.insert("budget_truncated".into(), json!(budget_truncated));
         }
+        Ok(ToolResult::success(out))
     }
 }
 #[derive(Deserialize)]
@@ -407,10 +655,26 @@ impl Tool for OpenThreadUpdate {
                 item.emit_update();
                 Ok(ToolResult::success(json!(item)))
             }
-            Ok(None) => Ok(ToolResult::error(
-                "Open Thread not found, not owned, or stale version",
+            Ok(None) => Ok(actionable_result(
+                ActionableError::new(
+                    "loose_thread_not_found_or_stale",
+                    "Open Thread not found, not owned, or stale version",
+                )
+                .field("version")
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::next_action(
+                    "loose.list",
+                    json!({"detail":"compact"}),
+                    "read the current row and version before retrying the mutation",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"id": a.id, "expected_version": a.version})),
             )),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+            Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                error,
+                "loose.update",
+                Some(json!({"id": a.id, "expected_version": a.version})),
+            ))),
         }
     }
 }
@@ -461,7 +725,7 @@ fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
     let path = ctx
         .store_path()
         .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| ToolError::msg(format!("open store: {e}")))
+    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 /// The board identity of the current session. The model never supplies this: a
@@ -517,9 +781,24 @@ fn require_thread_access(
     if thread_id == crate::serve::COORDINATION_THREAD {
         return Ok(());
     }
-    let lookup = |e: StoreError| ToolError::msg(format!("look up thread: {e}"));
+    let lookup = |error: StoreError| {
+        ToolError::actionable(crate::actionable::store_error(
+            error,
+            "thread access lookup",
+            Some(json!({"thread_id": thread_id})),
+        ))
+    };
     if !db.thread_exists(thread_id).map_err(lookup)? {
-        return Err(ToolError::msg(format!("no thread `{thread_id}`")));
+        return Err(crate::actionable::invalid_input(
+            "coordination_thread_not_found",
+            format!("no thread `{thread_id}`"),
+            "thread_id",
+            vec![crate::actionable::next_action(
+                "read.chats",
+                json!({}),
+                "find a thread visible to this actor",
+            )],
+        ));
     }
     if actor_id == crate::lead::SESSION_ID
         || db
@@ -537,9 +816,21 @@ fn require_thread_access(
     if own_task {
         return Ok(());
     }
-    Err(ToolError::msg(format!(
-        "this session is not a member of `{thread_id}`"
-    )))
+    Err(ToolError::actionable(
+        ActionableError::new(
+            "coordination_thread_access_denied",
+            format!("this session is not a member of `{thread_id}`"),
+        )
+        .field("thread_id")
+        .retryable(false)
+        .allowed_next_actions(vec![crate::actionable::next_action(
+            "read.chats",
+            json!({}),
+            "use a visible thread or message the thread owner instead of retrying this id",
+        )])
+        .correlation_id(crate::actionable::new_correlation_id())
+        .details(json!({"thread_id": thread_id, "actor": format!("{actor_kind}:{actor_id}")})),
+    ))
 }
 
 /// The specialized agent holding the lease on a task this session is running.
@@ -930,9 +1221,50 @@ struct ReadThreadArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// One board message, flattened for the model: who said what, when.
+fn flatten_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value {
+    let out = flatten_event(event);
+    if detail != ReadDetail::Compact {
+        return out;
+    }
+    let mut out = out;
+    if let Some(body) = out.get("body").and_then(Value::as_str).map(str::to_string) {
+        let (body, clipped) = clip_chars(&body, 800);
+        if let Some(object) = out.as_object_mut() {
+            object.insert("body".into(), json!(body));
+            if clipped {
+                object.insert("body_clipped".into(), json!(true));
+            }
+        }
+    }
+    out
+}
+
+fn raw_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value {
+    let mut out = json!(event);
+    if detail != ReadDetail::Compact {
+        return out;
+    }
+    if let Some(body) = out
+        .pointer("/payload/body")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let (body, clipped) = clip_chars(&body, 800);
+        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.insert("body".into(), json!(body));
+            if clipped {
+                payload.insert("body_clipped".into(), json!(true));
+            }
+        }
+    }
+    out
+}
+
 fn flatten_event(event: &CoordinationEvent) -> Value {
     let mut out = json!({
         "event_id": event.event_id,
@@ -968,7 +1300,8 @@ impl Tool for ReadCoordinationThread {
                 json!({
                     "thread_id":{"type":"string","description":"defaults to the shared room"},
                     "after_sequence":{"type":"integer","minimum":0,"description":"omit for the most recent messages"},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
+                    "limit":{"type":"integer","minimum":1,"maximum":100},
+                    "detail":{"type":"string","enum":["summary","compact","full","all"],"description":"summary clips bodies; all preserves legacy messages"}
                 }),
                 &[],
             ),
@@ -983,6 +1316,11 @@ impl Tool for ReadCoordinationThread {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| crate::serve::COORDINATION_THREAD.to_string());
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.room",
+            json!({"thread_id": thread_id, "detail":"all"}),
+        )?;
         let db = db(ctx)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
@@ -992,6 +1330,7 @@ impl Tool for ReadCoordinationThread {
             args.after_sequence,
             limit,
             false,
+            detail,
         )?))
     }
 }
@@ -1006,18 +1345,31 @@ fn thread_page(
     after_sequence: Option<u64>,
     limit: u32,
     hide_auto: bool,
+    detail: ReadDetail,
 ) -> Result<Value, ToolError> {
     // No cursor → the most recent messages. Cursor → the next page forward.
     // `after_sequence: 0` deliberately means "from the beginning".
     let (events, page_forward) = match after_sequence {
         Some(after) => (
             db.events_for_thread(thread_id, after, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                })?,
             true,
         ),
         None => (
             db.recent_events_for_thread(thread_id, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "thread read",
+                        Some(json!({"thread_id": thread_id})),
+                    ))
+                })?,
             false,
         ),
     };
@@ -1031,7 +1383,7 @@ fn thread_page(
         .iter()
         .filter(|event| !hide_auto || event.payload.get("auto").is_none())
         .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
-        .map(flatten_event)
+        .map(|event| flatten_event_detail(event, detail))
         .collect();
     Ok(json!({
         "thread_id": thread_id,
@@ -1040,6 +1392,7 @@ fn thread_page(
         "newest_sequence": newest,
         "may_have_more": full_page,
         "direction": if page_forward { "forward" } else { "recent" },
+        "detail": detail.as_str(),
     }))
 }
 
@@ -1521,6 +1874,8 @@ struct ReadAgentThreadArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// Read the direct conversation between this session's actor and one peer.
@@ -1535,7 +1890,8 @@ impl Tool for ReadAgentThread {
                 json!({
                     "peer":{"type":"string","description":"peer agent id or `human`"},
                     "after_sequence":{"type":"integer","minimum":0},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
+                    "limit":{"type":"integer","minimum":1,"maximum":100},
+                    "detail":{"type":"string","enum":["summary","compact","full","all"]}
                 }),
                 &["peer"],
             ),
@@ -1556,14 +1912,31 @@ impl Tool for ReadAgentThread {
         };
         let thread_id = crate::coordination::direct_thread_id((kind, &id), (peer_kind, peer_id));
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.agent",
+            json!({"peer": peer, "detail":"all"}),
+        )?;
         let db = db(ctx)?;
         let events = match args.after_sequence {
             Some(after) => db
                 .direct_thread_events(&thread_id, after, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "direct thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                })?,
             None => db
                 .recent_direct_thread_events(&thread_id, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "direct thread read",
+                        Some(json!({"thread_id": thread_id})),
+                    ))
+                })?,
         };
         Ok(ToolResult::success(json!({
             "thread_id": thread_id,
@@ -1571,10 +1944,11 @@ impl Tool for ReadAgentThread {
             "messages": events
                 .iter()
                 .filter(|e| !crate::coordination::unsend::is_unsent(&e.payload))
-                .map(flatten_event)
+                .map(|event| flatten_event_detail(event, detail))
                 .collect::<Vec<_>>(),
             "oldest_sequence": events.first().map(|e| e.sequence).unwrap_or(0),
             "newest_sequence": events.last().map(|e| e.sequence).unwrap_or(0),
+            "detail": detail.as_str(),
         })))
     }
 }
@@ -2815,7 +3189,8 @@ impl Tool for GroupThread {
                     "choices": {"type": "array", "items": {"type": "string"}},
                     "reaction": {"type": "string"},
                     "after_sequence": {"type": "integer"},
-                    "limit": {"type": "integer"}
+                    "limit": {"type": "integer"},
+                    "detail": {"type": "string"}
                 }),
                 &["action"],
             ),
@@ -2907,11 +3282,27 @@ impl Tool for GroupThread {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 200) as u32;
-                let mut events = db
-                    .events_for_thread(thread_id, after, limit)
-                    .map_err(|e| ToolError::msg(format!("read group: {e}")))?;
+                let detail = read_detail(
+                    arguments.get("detail").and_then(Value::as_str),
+                    "read.group",
+                    json!({"thread_id": thread_id, "detail":"all"}),
+                )?;
+                let mut events =
+                    db.events_for_thread(thread_id, after, limit)
+                        .map_err(|error| {
+                            ToolError::actionable(crate::actionable::store_error(
+                                error,
+                                "group thread read",
+                                Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                            ))
+                        })?;
                 events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
-                Ok(ToolResult::success(json!(events)))
+                Ok(ToolResult::success(json!(
+                    events
+                        .iter()
+                        .map(|event| raw_event_detail(event, detail))
+                        .collect::<Vec<_>>()
+                )))
             }
             "post" => {
                 let thread_id = arguments
@@ -3418,6 +3809,65 @@ fn deliver_share(
     })
 }
 
+fn artifact_delivery_error(
+    error: StoreError,
+    request: &str,
+    target: &str,
+    artifact: &Value,
+) -> ToolError {
+    let actions = vec![crate::actionable::next_action(
+        "loose.list",
+        json!({"detail":"compact","limit":50}),
+        "read the request's current state and version before binding or retrying delivery",
+    )];
+    let details = || {
+        json!({
+            "request_id": request,
+            "to": target,
+            "artifact_id": artifact.get("id").cloned().unwrap_or(Value::Null),
+            "artifact_version": artifact.get("version").cloned().unwrap_or(Value::Null),
+        })
+    };
+    match error {
+        StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+            ToolError::actionable(
+                ActionableError::new(
+                    "artifact_delivery_mismatch",
+                    format!("artifact delivery not confirmed; the request stays open unless already delivered: {message}"),
+                )
+                .field("request_id")
+                .retryable(false)
+                .allowed_next_actions(actions)
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(details()),
+            )
+        }
+        StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => ToolError::actionable(
+            ActionableError::new(
+                "artifact_delivery_request_not_found",
+                "artifact delivery not confirmed; the request stays open unless already delivered: no matching tracked request belongs to this desk",
+            )
+            .field("request_id")
+            .retryable(false)
+            .allowed_next_actions(actions)
+            .correlation_id(crate::actionable::new_correlation_id())
+            .details(details()),
+        ),
+        other => {
+            let mut error = crate::actionable::store_error(
+                other,
+                "tracked artifact delivery",
+                Some(details()),
+            );
+            error.message = format!(
+                "artifact delivery not confirmed; the request stays open unless already delivered. {}",
+                error.message
+            );
+            ToolError::actionable(error)
+        }
+    }
+}
+
 pub struct ShareArtifactTool;
 
 #[async_trait]
@@ -3594,9 +4044,12 @@ impl Tool for ShareArtifactTool {
                         tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
                     }
                     Err(err) => {
-                        return Err(ToolError::msg(format!(
-                            "artifact delivery not confirmed; the request stays open unless already delivered: {err}"
-                        )));
+                        return Err(artifact_delivery_error(
+                            err,
+                            request,
+                            target,
+                            &artifact_payload,
+                        ));
                     }
                 }
             };
@@ -3660,6 +4113,31 @@ impl Tool for ShareArtifactTool {
 struct ChatsArgs {
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    byte_budget: Option<usize>,
+}
+
+fn compact_chat_row(row: &Value) -> Value {
+    let mut compact = row.clone();
+    if let Some(object) = compact.as_object_mut()
+        && let Some(title) = object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        let (title, clipped) = clip_chars(&title, 72);
+        object.insert("title".into(), json!(title));
+        if clipped {
+            object.insert("title_clipped".into(), json!(true));
+        }
+    }
+    compact
 }
 
 /// The kind of chat thread an id names: a `direct:` thread, a group thread or
@@ -3716,9 +4194,15 @@ impl Tool for Chats {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "chats".into(),
-            description: "List your chat threads, most recent first: direct conversations (the human included), your groups, and the rooms of open tasks you sit on. Rows carry thread_id, kind, title, last_sequence, last_at and a `last` preview; direct rows add `peer` and `unread`. Open one with read_chat.".into(),
+            description: "List direct/group/task chats, newest first. Default is a bounded page with keyset next_cursor; detail=all preserves legacy rows. Open one with read_chat.".into(),
             input_schema: schema(
-                json!({"kind": {"type": "string", "enum": ["direct", "group", "task"]}}),
+                json!({
+                    "kind": {"type": "string", "enum": ["direct", "group", "task"]},
+                    "cursor": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]},
+                    "byte_budget": {"type": "integer", "minimum": 512, "maximum": 65536}
+                }),
                 &[],
             ),
         }
@@ -3736,11 +4220,22 @@ impl Tool for Chats {
             None => None,
             Some(kind @ ("direct" | "group" | "task")) => Some(kind),
             Some(other) => {
-                return Err(ToolError::msg(format!(
-                    "unknown kind `{other}`; use direct, group or task"
-                )));
+                return Err(crate::actionable::invalid_input(
+                    "coordination_invalid_chat_kind",
+                    format!("unknown kind `{other}`; use direct, group or task"),
+                    "kind",
+                    vec![crate::actionable::simple_action(
+                        "retry_with_valid_kind",
+                        "use direct, group, task, or omit kind",
+                    )],
+                ));
             }
         };
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.chats",
+            json!({"detail":"all"}),
+        )?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         let lead = ctx.is_lead() || actor_id == crate::lead::SESSION_ID;
@@ -3749,7 +4244,13 @@ impl Tool for Chats {
         if only.is_none() || only == Some("direct") {
             for thread in db
                 .list_direct_threads(actor_kind, &actor_id)
-                .map_err(|e| ToolError::msg(format!("list direct threads: {e}")))?
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "read.chats direct list",
+                        Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                    ))
+                })?
             {
                 let (sequence, at, last) = chat_preview(&db, &thread.thread_id);
                 let last_at = at.unwrap_or_else(|| thread.created_at.clone());
@@ -3775,10 +4276,13 @@ impl Tool for Chats {
         }
 
         if only.is_none() || only == Some("group") {
-            for group in db
-                .list_groups(false)
-                .map_err(|e| ToolError::msg(format!("list groups: {e}")))?
-            {
+            for group in db.list_groups(false).map_err(|error| {
+                ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "read.chats group list",
+                    Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                ))
+            })? {
                 if !lead
                     && !group
                         .members
@@ -3807,7 +4311,13 @@ impl Tool for Chats {
         if only.is_none() || only == Some("task") {
             let tasks = db
                 .list_open_tasks((!lead).then_some(actor_id.as_str()))
-                .map_err(|e| ToolError::msg(format!("list tasks: {e}")))?;
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "read.chats task list",
+                        Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                    ))
+                })?;
             for task in tasks {
                 let (sequence, at, last) = chat_preview(&db, &task.thread_id);
                 let last_at = at.unwrap_or_else(|| task.created_at.clone());
@@ -3825,11 +4335,77 @@ impl Tool for Chats {
             }
         }
 
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(ToolResult::success(json!({
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                a.1.get("thread_id")
+                    .and_then(Value::as_str)
+                    .cmp(&b.1.get("thread_id").and_then(Value::as_str))
+            })
+        });
+        let mut rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+        if let Some(cursor) = args.cursor.as_deref() {
+            let parts = decode_keyset_cursor(cursor, 2)?;
+            let (cursor_at, cursor_id) = (parts[0].as_str(), parts[1].as_str());
+            rows.retain(|row| {
+                let at = row
+                    .get("last_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = row
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                at < cursor_at || (at == cursor_at && id > cursor_id)
+            });
+        }
+        let explicit_budget = args.byte_budget.map(|budget| budget.clamp(512, 65_536));
+        let unpaged_legacy = detail == ReadDetail::All
+            && args.cursor.is_none()
+            && args.limit.is_none()
+            && explicit_budget.is_none();
+        let total_after_cursor = rows.len();
+        let limit = args.limit.unwrap_or(30).clamp(1, 100);
+        let visible = if unpaged_legacy {
+            rows
+        } else {
+            rows.into_iter().take(limit).collect()
+        };
+        let projected: Vec<Value> = visible
+            .iter()
+            .map(|row| match detail {
+                ReadDetail::Compact => compact_chat_row(row),
+                ReadDetail::All => row.clone(),
+            })
+            .collect();
+        let budget = match (detail, explicit_budget) {
+            (_, Some(budget)) => Some(budget),
+            (ReadDetail::Compact, None) => Some(COMPACT_READ_BYTES),
+            (ReadDetail::All, None) => None,
+        };
+        let (chats, consumed) = match budget {
+            Some(budget) => take_within_budget(&projected, budget),
+            None => (projected, visible.len()),
+        };
+        let next_cursor = if consumed < total_after_cursor {
+            visible.get(consumed.saturating_sub(1)).and_then(|row| {
+                let at = row.get("last_at").and_then(Value::as_str)?;
+                let id = row.get("thread_id").and_then(Value::as_str)?;
+                Some(encode_keyset_cursor(&[at, id]))
+            })
+        } else {
+            None
+        };
+        let mut out = json!({
             "actor": format!("{actor_kind}:{actor_id}"),
-            "chats": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
-        })))
+            "chats": chats,
+            "next_cursor": next_cursor,
+            "detail": detail.as_str(),
+            "returned": consumed,
+        });
+        if let (Some(object), Some(budget)) = (out.as_object_mut(), budget) {
+            object.insert("byte_budget".into(), json!(budget));
+        }
+        Ok(ToolResult::success(out))
     }
 }
 
@@ -3840,6 +4416,8 @@ struct ReadChatArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// Read any chat thread — the general form of `read_agent_thread` and
@@ -3855,7 +4433,8 @@ impl Tool for ReadChat {
                 json!({
                     "thread_id": {"type": "string"},
                     "after_sequence": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]}
                 }),
                 &["thread_id"],
             ),
@@ -3872,8 +4451,13 @@ impl Tool for ReadChat {
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.thread",
+            json!({"thread_id": thread_id, "detail":"all"}),
+        )?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
-        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true)?;
+        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true, detail)?;
         page["thread_kind"] = json!(chat_thread_kind(&db, &thread_id).unwrap_or("room"));
         Ok(ToolResult::success(page))
     }
@@ -5295,6 +5879,265 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn thread_reads_clip_long_bodies_only_in_summary_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        db.create_task(&crate::coordination::Task::filed_by_human(
+            "t-long".into(),
+            "Long read".into(),
+            "work".into(),
+            "work-long".into(),
+            0,
+            "2026-01-01T00:00:00Z".into(),
+        ))
+        .unwrap();
+        let room = crate::coordination::Task::thread_for("t-long");
+        let worker = context(dir.path(), "work-long");
+        let body = "x".repeat(1_500);
+        PostCoordinationMessage
+            .execute(&worker, json!({"thread_id": room, "body": body}))
+            .await
+            .unwrap();
+
+        let compact = ReadChat
+            .execute(&worker, json!({"thread_id": room}))
+            .await
+            .unwrap();
+        let message = &compact.value["data"]["messages"][0];
+        assert_eq!(compact.value["data"]["detail"], "summary");
+        assert_eq!(message["body"].as_str().unwrap().chars().count(), 800);
+        assert_eq!(message["body_clipped"], true);
+        let newest = compact.value["data"]["newest_sequence"].as_u64().unwrap();
+        assert!(newest > 0);
+
+        let full = ReadChat
+            .execute(&worker, json!({"thread_id": room, "detail":"all"}))
+            .await
+            .unwrap();
+        let full_message = &full.value["data"]["messages"][0];
+        assert_eq!(full.value["data"]["detail"], "all");
+        assert_eq!(full_message["body"].as_str().unwrap().len(), 1_500);
+        assert!(full_message.get("body_clipped").is_none());
+
+        let forward = ReadChat
+            .execute(
+                &worker,
+                json!({"thread_id": room, "after_sequence": newest, "detail":"compact"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forward.value["data"]["direction"], "forward");
+        assert!(
+            forward.value["data"]["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_list_is_bounded_compact_and_keeps_detail_all_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let detail = "detail ".repeat(180);
+        for index in 0..105 {
+            db.track_open_thread(
+                "a",
+                &format!("follow up {index}: {}", "title ".repeat(12)),
+                Some(&detail),
+                None,
+                None,
+                "2026-12-15T10:00:00Z",
+                &format!("loose-{index}"),
+            )
+            .unwrap();
+        }
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+
+        let compact = OpenThreadList.execute(&ctx, json!({})).await.unwrap();
+        let data = &compact.value["data"];
+        assert_eq!(data["detail"], "summary");
+        assert_eq!(data["byte_budget"], COMPACT_READ_BYTES);
+        assert_eq!(data["budget_truncated"], true);
+        let rows = data["items"].as_array().unwrap();
+        assert!(
+            rows.len() < 105,
+            "compact page was not bounded: {}",
+            rows.len()
+        );
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.get("owner").is_none()));
+        assert!(rows.iter().all(|row| row.get("checks").is_none()));
+        assert!(rows.iter().all(|row| row.get("allowed_actions").is_some()));
+        assert!(data["next_cursor"].as_str().is_some());
+        let compact_bytes = serde_json::to_vec(&compact.value).unwrap().len();
+        assert!(
+            compact_bytes <= COMPACT_READ_BYTES,
+            "compact response is {compact_bytes} bytes"
+        );
+
+        let cursor = data["next_cursor"].as_str().unwrap().to_string();
+        let second = OpenThreadList
+            .execute(&ctx, json!({"cursor": cursor}))
+            .await
+            .unwrap();
+        let first_ids: std::collections::HashSet<_> =
+            rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert!(
+            second.value["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .all(|id| !first_ids.contains(id)),
+            "keyset continuation repeated a row"
+        );
+
+        let full = OpenThreadList
+            .execute(&ctx, json!({"detail":"all"}))
+            .await
+            .unwrap();
+        let full_rows = full.value["data"]["items"].as_array().unwrap();
+        assert_eq!(full_rows.len(), 50);
+        assert!(full_rows.iter().all(|row| row.get("owner").is_some()));
+        assert!(full_rows.iter().all(|row| row.get("checks").is_some()));
+        assert!(full.value["data"]["next_cursor"].as_str().is_some());
+
+        let stale = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id": rows[0]["id"], "version": 999, "check_in": "2027-01-01T00:00:00Z"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale.value["error"]["code"],
+            "loose_thread_not_found_or_stale"
+        );
+        assert_eq!(stale.value["error"]["field"], "version");
+        assert_eq!(
+            stale.value["error"]["allowed_next_actions"][0]["tool"],
+            "loose.list"
+        );
+
+        let invalid = OpenThreadList
+            .execute(&ctx, json!({"detail":"everything"}))
+            .await
+            .unwrap_err();
+        let error = invalid.error_value();
+        assert_eq!(error["error"]["code"], "coordination_invalid_detail");
+        assert_eq!(error["error"]["field"], "detail");
+        assert!(error["error"]["correlation_id"].as_str().is_some());
+
+        let bad_cursor = OpenThreadList
+            .execute(&ctx, json!({"cursor":"not-a-keyset-cursor"}))
+            .await
+            .unwrap_err();
+        let error = bad_cursor.error_value();
+        assert_eq!(error["error"]["code"], "coordination_invalid_cursor");
+        assert_eq!(error["error"]["field"], "cursor");
+        assert_eq!(
+            error["error"]["allowed_next_actions"][0]["action"],
+            "restart_without_cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn chats_pages_tied_rows_with_a_stable_keyset_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "peer-b", "peer-c", "peer-d"] {
+            db.create_agent(&Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        }
+        for peer in ["peer-b", "peer-c", "peer-d"] {
+            db.send_direct_message(
+                ("agent", "a"),
+                ("agent", peer),
+                &format!("hello {peer}"),
+                &format!("chat-{peer}"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        let mut expected: Vec<String> = ["peer-b", "peer-c", "peer-d"]
+            .iter()
+            .map(|peer| crate::coordination::direct_thread_id(("agent", "a"), ("agent", peer)))
+            .collect();
+        expected.sort();
+
+        let first = Chats
+            .execute(&ctx, json!({"kind":"direct","limit":1}))
+            .await
+            .unwrap();
+        let first_rows = first.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(first_rows.len(), 1);
+        assert_eq!(first_rows[0]["thread_id"], json!(expected[0]));
+        let cursor = first.value["data"]["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let second = Chats
+            .execute(&ctx, json!({"kind":"direct","limit":1,"cursor":cursor}))
+            .await
+            .unwrap();
+        let second_rows = second.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(second_rows.len(), 1);
+        assert_eq!(second_rows[0]["thread_id"], json!(expected[1]));
+        let third = Chats
+            .execute(
+                &ctx,
+                json!({
+                    "kind":"direct",
+                    "limit":1,
+                    "cursor":second.value["data"]["next_cursor"].as_str().unwrap()
+                }),
+            )
+            .await
+            .unwrap();
+        let third_rows = third.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(third_rows.len(), 1);
+        assert_eq!(third_rows[0]["thread_id"], json!(expected[2]));
+        assert!(third.value["data"]["next_cursor"].is_null());
+
+        let legacy = Chats
+            .execute(&ctx, json!({"kind":"direct","detail":"all"}))
+            .await
+            .unwrap();
+        assert_eq!(legacy.value["data"]["chats"].as_array().unwrap().len(), 3);
+        assert!(legacy.value["data"]["next_cursor"].is_null());
+
+        let full_second = Chats
+            .execute(
+                &ctx,
+                json!({"kind":"direct","detail":"all","limit":1,"cursor":cursor}),
+            )
+            .await
+            .unwrap();
+        let full_rows = full_second.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(full_rows.len(), 1);
+        assert_eq!(full_rows[0]["thread_id"], json!(expected[1]));
+        assert!(full_rows[0].get("last").is_some());
+
+        let invalid = Chats
+            .execute(&ctx, json!({"cursor":"not-a-cursor"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid.error_value()["error"]["code"],
+            "coordination_invalid_cursor"
+        );
+    }
+
     /// Claiming takes the lease (demoting the holder) and queues the task for
     /// the dispatcher; it used to mark the task running and deliver nothing.
     #[tokio::test]
@@ -6285,6 +7128,97 @@ mod tests {
         crate::artifacts::delete_session(&session);
     }
 
+    fn assert_loose_invalid_input(result: ToolResult, instruction: &str) {
+        assert_eq!(result.value["status"], "error", "{:?}", result.value);
+        let error = &result.value["error"];
+        assert_eq!(error["code"], "coordination_invalid_input");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["message"], instruction);
+    }
+
+    #[tokio::test]
+    async fn loose_track_requires_a_human_chat_for_artifact_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let ctx = context(dir.path(), "inbox-owner").with_agent_id("owner");
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,eligible)
+                 VALUES('event','origin','owner',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let result = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Send report", "message_id":"origin", "require_artifact_delivery":true}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "Artifact delivery requires an open request from a human group chat or direct chat",
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_update_preserves_artifact_selection_and_fulfilling_task_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let session = format!("inbox-{}", Uuid::new_v4());
+        let owner = session.trim_start_matches("inbox-");
+        let ctx = context(dir.path(), &session).with_agent_id(owner);
+        let tracked = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Check report", "request_key":"report"}),
+            )
+            .await
+            .unwrap();
+        let id = tracked.value["data"]["id"].as_str().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::write(&path, "report").unwrap();
+        let report = crate::artifacts::present(&session, &path, None, None, None).unwrap();
+        let selection = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":1, "select_artifact":report.artifact.id,
+                       "artifact_version":report.version}),
+            )
+            .await
+            .unwrap();
+        crate::artifacts::delete_session(&session);
+        assert_loose_invalid_input(selection, "not an artifact request");
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let task = crate::coordination::Task::filed_by_human(
+            "report".into(),
+            "Check report".into(),
+            "Verify figures".into(),
+            "work-report".into(),
+            0,
+            now.clone(),
+        );
+        db.create_task(&task).unwrap();
+        let linked = db
+            .link_open_thread_task(id, owner, 1, &task.id, true, &now)
+            .unwrap()
+            .unwrap();
+        let result = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":linked.version, "state":"done", "reason":"checked"}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "The fulfilling task must finish with any required review before closing this follow-up",
+        );
+    }
+
     #[tokio::test]
     async fn loose_update_validation_error_shows_the_accepted_shapes() {
         let dir = tempfile::tempdir().unwrap();
@@ -6380,20 +7314,16 @@ mod tests {
         assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
         let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
         assert_eq!(open.state, "open");
-        assert!(
-            db.update_open_thread(
-                request,
-                &owner,
-                open.version,
-                Some("done"),
-                None,
-                None,
-                Some("worker done"),
-                &owner,
-                "incorrect-close",
-                now
+        let premature_close = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":request, "version":open.version, "state":"done", "reason":"worker done"}),
             )
-            .is_err()
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            premature_close,
+            "This request stays open until present.share records the artifact delivery",
         );
 
         let worker = format!("build-{}", Uuid::new_v4());
@@ -6421,7 +7351,18 @@ mod tests {
         let send = json!({"to":group.id, "session":worker, "artifact_id":built.artifact.id,
             "title":"Latest Android APK", "version":built.version, "request_id":request});
         // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
-        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let unselected = ShareArtifactTool
+            .execute(&ctx, send.clone())
+            .await
+            .unwrap_err()
+            .error_value();
+        assert_eq!(unselected["error"]["code"], "artifact_delivery_mismatch");
+        assert_eq!(unselected["error"]["field"], "request_id");
+        assert!(unselected["error"]["correlation_id"].as_str().is_some());
+        assert_eq!(
+            unselected["error"]["allowed_next_actions"][0]["tool"],
+            "loose.list"
+        );
         let selection = OpenThreadUpdate.execute(&ctx, json!({
             "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_session":worker, "artifact_version":built.version
         })).await.unwrap();
@@ -6473,7 +7414,26 @@ mod tests {
             "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads WHEN NEW.settled_via='artifact_delivery'
              BEGIN SELECT RAISE(ABORT,'test delivery transaction failure'); END;"
         )).unwrap();
-        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let failed_delivery = ShareArtifactTool
+            .execute(&ctx, send.clone())
+            .await
+            .unwrap_err()
+            .error_value();
+        assert_eq!(failed_delivery["error"]["code"], "coordination_store_error");
+        let message = failed_delivery["error"]["message"].as_str().unwrap();
+        assert!(
+            !message.contains("test delivery transaction failure"),
+            "{message}"
+        );
+        assert!(
+            !message.to_ascii_lowercase().contains("sqlite"),
+            "{message}"
+        );
+        assert!(
+            failed_delivery["error"]["correlation_id"]
+                .as_str()
+                .is_some()
+        );
         assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
         assert_eq!(
             db.list_open_threads(Some(&owner), None).unwrap()[0].state,
@@ -7124,6 +8084,41 @@ mod tests {
             )
             .await
             .unwrap();
+        let compact = GroupThread
+            .execute(&ctx, json!({"action": "read", "thread_id": group.id}))
+            .await
+            .unwrap();
+        let compact_long = compact.value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["payload"]["body"]
+                    .as_str()
+                    .is_some_and(|body| body.starts_with("word"))
+            })
+            .unwrap();
+        assert_eq!(compact_long["payload"]["body"].as_str().unwrap().len(), 800);
+        assert_eq!(compact_long["payload"]["body_clipped"], true);
+        let full = GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "read", "thread_id": group.id, "detail": "all"}),
+            )
+            .await
+            .unwrap();
+        let full_long = full.value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["payload"]["body"]
+                    .as_str()
+                    .is_some_and(|body| body.starts_with("word"))
+            })
+            .unwrap();
+        assert!(full_long["payload"]["body"].as_str().unwrap().len() > 800);
+        assert!(full_long["payload"].get("body_clipped").is_none());
     }
 
     #[tokio::test]

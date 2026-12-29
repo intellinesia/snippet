@@ -257,29 +257,7 @@ fn last_result_ok(state: &HarnessState) -> bool {
 pub(super) const POLICY_REJECTED: &str = "policy_rejected";
 
 fn execution_error(error: ToolError) -> Value {
-    if let ToolError::PolicyRejected {
-        message,
-        user_message,
-    } = error
-    {
-        return json!({
-            "schema_version": 1,
-            "status": "error",
-            "error": {
-                "code": POLICY_REJECTED,
-                "message": message,
-                "user_message": user_message,
-            }
-        });
-    }
-    json!({
-        "schema_version": 1,
-        "status": "error",
-        "error": {
-            "code": "tool_execution_error",
-            "message": error.to_string(),
-        }
-    })
+    error.error_value()
 }
 
 pub(super) fn enrich_error_result(
