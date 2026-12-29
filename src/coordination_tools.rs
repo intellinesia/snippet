@@ -3065,27 +3065,29 @@ fn group_read_cursor(arguments: &Value, thread_id: &str) -> Result<Option<u64>, 
 /// Cursors cover the raw page, unsent posts included, so paging never skips.
 /// `older` is the exact window before this page, whatever is posted meanwhile.
 fn group_read_page(
+    db: &Store,
+    thread_id: &str,
     events: &[CoordinationEvent],
     after: Option<u64>,
     limit: u32,
     more: bool,
-) -> Value {
-    let first = events
-        .first()
-        .map(|e| e.sequence)
-        .or(after.map(|after| after.saturating_add(1)))
-        .unwrap_or(0);
+) -> Result<Value, StoreError> {
     let mut page = json!({
         "oldest_sequence": events.first().map_or(0, |e| e.sequence),
         "newest_sequence": events.last().map_or(after.unwrap_or(0), |e| e.sequence),
         "may_have_more": more,
         "direction": if after.is_some() { "forward" } else { "recent" },
     });
-    if first > 1 {
-        let start = (first - 1).saturating_sub(u64::from(limit));
-        page["older"] = json!({"after_sequence": start, "limit": first - 1 - start});
+    let through = events
+        .first()
+        .map(|e| e.sequence.saturating_sub(1))
+        .or(after);
+    if let Some(through) = through
+        && let Some((start, count)) = db.thread_window_through(thread_id, through, limit)?
+    {
+        page["older"] = json!({"after_sequence": start, "limit": count});
     }
-    page
+    Ok(page)
 }
 
 /// An address as the envelopes write it (`agent:snippet`, `human:local`) in
@@ -3332,22 +3334,24 @@ impl Tool for GroupThread {
                     json!({"thread_id": thread_id, "detail":"all"}),
                 )?;
                 // One row past the page tells an exactly full page from one with more.
-                let mut events = match after {
-                    Some(after) => db.events_for_thread(thread_id, after, limit + 1),
-                    None => db.recent_events_for_thread(thread_id, limit + 1),
-                }
-                .map_err(|error| {
+                let failed = |error| {
                     ToolError::actionable(crate::actionable::store_error(
                         error,
                         "group thread read",
                         Some(json!({"thread_id": thread_id, "after_sequence": after})),
                     ))
-                })?;
+                };
+                let mut events = match after {
+                    Some(after) => db.events_for_thread(thread_id, after, limit + 1),
+                    None => db.recent_events_for_thread(thread_id, limit + 1),
+                }
+                .map_err(failed)?;
                 let more = events.len() > limit as usize;
                 if more {
                     events.remove(if after.is_some() { limit as usize } else { 0 });
                 }
-                let page = group_read_page(&events, after, limit, more);
+                let page =
+                    group_read_page(&db, thread_id, &events, after, limit, more).map_err(failed)?;
                 events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
                 let mut result = ToolResult::success(json!(
                     events
@@ -8307,6 +8311,73 @@ mod tests {
             assert!(error.contains("not a member"), "{error}");
         }
         assert!(read("group:nope".into(), json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn group_paging_back_follows_the_posts_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let id = db
+            .create_group("Gaps", ("human", "human"), &["a".into()], None, CHAT_T0)
+            .unwrap()
+            .id;
+        for n in 1..=130 {
+            let body = format!("p{n}");
+            db.post_group_message(&id, ("human", "human"), &body, &[], None, &body, CHAT_T0)
+                .unwrap();
+        }
+        let ctx = context(dir.path(), "s-a").with_agent_id("a");
+        // Reads back from `first` to the start; returns every sequence seen and the reads used.
+        let walk = |first: Value| {
+            let (ctx, id) = (ctx.clone(), id.clone());
+            async move {
+                let (mut seen, mut reads, mut next) = (Vec::<u64>::new(), 0, Some(first));
+                while let Some(mut args) = next {
+                    reads += 1;
+                    assert!(reads <= 200, "paging back never ends: {args}");
+                    args["action"] = json!("read");
+                    args["thread_id"] = json!(id);
+                    let value = GroupThread.execute(&ctx, args).await.unwrap().value;
+                    let mut batch: Vec<u64> = value["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["sequence"].as_u64().unwrap())
+                        .collect();
+                    batch.extend(seen);
+                    seen = batch;
+                    next = value["page"].get("older").cloned();
+                }
+                (seen, reads)
+            }
+        };
+
+        let all: Vec<u64> = (1..=130).collect();
+        for past in [130, 131, 100_000, i64::MAX as u64] {
+            let (seen, reads) = walk(json!({"after_sequence": past})).await;
+            assert_eq!(seen, all, "from {past}");
+            assert_eq!(reads, 4, "one empty page, then the posts, from {past}");
+        }
+
+        let missing = |n: &u64| matches!(n, 1 | 40 | 81..=93 | 129);
+        db.with_connection(|c| {
+            c.execute(
+                "DELETE FROM board_events WHERE thread_id = ?1
+                 AND (sequence IN (1, 40, 129) OR sequence BETWEEN 81 AND 93)",
+                [&id],
+            )
+        })
+        .unwrap();
+        let left: Vec<u64> = all.into_iter().filter(|n| !missing(n)).collect();
+        for limit in [1, 7, 10, 50, 113, 114, 115, 200] {
+            let (seen, _) = walk(json!({"limit": limit})).await;
+            assert_eq!(seen, left, "limit {limit}");
+            let (seen, _) = walk(json!({"after_sequence": 5_000, "limit": limit})).await;
+            assert_eq!(seen, left, "limit {limit} from past the end");
+        }
+        // A cursor inside a hole still pages back over everything at or below it.
+        let (seen, _) = walk(json!({"after_sequence": 90, "limit": 200})).await;
+        assert_eq!(seen, left);
     }
 
     #[tokio::test]
