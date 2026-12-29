@@ -1409,7 +1409,8 @@ fn log_unread_shadow(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBa
     let showing = batch
         .events
         .iter()
-        .flat_map(|e| crate::coordination::message_ids(&e.summary))
+        .filter(|e| e.kind == "group")
+        .map(|e| e.id.clone())
         .collect();
     let groups = match d.store.group_unread(&batch.agent_id, &showing) {
         Ok(groups) => groups,

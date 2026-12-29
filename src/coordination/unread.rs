@@ -94,7 +94,7 @@ fn bookmark(
         Some(read) => read,
         None => conn.query_row(
             &format!(
-                "UPDATE board_participants SET read_through = {HEAD}
+                "UPDATE board_participants SET read_through = COALESCE(read_through, {HEAD})
                  WHERE thread_id = ?1 AND actor_kind = 'agent' AND actor_id = ?2
                  RETURNING read_through"
             ),
@@ -109,7 +109,7 @@ fn bookmark(
 }
 
 /// Posts after `after` that `agent_id` was not shown in full. `showing` are the
-/// posts in a steer going out now, whose receipt is not stamped yet.
+/// desk row IDs in the current steer, before the receipt is stamped.
 fn unread_posts(
     conn: &Connection,
     agent_id: &str,
@@ -146,58 +146,66 @@ fn unread_posts(
         ))
     })?;
     let rows = rows.collect::<Result<Vec<_>, _>>()?;
-    let shown = |event_id: &String, seen: bool| seen || showing.contains(event_id);
-    let cut = if rows.iter().any(|(_, id, _, seen)| shown(id, *seen)) {
-        cut_parts(conn, agent_id, thread_id)?
-    } else {
-        HashMap::new()
-    };
+    if rows.is_empty() || (showing.is_empty() && !rows.iter().any(|r| r.3)) {
+        return Ok(rows.into_iter().map(|r| r.0).collect());
+    }
+    let candidates: HashMap<_, _> = rows
+        .iter()
+        .map(|(post, id, body, seen)| (id.as_str(), (post.sequence, body, *seen)))
+        .collect();
+    let mut shown = HashSet::new();
+    let mut parts = conn.prepare_cached(
+        "SELECT id, payload_json FROM desk_inbox
+         WHERE agent_id = ?1 AND thread_id = ?2 AND kind = 'group' AND delivered_at IS NOT NULL",
+    )?;
+    let mut desk = parts.query(params![agent_id, thread_id])?;
+    while let Some(row) = desk.next()? {
+        let pending = !showing.is_empty() && showing.contains(&row.get::<_, String>(0)?);
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default();
+        for part in payload["recent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            // Only the header identifies a post. The body can quote any number of IDs.
+            let Some((_, rest)) = part.split_once(" [msg:") else {
+                continue;
+            };
+            let Some((id, tail)) = rest.split_once(']') else {
+                continue;
+            };
+            let Some(&(sequence, body, seen)) = candidates.get(id) else {
+                continue;
+            };
+            if (pending || seen) && holds_body(tail, body) {
+                shown.insert(sequence);
+            }
+        }
+        if shown.len() == candidates.len() {
+            break;
+        }
+    }
     Ok(rows
         .into_iter()
-        .filter(|(_, id, body, seen)| {
-            !shown(id, *seen) || cut.get(id).is_some_and(|parts| !holds_body(parts, body))
-        })
         .map(|(post, ..)| post)
+        .filter(|post| !shown.contains(&post.sequence))
         .collect())
 }
 
-/// Desk lines that carry an ellipsis, by the post they show. A clipped line is
-/// stamped seen like any other, so the line itself is the only evidence.
-fn cut_parts(
-    conn: &Connection,
-    agent_id: &str,
-    thread_id: &str,
-) -> Result<HashMap<String, Vec<String>>, rusqlite::Error> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT payload_json FROM desk_inbox
-         WHERE agent_id = ?1 AND thread_id = ?2 AND delivered_at IS NOT NULL
-           AND instr(payload_json, '…') > 0",
-    )?;
-    let rows = stmt.query_map(params![agent_id, thread_id], |row| row.get::<_, String>(0))?;
-    let mut cut: HashMap<String, Vec<String>> = HashMap::new();
-    for row in rows {
-        let payload: Value = serde_json::from_str(&row?).unwrap_or_default();
-        for part in payload["recent"].as_array().into_iter().flatten() {
-            let Some(part) = part.as_str().filter(|part| part.contains('…')) else {
-                continue;
-            };
-            if let Some((_, rest)) = part.split_once("[msg:")
-                && let Some((id, shown)) = rest.split_once(']')
-            {
-                cut.entry(id.to_string()).or_default().push(squeeze(shown));
-            }
-        }
-    }
-    Ok(cut)
-}
-
-fn squeeze(text: &str) -> String {
-    text.split_whitespace().collect()
-}
-
-fn holds_body(parts: &[String], body: &str) -> bool {
-    let body = squeeze(&crate::attachments::model_audio(body));
-    parts.iter().any(|part| part.contains(&body))
+fn holds_body(tail: &str, body: &str) -> bool {
+    let Some(shown) = tail
+        .strip_prefix(':')
+        .or_else(|| tail.strip_prefix(" (you lead):"))
+        .or_else(|| {
+            tail.strip_prefix(
+                " (context: not asked of you; react or stay silent unless you add something new):",
+            )
+        })
+    else {
+        return false;
+    };
+    shown.trim() == crate::attachments::clip(&crate::attachments::model_audio(body), usize::MAX, "")
 }
 
 fn not_available(thread_id: &str) -> StoreError {
@@ -216,7 +224,7 @@ fn not_available(thread_id: &str) -> StoreError {
 }
 
 impl Store {
-    /// Unread posts per group for `agent_id`, only for active groups it is in now.
+    /// `showing` contains claimed desk row IDs, never post IDs quoted in message text.
     pub fn group_unread(
         &self,
         agent_id: &str,
@@ -265,7 +273,11 @@ impl Store {
         clipped: &HashSet<u64>,
     ) -> Result<(), StoreError> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // Reserve the writer before taking a WAL snapshot that cannot be upgraded.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let Some(mark) = bookmark(&tx, agent_id, thread_id)? else {
                 return Ok(());
             };
@@ -293,7 +305,11 @@ impl Store {
         skip: bool,
     ) -> Result<ReadMark, StoreError> {
         self.with_connection_store(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // Reserve the writer before taking a WAL snapshot that cannot be upgraded.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let Some(mark) = bookmark(&tx, agent_id, thread_id)? else {
                 return Err(not_available(thread_id));
             };
@@ -365,6 +381,9 @@ impl Store {
 }
 
 #[cfg(test)]
+mod concurrency;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::coordination::desk_inbox::{DeskBatch, NewDeskEvent};
@@ -373,7 +392,7 @@ mod tests {
     const T0: &str = "2026-01-01T00:00:00+00:00";
     const LATER: &str = "2026-01-01T01:00:00+00:00";
 
-    fn group_in(db: &Store, members: &[&str]) -> String {
+    pub(super) fn group_in(db: &Store, members: &[&str]) -> String {
         for id in members {
             db.create_agent(&Agent {
                 id: (*id).into(),
@@ -397,7 +416,7 @@ mod tests {
         (db, group)
     }
 
-    fn post(db: &Store, group: &str, actor: (&str, &str), body: &str) -> (String, u64) {
+    pub(super) fn post(db: &Store, group: &str, actor: (&str, &str), body: &str) -> (String, u64) {
         let event = db
             .post_group_message(
                 group,
@@ -420,7 +439,7 @@ mod tests {
             .sum()
     }
 
-    fn columns(db: &Store, group: &str, agent: &str) -> (Option<u64>, Option<u64>) {
+    pub(super) fn columns(db: &Store, group: &str, agent: &str) -> (Option<u64>, Option<u64>) {
         db.with_connection(|c| {
             c.query_row(
                 "SELECT read_through, opened_through FROM board_participants
@@ -432,7 +451,7 @@ mod tests {
         .unwrap()
     }
 
-    fn open(db: &Store, group: &str, agent: &str, first: u64, last: u64) {
+    pub(super) fn open(db: &Store, group: &str, agent: &str, first: u64, last: u64) {
         db.note_group_opened(agent, group, first, last, &HashSet::new())
             .unwrap();
     }
@@ -487,13 +506,81 @@ mod tests {
         assert_eq!((unread[0].opened, unread[0].newest_sequence), (0, 3));
     }
 
+    fn present(db: &Store, group: &str, agent: &str, summary: String) -> String {
+        let row = db
+            .enqueue_desk_event(
+                &NewDeskEvent {
+                    agent_id: agent.into(),
+                    kind: "group".into(),
+                    thread_id: Some(group.into()),
+                    summary,
+                    wake: true,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        let batch = db
+            .claim_desk_batch(
+                &DeskBatch {
+                    agent_id: agent.into(),
+                    events: vec![row],
+                },
+                T0,
+            )
+            .unwrap();
+        batch.events[0].id.clone()
+    }
+
+    #[test]
+    fn nested_reference_is_not_delivery_even_when_legacy_receipt_says_seen() {
+        let db = crate::session::store_for_sessions().unwrap();
+        let agent = "unread-receiver";
+        let g = group_in(&db, &[agent, "unread-sender"]);
+        let (id, seq) = post(&db, &g, ("human", "human"), "please check");
+        let body = format!("see [msg:{id}]: please check");
+        let (other, _) = post(&db, &g, ("agent", "unread-sender"), &body);
+        let summary = format!("[build] unread-sender [msg:{other}]: {body}");
+        let row = present(&db, &g, agent, summary.clone());
+        let pending = db
+            .group_unread(agent, &HashSet::from([row.clone()]))
+            .unwrap();
+        assert_eq!((pending[0].posts, pending[0].from_user), (1, 1));
+        let envelope = format!(
+            "<desk_events>\n<event id=\"{row}\" kind=\"group\">{summary}</event>\n</desk_events>"
+        );
+        assert!(crate::coordination::envelope_consumed(
+            Some("inbox-unread-receiver"),
+            &envelope
+        ));
+        let receipts = db.group_receipts(&[id.clone()]).unwrap();
+        assert!(
+            receipts[&id]
+                .agents
+                .iter()
+                .any(|r| r.agent_id == agent && r.seen_at.is_some())
+        );
+        let seen = db.group_unread(agent, &HashSet::new()).unwrap();
+        assert_eq!(seen[0].from_user, 1);
+        assert_eq!(
+            code(
+                db.mark_group_read_through(agent, &g, seq, false)
+                    .unwrap_err()
+            ),
+            "read_mark_unopened"
+        );
+        let mark = db.mark_group_read_through(agent, &g, seq, true).unwrap();
+        assert_eq!((mark.skipped, mark.skipped_from_user), (1, 1));
+    }
+
     #[test]
     fn a_post_shown_live_is_not_unread_and_seen_by_is_unchanged() {
         let (db, g) = setup();
         let (id, seq) = post(&db, &g, ("human", "human"), "hello");
         assert_eq!(count(&db, "a"), 1);
+        let row = present(&db, &g, "a", format!("[build] human [msg:{id}]: hello"));
         assert!(
-            db.group_unread("a", &HashSet::from([id.clone()]))
+            db.group_unread("a", &HashSet::from([row]))
                 .unwrap()
                 .is_empty(),
             "a post in the steer going out now is being shown"
@@ -515,29 +602,14 @@ mod tests {
         let (db, g) = setup();
         let show = |body: &str| {
             let (id, seq) = post(&db, &g, ("human", "human"), body);
-            let row = db
-                .enqueue_desk_event(
-                    &NewDeskEvent {
-                        agent_id: "a".into(),
-                        kind: "group".into(),
-                        thread_id: Some(g.clone()),
-                        summary: format!("[build] human [msg:{id}] (you lead): {body}"),
-                        wake: true,
-                        ..Default::default()
-                    },
-                    T0,
-                )
-                .unwrap();
-            db.claim_desk_batch(
-                &DeskBatch {
-                    agent_id: "a".into(),
-                    events: vec![row],
-                },
-                T0,
-            )
-            .unwrap();
+            let row = present(
+                &db,
+                &g,
+                "a",
+                format!("[build] human [msg:{id}] (you lead): {body}"),
+            );
             db.mark_group_seen("a", &[id.clone()], LATER).unwrap();
-            (id, seq)
+            (row, seq)
         };
         show("short");
         show("ends with its own ellipsis…\n\nand a second line");

@@ -1185,7 +1185,11 @@ impl Store {
             && event.payload.get("choices").is_none();
         let stamp = ts(created_at)?;
         group_store_result(self.with_connection_store(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            // Reserve the writer before taking a WAL snapshot that cannot be upgraded.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let scope: Option<String> = tx
                 .query_row(
                     "SELECT scope FROM board_threads WHERE id = ?1",

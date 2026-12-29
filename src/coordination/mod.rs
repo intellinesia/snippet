@@ -47,7 +47,6 @@ pub use board::{
     ALL_AGENTS, BoardEntry, BoardEntryKind, BoardGroup, BoardGrouping, BoardQuery, NewBoardEntry,
 };
 pub use consumed::envelope_consumed;
-pub(crate) use consumed::message_ids;
 pub use direct::{
     DirectThreadSummary, InboxEntry, InboxKind, InboxQuery, LOCAL_HUMAN_ID, OwedReply,
     PendingDirectMessage, actor_ref, direct_thread_id,
