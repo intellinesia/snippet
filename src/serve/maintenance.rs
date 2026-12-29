@@ -9,8 +9,9 @@ const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// How long held work gets to reach a tool boundary before the restart cuts it.
 /// All but about one tool call in a thousand finish well inside this.
 const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// A hold lapses this long after its owner last asked for it.
-const HOLD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+/// A lease that is not sealed lapses this long after its owner last asked, and
+/// any hold with it, so an owner that dies cannot keep others out.
+const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
 /// A restart nobody has asked about for this long is no longer wanted.
 const WANTED_GAP: chrono::Duration = chrono::Duration::minutes(5);
 /// Long enough to cover the whole wait, so a lease does not end before it.
@@ -45,13 +46,23 @@ pub(crate) struct DrainLease {
     pub(crate) reason: String,
     pub(crate) started_at: chrono::DateTime<chrono::Utc>,
     pub(crate) deadline_at: chrono::DateTime<chrono::Utc>,
+    asked_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl DrainLease {
+    /// When this lease ends if its owner does nothing more. Its own timeout only
+    /// limits the wait for idle: ending a hold early would cost it its progress.
+    fn lapses_at(&self) -> chrono::DateTime<chrono::Utc> {
+        match (&self.seal, &self.hold) {
+            (Some(window), _) | (None, Some(window)) => window.deadline(),
+            _ => self.deadline_at.min(self.asked_at + KEEPALIVE),
+        }
+    }
+
     fn expired(&self) -> bool {
-        match &self.seal {
-            Some(seal) => !seal.active(),
-            None => chrono::Utc::now() >= self.deadline_at,
+        match self.seal.as_ref().or(self.hold.as_ref()) {
+            Some(window) => !window.active(),
+            None => chrono::Utc::now() >= self.lapses_at(),
         }
     }
 
@@ -75,10 +86,7 @@ impl DrainLease {
         let stamp = |at: chrono::DateTime<chrono::Utc>| {
             at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         };
-        let deadline = self
-            .seal
-            .as_ref()
-            .map_or(self.deadline_at, |s| s.deadline());
+        let deadline = self.lapses_at();
         serde_json::json!({
             "id": self.id,
             "owner": self.owner,
@@ -120,10 +128,16 @@ pub(crate) struct PendingRestart {
 
 /// Since when a restart has been wanted, by whoever asked first. Leases come and
 /// go; the bound counts from here, so taking another one never postpones it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Wanted {
     since: chrono::DateTime<chrono::Utc>,
     asked: chrono::DateTime<chrono::Utc>,
+    /// When opening the hold was first tried. It counts only until one opens.
+    tried: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the current hold opened: every hold gets its own `HOLD_WAIT`.
+    opened: Option<chrono::DateTime<chrono::Utc>>,
+    /// A hold ended without a restart, so sessions already paid for one.
+    hold_lost: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,17 +156,40 @@ impl DrainControl {
     fn next_step(&self) -> Step {
         let now = chrono::Utc::now();
         let mut slot = self.wanted_slot();
-        let since = slot
+        let mut wanted = slot
             .filter(|wanted| now - wanted.asked < WANTED_GAP)
-            .map_or(now, |wanted| wanted.since);
-        *slot = Some(Wanted { since, asked: now });
-        let waited = (now - since).to_std().unwrap_or_default();
-        if waited < IDLE_WAIT {
+            .unwrap_or(Wanted {
+                since: now,
+                ..Wanted::default()
+            });
+        wanted.asked = now;
+        let step = if now < wanted.since + IDLE_WAIT {
             Step::WaitForIdle
-        } else if waited < IDLE_WAIT + HOLD_WAIT {
-            Step::Hold
         } else {
-            Step::Cut
+            let holding_since = wanted.opened.unwrap_or(*wanted.tried.get_or_insert(now));
+            if now < holding_since + HOLD_WAIT {
+                Step::Hold
+            } else {
+                Step::Cut
+            }
+        };
+        *slot = Some(wanted);
+        step
+    }
+
+    fn hold_opened(&self) {
+        if let Some(wanted) = self.wanted_slot().as_mut() {
+            wanted.opened = Some(chrono::Utc::now());
+        }
+    }
+
+    /// The hold ended early and the sessions moved on, so the next one starts
+    /// its five minutes afresh.
+    fn hold_lost(&self) {
+        if let Some(wanted) = self.wanted_slot().as_mut() {
+            wanted.tried = None;
+            wanted.opened = None;
+            wanted.hold_lost = true;
         }
     }
 
@@ -162,15 +199,18 @@ impl DrainControl {
     }
 
     /// When a wanted restart stops waiting for idle, and when it stops waiting.
+    /// The second is an estimate until the hold has opened.
     fn bounds(&self) -> Option<serde_json::Value> {
-        let since = self.wanted_slot().as_ref()?.since;
+        let Wanted { since, opened, .. } = (*self.wanted_slot())?;
+        let holds_at = since + IDLE_WAIT;
+        let held_from = opened.unwrap_or(holds_at.max(chrono::Utc::now()));
         let stamp = |at: chrono::DateTime<chrono::Utc>| {
             at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         };
         Some(serde_json::json!({
             "wanted_since": stamp(since),
-            "holds_at": stamp(since + IDLE_WAIT),
-            "restarts_by": stamp(since + IDLE_WAIT + HOLD_WAIT),
+            "holds_at": stamp(holds_at),
+            "restarts_by": stamp(held_from + HOLD_WAIT),
         }))
     }
 
@@ -204,28 +244,47 @@ impl DrainControl {
             lapsed.end();
             if lapsed.seal.is_some() {
                 self.restart_over();
+            } else if lapsed.hold.is_some() {
+                self.hold_lost();
             }
         }
         slot
     }
 
-    /// Take the lease, or return the caller's own; `Err` is another owner's.
+    /// Take the lease, or keep the caller's own by asking again. `Err` names
+    /// whoever the restart belongs to instead.
     fn begin(
         &self,
         lease_id: Option<String>,
         owner: &str,
         reason: &str,
         timeout_secs: u64,
-    ) -> Result<DrainLease, DrainLease> {
+    ) -> Result<DrainLease, String> {
         let mut slot = self.slot();
-        if let Some(current) = slot.as_ref() {
-            return if lease_id.as_deref() == Some(current.id.as_str()) {
-                Ok(current.clone())
-            } else {
-                Err(current.clone())
-            };
-        }
         let now = chrono::Utc::now();
+        if let Some(current) = slot.as_mut() {
+            if lease_id.as_deref() != Some(current.id.as_str()) {
+                return Err(format!(
+                    "drain lease `{}` is already active for `{}`",
+                    current.id, current.owner
+                ));
+            }
+            current.asked_at = now;
+            if let Some(hold) = &current.hold {
+                hold.extend(KEEPALIVE);
+            }
+            return Ok(current.clone());
+        }
+        // Otherwise holds taken and dropped in turn could postpone it forever.
+        if self.wanted_slot().is_some_and(|wanted| wanted.hold_lost)
+            && let Some(pending) = self.pending_slot().as_ref()
+            && pending.owner != owner
+        {
+            return Err(format!(
+                "`{}` is finishing this restart after a dropped hold",
+                pending.owner
+            ));
+        }
         let lease = DrainLease {
             seal: None,
             hold: None,
@@ -236,6 +295,7 @@ impl DrainControl {
             started_at: now,
             deadline_at: now
                 + chrono::Duration::seconds(timeout_secs.clamp(1, MAX_DRAIN_TIMEOUT_SECS) as i64),
+            asked_at: now,
         };
         *slot = Some(lease.clone());
         Ok(lease)
@@ -243,6 +303,13 @@ impl DrainControl {
 
     pub(crate) fn active(&self) -> Option<DrainLease> {
         self.slot().clone()
+    }
+
+    /// This lease as it is now. A copy from before an await may be out of date.
+    fn current(&self, lease_id: &str) -> Result<DrainLease, String> {
+        self.active()
+            .filter(|lease| lease.id == lease_id)
+            .ok_or_else(|| "the drain lease ended".to_string())
     }
 
     pub(crate) fn admission_closed(&self) -> bool {
@@ -268,10 +335,13 @@ impl DrainControl {
             return false;
         }
         lease.end();
+        let held = lease.hold.is_some();
         *slot = None;
         // A new binary on disk still wants its restart.
         if self.pending_slot().is_none() {
             self.restart_over();
+        } else if held {
+            self.hold_lost();
         }
         true
     }
@@ -562,10 +632,10 @@ fn scan_locked(
 fn seal_if_idle(
     daemon: &Daemon,
     sessions: &HashMap<String, LiveSession>,
-    lease: &DrainLease,
+    lease_id: &str,
 ) -> Result<Arc<Seal>, String> {
-    if let Some(seal) = &lease.seal {
-        return Ok(seal.clone());
+    if let Some(seal) = daemon.drain.current(lease_id)?.seal {
+        return Ok(seal);
     }
     let scan =
         scan_locked(daemon, sessions).map_err(|e| format!("session store unreadable: {e}"))?;
@@ -585,7 +655,7 @@ fn seal_if_idle(
         }
     }
     match daemon.drain.slot().as_mut() {
-        Some(current) if current.id == lease.id && current.seal.is_none() => {
+        Some(current) if current.id == lease_id && current.seal.is_none() => {
             current.seal = Some(seal.clone());
             Ok(seal)
         }
@@ -597,36 +667,36 @@ fn seal_if_idle(
 }
 
 /// Hold every session at its next tool boundary and seal once all of them are
-/// there. With `cut`, seal whatever is still in the way: nothing may postpone a
-/// restart past its bound, not a hung tool, a broken row or a stuck lock.
-async fn hold_and_seal(
-    daemon: &Daemon,
-    lease: &DrainLease,
-    cut: bool,
-) -> Result<Arc<Seal>, String> {
-    if let Some(seal) = &lease.seal {
-        return Ok(seal.clone());
-    }
-    let hold = {
-        let mut slot = daemon.drain.slot();
-        let Some(current) = slot.as_mut().filter(|current| current.id == lease.id) else {
-            return Err("the drain lease ended".into());
-        };
-        let hold = current
-            .hold
-            .take()
-            .filter(|hold| hold.active())
-            .unwrap_or_else(|| Arc::new(Seal::new(HOLD_KEEPALIVE)));
-        hold.extend(HOLD_KEEPALIVE);
-        current.hold = Some(hold.clone());
-        hold
-    };
+/// there. A hold closes admission, so it opens only between queue passes, like a
+/// seal. The final cut waits for nothing: no hung tool, broken row or stuck lock
+/// may postpone a restart past its bound.
+async fn hold_and_seal(daemon: &Daemon, lease_id: &str) -> Result<Arc<Seal>, String> {
     let passes = daemon.drain.passes_settled().await;
     // A lane reads its mailbox on a timer; let it see what the last pass left.
     tokio::time::sleep(crate::harness::parking::RECHECK * 2).await;
-    let mut blocked: Vec<String> = passes.as_ref().err().cloned().into_iter().collect();
     let sessions = daemon.sessions_soon().await;
+    // Asked only now, so a hold that opened during the waits keeps its time.
+    let cut = daemon.drain.next_step() == Step::Cut;
+
+    let mut blocked: Vec<String> = passes.as_ref().err().cloned().into_iter().collect();
     blocked.extend(sessions.as_ref().err().cloned());
+    let mut slot = daemon.drain.slot();
+    let Some(lease) = slot.as_mut().filter(|lease| lease.id == lease_id) else {
+        return Err("the drain lease ended".into());
+    };
+    if let Some(seal) = &lease.seal {
+        return Ok(seal.clone());
+    }
+    let hold = match &lease.hold {
+        Some(hold) => hold.clone(),
+        None if cut || blocked.is_empty() => {
+            daemon.drain.hold_opened();
+            let hold = Arc::new(Seal::new(KEEPALIVE));
+            lease.hold = Some(hold.clone());
+            hold
+        }
+        None => return Err(blocked.join("; ")),
+    };
     if daemon.drain.restores.load(Ordering::Acquire) != 0 {
         blocked.push("checkpoint restore in progress".into());
     }
@@ -650,17 +720,9 @@ async fn hold_and_seal(
         seal.release();
         return Err(blocked.join("; "));
     }
-    match daemon.drain.slot().as_mut() {
-        Some(current) if current.id == lease.id && current.seal.is_none() => {
-            current.seal = Some(seal.clone());
-            current.cutting = blocked;
-            Ok(seal)
-        }
-        _ => {
-            seal.release();
-            Err("the drain lease ended while sealing".into())
-        }
-    }
+    lease.seal = Some(seal.clone());
+    lease.cutting = blocked;
+    Ok(seal)
 }
 
 /// The one owner of a committed seal. If the process is still here when this
@@ -699,9 +761,8 @@ async fn try_commit_restart(daemon: &Shared, owner: &str) -> Result<RestartCommi
     let sessions = daemon.sessions_soon().await?;
     let lease = daemon
         .drain
-        .begin(None, owner, "restart", DEFAULT_DRAIN_TIMEOUT_SECS)
-        .map_err(|held| format!("`{}` holds the drain lease", held.owner))?;
-    match seal_if_idle(daemon, &sessions, &lease) {
+        .begin(None, owner, "restart", DEFAULT_DRAIN_TIMEOUT_SECS)?;
+    match seal_if_idle(daemon, &sessions, &lease.id) {
         Ok(seal) => {
             seal.commit(COMMITTED_WINDOW);
             Ok(RestartCommit {
@@ -721,18 +782,14 @@ async fn hold_and_commit(
     daemon: &Shared,
     lease_id: &str,
     owner: &str,
-    cut: bool,
 ) -> Result<RestartCommit, String> {
-    let lease = daemon
-        .drain
-        .begin(
-            Some(lease_id.to_string()),
-            owner,
-            "restart",
-            (HOLD_WAIT + COMMITTED_WINDOW).as_secs(),
-        )
-        .map_err(|held| format!("`{}` holds the drain lease", held.owner))?;
-    let seal = hold_and_seal(daemon, &lease, cut).await?;
+    daemon.drain.begin(
+        Some(lease_id.to_string()),
+        owner,
+        "restart",
+        DEFAULT_DRAIN_TIMEOUT_SECS,
+    )?;
+    let seal = hold_and_seal(daemon, lease_id).await?;
     seal.commit(COMMITTED_WINDOW);
     if let Some(lease) = daemon.drain.active().filter(|l| !l.cutting.is_empty()) {
         eprintln!("[restart] interrupting {}", lease.cutting.join("; "));
@@ -770,7 +827,7 @@ where
         let step = daemon.drain.next_step();
         let attempt = match step {
             Step::WaitForIdle => try_commit_restart(daemon, owner).await,
-            _ => hold_and_commit(daemon, &lease_id, owner, step == Step::Cut).await,
+            _ => hold_and_commit(daemon, &lease_id, owner).await,
         };
         match attempt {
             Ok(commit) => {
@@ -798,7 +855,7 @@ where
 impl Daemon {
     /// Take or keep a drain lease and move it as far as the wait so far allows.
     /// Calling again with the same id is how a deployer waits, and the calls are
-    /// what carry a hold: it lapses if they stop.
+    /// what carry the lease: it lapses if they stop.
     pub(crate) async fn advance_drain(
         &self,
         lease_id: Option<String>,
@@ -806,29 +863,21 @@ impl Daemon {
         reason: &str,
         timeout_secs: u64,
     ) -> Result<DrainLease, String> {
-        let lease = self
-            .drain
-            .begin(lease_id, owner, reason, timeout_secs)
-            .map_err(|held| {
-                format!(
-                    "drain lease `{}` is already active for `{}`",
-                    held.id, held.owner
-                )
-            })?;
+        let lease = self.drain.begin(lease_id, owner, reason, timeout_secs)?;
         match self.drain.next_step() {
             Step::WaitForIdle => {
                 let passes = self.drain.passes_settled().await;
                 if passes.is_ok()
                     && let Ok(sessions) = self.sessions_soon().await
                 {
-                    let _ = seal_if_idle(self, &sessions, &lease);
+                    let _ = seal_if_idle(self, &sessions, &lease.id);
                 }
             }
-            step => {
-                let _ = hold_and_seal(self, &lease, step == Step::Cut).await;
+            Step::Hold | Step::Cut => {
+                let _ = hold_and_seal(self, &lease.id).await;
             }
         }
-        Ok(self.drain.active().unwrap_or(lease))
+        self.drain.current(&lease.id)
     }
 
     /// The sessions lock, unless something is stuck holding it.
@@ -1269,8 +1318,8 @@ pub(crate) async fn drain_status(State(daemon): State<Shared>) -> Response {
 }
 
 /// POST /drain: take a lease, or continue one by sending its `lease_id`. Repeat
-/// every few seconds until `safe_to_restart`, which comes no later than
-/// `bounds.restarts_by`. The restart must begin before `restart_commit_before`
+/// every few seconds until `safe_to_restart`: a lease lapses 60 seconds after
+/// its last call. `bounds.restarts_by` is when to expect it at the latest. The restart must begin before `restart_commit_before`
 /// or the seal lapses and the wait starts over.
 pub(crate) async fn begin_drain(
     State(daemon): State<Shared>,
@@ -2986,13 +3035,27 @@ mod tests {
         assert_eq!(source.human_direction.as_deref(), Some("the words typed"));
     }
 
-    /// Pretend the restart was first wanted this long ago.
+    /// Pretend the restart was first wanted this long ago, and that a hold has
+    /// been tried, without opening, ever since the wait for idle ended.
     fn wanted_for(daemon: &Daemon, waited: std::time::Duration) {
         let asked = chrono::Utc::now();
+        let since = asked - waited;
         *daemon.drain.wanted_slot() = Some(Wanted {
-            since: asked - waited,
+            since,
             asked,
+            tried: (waited > IDLE_WAIT).then(|| since + IDLE_WAIT),
+            ..Wanted::default()
         });
+    }
+
+    /// Pretend the lease's owner has not been heard from for a keepalive.
+    fn owner_dies(daemon: &Daemon) {
+        let mut slot = daemon.drain.lease.lock().unwrap();
+        let lease = slot.as_mut().unwrap();
+        lease.asked_at -= KEEPALIVE;
+        if let Some(hold) = &lease.hold {
+            hold.commit(std::time::Duration::ZERO);
+        }
     }
 
     async fn advance(daemon: &Daemon) -> DrainLease {
@@ -3030,7 +3093,8 @@ mod tests {
         let _stuck = daemon.sessions.lock().await;
 
         wanted_for(&daemon, IDLE_WAIT);
-        assert!(advance(&daemon).await.seal.is_none());
+        let waiting = advance(&daemon).await;
+        assert!(waiting.seal.is_none() && !daemon.daemon_draining());
         wanted_for(&daemon, IDLE_WAIT + HOLD_WAIT);
         drop(_stuck);
         let lease = advance(&daemon).await;
@@ -3099,6 +3163,11 @@ mod tests {
         parking.wake().await;
         advance(&daemon).await;
         wanted_for(&daemon, IDLE_WAIT);
+        owner_dies(&daemon);
+        let another = || daemon.advance_drain(Some("other".into()), "other", "deploy", 1);
+        let lease = another().await.unwrap();
+        assert!(lease.holding() && parking.held());
+        // Its timeout limits the wait for idle, not a hold it keeps asking for.
         daemon
             .drain
             .lease
@@ -3107,27 +3176,151 @@ mod tests {
             .as_mut()
             .unwrap()
             .deadline_at = chrono::Utc::now();
-        let lease = daemon
-            .advance_drain(None, "another deployer", "deploy", 1800)
-            .await
-            .unwrap();
-        assert!(lease.holding() && parking.held());
+        let opened = daemon.drain.wanted_slot().unwrap().opened;
+        assert!(another().await.unwrap().holding());
+        assert_eq!(daemon.drain.wanted_slot().unwrap().opened, opened);
 
-        // The deployer goes away: the keepalive runs out.
-        lease
-            .hold
-            .as_ref()
-            .unwrap()
-            .commit(std::time::Duration::ZERO);
+        owner_dies(&daemon);
         assert!(!parking.held() && !daemon.daemon_draining());
         daemon.drain.wanted_slot().as_mut().unwrap().asked -= WANTED_GAP;
         assert_eq!(daemon.drain.next_step(), Step::WaitForIdle);
 
-        // Giving up is not a way to reset the wait of a new binary.
+        // Giving up a hold does not reset the wait of a new binary, and only
+        // the binary's own restart may hold the sessions again.
         wanted_for(&daemon, IDLE_WAIT);
         daemon.drain.note_pending("binary-watch", "busy");
+        let lease = another().await.unwrap();
+        assert!(lease.holding());
         assert!(daemon.release_daemon_drain(&lease.id).await);
         assert_eq!(daemon.drain.next_step(), Step::Hold);
+        assert!(another().await.unwrap_err().contains("binary-watch"));
+        assert!(
+            hold_and_commit(&daemon, "watch", "binary-watch")
+                .await
+                .is_err()
+        );
+        assert!(parking.held());
+    }
+
+    #[tokio::test]
+    async fn a_dead_deployer_neither_blocks_a_restart_nor_costs_its_hold() {
+        let daemon = Arc::new(test_daemon());
+        let (_, rx, parking) = parked(&daemon, "dead-deployer").await;
+        parking.wake().await;
+        daemon
+            .advance_drain(None, "deployer", "deploy", 3600)
+            .await
+            .unwrap();
+        let watch = || hold_and_commit(&daemon, "watch", "binary-watch");
+        assert!(watch().await.err().unwrap().contains("deployer"));
+
+        // Wanted long past the bound, but nobody has held the sessions yet.
+        wanted_for(&daemon, IDLE_WAIT);
+        daemon.drain.wanted_slot().as_mut().unwrap().since -= HOLD_WAIT * 3;
+        owner_dies(&daemon);
+        assert!(watch().await.is_err());
+        let lease = daemon.drain.active().unwrap();
+        assert!(lease.owner == "binary-watch" && lease.holding() && parking.held());
+
+        // A hold that opened late still runs for its own five minutes.
+        let open_for = |time: std::time::Duration| {
+            let mut slot = daemon.drain.wanted_slot();
+            let wanted = slot.as_mut().unwrap();
+            wanted.tried = Some(chrono::Utc::now() - HOLD_WAIT * 2);
+            wanted.opened = Some(chrono::Utc::now() - time);
+        };
+        open_for(HOLD_WAIT - std::time::Duration::from_secs(30));
+        assert!(watch().await.is_err());
+        open_for(HOLD_WAIT);
+        drop(watch().await.unwrap());
+
+        // One that reaches a boundary in time is not cut.
+        wanted_for(&daemon, IDLE_WAIT);
+        assert!(watch().await.is_err());
+        parking.at_boundary(&rx, true);
+        let commit = watch().await.unwrap();
+        assert!(daemon.drain.active().unwrap().cutting.is_empty());
+        drop(commit);
+    }
+
+    #[tokio::test]
+    async fn a_hold_opens_only_after_a_queue_step_has_finished() {
+        let daemon = Arc::new(test_daemon());
+        let agent = unique("desk");
+        daemon
+            .store
+            .upsert_agent(&crate::coordination::types::Agent {
+                id: agent.clone(),
+                display_name: agent.clone(),
+                handle: agent.clone(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: crate::coordination::types::AgentStatus::Active,
+                capabilities: Vec::new(),
+            })
+            .unwrap();
+        let desk = crate::session::inbox_session_id(&agent);
+        let idle = state(HarnessStatus::Idle, Some(StatusWhy::TurnEnd));
+        save_row(&daemon, &desk, &idle);
+        let (live, mut rx) = dummy_live_session(publish_metadata(&desk, &idle));
+        daemon.sessions.lock().await.insert(desk, live);
+        daemon
+            .store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: agent,
+                    kind: "question".into(),
+                    wake: true,
+                    summary: "Pick the target".into(),
+                    payload: Some(serde_json::json!({"awaits_reply": true})),
+                    ..Default::default()
+                },
+                STAMP,
+            )
+            .unwrap();
+
+        // The real step stops on the sessions lock, inside its pass.
+        let sessions = daemon.sessions.lock().await;
+        let due = tokio::spawn(crate::serve::due::due_loop(daemon.clone()));
+        until("the queue pass", || {
+            daemon.drain.passes.try_write().is_err()
+        })
+        .await;
+        wanted_for(&daemon, IDLE_WAIT);
+        let holding = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { advance(&daemon).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!daemon.daemon_draining());
+        drop(sessions);
+        assert!(holding.await.unwrap().holding());
+        due.abort();
+
+        assert_eq!(texts(&mut rx).len(), 1);
+        assert_eq!(daemon.store.count_pending_drain_starts().unwrap(), 0);
+        assert!(daemon.queue_pass().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn overlapping_calls_share_one_seal() {
+        for waited in [std::time::Duration::ZERO, IDLE_WAIT] {
+            let daemon = Arc::new(test_daemon());
+            let (_, mut rx, parking) = parked(&daemon, "overlap").await;
+            wanted_for(&daemon, waited);
+            let pass = daemon.queue_pass().await.unwrap();
+            let calls = [(); 2].map(|()| {
+                let daemon = daemon.clone();
+                tokio::spawn(async move { advance(&daemon).await })
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(pass);
+            for call in calls {
+                assert!(call.await.unwrap().restart_may_begin());
+            }
+            let (tx, _other) = tokio::sync::mpsc::unbounded_channel();
+            assert!(parking.send(&tx, LoopInput::Interrupt).is_err());
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
