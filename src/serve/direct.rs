@@ -1405,6 +1405,29 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
 
 const RESTART_SETTLE_SECS: u64 = 3;
 
+/// What an interrupted session is told, or `None` if loading it was enough: its
+/// lanes restart with it, and a saved question still waits for its answer.
+fn resume_note(before: &crate::harness::HarnessState) -> Option<&'static str> {
+    use crate::harness::{HarnessStatus, StatusWhy};
+    if before.pending_question.is_some() {
+        return None;
+    }
+    if before.status == HarnessStatus::WaitingForInput
+        && matches!(before.why, Some(StatusWhy::Approval | StatusWhy::Vault))
+    {
+        return Some(
+            "Snippet restarted while an approval was waiting. The request lapsed and the action did not run. If it is still needed, make the same call again so the user is asked again. Then carry on from where you left off.",
+        );
+    }
+    if before.status.is_parked()
+        && before.human_waiting.is_empty()
+        && super::has_running_lane(before)
+    {
+        return None;
+    }
+    Some("Snippet restarted while this turn was running. Carry on from where you left off.")
+}
+
 /// After a restart, notify owning desks about interrupted agent-managed tasks,
 /// and auto-resume every session (desk, agent-managed, or human-managed) that
 /// was actively running at shutdown.
@@ -1420,13 +1443,18 @@ pub(crate) async fn restart_continuation(d: Shared) {
     let mut resumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     match d.store.restart_interrupted_resumable(&cutoff, cutoff_unix) {
         Ok(resumable) => {
-            let resume_envelope = crate::envelope::Envelope::new("daemon_restart")
-                .child(
-                    "note",
-                    "Snippet restarted while this turn was running. Carry on from where you left off.",
-                )
-                .render();
             for session_id in resumable {
+                let Some(before) = state_path_for_id(&session_id)
+                    .and_then(|path| crate::session::read_session_meta(&path))
+                else {
+                    continue;
+                };
+                if session_id == crate::lead::SESSION_ID
+                    && let Err(error) = super::lead::open_lead(&d, None).await
+                {
+                    eprintln!("[restart] Lead not reopened: {error}");
+                    continue;
+                }
                 if let Some(agent_id) = session_id.strip_prefix("inbox-") {
                     if super::routing_routes::is_desk_profile_limited(&d, agent_id).await {
                         continue;
@@ -1438,9 +1466,16 @@ pub(crate) async fn restart_continuation(d: Shared) {
                 if d.ensure_live(&session_id).await.is_none() {
                     continue;
                 }
+                let Some(note) = resume_note(&before) else {
+                    resumed.insert(session_id);
+                    continue;
+                };
+                let resume_envelope = crate::envelope::Envelope::new("daemon_restart")
+                    .child("note", note)
+                    .render();
                 // Left out of `resumed` on failure, so its desk hears it was interrupted.
                 match d
-                    .deliver(&session_id, LoopInput::UserMessage(resume_envelope.clone()))
+                    .deliver(&session_id, LoopInput::UserMessage(resume_envelope))
                     .await
                 {
                     Ok(_) => {
@@ -3723,6 +3758,24 @@ mod tests {
             None
         );
         assert_eq!(super::human_dm_thread("hello"), None);
+    }
+
+    #[test]
+    fn a_lost_approval_is_asked_again_and_a_question_is_left_alone() {
+        use crate::harness::{HarnessState, HarnessStatus, StatusWhy};
+        let mut state = HarnessState {
+            status: HarnessStatus::WaitingForInput,
+            why: Some(StatusWhy::Vault),
+            ..Default::default()
+        };
+        let note = super::resume_note(&state).unwrap();
+        assert!(note.contains("did not run") && note.contains("asked again"));
+        state.why = Some(StatusWhy::Question);
+        state.pending_question = Some(serde_json::json!({}));
+        assert_eq!(super::resume_note(&state), None);
+        state.pending_question = None;
+        state.status = HarnessStatus::Running;
+        assert!(super::resume_note(&state).unwrap().contains("Carry on"));
     }
 
     #[test]

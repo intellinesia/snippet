@@ -663,6 +663,15 @@ impl CodingHarness {
         .with_records(state.lanes.clone())
         .with_parent(self.context.clone())
         .with_parent_profile(self.config.profile.clone())
+        .with_parking(self.parking.clone())
+    }
+
+    /// A lane's unread steering is in memory only, so it is no place to stop.
+    pub(super) fn has_steering(&self) -> bool {
+        self.config
+            .lane_mailbox
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.has_steering())
     }
 
     /// A running lane wrote to this agent mid-work.

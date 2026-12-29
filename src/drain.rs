@@ -41,6 +41,13 @@ pub(crate) struct HeldInput {
     pub(crate) source: Option<crate::harness::DecisionSource>,
 }
 
+impl HeldInput {
+    pub(crate) fn of(input: &LoopInput) -> Self {
+        let (input, source) = input.clone().unwrap_source();
+        Self { input, source }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct DrainStartStatus {
     pub(crate) id: String,

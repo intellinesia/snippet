@@ -53,13 +53,18 @@ impl CodingHarness {
             mpsc::unbounded_channel::<(ApprovalDecision, Option<DecisionSource>)>();
         for iteration in start..=self.config.runtime_backstop_iterations {
             state.iterations = iteration;
-            if let Some(mailbox) = &self.config.lane_mailbox {
-                for text in mailbox.drain() {
-                    state.messages.push(HarnessMessage::user(text.clone()));
-                    state.events.push(HarnessEvent::Steer { text });
+            loop {
+                if let Some(mailbox) = &self.config.lane_mailbox {
+                    for text in mailbox.drain() {
+                        state.messages.push(HarnessMessage::user(text.clone()));
+                        state.events.push(HarnessEvent::Steer { text });
+                    }
+                }
+                self.persist(&mut state, &lanes).await?;
+                if self.parking.rest(|| self.has_steering()).await {
+                    break;
                 }
             }
-            self.persist(&mut state, &lanes).await?;
 
             match self
                 .step(
@@ -419,6 +424,10 @@ impl CodingHarness {
 
                 state.iterations += 1;
                 self.persist(&mut state, &lanes).await?;
+                self.parking.note_unsaved(false);
+                if !self.parking.rest(|| !input_rx.is_empty()).await {
+                    continue;
+                }
 
                 // Compact before the next model call when the last prompt exceeded the
                 // budget — not just once at startup.
@@ -440,6 +449,7 @@ impl CodingHarness {
                 let (approval_tx, mut approval_rx) =
                     mpsc::unbounded_channel::<(ApprovalDecision, Option<DecisionSource>)>();
                 let mut interrupted_by: Option<DecisionSource> = None;
+                let mut unread_saved = false;
                 let outcome = {
                     let step_fut = self.step(
                         model,
@@ -475,11 +485,18 @@ impl CodingHarness {
                                 }
                                 // Queue/unqueue/drop land after this step — `state`
                                 // is borrowed by the in-flight tool/model call.
-                                Some((other, source)) => pending_inputs.push(match source {
-                                    Some(src) => other.with_decision_source(src),
-                                    None => other,
-                                }),
+                                Some((other, source)) => {
+                                    pending_inputs.push(match source {
+                                        Some(src) => other.with_decision_source(src),
+                                        None => other,
+                                    });
+                                    self.parking.note_unsaved(true);
+                                }
                             },
+                            _ = self.parking.hold_changed(false), if !unread_saved && !pending_inputs.is_empty() => {
+                                self.save_unread(&mut pending_inputs);
+                                unread_saved = true;
+                            }
                             Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
                         }
                     }
@@ -670,6 +687,8 @@ impl CodingHarness {
                     lane_prompt_shown = true;
                     self.persist(&mut state, &lanes).await?;
                 }
+                self.parking.note_unsaved(false);
+                self.parking.at_boundary(&input_rx, true);
                 self.parking.park(
                     &input_rx,
                     state.status.is_parked()

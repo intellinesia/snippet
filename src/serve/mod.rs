@@ -1271,7 +1271,10 @@ impl Daemon {
         // This check is intentionally inside the sessions mutex. Drain lease
         // acquisition takes the same mutex, so a start cannot pass this check
         // in the gap between the deployer's final idle check and the swap.
-        if let Some(outcome) = self.admit_input_for_drain_locked(id, &input, guard.is_some())? {
+        let live = sessions.get(id).is_some_and(|s| !s.join.is_finished());
+        if let Some(outcome) =
+            self.admit_input_for_drain_locked(id, &input, guard.is_some(), live)?
+        {
             return Ok(outcome);
         }
         if let Some(s) = sessions.get(id)
@@ -1845,11 +1848,17 @@ async fn snapshot_interrupted_sessions(d: &Shared) -> Vec<(String, crate::harnes
         if meta.status == crate::harness::HarnessStatus::Running
             || meta.status == crate::harness::HarnessStatus::WaitingForInput
             || !meta.human_waiting.is_empty()
+            || has_running_lane(&meta)
         {
             out.push((id, meta));
         }
     }
     out
+}
+
+fn has_running_lane(state: &crate::harness::HarnessState) -> bool {
+    let running = crate::lanes::LaneStatus::Running;
+    state.lanes.iter().any(|lane| lane.status == running)
 }
 
 async fn announce_restart(d: &Shared, interrupted: Vec<(String, crate::harness::HarnessState)>) {
