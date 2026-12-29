@@ -175,6 +175,7 @@ async fn handle_ws(
     let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<usize>)>();
     let history_request_tx = history_tx.clone();
     let (ping_tx, mut ping_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (refused_tx, mut refused_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
 
     let push_daemon = daemon.clone();
     let push_session = session.clone();
@@ -626,6 +627,12 @@ async fn handle_ws(
                 _ = signals.changed() => {}
                 Some(request) = history_rx.recv() => pending_history = Some(request),
                 Some(()) = ping_rx.recv() => pinged = true,
+                Some(frame) = refused_rx.recv() => {
+                    if !send_wire(&mut sender, frame.to_string(), &mut packer).await {
+                        break;
+                    }
+                    last_frame_sent = tokio::time::Instant::now();
+                }
                 _ = tokio::time::sleep_until(deadline) => check_state_next = true,
             }
         }
@@ -694,7 +701,11 @@ async fn handle_ws(
                         }
                         _ => None,
                     };
-                    let input = with_attachments(input, parsed_val.as_ref());
+                    let mut input = with_attachments(input, parsed_val.as_ref());
+                    // Attribution is the daemon's to give, never the client's to claim.
+                    if let LoopInput::Queue(item) = &mut input {
+                        item.source = None;
+                    }
                     let via = parsed_val
                         .as_ref()
                         .and_then(|v| v.get("via"))
@@ -785,18 +796,13 @@ async fn handle_ws(
                             );
                         }
                     }
-                    if let LoopInput::Answer(text) = input.inner()
-                        && let Some(question) =
+                    let answered = match input.inner() {
+                        LoopInput::Answer(text) => {
                             direct::latest_question_event(&daemon.store, &session)
-                    {
-                        let _ = direct::record_question_answer(
-                            &daemon.store,
-                            &session,
-                            &question.event_id,
-                            text,
-                            None,
-                        );
-                    }
+                                .map(|question| (question.event_id, text.clone()))
+                        }
+                        _ => None,
+                    };
                     if matches!(
                         input.inner(),
                         LoopInput::UserMessage(_)
@@ -810,7 +816,9 @@ async fn handle_ws(
                     if matches!(input.inner(), LoopInput::UserMessage(_))
                         && resume_lean(&session, true)
                     {
-                        daemon.deliver(&session, LoopInput::ContinueLean).await;
+                        daemon
+                            .deliver_or_log(&session, LoopInput::ContinueLean)
+                            .await;
                     }
                     let input = if let Some(original) =
                         typed_text.filter(|_| by == "human" && via != "agent")
@@ -830,7 +838,26 @@ async fn handle_ws(
                             other => other,
                         }
                     };
-                    daemon.deliver(&session, input).await;
+                    if let Err(error) = daemon.deliver(&session, input).await {
+                        let field = |key| parsed_val.as_ref().and_then(|v| v.get(key));
+                        if let Some(nonce) = field("nonce").and_then(|n| n.as_str()) {
+                            daemon.forget_nonce(&session, nonce);
+                        }
+                        let _ = refused_tx.send(serde_json::json!({
+                            "wire": "refused",
+                            "input": field("kind"),
+                            "nonce": field("nonce"),
+                            "error": error,
+                        }));
+                    } else if let Some((question, text)) = answered {
+                        let _ = direct::record_question_answer(
+                            &daemon.store,
+                            &session,
+                            &question,
+                            &text,
+                            None,
+                        );
+                    }
                 }
             }
             Message::Close(_) => break,
@@ -1278,6 +1305,7 @@ mod tests {
                 state_path: dir.path().join("missing.json"),
                 profile: None,
                 stream: Default::default(),
+                parking: Default::default(),
                 terms: terms.clone(),
             },
         );
@@ -1421,14 +1449,17 @@ mod tests {
             QueuedInput {
                 id: "wake:test".into(),
                 text: text.clone(),
+                source: None,
             },
             QueuedInput {
                 id: "typed".into(),
                 text,
+                source: None,
             },
             QueuedInput {
                 id: "normal".into(),
                 text: "reply".into(),
+                source: None,
             },
         ];
         let mut outgoing = saved.clone();

@@ -32,6 +32,10 @@ pub async fn tick_loop(daemon: Shared) {
         let due = recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default();
         let mut started = HashSet::new();
         for job in due {
+            // Jobs stay due until they are fired, so a restart seal only postpones them.
+            let Some(_pass) = daemon.queue_pass().await else {
+                break;
+            };
             if let Some(wake) = &job.wake
                 && !wake_may_fire(&daemon, &job, wake, now)
             {
@@ -76,9 +80,22 @@ pub async fn tick_loop(daemon: Shared) {
                         .attr("title", format!("Scheduled: {}", job.title.trim()))
                         .child("body", text)
                         .render();
-                    daemon
+                    if let Err(error) = daemon
                         .deliver(&job.session_id, LoopInput::UserMessage(payload))
-                        .await;
+                        .await
+                    {
+                        if let Ok(store) = recurring::store_at(&daemon.recurring_root) {
+                            let _ = store.settle_recurring_attempt(
+                                run_id,
+                                &job.session_id,
+                                "failed",
+                                Some(&error),
+                                now as i64,
+                            );
+                        }
+                        let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
+                        continue;
+                    }
                     let _ = recurring::mark_fired(&daemon.recurring_root, &job.id, now);
                     started.insert(job.session_id.clone());
                     tokio::spawn(watch_run(daemon.clone(), job, run_id));
@@ -372,14 +389,10 @@ async fn report_wake(
                     "A scheduled wake finished. No reply is expected.",
                 )
                 .render();
-            if super::lead::open_lead(daemon, None).await.is_ok() {
-                daemon
-                    .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
-                    .await;
-                Ok("lead".into())
-            } else {
-                Err("lead: unavailable".into())
-            }
+            super::lead::wake_lead(daemon, text)
+                .await
+                .map(|_| "lead".into())
+                .map_err(|error| format!("lead: {error}"))
         }
         ReportTo::Group => {
             let thread = wake.report.group.clone().unwrap_or_default();
@@ -535,13 +548,10 @@ async fn report_run_to_lead(
             "Recurring run report. The report is the run's outcome; no reply is expected.",
         )
         .render();
-    if super::lead::open_lead(daemon, None).await.is_err() {
-        return Err("lead: unavailable".into());
-    }
-    daemon
-        .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
-        .await;
-    Ok("lead".into())
+    super::lead::wake_lead(daemon, text)
+        .await
+        .map(|_| "lead".into())
+        .map_err(|error| format!("lead: {error}"))
 }
 
 #[cfg(test)]

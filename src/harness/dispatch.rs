@@ -361,6 +361,10 @@ impl CodingHarness {
 
         let mut i = 0;
         while i < calls.len() {
+            if self.parking.held() {
+                let _ = self.persist(state, lanes).await;
+                self.parking.rest(|| self.has_steering()).await;
+            }
             let end = self.parallel_run_end(&calls, i, conversation_mode, definitions);
             if end > i + 1 {
                 self.run_parallel_reads(state, lanes, &calls[i..end], definitions, &mut stats)
@@ -984,7 +988,7 @@ impl CodingHarness {
             );
             let _ = self.persist(state, lanes).await;
             let received = loop {
-                match approval_rx.recv().await {
+                match self.parking.waiting(approval_rx.recv()).await {
                     Some((_, source)) if !self.answers_pending_approval(state, source.as_ref()) => {
                     }
                     received => break received,

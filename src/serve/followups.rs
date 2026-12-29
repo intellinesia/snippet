@@ -46,6 +46,7 @@ async fn prepare(
         LoopInput::Queue(QueuedInput {
             id: format!("wake:{}", f.id),
             text: wake_envelope(f),
+            source: None,
         }),
     ))
 }
@@ -61,12 +62,21 @@ pub(super) async fn deliver_due(d: &Shared) {
         }
     };
     for f in due {
+        let Some(_pass) = d.queue_pass().await else {
+            return;
+        };
         let prepared = prepare(d, &f).await;
         let at = crate::coordination::followups::now_rfc3339();
+        let sessions = d.sessions.lock().await;
         let mut accepted = false;
         match d.store.attempt_followup(&f.id, &at, || {
             let (tx, input) = prepared?;
-            tx.send(input)
+            let live = sessions
+                .get(&f.session_id)
+                .filter(|l| l.input_tx.same_channel(&tx))
+                .ok_or("session replaced")?;
+            live.parking
+                .send(&tx, input)
                 .map_err(|_| "session stopped before accepting wake".to_owned())?;
             accepted = true;
             Ok(())
@@ -116,6 +126,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
+                parking: Default::default(),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );

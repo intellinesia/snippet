@@ -661,7 +661,7 @@ async fn handle_out_of_context(
             ambient_watch::escape(device),
             samples.join("\n")
         );
-        super::autonomy::deliver_to_lead(d, msg).await;
+        let _ = super::autonomy::deliver_to_lead(d, msg).await;
     } else if !pinned
         && (streak >= 3
             || verdict.other >= 0.75
@@ -925,7 +925,9 @@ async fn deliver(
             super::attention::interrupt(d, device, super::attention::Trigger::Delivery).await;
         }
         crate::tts::prewarm();
-        super::autonomy::deliver_to_lead(d, envelope).await;
+        if super::autonomy::deliver_to_lead(d, envelope).await.is_err() {
+            return;
+        }
     }
     for id in &ids {
         d.store.write(|c| {

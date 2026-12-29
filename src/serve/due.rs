@@ -27,6 +27,7 @@ pub(crate) async fn due_loop(d: Shared) {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
         if sweeps % 60 == 0
+            && let Some(_pass) = d.queue_pass().await
             && let Some(space) = disk::statvfs(&home)
             && let Some(body) = disk_watch.observe(&d.store, &home, space, at, disk::min_free_pct())
         {
@@ -45,10 +46,16 @@ pub(crate) async fn due_loop(d: Shared) {
         }
         if sweeps % 2 == 0 {
             stall::sweep(&d.store, at, stall::probe_session);
-            for (session, notice) in stall::owed_sweep(&d.store, at) {
-                d.deliver(&session, crate::harness::LoopInput::UserMessage(notice))
-                    .await;
+            // The sweep records each nudge before it is sent.
+            if let Some(_pass) = d.queue_pass().await {
+                for (session, notice) in stall::owed_sweep(&d.store, at) {
+                    d.deliver_or_log(&session, crate::harness::LoopInput::UserMessage(notice))
+                        .await;
+                }
             }
+        }
+        if sweeps % 30 == 0 {
+            super::handoff::sweep_pending(&d).await;
         }
         sweeps += 1;
     }
@@ -59,11 +66,7 @@ async fn alert_lead(d: &Shared, body: &str) {
         .child("summary", body)
         .child("instructions", "Free space is running out. Route cleanup to a desk (stale worktrees, cargo target dirs) or tell the user.")
         .render();
-    if super::lead::open_lead(d, None).await.is_ok() {
-        d.deliver_wake(
-            crate::lead::SESSION_ID,
-            crate::harness::LoopInput::UserMessage(text),
-        )
-        .await;
+    if let Err(error) = super::lead::wake_lead(d, text).await {
+        eprintln!("[disk] alert did not reach Lead: {error}");
     }
 }

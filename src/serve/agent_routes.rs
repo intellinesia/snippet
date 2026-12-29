@@ -328,17 +328,13 @@ pub(crate) async fn record_notice(d: &Daemon, session_id: &str, event: HarnessEv
     // interrupt, say — never reaches its transcript even though the daemon
     // accepted it. Filtering finished loops falls through to the store write
     // below, which is where a resumed loop reads from anyway.
-    let live = {
-        let sessions = d.sessions.lock().await;
-        sessions
-            .get(session_id)
-            .filter(|s| !s.join.is_finished())
-            .map(|s| s.input_tx.clone())
-    };
-    if let Some(tx) = live {
-        // A notice, not a `UserMessage`: the loop records it and stays parked.
-        let _ = tx.send(LoopInput::Notice(event));
-        return;
+    {
+        let sessions = d.unsealed_sessions().await;
+        if let Some(live) = sessions.get(session_id).filter(|s| !s.join.is_finished()) {
+            // A notice, not a `UserMessage`: the loop records it and stays parked.
+            let _ = live.parking.send(&live.input_tx, LoopInput::Notice(event));
+            return;
+        }
     }
     // Dormant: no loop to deliver into. Write straight to the store, but only
     // when the session actually has a row — `session_events` has a foreign key to

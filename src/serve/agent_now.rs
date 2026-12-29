@@ -884,6 +884,7 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
+            drain: crate::serve::DrainControl::default(),
             lead_root: tempfile::tempdir().expect("tempdir").keep(),
             store: Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,

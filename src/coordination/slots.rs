@@ -426,10 +426,11 @@ impl Store {
         })
     }
 
-    /// Non-lane sessions (desks, agent-managed, and human-managed) that were
-    /// actively running when the daemon stopped: either their final event is a
-    /// recent `daemon_restart`, or their row is still `running` from a crash/kill
-    /// within the cutoff window (and not waiting on human input).
+    /// Non-lane sessions a stopping daemon interrupted: either their final event
+    /// is a recent `daemon_restart`, or their row was active within the cutoff
+    /// window. Interrupted means mid-turn, waiting on an approval (the request
+    /// died with the process) or with a lane running. A question is saved and
+    /// needs nothing, unless its session also has a lane to bring back.
     pub fn restart_interrupted_resumable(
         &self,
         cutoff_iso: &str,
@@ -441,15 +442,22 @@ impl Store {
                  FROM sessions s
                  LEFT JOIN session_events e ON e.session_id = s.id
                   AND e.ordinal = (SELECT MAX(ordinal) FROM session_events WHERE session_id = s.id)
-                 WHERE s.id != 'lead'
-                   AND s.id NOT LIKE '%/lanes/%'
-                   AND s.status != 'waiting_for_input'
-                   AND json_extract(s.state_json, '$.pending_question') IS NULL
+                  LEFT JOIN (SELECT p.id, EXISTS (
+                        SELECT 1 FROM json_each(p.state_json, '$.lanes') l
+                        WHERE json_extract(l.value, '$.status') = 'running') AS has_lane
+                      FROM sessions p WHERE json_valid(p.state_json)) k ON k.id = s.id
+                 WHERE s.id NOT LIKE '%/lanes/%'
+                   AND json_valid(s.state_json)
+                   AND (k.has_lane
+                        OR (json_extract(s.state_json, '$.pending_question') IS NULL
+                            AND (s.status != 'waiting_for_input'
+                                 OR json_extract(s.state_json, '$.why.kind') IN ('approval', 'vault'))))
                    AND (
                         (json_extract(e.payload_json, '$.kind') = 'system_decision'
                          AND json_extract(e.payload_json, '$.step') = 'daemon_restart'
                          AND e.created_at >= ?1)
-                        OR (s.status = 'running' AND s.last_active >= ?2)
+                        OR ((s.status IN ('running', 'waiting_for_input') OR k.has_lane)
+                            AND s.last_active >= ?2)
                    )
                  ORDER BY s.id",
             )?;
@@ -816,6 +824,74 @@ mod tests {
                 .is_some(),
             "a new restart reports again"
         );
+    }
+
+    #[test]
+    fn a_restart_resumes_turns_lost_approvals_and_lane_parents() {
+        let store = Store::open_in_memory().unwrap();
+        agent(&store, "a");
+        let question = json!({"questions": []});
+        let lanes = json!([{"id": "l", "status": "running"}]);
+        for (id, status, scalar) in [
+            ("lead", "running", json!({})),
+            ("turn", "running", json!({})),
+            ("idle", "idle", json!({})),
+            (
+                "approval",
+                "waiting_for_input",
+                json!({"why": {"kind": "approval"}}),
+            ),
+            (
+                "vault",
+                "waiting_for_input",
+                json!({"why": {"kind": "vault"}}),
+            ),
+            (
+                "question",
+                "waiting_for_input",
+                json!({"why": {"kind": "question"}, "pending_question": question}),
+            ),
+            ("lanes", "idle", json!({"lanes": lanes})),
+            (
+                "asked",
+                "waiting_for_input",
+                json!({"pending_question": question, "lanes": lanes}),
+            ),
+            (
+                "ended",
+                "idle",
+                json!({"lanes": [{"id": "l", "status": "completed"}]}),
+            ),
+            ("old", "running", json!({})),
+            ("corrupt", "running", json!({})),
+        ] {
+            session(&store, id, "a", status, "human");
+            let active = if id == "old" { 10 } else { 100 };
+            store
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET state_json=?2, last_active=?3 WHERE id=?1",
+                        params![id, scalar.to_string(), active],
+                    )
+                })
+                .unwrap();
+        }
+        store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET state_json='{bad' WHERE id='corrupt'",
+                    [],
+                )
+            })
+            .unwrap();
+        let resumed = store.restart_interrupted_resumable(T0, 50).unwrap();
+        let expected = ["approval", "asked", "lanes", "lead", "turn", "vault"];
+        assert_eq!(resumed, expected);
+
+        restart_note(&store, "old", &at(1));
+        restart_note(&store, "question", &at(1));
+        let resumed = store.restart_interrupted_resumable(T0, 200).unwrap();
+        assert_eq!(resumed, ["old"]);
     }
 
     #[test]

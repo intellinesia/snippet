@@ -2993,6 +2993,23 @@ fn custom_tool_definition() -> NativeToolDefinition {
 
 type StreakCell = std::sync::Arc<std::sync::Mutex<super::guards::FailStreak>>;
 
+/// Counts a lane's call as waiting on the user, even if the call is dropped.
+struct Asking<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> Asking<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How long a CLI gets to write down a tool result when it says nothing back.
+const RESULT_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 const CLI_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How long a lane on this profile can wait inside one call and still get the
@@ -4027,6 +4044,7 @@ impl CodingHarness {
         let mut pending_custom: Option<crate::agent_tools::CustomTool> = None;
         let mut approval_index = 0usize;
         let streak: StreakCell = Default::default();
+        let asking = std::sync::atomic::AtomicUsize::new(0);
         let mut running: FuturesUnordered<
             std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
         > = FuturesUnordered::new();
@@ -4035,6 +4053,9 @@ impl CodingHarness {
         let mut held_envelopes: Vec<(String, Option<DecisionSource>)> = Vec::new();
         let mut last_heard = tokio::time::Instant::now();
         let mut stall_restarts = 0u8;
+        let mut deferred: Vec<(u64, McpCall)> = Vec::new();
+        // Until then the CLI may not have saved the last result it was given.
+        let mut result_settles = last_heard;
         let is_desk_inbox = crate::session::is_inbox_session_id(&session_key);
         let mut desk_cap = super::desk_cap::DeskCap::default();
         if is_desk_inbox {
@@ -4130,10 +4151,15 @@ impl CodingHarness {
             {
                 let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
-                    let text = item.text;
+                    let QueuedInput { text, source, .. } = item;
                     if i == 0 {
-                        self.accept_user_message(&mut state, &mut vars, text.clone())
-                            .await;
+                        self.accept_user_message_with_source(
+                            &mut state,
+                            &mut vars,
+                            text.clone(),
+                            source,
+                        )
+                        .await;
                         let message = match state.messages.last() {
                             Some(HarnessMessage::User { content, .. }) => content.clone(),
                             _ => text,
@@ -4141,7 +4167,10 @@ impl CodingHarness {
                         outbox.push(message);
                     } else {
                         let steered = super::steer_message(&text);
-                        state.messages.push(HarnessMessage::user(steered.clone()));
+                        state.messages.push(HarnessMessage::directed_user(
+                            steered.clone(),
+                            source.and_then(|source| source.human_direction),
+                        ));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();
@@ -4442,8 +4471,39 @@ impl CodingHarness {
                 }
             }
 
+            let held = self.parking.held();
+            // A call outlives its hold, but not the turn that made it.
+            deferred.retain(|(made_in, _)| *made_in == generation && process.is_some());
+            if !held {
+                for (_, call) in deferred.drain(..) {
+                    let _ = mcp_tx.send(call);
+                }
+            }
+            let asked = asking.load(std::sync::atomic::Ordering::Acquire);
+            let at_boundary = running.len() == asked
+                && compaction == CliCompaction::Idle
+                && (asked > 0
+                    || pending_approval.is_some()
+                    || tokio::time::Instant::now() >= result_settles);
+            if held && at_boundary {
+                self.persist(&mut state, &lanes).await?;
+            }
+            self.parking.at_boundary(&input_rx, at_boundary);
+            self.parking.park(
+                &input_rx,
+                state.status.is_parked()
+                    && state.queued_inputs.is_empty()
+                    && state.pending_question.is_none()
+                    && running.is_empty()
+                    && outbox.is_empty()
+                    && !compact_wanted
+                    && compaction == CliCompaction::Idle
+                    && !memory_saving
+                    && pending_approval.is_none(),
+            );
             tokio::select! {
-                _ = tokio::time::sleep_until(last_heard + CLI_STALL_AFTER), if cli_stall_watched(&state, process.is_some(), !running.is_empty()) => {
+                _ = tokio::time::sleep_until(last_heard + CLI_STALL_AFTER), if deferred.is_empty() && cli_stall_watched(&state, process.is_some(), !running.is_empty()) => {
+                    self.parking.wake().await;
                     if let Some(mut p) = process.take() {
                         let _ = p.child.start_kill();
                     }
@@ -4493,6 +4553,7 @@ impl CodingHarness {
                     }
                 }
                 _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status.is_parked() && outbox.is_empty() && lanes.active_count() == 0 => {
+                    self.parking.wake().await;
                     save_at = None;
                     if super::memory_reflection::reflection_scope(&state).is_some()
                         && session.started
@@ -4510,11 +4571,13 @@ impl CodingHarness {
                     }
                 }
                 input = input_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(input) = input else { break };
                     save_at = None;
                     let (input, source) = input.unwrap_source();
                     let Some(input)=self.checklist_input(&state,input, pending_approval.is_none() && !lane_prompt_shown && process.is_some()) else {continue};
                     match input {
+                        LoopInput::DrainQueue {id,item,receipt} => self.receive_drain(&mut state,id,item,receipt),
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             let text = text.trim().to_string();
                             if text.is_empty() {
@@ -4659,10 +4722,11 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         LoopInput::SteerQueued(id) => {
-                            let Some(text) = take_steerable_queued(&mut state, &id) else {
+                            let Some(item) = take_steerable_queued(&mut state, &id) else {
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
                             };
+                            let (text, source) = (item.text, item.source.or(source));
                             if state.status == HarnessStatus::Running && process.is_some() {
                                 Self::note_human_wait(&mut state, &text, true);
                                 if !crate::envelope::is(&text, "daemon_restart") {
@@ -4766,11 +4830,15 @@ impl CodingHarness {
                         }
                     }
                 }
+                _ = self.parking.hold_changed(held) => {}
+                _ = tokio::time::sleep_until(result_settles), if held && !at_boundary && tokio::time::Instant::now() < result_settles => {}
                 line = line_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(line) = line else { continue };
                     match line {
                         CliLine::Event(g, event) if g == generation => {
                             last_heard = tokio::time::Instant::now();
+                            result_settles = last_heard;
                             if kind.is_acp()
                                 && event.get("id").is_some()
                                 && event.get("method").is_some()
@@ -5098,13 +5166,15 @@ impl CodingHarness {
                         _ => {}
                     }
                 }
-                Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
+                Some(request) = lane_approval_rx.recv() => {self.parking.wake().await; lane_approvals.push_back(request)},
                 Some(result) = lane_rx.recv() => {
+                    self.parking.wake().await;
                     self.inject_lane_result(&mut state, &mut lanes, &result);
                     self.wake_with_last_message(&mut state, &mut outbox);
                     self.persist(&mut state, &lanes).await?;
                 }
                 Some(progress) = progress_rx.recv() => {
+                    self.parking.wake().await;
                     lanes.record_progress(&progress);
                     if progress.kind == "message" {
                         self.inject_lane_message(&mut state, &lanes, &progress);
@@ -5113,13 +5183,20 @@ impl CodingHarness {
                     self.persist(&mut state, &lanes).await?;
                 }
                 Some(event) = watch_rx.recv() => {
+                    self.parking.wake().await;
                     self.inject_watch_event(&mut state, &mut watches, &event);
                     self.wake_with_last_message(&mut state, &mut outbox);
                     self.persist(&mut state, &lanes).await?;
                 }
                 call = mcp_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(mut call) = call else { continue };
                     last_heard = tokio::time::Instant::now();
+                    if !call.inner && self.parking.held() {
+                        deferred.push((generation, call));
+                        continue;
+                    }
+                    result_settles = last_heard + RESULT_SETTLE;
                     if is_desk_inbox && !call.inner {
                         let review_active = crate::review_limits::active(&self.context)
                             .ok()
@@ -5241,7 +5318,7 @@ impl CodingHarness {
                                 Some(route) => {
                                     let summary = crate::agent_tools::approval_summary(&custom);
                                     let first = custom.needs_first_approval.then(|| custom.tool.clone());
-                                    running.push(Box::pin(self.lane_gated_call(call, route, summary, first, &streak)));
+                                    running.push(Box::pin(self.lane_gated_call(call, route, summary, first, &streak, &asking)));
                                 }
                                 None => {
                                     let _ = call.reply.send(error_result(
@@ -5403,7 +5480,7 @@ impl CodingHarness {
                                             "⚠ uses vault secret(s) [{names}] — {}",
                                             super::prompts::approval_summary("bash", &call.arguments)
                                         );
-                                        running.push(Box::pin(self.lane_gated_call(call, route, summary, None, &streak)));
+                                        running.push(Box::pin(self.lane_gated_call(call, route, summary, None, &streak, &asking)));
                                     }
                                     None => {
                                         let _ = call.reply.send(error_result(
@@ -5470,7 +5547,9 @@ impl CodingHarness {
                     }
                 }
                 Some(()) = running.next(), if !running.is_empty() => {
+                    self.parking.wake().await;
                     last_heard = tokio::time::Instant::now();
+                    result_settles = last_heard + RESULT_SETTLE;
                     if let Ok(mut log) = inner_log.lock() {
                         state.events.append(&mut log);
                     }
@@ -5531,8 +5610,13 @@ impl CodingHarness {
         summary: String,
         first_run: Option<crate::agent_tools::CustomTool>,
         streak: &StreakCell,
+        asking: &std::sync::atomic::AtomicUsize,
     ) {
-        if !route.ask(&call.name, &summary).await {
+        let waiting = Asking::new(asking);
+        let granted = route.ask(&call.name, &summary).await;
+        self.parking.reopened().await;
+        drop(waiting);
+        if !granted {
             let _ = call.reply.send(error_result(
                 "user_denied",
                 "The user denied this action. Retrying it as-is would just meet the same answer, so adjust your approach, or report what you needed.",

@@ -303,6 +303,14 @@ async fn tasks(State(d): State<Shared>, Query(q): Query<MissionListQuery>) -> Re
 
 pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<Task, String> {
     let now = chrono::Utc::now().to_rfc3339();
+    // A sealed daemon leaves the task queued: no claim, so nothing to count as a failure.
+    let Some(_pass) = d.queue_pass().await else {
+        return d
+            .store
+            .get_task(task_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("unknown task {task_id}"));
+    };
     // Checked before the claim so a task waiting on someone else's paths stays
     // queued without being claimed and released every tick.
     if let Some(offered) = await_claim(d, task_id, &now)? {
@@ -977,6 +985,9 @@ pub(super) async fn open_lead(
     };
     let mut sessions = d.sessions.lock().await;
     let alive = sessions.get(&id).is_some_and(|s| !s.join.is_finished());
+    if !alive && d.daemon_draining() {
+        return Err("daemon is draining; lead start deferred".to_string());
+    }
     if !alive {
         let handle = start_lead_session(
             &cfg,
@@ -987,7 +998,9 @@ pub(super) async fn open_lead(
         );
         sessions.insert(id.clone(), live_from_handle(handle, profile));
         if !resume && let Some(live) = sessions.get(&id) {
-            let _ = live.input_tx.send(LoopInput::SetTitle("Lead".into()));
+            let _ = live
+                .parking
+                .send(&live.input_tx, LoopInput::SetTitle("Lead".into()));
         }
     }
     drop(sessions);
@@ -995,6 +1008,16 @@ pub(super) async fn open_lead(
         eprintln!("[lead] failed to persist active MC session: {error}");
     }
     Ok((id, home))
+}
+
+/// Open Lead if needed and hand it `text`. A seal refuses to start Lead but
+/// still holds the message, so only the delivery decides the result.
+pub(super) async fn wake_lead(d: &Shared, text: String) -> Result<(), String> {
+    let opened = open_lead(d, None).await;
+    d.deliver_wake(lead::SESSION_ID, LoopInput::UserMessage(text))
+        .await
+        .map(drop)
+        .map_err(|error| opened.err().unwrap_or(error))
 }
 
 pub fn register_builtin_agents(d: &Shared) {
@@ -1159,6 +1182,9 @@ async fn drive_reflection(daemon: &Shared) {
     if now - last < 300 {
         return;
     }
+    let Some(_pass) = daemon.queue_pass().await else {
+        return;
+    };
     REFLECTION_SWEEP_AT.store(now, std::sync::atomic::Ordering::Relaxed);
     let root = crate::coordination::agents_root(&daemon.lead_root);
     for agent in daemon.store.list_agents().unwrap_or_default() {
@@ -1249,6 +1275,13 @@ async fn drive_reflection(daemon: &Shared) {
         let Some((tx, _, _)) = daemon.ensure_live(&inbox).await else {
             continue;
         };
+        let sessions = daemon.sessions.lock().await;
+        let Some(live) = sessions
+            .get(&inbox)
+            .filter(|l| l.input_tx.same_channel(&tx))
+        else {
+            continue;
+        };
         if inbox_busy(&agent.id) {
             continue;
         }
@@ -1258,8 +1291,10 @@ async fn drive_reflection(daemon: &Shared) {
         if daemon.store.set_reflection_mark(&agent.id, &next).is_err() {
             continue;
         }
-        if tx
+        if live
+            .parking
             .send(
+                &tx,
                 crate::harness::LoopInput::UserMessage(envelope)
                     .with_source("daemon", "self_review"),
             )
@@ -1344,12 +1379,32 @@ fn is_outcome_report(kind: &str) -> bool {
 }
 
 async fn deliver_lead_reports(daemon: &Shared) {
+    // Undelivered markers are the queue; leave them there through a restart seal.
+    let Some(_pass) = daemon.queue_pass().await else {
+        return;
+    };
     let awaiting = lead::awaiting_user();
     let Ok(tasks) = daemon.store.list_tasks(None, None) else {
         return;
     };
     let mut delivered_any = false;
     let mut digest: Vec<String> = Vec::new();
+    let mut digested = Vec::new();
+    let mark_delivered = |task_id: &str, marker: &crate::coordination::NotificationMarker| {
+        let _ = daemon
+            .store
+            .update_task_in(task_id, &chrono::Utc::now().to_rfc3339(), |t| {
+                // Matched by content, not position: the list can change
+                // between this read and the write.
+                if let Some(n) = t
+                    .notifications
+                    .iter_mut()
+                    .find(|n| !n.delivered && **n == *marker)
+                {
+                    n.delivered = true;
+                }
+            });
+    };
     for task in tasks {
         for marker in &task.notifications {
             if marker.delivered || marker.target.starts_with("offer:") {
@@ -1363,10 +1418,14 @@ async fn deliver_lead_reports(daemon: &Shared) {
                 let text = report_text(&task, marker);
                 if awaiting {
                     digest.push(text);
-                } else {
-                    daemon
-                        .deliver_wake(lead::SESSION_ID, LoopInput::UserMessage(text))
-                        .await;
+                    digested.push((task.id.clone(), marker.clone()));
+                    continue;
+                } else if let Err(error) = daemon
+                    .deliver_wake(lead::SESSION_ID, LoopInput::UserMessage(text))
+                    .await
+                {
+                    eprintln!("[lead] report for {} not delivered: {error}", task.id);
+                    continue;
                 }
                 delivered_any = true;
             } else {
@@ -1405,20 +1464,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
                 }
             }
             if enqueued {
-                let _ =
-                    daemon
-                        .store
-                        .update_task_in(&task.id, &chrono::Utc::now().to_rfc3339(), |t| {
-                            // Matched by content, not position: the list can change
-                            // between this read and the write.
-                            if let Some(n) = t
-                                .notifications
-                                .iter_mut()
-                                .find(|n| !n.delivered && **n == *marker)
-                            {
-                                n.delivered = true;
-                            }
-                        });
+                mark_delivered(&task.id, marker);
             }
         }
     }
@@ -1436,10 +1482,20 @@ async fn deliver_lead_reports(daemon: &Shared) {
         let item = crate::harness::QueuedInput {
             id: uuid::Uuid::new_v4().to_string(),
             text,
+            source: None,
         };
-        daemon
+        match daemon
             .deliver(lead::SESSION_ID, LoopInput::Queue(item))
-            .await;
+            .await
+        {
+            Ok(_) => {
+                for (task_id, marker) in &digested {
+                    mark_delivered(task_id, marker);
+                }
+                delivered_any = true;
+            }
+            Err(error) => eprintln!("[lead] report digest not delivered: {error}"),
+        }
     }
     if delivered_any && let Ok(tasks) = daemon.store.list_tasks(None, None) {
         super::autonomy::mark_board_seen(&tasks);

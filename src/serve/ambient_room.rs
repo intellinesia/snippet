@@ -812,6 +812,10 @@ pub fn prepare_delivery(
 }
 
 pub async fn deliver(d: &Shared, device: &str) -> Result<bool, String> {
+    // Preparing marks the digest delivered, so leave it queued through a restart seal.
+    let Some(_pass) = d.queue_pass().await else {
+        return Ok(false);
+    };
     let now_s = chrono::Utc::now().timestamp();
     let msg = d
         .store
@@ -899,6 +903,9 @@ pub fn current_gate_input(store: &Store, device: &str, now_s: i64) -> GateInput 
 }
 
 pub async fn maybe_clarify(d: &Shared, device: &str) -> Result<bool, String> {
+    let Some(_pass) = d.queue_pass().await else {
+        return Ok(false);
+    };
     let now_s = chrono::Utc::now().timestamp();
     let _ = d
         .store
@@ -931,7 +938,12 @@ pub async fn maybe_clarify(d: &Shared, device: &str) -> Result<bool, String> {
         esc(device),
         esc(item.text.trim()),
     );
-    super::autonomy::deliver_to_lead(d, msg).await;
+    if super::autonomy::deliver_to_lead(d, msg).await.is_err() {
+        d.store
+            .with_connection(|c| set_item_state(c, item.id, "queued", None))
+            .map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
     Ok(true)
 }
 

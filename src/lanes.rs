@@ -311,6 +311,10 @@ impl LaneMailbox {
         self.inner.lock().unwrap().steering.drain(..).collect()
     }
 
+    pub(crate) fn has_steering(&self) -> bool {
+        !self.inner.lock().unwrap().steering.is_empty()
+    }
+
     pub(crate) async fn steering(&self) -> Vec<String> {
         loop {
             let waiting = self.drain();
@@ -546,6 +550,7 @@ struct LaneLink {
     title: String,
     write_scope: Vec<PathBuf>,
     lease_token: Option<u64>,
+    parking: crate::harness::parking::Parking,
 }
 
 /// Max lanes running at once; set high on purpose, CPU is rationed by the caller.
@@ -616,6 +621,7 @@ pub struct LaneManager {
     parent: Option<ToolContext>,
     parent_profile: Option<String>,
     mailboxes: HashMap<String, Arc<LaneMailbox>>,
+    parking: crate::harness::parking::Parking,
 }
 
 impl Drop for LaneManager {
@@ -650,6 +656,7 @@ impl LaneManager {
             parent: None,
             parent_profile: None,
             mailboxes: HashMap::new(),
+            parking: Default::default(),
         }
     }
 
@@ -772,7 +779,14 @@ impl LaneManager {
                 .zip(task.as_ref())
                 .and_then(|(p, (task_id, _))| p.store().ok()?.current_lease(task_id).ok().flatten())
                 .map(|lease| lease.fencing_token),
+            parking: self.parking.clone(),
         }
+    }
+
+    /// Lanes are held for a restart together with this session.
+    pub(crate) fn with_parking(mut self, parking: crate::harness::parking::Parking) -> Self {
+        self.parking = parking;
+        self
     }
 
     pub fn with_approvals(
@@ -1813,7 +1827,7 @@ async fn run_lane_once(
         context_window_tokens,
         crate::agent_context::limit_for(agent.as_deref()),
     );
-    let harness = CodingHarness::new(
+    let mut harness = CodingHarness::new(
         HarnessConfig {
             system_prompt: lane_prompt(
                 &PromptContext {
@@ -1840,6 +1854,7 @@ async fn run_lane_once(
         tools,
         context,
     );
+    harness.parking = link.parking.lane();
     let role = if read_only {
         "This is a read-only investigation: your file-editing tools are removed, and you must not change the workspace through the shell either. Investigate and report. "
     } else {
@@ -3052,6 +3067,7 @@ Open: docs pending
             title: "ro check".into(),
             write_scope: Vec::new(),
             lease_token: None,
+            parking: Default::default(),
         };
         let (summary, _full, structured) = super::run_lane_once(
             factory,
@@ -3321,7 +3337,10 @@ Open: docs pending
         assert!(brief.contains("message_parent"), "{brief}");
         assert!(brief.contains("wait: true"), "{brief}");
         assert!(brief.contains("still in current scope"), "{brief}");
-        assert!(brief.contains("generic carry-on note does not authorize"), "{brief}");
+        assert!(
+            brief.contains("generic carry-on note does not authorize"),
+            "{brief}"
+        );
 
         drop(mgr);
     }
@@ -3409,7 +3428,9 @@ Open: docs pending
             progress_tx,
             None,
         );
-        let lane_id = mgr.spawn("audit", "watch the workspace", true, None, None).unwrap();
+        let lane_id = mgr
+            .spawn("audit", "watch the workspace", true, None, None)
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
             .await
             .expect("first lane reaches its live model call")
@@ -3423,10 +3444,7 @@ Open: docs pending
             .expect("follow-up relaunches a live model call")
             .unwrap();
         assert_eq!(
-            mgr.handles
-                .iter()
-                .filter(|(id, _)| id == &lane_id)
-                .count(),
+            mgr.handles.iter().filter(|(id, _)| id == &lane_id).count(),
             2,
             "the relaunch leaves the stale handle ahead of the live one"
         );

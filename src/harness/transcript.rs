@@ -108,7 +108,7 @@ pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
             .iter()
             .any(|queued| queued.id == item.id)
     {
-        state.queued_inputs.push(QueuedInput { id: item.id, text });
+        state.queued_inputs.push(QueuedInput { text, ..item });
     }
 }
 
@@ -119,14 +119,14 @@ pub(super) fn take_queued(state: &mut HarnessState, id: &str) -> Option<String> 
 
 /// A timed wake shouldn't be turned into an answer or bypass a tool approval,
 /// including if an attached client tries to steer a queued copy explicitly.
-pub(super) fn take_steerable_queued(state: &mut HarnessState, id: &str) -> Option<String> {
+pub(super) fn take_steerable_queued(state: &mut HarnessState, id: &str) -> Option<QueuedInput> {
     let i = state.queued_inputs.iter().position(|item| item.id == id)?;
     if crate::coordination::followups::wake_id(&state.queued_inputs[i].text).is_some()
         || checklist_id(&state.queued_inputs[i]).is_some()
     {
         return None;
     }
-    Some(state.queued_inputs.remove(i).text)
+    Some(state.queued_inputs.remove(i))
 }
 
 impl HarnessState {

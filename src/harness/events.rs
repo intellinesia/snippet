@@ -11,16 +11,6 @@ impl CodingHarness {
         }
     }
 
-    pub(super) async fn accept_user_message(
-        &self,
-        state: &mut HarnessState,
-        vars: &mut LoopVars,
-        text: String,
-    ) {
-        self.accept_user_message_with_source(state, vars, text, None)
-            .await;
-    }
-
     pub(super) async fn accept_user_message_with_source(
         &self,
         state: &mut HarnessState,
@@ -673,6 +663,15 @@ impl CodingHarness {
         .with_records(state.lanes.clone())
         .with_parent(self.context.clone())
         .with_parent_profile(self.config.profile.clone())
+        .with_parking(self.parking.clone())
+    }
+
+    /// A lane's unread steering is in memory only, so it is no place to stop.
+    pub(super) fn has_steering(&self) -> bool {
+        self.config
+            .lane_mailbox
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.has_steering())
     }
 
     /// A running lane wrote to this agent mid-work.
@@ -917,7 +916,7 @@ impl CodingHarness {
                 false
             }
             LoopInput::SteerQueued(id) => {
-                if let Some(text) = take_steerable_queued(state, &id) {
+                if let Some(QueuedInput { text, .. }) = take_steerable_queued(state, &id) {
                     state
                         .messages
                         .push(HarnessMessage::user(steer_message(&text)));
@@ -952,7 +951,9 @@ impl CodingHarness {
                 false
             }
             // Spawned by `drain_pending`, which holds the lane manager.
-            LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => false,
+            LoopInput::DrainQueue { .. } | LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => {
+                false
+            }
             LoopInput::CancelLane { request_id, .. } | LoopInput::RetryLane { request_id, .. } => {
                 crate::lanes::complete_control(
                     &request_id,
