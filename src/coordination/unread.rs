@@ -194,6 +194,17 @@ fn unread_posts(
 }
 
 fn holds_body(tail: &str, body: &str) -> bool {
+    // Assignment summaries render the original body, not the audio substitution.
+    if let Some(assignment) = tail.strip_prefix(" (assigned to you by ") {
+        let Some((by, shown)) = assignment.split_once("; you lead this round and post first):")
+        else {
+            return false;
+        };
+        let agent = by.split_once(": ").map_or(by, |(agent, _)| agent);
+        return !agent.is_empty()
+            && !agent.contains(char::is_whitespace)
+            && shown.trim() == crate::attachments::clip(body, usize::MAX, "");
+    }
     let Some(shown) = tail
         .strip_prefix(':')
         .or_else(|| tail.strip_prefix(" (you lead):"))
@@ -530,6 +541,79 @@ mod tests {
             )
             .unwrap();
         batch.events[0].id.clone()
+    }
+
+    fn assign(db: &Store, g: &str, note: Option<&str>) -> String {
+        db.assign_group_round(g, "a", "b", note, LATER)
+            .unwrap()
+            .unwrap();
+        let events = db.list_open_desk_events("b", 10).unwrap();
+        let batch = db
+            .claim_desk_batch(
+                &DeskBatch {
+                    agent_id: "b".into(),
+                    events,
+                },
+                LATER,
+            )
+            .unwrap();
+        assert_eq!(batch.events.len(), 1);
+        batch.events[0].id.clone()
+    }
+
+    #[test]
+    fn assigned_posts_need_the_full_body_and_current_row_or_receipt() {
+        for note in [None, Some("client UI")] {
+            for clipped in [false, true] {
+                let (db, g) = setup();
+                let body = if clipped {
+                    "sample ".repeat(200)
+                } else {
+                    "sample".into()
+                };
+                let (id, seq) = post(&db, &g, ("human", "human"), &body);
+                let row = assign(&db, &g, note);
+                assert_eq!(count(&db, "b"), 1);
+                let pending = db.group_unread("b", &HashSet::from([row])).unwrap();
+                assert_eq!(pending.is_empty(), !clipped);
+                // Assignment skips pending deliveries. A delivered nudge can still be seen.
+                db.mark_direct_delivered(&id, "group_unanswered", "b", LATER)
+                    .unwrap();
+                assert_eq!(db.mark_group_seen("b", &[id], LATER).unwrap().len(), 1);
+                assert_eq!(count(&db, "b"), usize::from(clipped));
+                let mark = db.mark_group_read_through("b", &g, seq, false);
+                if clipped {
+                    assert_eq!(code(mark.unwrap_err()), "read_mark_unopened");
+                } else {
+                    assert_eq!(mark.unwrap().skipped, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_note_and_body_references_are_not_delivery() {
+        for in_note in [false, true] {
+            let (db, g) = setup();
+            let (earlier, _) = post(&db, &g, ("human", "human"), "original");
+            let quote = format!("see [msg:{earlier}]: original");
+            let body = if in_note { "sample" } else { &quote };
+            let (id, _) = post(&db, &g, ("human", "human"), body);
+            let row = assign(&db, &g, in_note.then_some(quote.as_str()));
+            let pending = db.group_unread("b", &HashSet::from([row])).unwrap();
+            assert_eq!((pending[0].posts, pending[0].from_user), (1, 1));
+            for post in [&earlier, &id] {
+                db.mark_direct_delivered(post, "group_unanswered", "b", LATER)
+                    .unwrap();
+            }
+            assert_eq!(
+                db.mark_group_seen("b", &[earlier, id], LATER)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(db.group_unread("b", &HashSet::new()).unwrap(), pending);
+        }
     }
 
     #[test]
