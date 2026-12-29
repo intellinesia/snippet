@@ -4,6 +4,7 @@
 unsafe extern "C" {}
 
 pub mod accounts;
+pub mod actionable;
 pub mod agent_context;
 pub mod agent_tools;
 pub mod agent_wakes;

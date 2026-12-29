@@ -3810,6 +3810,58 @@ mod tests {
     }
 
     #[test]
+    fn list_page_keyset_remains_stable_when_check_times_tie() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let same_check = "2026-12-15T12:00:00Z";
+        let mut ids = Vec::new();
+        for title in ["one", "two", "three"] {
+            ids.push(
+                store
+                    .track_open_thread_with_check(
+                        "a",
+                        title,
+                        None,
+                        None,
+                        None,
+                        now,
+                        &format!("tie-{title}"),
+                        Some(same_check),
+                    )
+                    .unwrap()
+                    .id,
+            );
+        }
+        ids.sort();
+
+        let first = store
+            .list_open_threads_page("a", None, None, None, 1)
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, ids[0]);
+        let cursor = first.next_cursor.clone().unwrap();
+        let second = store
+            .list_open_threads_page("a", None, None, Some(&cursor), 1)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, ids[1]);
+        let third = store
+            .list_open_threads_page("a", None, None, second.next_cursor.as_deref(), 10)
+            .unwrap();
+        assert_eq!(third.items.len(), 1);
+        assert_eq!(third.items[0].id, ids[2]);
+        assert!(third.next_cursor.is_none());
+        let seen: Vec<_> = first
+            .items
+            .iter()
+            .chain(&second.items)
+            .chain(&third.items)
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
     fn human_list_reads_do_not_wait_for_a_store_write_turn() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("snippet.db")).unwrap();

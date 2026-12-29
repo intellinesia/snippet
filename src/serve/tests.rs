@@ -61,6 +61,35 @@ async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
     );
 }
 
+#[tokio::test]
+async fn actionable_api_errors_keep_legacy_text_and_machine_fields() {
+    let error = serde_json::json!({
+        "code":"task_stale_revision",
+        "message":"read it again",
+        "field":"expected_version",
+        "retryable":false,
+        "allowed_next_actions":[{"tool":"task.ledger","arguments":{"task_id":"t"},"reason":"read current version"}],
+        "correlation_id":"err-test",
+    });
+    let response = actionable_api_error(StatusCode::CONFLICT, &error);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "read it again");
+    assert_eq!(body["code"], "task_stale_revision");
+    assert_eq!(body["field"], "expected_version");
+    assert_eq!(body["correlation_id"], "err-test");
+    assert_eq!(body["allowed_next_actions"][0]["tool"], "task.ledger");
+
+    let detail = crate::serve::sidecar::error_detail(&body.to_string());
+    assert!(detail.contains("read it again"));
+    assert!(detail.contains("code=task_stale_revision"));
+    assert!(detail.contains("field=expected_version"));
+    assert!(detail.contains("task.ledger"));
+}
+
 #[test]
 fn session_event_page_returns_bounded_backward_cursor() {
     let events = vec![

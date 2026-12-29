@@ -108,16 +108,29 @@ impl Tool for TaskChecklistTool {
                 })
             }
         };
-        let db = ctx.store().map_err(|e| ToolError::msg(e.to_string()))?;
+        let db = ctx.store().map_err(|error| {
+            ToolError::actionable(crate::actionable::store_error(
+                error,
+                "open store for task checklist",
+                Some(json!({"task_id": args.task_id})),
+            ))
+        })?;
+        let task_id = args.task_id.trim().trim_start_matches("task:").to_string();
         let (list, event) = db
             .checklist_call(
-                args.task_id.trim().trim_start_matches("task:"),
+                &task_id,
                 actor,
                 args.expected_revision,
                 change,
                 &chrono::Utc::now().to_rfc3339(),
             )
-            .map_err(|e| ToolError::msg(e.to_string()))?;
+            .map_err(|error| {
+                ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "task checklist mutation",
+                    Some(json!({"task_id": task_id, "expected_revision": args.expected_revision})),
+                ))
+            })?;
         if let Some(event) = event {
             crate::session::emit_device_event(json!({"kind":"coordination_event","event":event}));
         }

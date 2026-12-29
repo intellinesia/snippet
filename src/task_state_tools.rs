@@ -10,7 +10,7 @@ use crate::coordination::types::CoordinationEvent;
 use crate::coordination::{StatePatch, Task, TaskState};
 use crate::llm::NativeToolDefinition;
 use crate::store::{Store, StoreError};
-use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::{ActionableError, Tool, ToolContext, ToolError, ToolResult};
 
 fn canonical_task_session(id: &str) -> String {
     crate::conversations::canonical_session_id(id)
@@ -452,8 +452,26 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
     };
     let task = store
         .get_task(&id)
-        .map_err(|e| ToolError::msg(format!("load task: {e}")))?
-        .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
+        .map_err(|error| {
+            ToolError::actionable(crate::actionable::store_error(
+                error,
+                "task ledger lookup",
+                Some(json!({"task_id": id})),
+            ))
+        })?
+        .ok_or_else(|| {
+            ToolError::actionable(
+                ActionableError::new("task_not_found", format!("no task `{id}`"))
+                    .field("task_id")
+                    .retryable(false)
+                    .allowed_next_actions(vec![crate::actionable::next_action(
+                        "task.list",
+                        json!({}),
+                        "list tasks and retry with a current id",
+                    )])
+                    .correlation_id(crate::actionable::new_correlation_id()),
+            )
+        })?;
     if !is_lead(ctx) {
         let seated = session.is_some_and(|s| {
             store
@@ -471,8 +489,20 @@ fn target_task(ctx: &ToolContext, store: &Store, named: Option<&str>) -> Result<
                         .is_some_and(|r| canonical_task_session(r) == canonical_task_session(s))
             });
         if !mine {
-            return Err(ToolError::msg(
-                "that task is not yours; only the session doing it or Lead may use its ledger",
+            return Err(ToolError::actionable(
+                ActionableError::new(
+                    "task_owner_mismatch",
+                    "that task is not yours; only the session doing it or Lead may use its ledger",
+                )
+                .field("task_id")
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::next_action(
+                    "task.inspect",
+                    json!({"task_id": task.id}),
+                    "inspect the task owner and use its assigned session or Lead",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"task_id": task.id})),
             ));
         }
     }
@@ -506,15 +536,33 @@ impl Tool for UpdateTaskState {
             .map_err(|e| ToolError::msg(format!("task.update arguments: {e}")))?;
         let patch: StatePatch = serde_json::from_value(args.patch)
             .map_err(|e| ToolError::msg(format!("patch: {e}")))?;
-        let store = ctx
-            .store()
-            .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
+        let store = ctx.store().map_err(|error| {
+            ToolError::actionable(crate::actionable::store_error(
+                error,
+                "open store for task ledger update",
+                None,
+            ))
+        })?;
         let task = target_task(ctx, &store, args.task_id.as_deref())?;
         if task.status.is_terminal() {
-            return Err(ToolError::msg(format!(
-                "task `{}` is {}; its ledger is closed",
-                task.id, task.status
-            )));
+            return Err(ToolError::actionable(
+                ActionableError::new(
+                    "task_already_terminal",
+                    format!(
+                        "task `{}` is {}; its ledger is closed",
+                        task.id, task.status
+                    ),
+                )
+                .field("task_id")
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::next_action(
+                    "task.inspect",
+                    json!({"task_id": task.id}),
+                    "inspect the terminal receipt instead of updating the ledger",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"task_id": task.id, "status": task.status})),
+            ));
         }
         let author = author_of(ctx);
         let now = chrono::Utc::now().to_rfc3339();
@@ -539,9 +587,23 @@ impl Tool for UpdateTaskState {
                     .flatten()
                     .map(|s| s.render(true))
                     .unwrap_or_default();
-                return Err(ToolError::msg(format!("{error}\n{current}")));
+                let mut actionable = crate::actionable::store_error(
+                    error,
+                    "update task ledger",
+                    Some(json!({"task_id": task.id, "expected_version": args.expected_version})),
+                );
+                if !current.is_empty() {
+                    actionable.message = format!("{}\n{current}", actionable.message);
+                }
+                return Err(ToolError::actionable(actionable));
             }
-            Err(error) => return Err(ToolError::msg(format!("update ledger: {error}"))),
+            Err(error) => {
+                return Err(ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "update task ledger",
+                    Some(json!({"task_id": task.id})),
+                )));
+            }
         };
         if changes.is_empty() {
             return Ok(ToolResult::success(

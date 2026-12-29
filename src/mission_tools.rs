@@ -11,7 +11,7 @@ use crate::session::{
     create_blank_session, list_routable_sessions, read_session_state, state_path_for_id,
 };
 use crate::store::Store;
-use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::tools::{ActionableError, Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
 
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
@@ -2284,6 +2284,168 @@ struct StartTaskArgs {
     message_id: Option<String>,
 }
 
+fn inspect_task_action(task_id: &str, reason: &str) -> Value {
+    crate::actionable::next_action("task.inspect", json!({"task_id": task_id}), reason)
+}
+
+fn task_tool_action(tool: &str, task_id: &str, reason: &str) -> Value {
+    crate::actionable::next_action(tool, json!({"task_id": task_id}), reason)
+}
+
+fn cancel_task_action(task_id: &str, reason: &str) -> Value {
+    crate::actionable::next_action(
+        "task.cancel",
+        json!({"task_id": task_id, "reason": "explain why this work should stop"}),
+        reason,
+    )
+}
+
+fn task_contract(store: &Store, task: &Task, actor: &str) -> Value {
+    let owner = store.blocked_task_owner(task).ok().flatten();
+    let state = store
+        .peek_task_state(&task.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::coordination::TaskState::seeded(task));
+    let is_owner = owner.as_deref() == Some(actor);
+    let mut allowed = Vec::new();
+    if task.status.is_terminal() {
+        allowed.push(inspect_task_action(
+            &task.id,
+            "terminal work can be inspected but not transitioned again",
+        ));
+    } else if is_owner {
+        allowed.push(cancel_task_action(
+            &task.id,
+            "the owning desk may cancel open work with a concrete reason",
+        ));
+        if task.status == TaskStatus::Blocked {
+            allowed.insert(
+                0,
+                task_tool_action(
+                    "task.retry",
+                    &task.id,
+                    "the owning desk may requeue blocked work",
+                ),
+            );
+        }
+    } else {
+        allowed.push(inspect_task_action(
+            &task.id,
+            "inspect current ownership before asking the owner to act",
+        ));
+    }
+    json!({
+        "owner": owner,
+        "actor": actor,
+        "is_owner": is_owner,
+        "allowed_actions": allowed,
+        "expected_revision": state.checklist.revision,
+        "expected_version": state.version,
+        "status": task.status,
+    })
+}
+
+fn action_receipt(task: &Task, action: &str, replayed: bool) -> Value {
+    json!({
+        "action": action,
+        "task_id": task.id,
+        "status": task.status,
+        "terminal": task.status.is_terminal(),
+        "replayed": replayed,
+        "at": task.completed_at.as_deref().unwrap_or(&task.updated_at),
+    })
+}
+
+fn terminal_receipt(task: &Task) -> Value {
+    if !task.status.is_terminal() {
+        return Value::Null;
+    }
+    let completed_at = task.completed_at.as_deref().unwrap_or(&task.updated_at);
+    json!({
+        "receipt_id": format!("terminal:{}:{}:{completed_at}", task.id, task.status),
+        "task_id": task.id,
+        "status": task.status,
+        "terminal": true,
+        "completed_at": completed_at,
+        "result": task.result,
+    })
+}
+
+fn insert_task_contract(
+    data: &mut Value,
+    store: &Store,
+    task: &Task,
+    action: &str,
+    actor: &str,
+    replayed: bool,
+) {
+    let Some(object) = data.as_object_mut() else {
+        return;
+    };
+    object.insert("contract".into(), task_contract(store, task, actor));
+    object.insert(
+        "action_receipt".into(),
+        action_receipt(task, action, replayed),
+    );
+    let terminal = terminal_receipt(task);
+    if !terminal.is_null() {
+        object.insert("terminal_receipt".into(), terminal);
+    }
+}
+
+fn task_action_success(
+    store: &Store,
+    task: &Task,
+    action: &str,
+    actor: &str,
+    replayed: bool,
+    note: impl Into<String>,
+) -> ToolResult {
+    let mut data = json!({
+        "task": task_view(task),
+        "note": note.into(),
+    });
+    insert_task_contract(&mut data, store, task, action, actor, replayed);
+    ToolResult::success(data)
+}
+
+fn augment_task_action_result(
+    mut result: ToolResult,
+    store: &Store,
+    task_id: &str,
+    action: &str,
+    actor: &str,
+) -> ToolResult {
+    if result.value.get("status").and_then(Value::as_str) != Some("success") {
+        return result;
+    }
+    let Ok(Some(task)) = store.get_task(task_id) else {
+        return result;
+    };
+    if let Some(data) = result.value.get_mut("data") {
+        insert_task_contract(data, store, &task, action, actor, false);
+    }
+    result
+}
+
+fn settle_error(
+    code: &str,
+    message: impl Into<String>,
+    field: &str,
+    task_id: &str,
+    actions: Vec<Value>,
+) -> ToolError {
+    ToolError::actionable(
+        ActionableError::new(code, message)
+            .field(field)
+            .retryable(false)
+            .allowed_next_actions(actions)
+            .correlation_id(crate::actionable::new_correlation_id())
+            .details(json!({"task_id": task_id})),
+    )
+}
+
 #[derive(Deserialize)]
 struct SettleTaskArgs {
     task_id: String,
@@ -2312,27 +2474,148 @@ impl Tool for SettleBlockedTask {
         let desk = desk_caller(ctx)?;
         let store = db(ctx)?;
         let id = args.task_id.trim().trim_start_matches("task:");
-        let task = store
-            .get_task(id)
-            .map_err(|e| ToolError::msg(e.to_string()))?
-            .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-        if args.action == "retry" && task.status != TaskStatus::Blocked {
-            return Err(ToolError::msg(format!(
-                "task `{id}` is {:?}, not blocked",
-                task.status
-            )));
+        if !matches!(args.action.as_str(), "retry" | "cancel") {
+            return Err(settle_error(
+                "task_invalid_action",
+                format!("action must be retry or cancel, got `{}`", args.action),
+                "action",
+                id,
+                vec![
+                    task_tool_action("task.retry", id, "use retry only for blocked work"),
+                    cancel_task_action(id, "use cancel with a concrete reason for open work"),
+                ],
+            ));
         }
-        if store
-            .blocked_task_owner(&task)
-            .map_err(|e| ToolError::msg(e.to_string()))?
-            .as_deref()
-            != Some(desk.as_str())
+        if args.action == "cancel" && args.reason.trim().is_empty() {
+            return Err(settle_error(
+                "task_cancel_reason_required",
+                "cancel requires a non-empty reason so the worker and reviewers know why work stopped",
+                "reason",
+                id,
+                vec![cancel_task_action(
+                    id,
+                    "retry task.cancel with a concrete reason",
+                )],
+            ));
+        }
+        let task = match store.get_task(id) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                return Err(settle_error(
+                    "task_not_found",
+                    format!("no task `{id}`"),
+                    "task_id",
+                    id,
+                    vec![crate::actionable::next_action(
+                        "task.list",
+                        json!({}),
+                        "list visible tasks and retry with the current id",
+                    )],
+                ));
+            }
+            Err(error) => {
+                return Err(ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "task settle lookup",
+                    Some(json!({"task_id": id, "action": args.action})),
+                )));
+            }
+        };
+        let owner = match store.blocked_task_owner(&task) {
+            Ok(owner) => owner,
+            Err(error) => {
+                return Err(ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "task ownership lookup",
+                    Some(json!({"task_id": id, "action": args.action})),
+                )));
+            }
+        };
+        if owner.as_deref() != Some(desk.as_str()) {
+            return Err(ToolError::actionable(
+                ActionableError::new(
+                    "task_owner_mismatch",
+                    format!("task `{id}` is not yours to settle"),
+                )
+                .field("task_id")
+                .retryable(false)
+                .allowed_next_actions(vec![inspect_task_action(
+                    id,
+                    "inspect owner and current authorised actions before retrying",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({
+                    "task_id": id,
+                    "owner": owner,
+                    "actor": desk,
+                    "expected_revision": store
+                        .peek_task_state(id)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |state| state.checklist.revision),
+                })),
+            ));
+        }
+
+        if args.action == "cancel" && task.status == TaskStatus::Cancelled {
+            return Ok(task_action_success(
+                &store,
+                &task,
+                "cancel",
+                &desk,
+                true,
+                "Already cancelled; replaying the terminal receipt without changing the task again.",
+            ));
+        }
+        if args.action == "retry"
+            && matches!(task.status, TaskStatus::Todo | TaskStatus::InProgress)
         {
-            return Err(ToolError::msg(format!(
-                "task `{id}` is not yours to settle"
-            )));
+            return Ok(task_action_success(
+                &store,
+                &task,
+                "retry",
+                &desk,
+                true,
+                "Already requeued; replaying the retry receipt without interrupting active work.",
+            ));
         }
-        match args.action.as_str() {
+        if args.action == "retry" && task.status != TaskStatus::Blocked {
+            return Err(ToolError::actionable(
+                ActionableError::new(
+                    "task_invalid_state",
+                    format!("task `{id}` is {:?}, not blocked", task.status),
+                )
+                .field("task_id")
+                .retryable(false)
+                .allowed_next_actions(vec![
+                    inspect_task_action(id, "inspect the task's current state and owner"),
+                    cancel_task_action(
+                        id,
+                        "cancel open work with a concrete reason if it should stop",
+                    ),
+                ])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"task_id": id, "status": task.status})),
+            ));
+        }
+        if args.action == "cancel" && task.status.is_terminal() {
+            return Err(ToolError::actionable(
+                ActionableError::new(
+                    "task_already_terminal",
+                    format!("task `{id}` is already {:?}", task.status),
+                )
+                .field("task_id")
+                .retryable(false)
+                .allowed_next_actions(vec![inspect_task_action(
+                    id,
+                    "inspect the terminal receipt instead of cancelling again",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"task_id": id, "status": task.status})),
+            ));
+        }
+
+        let result = match args.action.as_str() {
             "retry" => RetryMissionTask.execute(ctx, json!({"task_id": id})).await,
             "cancel" => {
                 CancelMissionTask
@@ -2342,10 +2625,15 @@ impl Tool for SettleBlockedTask {
                     )
                     .await
             }
-            other => Err(ToolError::msg(format!(
-                "action must be retry or cancel, got `{other}`"
-            ))),
-        }
+            _ => unreachable!("settle action validated above"),
+        }?;
+        Ok(augment_task_action_result(
+            result,
+            &store,
+            id,
+            &args.action,
+            &desk,
+        ))
     }
 }
 
@@ -4182,13 +4470,24 @@ impl Tool for RetryMissionTask {
         }
         let store = db(ctx)?;
         let now = now_rfc3339();
-        let mut task = store
-            .retry_task(args.task_id.trim(), &now)
-            .map_err(|e| ToolError::msg(format!("retry task: {e}")))?;
+        let task_id = args.task_id.trim();
+        let mut task = store.retry_task(task_id, &now).map_err(|error| {
+            ToolError::actionable(crate::actionable::store_error(
+                error,
+                "retry task",
+                Some(json!({"task_id": task_id})),
+            ))
+        })?;
         if profile.is_some() {
             task = store
-                .update_task_in(args.task_id.trim(), &now, |t| t.profile = profile.clone())
-                .map_err(|e| ToolError::msg(format!("retry task: {e}")))?;
+                .update_task_in(task_id, &now, |t| t.profile = profile.clone())
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "set retry profile",
+                        Some(json!({"task_id": task_id})),
+                    ))
+                })?;
         }
         Ok(ToolResult::success(json!({
             "task": task_view(&task),
@@ -4238,8 +4537,26 @@ impl Tool for CancelMissionTask {
         }
         let before = store
             .get_task(task_id)
-            .map_err(|e| ToolError::msg(format!("look up task: {e}")))?
-            .ok_or_else(|| ToolError::msg(format!("no task `{task_id}`")))?;
+            .map_err(|error| {
+                ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "cancel task lookup",
+                    Some(json!({"task_id": task_id})),
+                ))
+            })?
+            .ok_or_else(|| {
+                ToolError::actionable(
+                    ActionableError::new("task_not_found", format!("no task `{task_id}`"))
+                        .field("task_id")
+                        .retryable(false)
+                        .allowed_next_actions(vec![crate::actionable::next_action(
+                            "task.list",
+                            json!({}),
+                            "list visible tasks and retry with the current id",
+                        )])
+                        .correlation_id(crate::actionable::new_correlation_id()),
+                )
+            })?;
         let now = now_rfc3339();
         let mut task = store
             .complete_task(
@@ -4252,11 +4569,23 @@ impl Tool for CancelMissionTask {
                 },
                 &now,
             )
-            .map_err(|e| ToolError::msg(format!("cancel task: {e}")))?;
+            .map_err(|error| {
+                ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "cancel task",
+                    Some(json!({"task_id": task_id})),
+                ))
+            })?;
         if let Some(next) = superseded_by {
             task = store
                 .update_task_in(task_id, &now, |t| t.superseded_by = Some(next.to_string()))
-                .map_err(|e| ToolError::msg(format!("record superseded_by: {e}")))?;
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "record cancellation supersession",
+                        Some(json!({"task_id": task_id, "superseded_by": next})),
+                    ))
+                })?;
         }
         let actor = match args
             .actor
@@ -4277,7 +4606,13 @@ impl Tool for CancelMissionTask {
             let body = cancelled_envelope(&before, reason, superseded_by, actor_name);
             store
                 .send_task_notice(sender, session, task_id, "task_cancelled", &body, &now)
-                .map_err(|e| ToolError::msg(format!("notify worker: {e}")))?;
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "notify cancelled worker",
+                        Some(json!({"task_id": task_id, "session": session})),
+                    ))
+                })?;
             // Sessions may be reused. Cancelling one task is not permission to
             // stop a different task that now owns the running session.
             let other_work = store
@@ -5989,6 +6324,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snippet.db");
         let db = Store::open(&path).unwrap();
+        for agent in ["design", "mobile"] {
+            db.create_agent(&worker(agent)).unwrap();
+        }
         for (id, owner) in [("mac", "design"), ("android", "mobile")] {
             db.create_task(&Task::dispatched_to(
                 id.into(),
@@ -6003,27 +6341,158 @@ mod tests {
             ))
             .unwrap();
         }
+        let mut blocked = Task::dispatched_to(
+            "mac-blocked".into(),
+            "worker-mac-blocked".into(),
+            "mac-blocked".into(),
+            "blocked work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "design",
+            "2026-01-01T00:00:00Z".into(),
+        );
+        blocked.status = TaskStatus::Blocked;
+        db.create_task(&blocked).unwrap();
+        let mut handed = Task::dispatched_to(
+            "handed".into(),
+            "worker-handed".into(),
+            "handed".into(),
+            "handed work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "design",
+            "2026-01-01T00:00:00Z".into(),
+        );
+        handed.status = TaskStatus::Blocked;
+        db.create_task(&handed).unwrap();
+        let mut done = Task::dispatched_to(
+            "mac-done".into(),
+            "worker-mac-done".into(),
+            "mac-done".into(),
+            "done work".into(),
+            vec![],
+            HandoffMode::Resume,
+            "agent",
+            "design",
+            "2026-01-01T00:00:00Z".into(),
+        );
+        done.status = TaskStatus::Done;
+        db.create_task(&done).unwrap();
+        db.add_task_agent_full(
+            "handed",
+            "mobile",
+            "implementer",
+            None,
+            "",
+            "active",
+            "2026-01-01T00:01:00Z",
+        )
+        .unwrap();
         let ctx = ToolContext::new(dir.path())
             .unwrap()
             .with_durable_session_id("inbox-design")
             .with_agent_id("design")
             .with_store_path(path);
+        let invalid_action = SettleBlockedTask
+            .execute(&ctx, json!({"task_id":"mac","action":"close","reason":"x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_action.error_value()["error"]["code"],
+            "task_invalid_action"
+        );
+        let missing_reason = SettleBlockedTask
+            .execute(
+                &ctx,
+                json!({"task_id":"mac","action":"cancel","reason":"  "}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_reason.error_value()["error"]["code"],
+            "task_cancel_reason_required"
+        );
+        assert_eq!(missing_reason.error_value()["error"]["field"], "reason");
+        let wrong_owner = SettleBlockedTask
+            .execute(
+                &ctx,
+                json!({"task_id":"android","action":"cancel","reason":"Mac only"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong_owner.error_value()["error"]["code"],
+            "task_owner_mismatch"
+        );
+        assert_eq!(
+            wrong_owner.error_value()["error"]["details"]["owner"],
+            "mobile"
+        );
+        let invalid_state = SettleBlockedTask
+            .execute(&ctx, json!({"task_id":"mac-done","action":"retry"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_state.error_value()["error"]["code"],
+            "task_invalid_state"
+        );
+        assert_eq!(invalid_state.error_value()["error"]["field"], "task_id");
+
+        let stale_owner = SettleBlockedTask
+            .execute(
+                &ctx,
+                json!({"task_id":"handed","action":"cancel","reason":"stale owner"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale_owner.error_value()["error"]["code"],
+            "task_owner_mismatch"
+        );
+        assert_eq!(
+            stale_owner.error_value()["error"]["details"]["owner"],
+            "mobile"
+        );
+
+        let (retry_tool, retry_args) = crate::surface::lower_dotted(
+            "task.retry",
+            &json!({"task_id":"mac-blocked","action":"cancel"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry_tool, "settle_blocked_task");
+        assert_eq!(retry_args["action"], "retry");
+        let retried = SettleBlockedTask
+            .execute(&ctx, retry_args.clone())
+            .await
+            .unwrap();
+        assert_eq!(retried.value["data"]["action_receipt"]["action"], "retry");
+        assert_eq!(retried.value["data"]["action_receipt"]["replayed"], false);
+        assert_eq!(retried.value["data"]["contract"]["owner"], "design");
+        assert!(retried.value["data"]["contract"]["expected_revision"].is_u64());
+        assert_eq!(retried.value["data"]["contract"]["expected_version"], 1);
         assert!(
-            SettleBlockedTask
-                .execute(
-                    &ctx,
-                    json!({"task_id":"android","action":"cancel","reason":"Mac only"}),
-                )
-                .await
-                .is_err()
+            retried.value["data"]["contract"]["is_owner"]
+                .as_bool()
+                .unwrap()
         );
         assert!(
-            SettleBlockedTask
-                .execute(&ctx, json!({"task_id":"mac","action":"retry"}),)
-                .await
-                .is_err()
+            retried.value["data"]["contract"]["allowed_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action["tool"] == "task.cancel")
         );
-        // The hard-cap wrap-up alias must lower to an owned cancellation,
+        let replayed = SettleBlockedTask.execute(&ctx, retry_args).await.unwrap();
+        assert_eq!(replayed.value["data"]["action_receipt"]["replayed"], true);
+        assert_eq!(
+            replayed.value["data"]["action_receipt"]["status"],
+            retried.value["data"]["action_receipt"]["status"]
+        );
+
+        // The first-class cancellation surface must lower to an owned cancellation,
         // even if a caller tries to supply a different action.
         let (tool, args) = crate::surface::lower_dotted(
             "task.cancel",
@@ -6033,7 +6502,21 @@ mod tests {
         .unwrap();
         assert_eq!(tool, "settle_blocked_task");
         assert_eq!(args["action"], "cancel");
-        SettleBlockedTask.execute(&ctx, args).await.unwrap();
+        let cancelled = SettleBlockedTask.execute(&ctx, args.clone()).await.unwrap();
+        assert_eq!(
+            cancelled.value["data"]["terminal_receipt"]["status"],
+            "cancelled"
+        );
+        assert_eq!(cancelled.value["data"]["contract"]["owner"], "design");
+        let cancel_replay = SettleBlockedTask.execute(&ctx, args).await.unwrap();
+        assert_eq!(
+            cancel_replay.value["data"]["action_receipt"]["replayed"],
+            true
+        );
+        assert_eq!(
+            cancel_replay.value["data"]["terminal_receipt"],
+            cancelled.value["data"]["terminal_receipt"]
+        );
         assert_eq!(
             db.get_task("mac").unwrap().unwrap().status,
             TaskStatus::Cancelled

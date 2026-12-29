@@ -1797,6 +1797,34 @@ pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> 
         .into_response()
 }
 
+/// Project a tool error envelope onto the HTTP API. The top-level `error`
+/// string remains the compatibility shape while stable machine fields travel
+/// beside it, so older clients can keep reading prose and newer callers do not
+/// have to parse it.
+pub(crate) fn actionable_api_error(status: StatusCode, error: &serde_json::Value) -> Response {
+    let Some(object) = error.as_object() else {
+        return api_error(status, "tool execution failed");
+    };
+    let Some(message) = object.get("message").and_then(serde_json::Value::as_str) else {
+        return api_error(status, "tool execution failed");
+    };
+    let machine_keys = object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "code" | "message" | "user_message"));
+    if !machine_keys {
+        return api_error(status, message);
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), serde_json::json!(message));
+    for (key, value) in object {
+        if matches!(key.as_str(), "message" | "user_message") {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
+}
+
 async fn obligations_health(State(d): State<Shared>) -> Response {
     let gaps = match d.store.obligation_gaps() {
         Ok(gaps) => gaps,
