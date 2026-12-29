@@ -17,6 +17,7 @@ pub mod app_store;
 pub mod artifacts;
 pub mod attachments;
 pub mod bg;
+pub mod build_cache;
 pub mod builtins;
 pub mod canvas;
 pub mod catalog;

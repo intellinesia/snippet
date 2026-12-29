@@ -1,10 +1,15 @@
-//! Free-space watchdog for the filesystem holding the data dir: statvfs only, no scanning.
+//! Free-space watchdog for the filesystem holding the data dir. Idle build
+//! targets are reclaimed first, so Lead hears only about space that stays low.
 
+use super::Shared;
+use crate::build_cache::{self, Mode, Outcome};
 use crate::coordination::types::CoordinationEvent;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub(super) const THREAD: &str = "system:disk";
 const HYSTERESIS_PCT: f64 = 2.0;
@@ -101,6 +106,7 @@ impl Watch {
         space: Space,
         now: DateTime<Utc>,
         low_pct: f64,
+        builds: &str,
     ) -> Option<String> {
         self.samples.push_back((now, space.avail));
         while self
@@ -131,27 +137,205 @@ impl Watch {
         if let Some(g) = self.growth(now, space.avail) {
             body.push_str(&format!(" {g}."));
         }
-        body.push_str(" Usual hogs: cargo target dirs in agent worktrees and stale worktrees.");
+        body.push(' ');
+        body.push_str(if builds.is_empty() {
+            "Usual hogs: cargo target dirs in agent worktrees and stale worktrees."
+        } else {
+            builds
+        });
         let key = format!("disk:{label}:{}", now.format("%Y-%m-%d"));
         let id = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({"body": body, "level": label, "avail": space.avail, "total": space.total});
         let saved = store
-            .append_event(&CoordinationEvent {
-                event_id: id.clone(),
-                thread_id: THREAD.into(),
-                partition_key: format!("thread:{THREAD}"),
-                sequence: 0,
-                event_type: "system.disk_low".into(),
-                actor_kind: "system".into(),
-                actor_id: "disk".into(),
-                payload_version: 1,
-                payload: serde_json::json!({"body": body, "level": label, "avail": space.avail, "total": space.total}),
-                causation_id: None,
-                correlation_id: None,
-                idempotency_key: key,
-                created_at: now.to_rfc3339(),
-            })
+            .append_event(&event(&id, "system.disk_low", payload, key, now))
             .ok()?;
         (saved.event_id == id).then_some(body)
+    }
+}
+
+fn event(
+    id: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    key: String,
+    now: DateTime<Utc>,
+) -> CoordinationEvent {
+    CoordinationEvent {
+        event_id: id.into(),
+        thread_id: THREAD.into(),
+        partition_key: format!("thread:{THREAD}"),
+        sequence: 0,
+        event_type: kind.into(),
+        actor_kind: "system".into(),
+        actor_id: "disk".into(),
+        payload_version: 1,
+        payload,
+        causation_id: None,
+        correlation_id: None,
+        idempotency_key: key,
+        created_at: now.to_rfc3339(),
+    }
+}
+
+const PASS_EVERY_MINUTES: u64 = 10;
+// Sessions a restart interrupted are still being resumed in the first minutes.
+const SETTLE_MINUTES: u64 = 2;
+// A slow pass carries on by itself; the alert does not wait for it.
+const PASS_WAIT: Duration = Duration::from_secs(60);
+
+fn low_water(alert_pct: f64) -> f64 {
+    build_cache::LOW_FREE_PCT.max(alert_pct)
+}
+
+fn pass_due(minute: u64, free_pct: f64, low_pct: f64) -> bool {
+    minute >= SETTLE_MINUTES && (free_pct < low_pct || minute % PASS_EVERY_MINUTES == 0)
+}
+
+pub(crate) async fn watch_loop(d: Shared) {
+    let home = crate::config::snippet_home();
+    let mut watch = Watch::default();
+    // Finish what a stopped daemon had already moved aside.
+    tokio::task::spawn_blocking(|| {
+        if let Ok(root) = crate::config::worktrees_root().canonicalize() {
+            build_cache::recover(&root);
+        }
+    });
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut minute = 0u64;
+    loop {
+        tick.tick().await;
+        let low_pct = low_water(min_free_pct());
+        let builds = match statvfs(&crate::config::worktrees_root()) {
+            Some(space) if pass_due(minute, space.free_pct(), low_pct) && !d.daemon_draining() => {
+                reclaim(&d, Mode::from_env(), space, low_pct).await
+            }
+            _ => String::new(),
+        };
+        minute += 1;
+        if let Some(_pass) = d.queue_pass().await
+            && let Some(space) = statvfs(&home)
+            && let Some(body) =
+                watch.observe(&d.store, &home, space, Utc::now(), min_free_pct(), &builds)
+        {
+            alert_lead(&d, &body).await;
+        }
+    }
+}
+
+static PASS_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct Running;
+
+impl Running {
+    fn start() -> Option<Self> {
+        (!PASS_RUNNING.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        PASS_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Run one pass and say what it did, for the alert.
+async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> String {
+    let still_running = || "A pass over the idle build targets is still running.".to_string();
+    let Some(running) = Running::start() else {
+        return still_running();
+    };
+    let d = d.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let _running = running;
+        let live = || super::admitted_sessions(&d);
+        let Some(world) = build_cache::World::new(&d.store, &live) else {
+            return String::new();
+        };
+        build_cache::recover(&world.root);
+        let outcome = build_cache::pass(&world, mode, before.free_pct(), low_pct);
+        record(&d.store, &world.root, mode, before, &outcome, Utc::now());
+        outcome.summary(mode)
+    });
+    match tokio::time::timeout(PASS_WAIT, work).await {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(e)) => {
+            eprintln!("[build-cache] pass failed: {e}");
+            String::new()
+        }
+        Err(_) => still_running(),
+    }
+}
+
+/// One board event per pass that removed something. A report-only pass is
+/// logged when its proposal changes, so a low disk does not repeat it each minute.
+fn record(
+    store: &Store,
+    root: &Path,
+    mode: Mode,
+    before: Space,
+    outcome: &Outcome,
+    now: DateTime<Utc>,
+) {
+    static PROPOSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let names: Vec<String> = outcome
+        .reclaimed
+        .iter()
+        .map(|i| i.worktree.clone())
+        .collect();
+    if mode != Mode::On {
+        let mut last = PROPOSED.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != names {
+            eprintln!("[build-cache] {}", outcome.summary(mode));
+            *last = names;
+        }
+        return;
+    }
+    if names.is_empty() {
+        return;
+    }
+    let after = statvfs(root).map_or(before.avail, |s| s.avail);
+    let body = format!(
+        "{} Free space went from {} to {}.",
+        outcome.summary(mode),
+        gib(before.avail as f64),
+        gib(after as f64)
+    );
+    eprintln!("[build-cache] {body}");
+    let targets: Vec<_> = outcome
+        .reclaimed
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "worktree": i.worktree, "bytes": i.bytes,
+                "idle_secs": i.idle_secs, "reason": i.why,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "body": body, "reclaimed": targets,
+        "avail_before": before.avail, "avail_after": after,
+    });
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = format!("build_cache:{id}");
+    if let Err(e) = store.append_event(&event(
+        &id,
+        "system.build_cache_reclaimed",
+        payload,
+        key,
+        now,
+    )) {
+        eprintln!("[build-cache] could not record the pass: {e}");
+    }
+}
+
+async fn alert_lead(d: &Shared, body: &str) {
+    let text = crate::envelope::Envelope::new("disk_alert")
+        .child("summary", body)
+        .child("instructions", "Free space is running out. Route cleanup to a desk (stale worktrees, cargo target dirs) or tell the user.")
+        .render();
+    if let Err(error) = super::lead::wake_lead(d, text).await {
+        eprintln!("[disk] alert did not reach Lead: {error}");
     }
 }
 
@@ -197,18 +381,22 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let home = Path::new("/home/x/.snippet");
         let mut w = Watch::default();
-        assert!(w.observe(&store, home, space(20), at(0), 10.0).is_none());
-        let low = w.observe(&store, home, space(8), at(30), 10.0).unwrap();
+        assert!(
+            w.observe(&store, home, space(20), at(0), 10.0, "")
+                .is_none()
+        );
+        let low = w.observe(&store, home, space(8), at(30), 10.0, "").unwrap();
         assert!(
             low.contains("Disk low") && low.contains("full in about"),
             "{low}"
         );
         assert!(
-            w.observe(&store, home, space(7), at(31), 10.0).is_none(),
+            w.observe(&store, home, space(7), at(31), 10.0, "")
+                .is_none(),
             "same level stays quiet"
         );
         assert!(
-            w.observe(&store, home, space(4), at(32), 10.0)
+            w.observe(&store, home, space(4), at(32), 10.0, "")
                 .unwrap()
                 .contains("critical")
         );
@@ -216,10 +404,76 @@ mod tests {
         let mut restarted = Watch::default();
         assert!(
             restarted
-                .observe(&store, home, space(4), at(40), 10.0)
+                .observe(&store, home, space(4), at(40), 10.0, "")
                 .is_none(),
             "same day after restart"
         );
         assert_eq!(store.events_for_thread(THREAD, 0, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn passes_wait_for_resumed_sessions_then_follow_the_clock_or_a_low_disk() {
+        let low = low_water(10.0);
+        assert_eq!((low, low_water(20.0)), (15.0, 20.0));
+        assert!(!pass_due(0, 40.0, low) && !pass_due(1, 3.0, low));
+        assert!(pass_due(2, 14.0, low) && pass_due(10, 40.0, low));
+        assert!(!pass_due(11, 40.0, low));
+    }
+
+    #[test]
+    fn a_pass_that_frees_enough_is_recorded_without_an_alert() {
+        let store = Store::open_in_memory().unwrap();
+        let outcome = Outcome {
+            reclaimed: vec![build_cache::Item {
+                worktree: "repo/a".into(),
+                bytes: 12 * GIB,
+                idle_secs: 7200,
+                why: "low disk".into(),
+            }],
+            kept: vec![],
+        };
+        let root = Path::new("/");
+        record(&store, root, Mode::Report, space(8), &outcome, at(0));
+        assert!(store.events_for_thread(THREAD, 0, 10).unwrap().is_empty());
+
+        record(&store, root, Mode::On, space(8), &outcome, at(0));
+        let home = Path::new("/home/x/.snippet");
+        let builds = outcome.summary(Mode::On);
+        let mut w = Watch::default();
+        assert!(
+            w.observe(&store, home, space(20), at(0), 10.0, &builds)
+                .is_none()
+        );
+        let events = store.events_for_thread(THREAD, 0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "system.build_cache_reclaimed");
+        assert_eq!(events[0].payload["reclaimed"][0]["worktree"], "repo/a");
+
+        let still_low = w
+            .observe(&store, home, space(9), at(1), 10.0, &builds)
+            .unwrap();
+        assert!(still_low.contains("Reclaimed 12.0 GiB"), "{still_low}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_daemon_pass_removes_only_when_on_and_records_it() {
+        let f = crate::build_cache::tests::Fixture::in_test_home("daemon01");
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = f.store.clone();
+        let d: Shared = std::sync::Arc::new(daemon);
+        let target = f.worktree.join("target");
+
+        let report = reclaim(&d, Mode::Report, space(5), 15.0).await;
+        assert!(report.contains("daemon01") && target.exists(), "{report}");
+        let done = reclaim(&d, Mode::On, space(5), 15.0).await;
+        let events = d.store.events_for_thread(THREAD, 0, 10).unwrap();
+        // A host may run a process of ours that no one may inspect.
+        if done.contains("cannot be inspected") {
+            assert!(target.exists() && events.is_empty());
+        } else {
+            assert!(!target.exists(), "{done}");
+            assert_eq!(events.len(), 1);
+        }
     }
 }

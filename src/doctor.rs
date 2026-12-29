@@ -439,6 +439,16 @@ pub fn coordination_lines() -> Vec<String> {
     lines
 }
 
+fn build_cache_lines() -> Vec<String> {
+    let path = crate::store::default_db_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    crate::store::Store::open(&path)
+        .map(|store| crate::build_cache::doctor_lines(&store))
+        .unwrap_or_default()
+}
+
 pub fn run(tsv: bool, pm: Option<Pm>, prefetch_assets: bool) {
     if prefetch_assets {
         prefetch();
@@ -456,6 +466,13 @@ pub fn run(tsv: bool, pm: Option<Pm>, prefetch_assets: bool) {
         let lines = coordination_lines();
         if !lines.is_empty() {
             println!("\ncoordination (open seats):");
+            for line in lines {
+                println!("  {line}");
+            }
+        }
+        let lines = build_cache_lines();
+        if !lines.is_empty() {
+            println!("\nbuild targets in worktrees:");
             for line in lines {
                 println!("  {line}");
             }

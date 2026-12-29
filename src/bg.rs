@@ -270,6 +270,29 @@ pub fn list(workspace: &Path) -> Vec<BgStatus> {
     out
 }
 
+/// A running recorded process, or an error if any record cannot be read: for
+/// callers that must not mistake an unreadable record for an idle workspace.
+pub fn running_strict(workspace: &Path) -> Result<Option<String>, String> {
+    let unreadable = |e: &dyn std::fmt::Display| format!("background records unreadable: {e}");
+    let entries = match std::fs::read_dir(bg_dir(workspace)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| unreadable(&e))?.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| unreadable(&e))?;
+        let entry: BgEntry = serde_json::from_str(&text).map_err(|e| unreadable(&e))?;
+        if pid_is_recorded_process(entry.pid, &entry.started_at) {
+            return Ok(Some(entry.id));
+        }
+    }
+    Ok(None)
+}
+
 /// Count currently running background processes for a workspace without reading
 /// when the workspace has no `.snippet/scratch/bg` directory.
 pub fn running_count(workspace: &Path) -> usize {

@@ -57,6 +57,24 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let mut build =
+            crate::build_cache::enter_shell(&[ctx.workspace_root(), &ctx.current_dir()]).await;
+        let note = build.cold_note.take();
+        let mut result = self.run(ctx, arguments, build).await?;
+        if let Some(note) = note {
+            result.value["data"]["build_cache"] = json!(note);
+        }
+        Ok(result)
+    }
+}
+
+impl BashTool {
+    async fn run(
+        &self,
+        ctx: &ToolContext,
+        arguments: Value,
+        build: crate::build_cache::ShellPass,
+    ) -> Result<ToolResult, ToolError> {
         let args: BashArgs = expect_object("bash", arguments)?;
         if ctx
             .durable_session_id()
@@ -106,7 +124,8 @@ impl Tool for BashTool {
                 .stderr(Stdio::from(log_err))
                 .spawn()?;
             let pid = child.id().unwrap_or(0);
-            crate::bg::record(
+            // An unrecorded command keeps its pass until it exits.
+            let unrecorded = crate::bg::record(
                 ctx.workspace_root(),
                 &id,
                 &args.command,
@@ -114,9 +133,11 @@ impl Tool for BashTool {
                 pid,
                 Some(crate::bg::session_key(ctx)),
             )
-            .ok();
+            .is_err()
+            .then_some(build);
             let status_path = crate::bg::status_path(ctx.workspace_root(), &id);
             tokio::spawn(async move {
+                let _build = unrecorded;
                 let code = match child.wait().await {
                     Ok(s) => s
                         .code()
@@ -187,7 +208,7 @@ impl Tool for BashTool {
             Err(_) => {
                 capture.keep = true;
                 let pid = child.id().unwrap_or(0);
-                crate::bg::record(
+                let unrecorded = crate::bg::record(
                     ctx.workspace_root(),
                     &id,
                     &args.command,
@@ -195,9 +216,11 @@ impl Tool for BashTool {
                     pid,
                     Some(crate::bg::session_key(ctx)),
                 )
-                .ok();
+                .is_err()
+                .then_some(build);
                 let status_path = crate::bg::status_path(ctx.workspace_root(), &id);
                 tokio::spawn(async move {
+                    let _build = unrecorded;
                     let code = match child.wait().await {
                         Ok(s) => s
                             .code()

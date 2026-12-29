@@ -1737,7 +1737,9 @@ pub async fn run_serve(
         tokio::spawn(async move { direct::direct_dispatch_loop(d).await });
         tokio::spawn(async move { groups::group_dispatch_loop(groups_d).await });
         let restart_d = fallback_d.clone();
+        let disk_d = fallback_d.clone();
         tokio::spawn(async move { due::due_loop(fallback_d).await });
+        tokio::spawn(async move { disk::watch_loop(disk_d).await });
         tokio::spawn(async move { direct::restart_continuation(restart_d).await });
         tokio::spawn(crate::bg::watch_loop());
     }
