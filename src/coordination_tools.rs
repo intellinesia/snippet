@@ -3555,7 +3555,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, bind and share its exact session, id and version with request_id. The card is the delivery; don't announce it again.",
+            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, share its exact session, id and version with request_id and request_version. The card is the delivery; don't announce it again.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -3580,9 +3580,17 @@ fn artifact_source(ctx: &ToolContext, own: &str, named: Option<&str>) -> Result<
     let manager = crate::coordination::origin::managing_desk(&db, named);
     match (manager, ctx.agent_id()) {
         (Some(desk), Some(me)) if desk == me => Ok(named.to_string()),
-        _ => Err(ToolError::msg(format!(
-            "session `{named}` is not one you manage; share only your own artifacts or a managed session's"
-        ))),
+        _ => Err(crate::actionable::invalid_input(
+            "artifact_session_not_managed",
+            format!(
+                "session `{named}` is not one you manage; share only your own artifacts or a managed session's"
+            ),
+            "session",
+            vec![crate::actionable::simple_action(
+                "correct_input",
+                "name your own session or one you manage",
+            )],
+        )),
     }
 }
 
@@ -3678,6 +3686,8 @@ struct ShareArtifactArgs {
     session: Option<String>,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(default)]
+    request_version: Option<i64>,
     #[serde(default)]
     version: Option<u32>,
 }
@@ -3961,12 +3971,13 @@ impl Tool for ShareArtifactTool {
                 json!({
                     "artifact_id": {"type": "string"},
                     "path": {"type": "string", "description":"File path or canvas:<id>."},
-                    "title": {"type": "string", "description":"Reader-facing card label, e.g. Latest Android APK."},
+                    "title": {"type": "string", "description":"Card label, e.g. Latest Android APK."},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
-                    "note": {"type": "string", "description":"Optional description. Put any essential caveat in the chat reply."},
+                    "note": {"type": "string", "description":"Optional. Put any essential caveat in the chat reply."},
                     "session": {"type": "string"},
-                    "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
-                    "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
+                    "request_id": {"type":"string","description":"Open Thread ID. Bind via loose.update, or pass its version as request_version."},
+                    "request_version": {"type":"integer"},
+                    "version": {"type":"integer","minimum":1,"description":"Exact version; needed with request_id"}
                 }),
                 &["to"],
             ),
@@ -4009,6 +4020,17 @@ impl Tool for ShareArtifactTool {
                     "request_id requires an existing artifact_id and its exact version",
                 ));
             }
+        } else if args.request_version.is_some() {
+            return Err(crate::actionable::invalid_input(
+                "artifact_request_required",
+                "request_version is the current version of the request named by request_id",
+                "request_id",
+                vec![crate::actionable::next_action(
+                    "loose.list",
+                    json!({"detail":"compact"}),
+                    "find the request and its version",
+                )],
+            ));
         } else if args.version.is_some() {
             return Err(ToolError::msg("version is used with request_id"));
         }
@@ -4042,7 +4064,15 @@ impl Tool for ShareArtifactTool {
             (Some(id), None) => {
                 let source = artifact_source(ctx, session, args.session.as_deref())?;
                 let artifact = crate::artifacts::get(&source, id).ok_or_else(|| {
-                    ToolError::msg(format!("unknown artifact `{id}` in session `{source}`"))
+                    crate::actionable::invalid_input(
+                        "artifact_unknown",
+                        format!("unknown artifact `{id}` in session `{source}`"),
+                        "artifact_id",
+                        vec![crate::actionable::simple_action(
+                            "correct_input",
+                            "pass the artifact's id and the session that presented it",
+                        )],
+                    )
                 })?;
                 if source != session {
                     shared_from = Some(source);
@@ -4065,7 +4095,22 @@ impl Tool for ShareArtifactTool {
         };
         let mut artifact = artifact;
         if let Some(version) = args.version {
+            let stored: Vec<u32> = artifact.versions.iter().map(|v| v.n).collect();
             artifact.versions.retain(|v| v.n == version);
+            if artifact.versions.is_empty() {
+                return Err(crate::actionable::invalid_input(
+                    "artifact_version_missing",
+                    format!(
+                        "artifact `{}` has no version {version}; stored versions: {stored:?}",
+                        artifact.id
+                    ),
+                    "version",
+                    vec![crate::actionable::simple_action(
+                        "correct_input",
+                        "pass the exact version you checked",
+                    )],
+                ));
+            }
         }
         // title labels this share, not the underlying artifact or its selected version.
         if let Some(title) = title {
@@ -4098,10 +4143,27 @@ impl Tool for ShareArtifactTool {
             let secret = artifact_signing_secret();
             let readable = |link: &Value| artifact_download_readable(&secret, link);
             if !readable(&artifact_payload["url"]) {
-                return Err(ToolError::msg(
+                return Err(crate::actionable::invalid_input(
+                    "artifact_version_unreadable",
                     "the exact artifact version is not readable; no new delivery was recorded",
+                    "version",
+                    vec![crate::actionable::simple_action(
+                        "present_again",
+                        "present the file again and share the new version",
+                    )],
                 ));
             }
+            let source = shared_from.unwrap_or_else(|| session.to_string());
+            let intact = tokio::task::spawn_blocking(move || {
+                let version = artifact.latest()?;
+                crate::artifacts::version_intact(&source, &artifact.id, version)
+            })
+            .await
+            .map_err(|e| ToolError::msg(format!("check artifact: {e}")))?;
+            let exact = crate::coordination::loose_ends::ExactShare {
+                request_version: args.request_version,
+                intact,
+            };
             let now = now_rfc3339();
             let mut attempt = 0;
             let (event, replay, refreshed) = loop {
@@ -4111,6 +4173,7 @@ impl Tool for ShareArtifactTool {
                     target,
                     &body,
                     &artifact_payload,
+                    exact,
                     &now,
                     readable,
                 ) {
@@ -7627,6 +7690,481 @@ mod tests {
             first.value["data"]["event_id"].as_str()
         );
         crate::artifacts::delete_session(&worker);
+    }
+
+    /// A desk that owes a file to a human group, with the file presented.
+    struct OwedFile {
+        dir: tempfile::TempDir,
+        db: Store,
+        session: String,
+        owner: String,
+        group: String,
+        request: String,
+        file: std::path::PathBuf,
+        artifact: String,
+    }
+
+    impl OwedFile {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = migrate(dir.path());
+            let session = format!("inbox-{}", Uuid::new_v4());
+            let owner = session.trim_start_matches("inbox-").to_string();
+            db.create_agent(&chat_agent(&owner)).unwrap();
+            let group = db
+                .create_group(
+                    "Release",
+                    ("human", "human"),
+                    &[owner.clone()],
+                    None,
+                    CHAT_T0,
+                )
+                .unwrap()
+                .id;
+            let origin = db
+                .post_group_message(
+                    &group,
+                    ("human", "human"),
+                    "Send it",
+                    &[],
+                    None,
+                    "ask",
+                    CHAT_T0,
+                )
+                .unwrap()
+                .event_id;
+            db.with_connection(|c| {
+                c.execute(
+                    "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                     VALUES('event',?1,?2,?3,1)",
+                    rusqlite::params![origin, owner, group],
+                )
+            })
+            .unwrap();
+            let file = dir.path().join("report.txt");
+            std::fs::write(&file, "one").unwrap();
+            let artifact = crate::artifacts::present(&session, &file, None, None, None)
+                .unwrap()
+                .artifact
+                .id;
+            let mut owed = Self {
+                dir,
+                db,
+                session,
+                owner,
+                group,
+                request: String::new(),
+                file,
+                artifact,
+            };
+            let tracked = OpenThreadTrack
+                .execute(
+                    &owed.ctx(),
+                    json!({"title":"Send it", "message_id":origin, "require_artifact_delivery":true}),
+                )
+                .await
+                .unwrap();
+            owed.request = tracked.value["data"]["id"].as_str().unwrap().into();
+            owed
+        }
+
+        fn ctx(&self) -> ToolContext {
+            context(self.dir.path(), &self.session).with_agent_id(&self.owner)
+        }
+
+        fn args(&self, extra: Value) -> Value {
+            let mut args = json!({"to":self.group, "artifact_id":self.artifact, "version":1,
+                "request_id":self.request, "request_version":1});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            args
+        }
+
+        async fn share(&self, extra: Value) -> Result<Value, Value> {
+            ShareArtifactTool
+                .execute(&self.ctx(), self.args(extra))
+                .await
+                .map(|r| r.value["data"].clone())
+                .map_err(|e| e.error_value()["error"].clone())
+        }
+
+        fn item(&self) -> crate::coordination::loose_ends::OpenThread {
+            self.db
+                .with_connection(|c| {
+                    c.query_row(
+                        &format!("{} WHERE id=?1", crate::coordination::loose_ends::SELECT),
+                        [&self.request],
+                        crate::coordination::loose_ends::row,
+                    )
+                })
+                .unwrap()
+        }
+
+        fn posts(&self) -> usize {
+            self.db.events_for_thread(&self.group, 0, 20).unwrap().len() - 1
+        }
+
+        /// Refused with `code`, with nothing posted, bound or moved on.
+        async fn refuses(&self, extra: Value, code: &str) -> Value {
+            let before = json!(self.item());
+            let error = self.share(extra.clone()).await.unwrap_err();
+            assert_eq!(error["code"], code, "{extra}: {error}");
+            assert!(!error["allowed_next_actions"].as_array().unwrap().is_empty());
+            assert_eq!(json!(self.item()), before, "{extra}");
+            assert_eq!(self.posts(), 0, "{extra}");
+            error
+        }
+    }
+
+    impl Drop for OwedFile {
+        fn drop(&mut self) {
+            crate::artifacts::delete_session(&self.session);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_call_binds_and_delivers_the_exact_version_once() {
+        let owed = OwedFile::new().await;
+        std::fs::write(&owed.file, "two").unwrap();
+        crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+            .unwrap();
+
+        // Without request_version an unbound request is refused, as before.
+        owed.refuses(
+            json!({"request_version": null}),
+            "artifact_delivery_mismatch",
+        )
+        .await;
+
+        let first = owed.share(json!({})).await.unwrap();
+        let exact = format!("artifact:{}/{}@1", owed.session, owed.artifact);
+        assert_eq!(first["ref"], exact, "the version named, not the latest");
+        assert_eq!(first["request_closed"], true);
+        assert_eq!(first["replayed"], false);
+        let item = owed.item();
+        assert_eq!((item.state.as_str(), item.version), ("done", 3));
+        assert_eq!(item.selected_artifact.unwrap()["version"], 1);
+        let steps: Vec<String> = owed
+            .db
+            .with_connection(|c| {
+                c.prepare("SELECT action FROM loose_changes WHERE item_id=?1 AND version>1 ORDER BY version")?
+                    .query_map([&owed.request], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(steps, ["select_artifact", "artifact_delivery"]);
+
+        for request_version in [json!(1), json!(3), json!(null)] {
+            let again = owed
+                .share(json!({"request_version": request_version}))
+                .await
+                .unwrap();
+            assert_eq!(again["replayed"], true);
+            assert_eq!(again["event_id"], first["event_id"]);
+        }
+        assert!(
+            owed.share(json!({"version": 2})).await.is_err(),
+            "a repeat cannot swap the delivered version"
+        );
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_refresh_requires_intact_bytes_even_without_request_version() {
+        let owed = OwedFile::new().await;
+        let first = owed.share(json!({})).await.unwrap();
+        let event = first["event_id"].as_str().unwrap();
+        let closed = json!(owed.item());
+        let copy = crate::artifacts::version_dir(
+            &crate::artifacts::session_dir_name(&owed.session),
+            &owed.artifact,
+            1,
+        )
+        .unwrap()
+        .join("report.txt");
+        let card = || owed.db.event_by_id(event).unwrap().unwrap().payload;
+        std::fs::write(&copy, "changed").unwrap();
+        // Returning the existing receipt is not a new publication.
+        let receipt = owed.share(json!({})).await.unwrap();
+        assert_eq!(receipt["link_refreshed"], false);
+        assert_eq!(receipt["event_id"], event);
+        owed.db
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+                    [event],
+                )
+            })
+            .unwrap();
+        let expired = card();
+        for args in [json!({}), json!({"request_version": null})] {
+            let error = owed.share(args).await.unwrap_err();
+            assert_eq!(error["code"], "artifact_version_changed");
+            assert_eq!(card(), expired);
+            assert_eq!(json!(owed.item()), closed);
+            assert_eq!(owed.posts(), 1);
+        }
+
+        // The original request version is stale after delivery, but still valid for retry.
+        std::fs::write(&copy, "one").unwrap();
+        let repaired = owed.share(json!({})).await.unwrap();
+        assert_eq!(repaired["event_id"], event);
+        assert_eq!(repaired["replayed"], true);
+        assert_eq!(repaired["link_refreshed"], true);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &card()["artifact"]["url"]
+        ));
+        assert_eq!(json!(owed.item()), closed);
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_call_delivery_refuses_anything_but_the_exact_file_and_request() {
+        let owed = OwedFile::new().await;
+        let stale = owed
+            .refuses(json!({"request_version": 7}), "artifact_request_stale")
+            .await;
+        assert_eq!(stale["details"]["actual"], 1);
+        let missing = owed
+            .refuses(json!({"version": 9}), "artifact_version_missing")
+            .await;
+        assert!(missing["message"].as_str().unwrap().contains("[1]"));
+        owed.refuses(json!({"artifact_id": "nope"}), "artifact_unknown")
+            .await;
+        owed.refuses(json!({"to": "human"}), "artifact_delivery_mismatch")
+            .await;
+        let elsewhere = owed
+            .db
+            .create_group(
+                "Other",
+                ("human", "human"),
+                &[owed.owner.clone()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap();
+        owed.refuses(json!({"to": elsewhere.id}), "artifact_delivery_mismatch")
+            .await;
+        owed.refuses(
+            json!({"session": "someone-elses-session"}),
+            "artifact_session_not_managed",
+        )
+        .await;
+        owed.refuses(json!({"request_id": null}), "artifact_request_required")
+            .await;
+        for version in [json!(null), json!(0)] {
+            assert!(owed.share(json!({"version": version})).await.is_err());
+        }
+
+        // Another desk cannot settle or learn about this request.
+        let outsider = context(owed.dir.path(), "inbox-outsider").with_agent_id("outsider");
+        let path = owed.dir.path().join("other.txt");
+        std::fs::write(&path, "other").unwrap();
+        let theirs = crate::artifacts::present("inbox-outsider", &path, None, None, None).unwrap();
+        let error = ShareArtifactTool
+            .execute(
+                &outsider,
+                owed.args(json!({"artifact_id": theirs.artifact.id})),
+            )
+            .await
+            .unwrap_err()
+            .error_value();
+        crate::artifacts::delete_session("inbox-outsider");
+        assert_eq!(
+            error["error"]["code"],
+            "artifact_delivery_request_not_found"
+        );
+        assert_eq!(owed.posts(), 0);
+
+        // Bound to something else in the meantime: the exact current version is not enough.
+        std::fs::write(&owed.file, "two").unwrap();
+        crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+            .unwrap();
+        OpenThreadUpdate
+            .execute(
+                &owed.ctx(),
+                json!({"id":owed.request, "version":1, "select_artifact":owed.artifact, "artifact_version":2}),
+            )
+            .await
+            .unwrap();
+        owed.refuses(json!({}), "artifact_request_stale").await;
+        let bound = owed
+            .refuses(
+                json!({"request_version": 2}),
+                "artifact_request_bound_elsewhere",
+            )
+            .await;
+        assert_eq!(bound["details"]["bound"]["version"], 2);
+        let sent = owed
+            .share(json!({"request_version": 2, "version": 2}))
+            .await
+            .unwrap();
+        assert_eq!(sent["artifact"]["version"], 2);
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_call_delivery_detects_changed_files_and_binds_nothing_when_it_fails() {
+        let owed = OwedFile::new().await;
+        let dir = crate::artifacts::version_dir(
+            &crate::artifacts::session_dir_name(&owed.session),
+            &owed.artifact,
+            1,
+        )
+        .unwrap();
+        std::fs::write(dir.join("report.txt"), "tampered").unwrap();
+        owed.refuses(json!({}), "artifact_version_changed").await;
+        // Presenting the same file again must give a version that can be shared.
+        let again = || {
+            crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+                .unwrap()
+        };
+        assert_eq!(again().version, 2);
+        assert!(again().unchanged);
+
+        // Stored before content checks: the original still passes, a changed one is not vouched for.
+        let manifest = dir.parent().unwrap().join("manifest.json");
+        let mut old: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        old["versions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stored_hash")
+            .unwrap();
+        std::fs::write(&manifest, old.to_string()).unwrap();
+        owed.refuses(json!({}), "artifact_version_unverifiable")
+            .await;
+        std::fs::remove_file(dir.join("report.txt")).unwrap();
+        owed.refuses(json!({}), "artifact_version_unreadable").await;
+        std::fs::write(dir.join("report.txt"), "one").unwrap();
+
+        owed.db
+            .with_connection(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads
+                     WHEN NEW.settled_via='artifact_delivery'
+                     BEGIN SELECT RAISE(ABORT,'forced'); END;",
+                )
+            })
+            .unwrap();
+        owed.refuses(json!({}), "coordination_store_error").await;
+        owed.db
+            .with_connection(|c| c.execute_batch("DROP TRIGGER fail_delivery"))
+            .unwrap();
+        let sent = owed.share(json!({})).await.unwrap();
+        assert_eq!(
+            sent["replayed"], false,
+            "the same call works once the fault clears"
+        );
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[test]
+    fn stored_content_checks_cover_every_stored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("test-intact-{}", Uuid::new_v4());
+        let assets = [
+            "style.css",
+            "node_modules/app.js",
+            "target/app.js",
+            ".hidden/app.js",
+        ];
+        let mut page = String::new();
+        for asset in assets {
+            let path = dir.path().join(asset);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "original").unwrap();
+            page.push_str(&format!("<link href=\"{asset}\">"));
+        }
+        std::fs::write(dir.path().join("page.html"), page).unwrap();
+        // A presented folder leaves out the last three; a page brings what it refers to.
+        for (source, stored_assets) in [
+            (dir.path().join("page.html"), &assets[..]),
+            (dir.path().to_path_buf(), &assets[..1]),
+        ] {
+            let made =
+                crate::artifacts::present(&session, &source, Some("Page"), None, None).unwrap();
+            let version = made.artifact.latest().unwrap();
+            let check = || crate::artifacts::version_intact(&session, &made.artifact.id, version);
+            let stored = crate::artifacts::version_dir(
+                &crate::artifacts::session_dir_name(&session),
+                &made.artifact.id,
+                version.n,
+            )
+            .unwrap();
+            assert_eq!(check(), Some(true));
+            for asset in stored_assets {
+                let path = stored.join(asset);
+                std::fs::write(&path, "changed!").unwrap();
+                assert_eq!(check(), Some(false), "changed {asset}");
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(check(), Some(false), "deleted {asset}");
+                std::os::unix::fs::symlink(dir.path().join(asset), &path).unwrap();
+                assert_eq!(check(), Some(false), "symlinked {asset}");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, "original").unwrap();
+                assert_eq!(check(), Some(true), "restored {asset}");
+            }
+            for extra in ["extra.js", "node_modules/extra.js"] {
+                let path = stored.join(extra);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "added").unwrap();
+                assert_eq!(check(), Some(false), "added {extra}");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn an_old_artifact_presented_again_becomes_shareable() {
+        for damage in ["none", "changed", "deleted"] {
+            let owed = OwedFile::new().await;
+            let dir = crate::artifacts::version_dir(
+                &crate::artifacts::session_dir_name(&owed.session),
+                &owed.artifact,
+                1,
+            )
+            .unwrap();
+            let manifest = dir.parent().unwrap().join("manifest.json");
+            let mut old: Value =
+                serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            old["versions"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("stored_hash")
+                .unwrap();
+            std::fs::write(&manifest, old.to_string()).unwrap();
+            let present = || {
+                crate::artifacts::present(
+                    &owed.session,
+                    &owed.file,
+                    None,
+                    Some(&owed.artifact),
+                    None,
+                )
+                .unwrap()
+            };
+            match damage {
+                "changed" => {
+                    std::fs::write(dir.join("report.txt"), "tampered").unwrap();
+                    owed.refuses(json!({}), "artifact_version_unverifiable")
+                        .await;
+                }
+                "deleted" => {
+                    std::fs::remove_file(dir.join("report.txt")).unwrap();
+                    owed.refuses(json!({}), "artifact_version_unreadable").await;
+                }
+                _ => {}
+            }
+            let version = if damage == "none" { 1 } else { 2 };
+            assert_eq!(present().version, version, "{damage}");
+            assert!(present().unchanged, "{damage}: the good copy is reused");
+            let sent = owed.share(json!({"version": version})).await.unwrap();
+            assert_eq!(sent["artifact"]["version"], version, "{damage}");
+        }
     }
 
     #[tokio::test]
