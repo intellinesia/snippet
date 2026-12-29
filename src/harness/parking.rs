@@ -38,6 +38,11 @@ impl Seal {
             .store(Self::after(exit_within), Ordering::Release);
         self.committed.store(true, Ordering::Release);
     }
+    #[cfg(test)]
+    pub fn deadline_in(&self, window: std::time::Duration) {
+        self.deadline_ms
+            .store(Self::after(window), Ordering::Release);
+    }
     /// Keep the window open for at least this much longer.
     pub fn extend(&self, window: std::time::Duration) {
         self.deadline_ms

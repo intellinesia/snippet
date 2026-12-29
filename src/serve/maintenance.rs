@@ -242,7 +242,11 @@ impl DrainControl {
         let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lapsed) = slot.take_if(|lease| lease.expired()) {
             lapsed.end();
-            if lapsed.seal.is_some() {
+            // Only the daemon commits, so any other seal here is a deployer that
+            // never restarted. That must not cost a waiting binary its clock.
+            let deployers = lapsed.seal.as_ref().is_some_and(|seal| !seal.committed());
+            let over = lapsed.seal.is_some() && !(deployers && self.pending_slot().is_some());
+            if over {
                 self.restart_over();
             } else if lapsed.hold.is_some() {
                 self.hold_lost();
@@ -3241,6 +3245,59 @@ mod tests {
         let commit = watch().await.unwrap();
         assert!(daemon.drain.active().unwrap().cutting.is_empty());
         drop(commit);
+    }
+
+    #[tokio::test]
+    async fn a_deployer_that_seals_and_never_restarts_keeps_the_clock_running() {
+        let lapse = |daemon: &Daemon| {
+            let slot = daemon.drain.lease.lock().unwrap();
+            let seal = slot.as_ref().unwrap().seal.as_ref().unwrap();
+            seal.deadline_in(std::time::Duration::ZERO);
+        };
+        for waited in [std::time::Duration::from_secs(60), IDLE_WAIT] {
+            let daemon = Arc::new(test_daemon());
+            let (_, _rx, parking) = parked(&daemon, "sealed-deployer").await;
+            wanted_for(&daemon, waited);
+            let since = daemon.drain.wanted_slot().unwrap().since;
+            daemon.drain.note_pending("binary-watch", "busy");
+            assert!(advance(&daemon).await.seal.is_some());
+            lapse(&daemon);
+            assert!(!daemon.daemon_draining());
+            assert_eq!(daemon.drain.wanted_slot().unwrap().since, since);
+
+            // Having held the sessions once, it does not get to do so again.
+            let again = daemon
+                .advance_drain(Some("mine".into()), "deployer", "deploy", 1800)
+                .await;
+            assert_eq!(again.is_err(), waited == IDLE_WAIT, "{again:?}");
+            if waited == IDLE_WAIT {
+                parking.wake().await;
+                assert!(
+                    hold_and_commit(&daemon, "watch", "binary-watch")
+                        .await
+                        .is_err()
+                );
+                let lease = daemon.drain.active().unwrap();
+                assert!(lease.owner == "binary-watch" && lease.holding());
+            }
+        }
+
+        // With nothing else waiting, or for the daemon's own attempt, it is over.
+        let daemon = Arc::new(test_daemon());
+        wanted_for(&daemon, IDLE_WAIT);
+        assert!(advance(&daemon).await.seal.is_some());
+        lapse(&daemon);
+        assert!(!daemon.daemon_draining());
+        assert_eq!(daemon.drain.next_step(), Step::WaitForIdle);
+        wanted_for(&daemon, IDLE_WAIT);
+        daemon.drain.note_pending("binary-watch", "busy");
+        let own = hold_and_commit(&daemon, "watch", "binary-watch")
+            .await
+            .unwrap();
+        lapse(&daemon);
+        assert!(!daemon.daemon_draining());
+        assert_eq!(daemon.drain.next_step(), Step::WaitForIdle);
+        drop(own);
     }
 
     #[tokio::test]
