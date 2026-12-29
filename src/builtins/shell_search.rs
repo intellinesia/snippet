@@ -258,7 +258,7 @@ impl Tool for BashTool {
         if should_save {
             match crate::output_handles::store_shell_output(
                 ctx.workspace_root(),
-                crate::output_handles::access_scopes(ctx),
+                crate::output_handles::stored_readers(ctx),
                 label,
                 &args.command,
                 exit_code,

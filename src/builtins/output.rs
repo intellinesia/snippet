@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{expect_object, object_schema};
 use crate::llm::NativeToolDefinition;
-use crate::output_handles::{MAX_RANGE_BYTES, access_scopes, read_range};
+use crate::output_handles::{MAX_RANGE_BYTES, read_range};
 use crate::tools::{Tool, ToolContext, ToolError, ToolResult};
 
 pub struct ReadOutputTool;
@@ -63,8 +63,7 @@ impl Tool for ReadOutputTool {
             )));
         }
         let read = read_range(
-            ctx.workspace_root(),
-            &access_scopes(ctx),
+            ctx,
             args.handle.trim(),
             args.stream.as_deref(),
             args.offset,
@@ -108,7 +107,7 @@ mod tests {
         let payload = [b"ab".as_slice(), "é".as_bytes(), &[0xff, b'z']].concat();
         let saved = store_bytes_output(
             dir.path(),
-            vec!["main".to_string()],
+            vec!["session:main".to_string()],
             "tool_output",
             "payload",
             &payload,
@@ -170,7 +169,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let saved = store_bytes_output(
             dir.path(),
-            vec!["main".to_string()],
+            vec!["session:main".to_string()],
             "tool_output",
             "payload",
             b"private",
@@ -195,7 +194,7 @@ mod tests {
             .with_durable_session_id("session-one");
         let saved = store_bytes_output(
             dir.path(),
-            access_scopes(&first_ctx),
+            crate::output_handles::stored_readers(&first_ctx),
             "tool_output",
             "payload",
             b"session bytes",

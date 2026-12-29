@@ -21,12 +21,16 @@
 //! Operators who cannot accept any raw shell-output retention should treat this
 //! feature as part of the existing shell log surface. Default bounds are 24 hours,
 //! 64 MiB per object, 256 MiB retained per workspace, and 64 KiB per range read.
+//! Reads expire immediately at TTL. Physical removal runs on daemon startup and
+//! every ten minutes, not while offline. Moved or inaccessible stores require
+//! operator cleanup. The private registry records canonical workspace paths only.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -58,25 +62,35 @@ impl Drop for OutputWriteGuard {
     }
 }
 
-fn output_write_lock(workspace: &Path) -> std::io::Result<OutputWriteGuard> {
+fn output_lock(workspace: &Path, writing: bool) -> std::io::Result<OutputWriteGuard> {
     let process = OUTPUT_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 
         let root = output_root(workspace);
-        std::fs::create_dir_all(&root)?;
-        make_private_dir(&root);
+        if writing {
+            std::fs::create_dir_all(&root)?;
+            make_private_dir(&root);
+        }
         let lock_path = root.join(".write.lock");
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(writing)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)?;
-        make_private(&lock_path, false);
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        if writing {
+            make_private(&lock_path, false);
+        }
+        let flags = if writing {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(OutputWriteGuard {
@@ -232,23 +246,32 @@ pub struct RangeRead {
     pub expires_at: String,
 }
 
-/// Scopes this context may use to read an output object. A lane can read its own
-/// handles, and its parent session can read them because the lane acted on the
-/// parent's behalf. Other sessions in the same workspace are not authorized merely
-/// because they share the filesystem or the conventional `main` owner label.
-pub fn access_scopes(ctx: &crate::tools::ToolContext) -> Vec<String> {
-    let mut scopes = Vec::new();
-    let mut push = |scope: &str| {
-        if !scope.trim().is_empty() && !scopes.iter().any(|s| s == scope) {
-            scopes.push(scope.to_string());
+fn session_identity(session: &str) -> Option<String> {
+    (!session.trim().is_empty()).then(|| format!("session:{session}"))
+}
+
+fn caller_identity(ctx: &ToolContext) -> Option<String> {
+    match ctx.lane_origin() {
+        Some((parent, lane)) if !parent.trim().is_empty() && !lane.trim().is_empty() => {
+            Some(format!("lane:{}:{parent}:{lane}", parent.len()))
         }
-    };
-    push(crate::bg::session_key(ctx));
-    if let Some((session, lane)) = ctx.lane_origin() {
-        push(session);
-        push(lane);
+        Some(_) => None,
+        None => session_identity(crate::bg::session_key(ctx)),
     }
-    scopes
+}
+
+// Delegation grants the parent access to lane output, never the reverse.
+pub fn stored_readers(ctx: &ToolContext) -> Vec<String> {
+    let Some(caller) = caller_identity(ctx) else {
+        return Vec::new();
+    };
+    let mut readers = vec![caller];
+    if let Some((parent, _)) = ctx.lane_origin()
+        && let Some(reader) = session_identity(parent)
+    {
+        readers.push(reader);
+    }
+    readers
 }
 
 pub fn output_root(workspace: &Path) -> PathBuf {
@@ -256,11 +279,8 @@ pub fn output_root(workspace: &Path) -> PathBuf {
 }
 
 fn valid_handle_id(id: &str) -> bool {
-    id.len() <= 80
-        && id.starts_with("out_")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    id.strip_prefix("out_")
+        .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn valid_object_file(name: &str) -> bool {
@@ -363,6 +383,92 @@ struct RetainedEntry {
     malformed: bool,
 }
 
+const META_LIMIT: u64 = 256 * 1024;
+
+fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn registry() -> PathBuf {
+    crate::config::snippet_home().join("output-stores")
+}
+
+fn registration_name(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}.json", Sha256::digest(bytes))
+}
+
+// Publish the pointer before any raw bytes so a restart cannot strand a partial save.
+fn register_store(index: &Path, workspace: &Path) -> std::io::Result<()> {
+    let workspace = workspace.canonicalize()?;
+    let root = output_root(&workspace);
+    if root.canonicalize()? != root {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = serde_json::to_vec(&workspace)?;
+    if bytes.len() as u64 > META_LIMIT {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::create_dir_all(index)?;
+    make_private_dir(index);
+    let path = index.join(registration_name(&bytes));
+    if read_small(&path, META_LIMIT).is_ok_and(|data| data == bytes) {
+        return Ok(());
+    }
+    atomic_write_private(&path, &bytes)?;
+    #[cfg(unix)]
+    std::fs::File::open(index)?.sync_all()?;
+    Ok(())
+}
+
+fn sweep_store(path: &Path, now: chrono::DateTime<chrono::Utc>) -> std::io::Result<()> {
+    let bytes = read_small(path, META_LIMIT)?;
+    if path.file_name() != Some(std::ffi::OsStr::new(&registration_name(&bytes))) {
+        return Ok(());
+    }
+    let workspace: PathBuf = serde_json::from_slice(&bytes)?;
+    let root = output_root(&workspace);
+    if !root.try_exists()? {
+        // Keep the pointer while a workspace volume is offline.
+        return Ok(());
+    }
+    if root.canonicalize()? != root {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let _guard = output_lock(&workspace, false)?;
+    if scan_retained(&root, now, OUTPUT_TTL_SECS)?.is_empty() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sweep_expired() {
+    let now = chrono::Utc::now();
+    let entries = match std::fs::read_dir(registry()) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            eprintln!("[snippet] output registry: {err}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "json")
+            && let Err(err) = sweep_store(&entry.path(), now)
+        {
+            eprintln!("[snippet] output expiry sweep: {err}");
+        }
+    }
+}
+
 fn scan_retained(
     root: &Path,
     now: chrono::DateTime<chrono::Utc>,
@@ -377,7 +483,7 @@ fn scan_retained(
     for entry in entries {
         let entry = entry?;
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let is_handle_dir = dir
@@ -388,9 +494,9 @@ fn scan_retained(
             continue;
         }
         let meta_path = dir.join("meta.json");
-        let parsed = std::fs::read_to_string(&meta_path)
+        let parsed = read_small(&meta_path, META_LIMIT)
             .ok()
-            .and_then(|text| serde_json::from_str::<OutputMeta>(&text).ok());
+            .and_then(|text| serde_json::from_slice::<OutputMeta>(&text).ok());
         if let Some(meta) = parsed {
             if expired(&meta, now) {
                 std::fs::remove_dir_all(&dir)?;
@@ -405,14 +511,8 @@ fn scan_retained(
         } else {
             // A partial or corrupt handle cannot be read. Keep it only inside the same
             // TTL window, then count it toward the cap and evict it before valid data.
-            let age = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .map(|age| age.as_secs() as i64)
-                .unwrap_or(i64::MAX);
-            if age > ttl_secs {
+            let modified = chrono::DateTime::<chrono::Utc>::from(entry.metadata()?.modified()?);
+            if (now - modified).num_seconds() >= ttl_secs {
                 std::fs::remove_dir_all(&dir)?;
                 continue;
             }
@@ -443,9 +543,12 @@ fn prepare_retention(
     let root = output_root(workspace);
     std::fs::create_dir_all(&root)?;
     make_private_dir(&root);
+    register_store(&registry(), workspace)?;
     let now = chrono::Utc::now();
     let mut retained = scan_retained(&root, now, limits.ttl_secs)?;
-    let mut total: u64 = retained.iter().map(|entry| entry.bytes).sum();
+    let mut total = retained
+        .iter()
+        .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
     if total.saturating_add(incoming) <= limits.max_retained_bytes {
         return Ok(());
     }
@@ -528,6 +631,9 @@ fn finish_object(
         source,
     };
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+    if meta_bytes.len() as u64 > META_LIMIT {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+    }
     atomic_write_private(&dir.join("meta.json"), &meta_bytes)?;
     let path = dir.join(object_file);
     let relative_path = path
@@ -555,7 +661,7 @@ pub fn store_bytes_output(
     bytes: &[u8],
     source: Value,
 ) -> Result<SavedOutput, OutputError> {
-    let _guard = output_write_lock(workspace)?;
+    let _guard = output_lock(workspace, true)?;
     store_bytes_output_with_limits(
         workspace,
         readers,
@@ -636,7 +742,7 @@ pub fn store_shell_output(
     stdout_lines: u64,
     stderr_lines: u64,
 ) -> Result<SavedOutput, OutputError> {
-    let _guard = output_write_lock(workspace)?;
+    let _guard = output_lock(workspace, true)?;
     store_shell_output_with_limits(
         workspace,
         readers,
@@ -775,8 +881,8 @@ fn load_meta(workspace: &Path, id: &str) -> Result<(OutputMeta, PathBuf), Output
     if !meta_path.is_file() {
         return Err(OutputError::NotFound(id.to_string()));
     }
-    let text = std::fs::read_to_string(meta_path)?;
-    let meta: OutputMeta = serde_json::from_str(&text)?;
+    let text = read_small(&meta_path, META_LIMIT)?;
+    let meta: OutputMeta = serde_json::from_slice(&text)?;
     if meta.schema_version != SCHEMA_VERSION
         || meta.id != id
         || !valid_object_file(&meta.object_file)
@@ -789,18 +895,14 @@ fn load_meta(workspace: &Path, id: &str) -> Result<(OutputMeta, PathBuf), Output
 /// Read at most `max_bytes` (hard-capped at [`MAX_RANGE_BYTES`]) from a stream in an
 /// immutable object. Memory use is proportional to the capped range, never the object.
 pub fn read_range(
-    workspace: &Path,
-    caller_scopes: &[String],
+    ctx: &ToolContext,
     id: &str,
     stream: Option<&str>,
     offset: u64,
     max_bytes: usize,
 ) -> Result<RangeRead, OutputError> {
-    let (meta, dir) = load_meta(workspace, id)?;
-    if !caller_scopes
-        .iter()
-        .any(|scope| meta.readers.iter().any(|reader| reader == scope))
-    {
+    let (meta, dir) = load_meta(ctx.workspace_root(), id)?;
+    if !caller_identity(ctx).is_some_and(|id| meta.readers.contains(&id)) {
         return Err(OutputError::Unauthorized(id.to_string()));
     }
     if expired(&meta, chrono::Utc::now()) {
@@ -884,7 +986,7 @@ mod tests {
     use super::*;
 
     fn readers() -> Vec<String> {
-        vec!["main".to_string()]
+        vec!["session:main".to_string()]
     }
 
     #[test]
@@ -908,8 +1010,7 @@ mod tests {
 
         let start = 7u64;
         let read = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             start,
@@ -921,8 +1022,7 @@ mod tests {
         assert!(read.truncated);
 
         let end = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             payload.len() as u64,
@@ -932,8 +1032,7 @@ mod tests {
         assert!(end.bytes.is_empty());
         assert!(!end.truncated);
         let beyond = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             payload.len() as u64 + 100,
@@ -942,8 +1041,7 @@ mod tests {
         .unwrap();
         assert!(beyond.bytes.is_empty());
         let max_offset = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             u64::MAX,
@@ -955,39 +1053,48 @@ mod tests {
     }
 
     #[test]
-    fn authorization_uses_reader_scopes_and_rejects_other_sessions() {
+    fn lane_grants_are_one_way_and_parent_qualified() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = store_bytes_output(
-            dir.path(),
-            vec!["lane-1".into(), "session-1".into()],
-            "tool_output",
-            "payload",
-            b"secret-bytes",
-            json!({}),
-        )
-        .unwrap();
-        for scope in ["lane-1", "session-1"] {
-            let read = read_range(
+        let parent = ToolContext::new(dir.path())
+            .unwrap()
+            .with_durable_session_id("parent");
+        let lane = |session: &str, id: &str| parent.clone().with_lane_origin(session, id);
+        let a = lane("parent", "lane-a");
+        let b = lane("parent", "lane-b");
+        let save = |ctx| {
+            store_bytes_output(
                 dir.path(),
-                &[scope.to_string()],
-                &saved.meta.id,
-                Some("payload"),
-                0,
-                4,
+                stored_readers(ctx),
+                "tool_output",
+                "payload",
+                b"private",
+                json!({}),
             )
-            .unwrap();
-            assert_eq!(read.bytes, b"secr");
+            .unwrap()
+            .meta
+            .id
+        };
+        let child_output = save(&a);
+        let parent_output = save(&parent);
+        let read = |ctx: &ToolContext, id: &str| read_range(ctx, id, Some("payload"), 0, 7);
+        for ctx in [&a, &parent] {
+            assert_eq!(read(ctx, &child_output).unwrap().bytes, b"private");
         }
-        let error = read_range(
-            dir.path(),
-            &["other-session".to_string()],
-            &saved.meta.id,
-            Some("payload"),
-            0,
-            4,
-        )
-        .unwrap_err();
-        assert!(matches!(error, OutputError::Unauthorized(_)));
+        for ctx in [
+            &b,
+            &lane("other", "lane-a"),
+            &lane("parent", ""),
+            &ToolContext::with_owner(dir.path(), "lane-a").unwrap(),
+        ] {
+            assert!(matches!(
+                read(ctx, &child_output),
+                Err(OutputError::Unauthorized(_))
+            ));
+        }
+        assert!(matches!(
+            read(&a, &parent_output),
+            Err(OutputError::Unauthorized(_))
+        ));
     }
 
     #[test]
@@ -1025,17 +1132,6 @@ mod tests {
             &object[stderr_start..stderr_start + stderr.byte_length as usize],
             b"err-one\n"
         );
-    }
-
-    #[test]
-    fn lane_access_scopes_include_the_lane_and_parent_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let lane = crate::tools::ToolContext::with_owner(dir.path(), "lane-1")
-            .unwrap()
-            .with_lane_origin("session-1", "lane-1");
-        let scopes = access_scopes(&lane);
-        assert!(scopes.iter().any(|scope| scope == "lane-1"));
-        assert!(scopes.iter().any(|scope| scope == "session-1"));
     }
 
     #[test]
@@ -1078,8 +1174,7 @@ mod tests {
         )
         .unwrap();
         let error = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &first.meta.id,
             Some("payload"),
             0,
@@ -1137,8 +1232,7 @@ mod tests {
         }
         std::fs::write(&saved.path, b"abcdef!").unwrap();
         let error = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             0,
@@ -1147,6 +1241,44 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, OutputError::Modified(_)));
     }
+    #[test]
+    fn idle_store_is_reaped_from_durable_registration_without_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = store_bytes_output(
+            dir.path(),
+            readers(),
+            "tool_output",
+            "payload",
+            b"idle",
+            json!({}),
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&dir.path().canonicalize().unwrap()).unwrap();
+        let path = registry().join(registration_name(&bytes));
+        let (_, partial) = new_handle_dir(dir.path()).unwrap();
+        std::fs::write(partial.join("payload.bin"), b"partial").unwrap();
+        std::fs::File::create(partial.join("meta.json"))
+            .unwrap()
+            .set_len(META_LIMIT + 1)
+            .unwrap();
+        let expires = parse_time(&saved.meta.expires_at).unwrap();
+        let later =
+            expires - chrono::Duration::seconds(OUTPUT_TTL_SECS) + chrono::Duration::minutes(5);
+        std::fs::File::open(&partial)
+            .unwrap()
+            .set_modified(later.into())
+            .unwrap();
+        sweep_store(&path, expires - chrono::Duration::seconds(1)).unwrap();
+        assert!(saved.path.exists());
+        assert!(path.exists());
+        sweep_store(&path, expires).unwrap();
+        assert!(!saved.path.parent().unwrap().exists());
+        assert!(partial.exists());
+        sweep_store(&path, expires + chrono::Duration::minutes(10)).unwrap();
+        assert!(!partial.exists());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn expired_handles_are_refused_and_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1167,8 +1299,7 @@ mod tests {
         .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let error = read_range(
-            dir.path(),
-            &readers(),
+            &ToolContext::new(dir.path()).unwrap(),
             &saved.meta.id,
             Some("payload"),
             0,

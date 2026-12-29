@@ -623,7 +623,7 @@ fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
     let preview: String = rendered.chars().take(4000).collect();
     let stats = json!({ "char_count": char_count, "size_bytes": rendered.len() });
 
-    let readers = crate::output_handles::access_scopes(ctx);
+    let readers = crate::output_handles::stored_readers(ctx);
     let write = crate::output_handles::store_bytes_output(
         ctx.workspace_root(),
         readers,
@@ -737,8 +737,7 @@ mod tests {
             .expect("preview next offset");
         assert!(preview_len >= 4000);
         let read = crate::output_handles::read_range(
-            dir.path(),
-            &crate::output_handles::access_scopes(&ctx),
+            &ctx,
             handle,
             Some("payload"),
             preview_len,
