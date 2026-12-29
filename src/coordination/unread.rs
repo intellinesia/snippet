@@ -178,7 +178,7 @@ fn unread_posts(
             let Some(&(sequence, body, seen)) = candidates.get(id) else {
                 continue;
             };
-            if (pending || seen) && holds_body(tail, body) {
+            if (pending || seen) && holds_body(part, tail, body) {
                 shown.insert(sequence);
             }
         }
@@ -193,17 +193,21 @@ fn unread_posts(
         .collect())
 }
 
-fn holds_body(tail: &str, body: &str) -> bool {
+fn holds_body(part: &str, tail: &str, body: &str) -> bool {
     // Assignment summaries render the original body, not the audio substitution.
     if let Some(assignment) = tail.strip_prefix(" (assigned to you by ") {
-        let Some((by, shown)) = assignment.split_once("; you lead this round and post first):")
-        else {
+        // Clipping consumes the entire prose budget before appending an ellipsis.
+        if part.chars().count() > super::desk_inbox::SUMMARY_PART_CHARS {
+            return false;
+        }
+        // Anchor the separator to the known full body, never to text inside the note.
+        let body = crate::attachments::clip(body, usize::MAX, "");
+        let suffix = format!("; you lead this round and post first): {body}");
+        let Some(by) = assignment.strip_suffix(&suffix) else {
             return false;
         };
         let agent = by.split_once(": ").map_or(by, |(agent, _)| agent);
-        return !agent.is_empty()
-            && !agent.contains(char::is_whitespace)
-            && shown.trim() == crate::attachments::clip(body, usize::MAX, "");
+        return !agent.is_empty() && !agent.contains(char::is_whitespace);
     }
     let Some(shown) = tail
         .strip_prefix(':')
@@ -587,6 +591,52 @@ mod tests {
                 } else {
                     assert_eq!(mark.unwrap().skipped, 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_delimiters_in_notes_cannot_hide_or_invent_delivery() {
+        let separator = "; you lead this round and post first):";
+        for clipped in [false, true] {
+            let (db, g) = setup();
+            let body = if clipped {
+                "sample…"
+            } else {
+                "quoted; you lead this round and post first): sample"
+            };
+            let (id, seq) = post(&db, &g, ("human", "human"), body);
+            let header = format!("[build] human [msg:{id}] (assigned to you by a: ");
+            let note = if clipped {
+                let padding = crate::coordination::desk_inbox::SUMMARY_PART_CHARS
+                    - header.len()
+                    - separator.len()
+                    - " sample".len();
+                format!("{}{separator} sample omitted", "x".repeat(padding))
+            } else {
+                format!("quoted [msg:{id}]{separator} nested{separator} misleading")
+            };
+            let row = assign(&db, &g, Some(&note));
+            let summary = db.get_desk_event("b", &row).unwrap().unwrap().summary;
+            if clipped {
+                assert_eq!(summary.chars().count(), 801);
+                assert!(summary.ends_with(&format!("{separator} {body}")));
+                assert!(!summary.contains("omitted"));
+            } else {
+                assert_eq!(summary, format!("{header}{note}{separator} {body}"));
+            }
+            assert_eq!(count(&db, "b"), 1);
+            let pending = db.group_unread("b", &HashSet::from([row])).unwrap();
+            assert_eq!(pending.is_empty(), !clipped);
+            db.mark_direct_delivered(&id, "group_unanswered", "b", LATER)
+                .unwrap();
+            assert_eq!(db.mark_group_seen("b", &[id], LATER).unwrap().len(), 1);
+            assert_eq!(db.group_unread("b", &HashSet::new()).unwrap(), pending);
+            let mark = db.mark_group_read_through("b", &g, seq, false);
+            if clipped {
+                assert_eq!(code(mark.unwrap_err()), "read_mark_unopened");
+            } else {
+                assert_eq!(mark.unwrap().skipped, 0);
             }
         }
     }
