@@ -4131,21 +4131,16 @@ impl Tool for ShareArtifactTool {
                     )],
                 ));
             }
-            let exact = match (args.request_version, artifact.versions.first()) {
-                (Some(request_version), Some(version)) => {
-                    let source = shared_from.clone().unwrap_or_else(|| session.to_string());
-                    let (id, version) = (artifact.id.clone(), version.clone());
-                    let intact = tokio::task::spawn_blocking(move || {
-                        crate::artifacts::version_intact(&source, &id, &version)
-                    })
-                    .await
-                    .map_err(|e| ToolError::msg(format!("check artifact: {e}")))?;
-                    Some(crate::coordination::loose_ends::ExactShare {
-                        request_version,
-                        intact,
-                    })
-                }
-                _ => None,
+            let source = shared_from.unwrap_or_else(|| session.to_string());
+            let intact = tokio::task::spawn_blocking(move || {
+                let version = artifact.latest()?;
+                crate::artifacts::version_intact(&source, &artifact.id, version)
+            })
+            .await
+            .map_err(|e| ToolError::msg(format!("check artifact: {e}")))?;
+            let exact = crate::coordination::loose_ends::ExactShare {
+                request_version: args.request_version,
+                intact,
             };
             let now = now_rfc3339();
             let mut attempt = 0;
@@ -7809,6 +7804,56 @@ mod tests {
             owed.share(json!({"version": 2})).await.is_err(),
             "a repeat cannot swap the delivered version"
         );
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_refresh_requires_intact_bytes_even_without_request_version() {
+        let owed = OwedFile::new().await;
+        let first = owed.share(json!({})).await.unwrap();
+        let event = first["event_id"].as_str().unwrap();
+        let closed = json!(owed.item());
+        let copy = crate::artifacts::version_dir(
+            &crate::artifacts::session_dir_name(&owed.session),
+            &owed.artifact,
+            1,
+        )
+        .unwrap()
+        .join("report.txt");
+        let card = || owed.db.event_by_id(event).unwrap().unwrap().payload;
+        std::fs::write(&copy, "changed").unwrap();
+        // Returning the existing receipt is not a new publication.
+        let receipt = owed.share(json!({})).await.unwrap();
+        assert_eq!(receipt["link_refreshed"], false);
+        assert_eq!(receipt["event_id"], event);
+        owed.db
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+                    [event],
+                )
+            })
+            .unwrap();
+        let expired = card();
+        for args in [json!({}), json!({"request_version": null})] {
+            let error = owed.share(args).await.unwrap_err();
+            assert_eq!(error["code"], "artifact_version_changed");
+            assert_eq!(card(), expired);
+            assert_eq!(json!(owed.item()), closed);
+            assert_eq!(owed.posts(), 1);
+        }
+
+        // The original request version is stale after delivery, but still valid for retry.
+        std::fs::write(&copy, "one").unwrap();
+        let repaired = owed.share(json!({})).await.unwrap();
+        assert_eq!(repaired["event_id"], event);
+        assert_eq!(repaired["replayed"], true);
+        assert_eq!(repaired["link_refreshed"], true);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &card()["artifact"]["url"]
+        ));
+        assert_eq!(json!(owed.item()), closed);
         assert_eq!(owed.posts(), 1);
     }
 

@@ -694,16 +694,20 @@ fn artifact_destination_tx(
     })
 }
 
-/// One-call delivery: the request version the caller read, and whether the
-/// stored file still matches what was presented (None when it cannot be told).
+/// Only one-call binding needs a request version, but every link refresh needs integrity.
 #[derive(Clone, Copy)]
 pub(crate) struct ExactShare {
-    pub request_version: i64,
+    pub request_version: Option<i64>,
     pub intact: Option<bool>,
 }
 
 impl ExactShare {
-    fn check(self, item: &OpenThread, wanted: &serde_json::Value) -> Result<(), StoreError> {
+    fn check_binding(
+        self,
+        request_version: i64,
+        item: &OpenThread,
+        wanted: &serde_json::Value,
+    ) -> Result<(), StoreError> {
         let refuse = |code: &str, field: &str, message: &str, next, details| {
             Err(StoreError::Refused(Box::new(
                 ActionableError::new(code, message)
@@ -716,20 +720,20 @@ impl ExactShare {
             "id": item.id, "version": item.version, "select_artifact": wanted["id"],
             "artifact_version": wanted["version"], "artifact_session": wanted["session"],
         });
-        if item.version != self.request_version {
+        if item.version != request_version {
             return refuse(
                 "artifact_request_stale",
                 "request_version",
                 &format!(
                     "The request is at version {}, not {}. Read it again before sharing.",
-                    item.version, self.request_version
+                    item.version, request_version
                 ),
                 next_action(
                     "loose.list",
                     serde_json::json!({"detail":"compact"}),
                     "check what changed on the request",
                 ),
-                serde_json::json!({"expected": self.request_version, "actual": item.version}),
+                serde_json::json!({"expected": request_version, "actual": item.version}),
             );
         }
         if let Some(bound) = item
@@ -754,16 +758,8 @@ impl ExactShare {
                 serde_json::json!({"bound": bound}),
             );
         }
-        match self.intact {
-            Some(true) => Ok(()),
-            Some(false) => refuse(
-                "artifact_version_changed",
-                "version",
-                "The stored file no longer matches what was presented as this version. Present it again and share the new version.",
-                simple_action("present_again", "a new version records the current content"),
-                serde_json::json!({"artifact": wanted}),
-            ),
-            None => refuse(
+        if self.intact.is_none() {
+            return refuse(
                 "artifact_version_unverifiable",
                 "version",
                 "This version was stored before content checks existed. Present it again and share the new version, or check it yourself, bind it with loose.update and share without request_version.",
@@ -773,8 +769,35 @@ impl ExactShare {
                     "bind this version after checking it yourself",
                 ),
                 serde_json::json!({"artifact": wanted}),
-            ),
+            );
         }
+        self.require_intact(wanted)
+    }
+
+    fn require_intact(self, wanted: &serde_json::Value) -> Result<(), StoreError> {
+        let (code, reason) = match self.intact {
+            Some(true) => return Ok(()),
+            Some(false) => (
+                "artifact_version_changed",
+                "The stored file no longer matches what was presented as this version.",
+            ),
+            None => (
+                "artifact_version_unverifiable",
+                "The stored version cannot be verified for link renewal.",
+            ),
+        };
+        Err(StoreError::Refused(Box::new(
+            ActionableError::new(
+                code,
+                format!("{reason} Present it again and share the new version."),
+            )
+            .field("version")
+            .allowed_next_actions(vec![simple_action(
+                "present_again",
+                "a new version records the current content",
+            )])
+            .details(serde_json::json!({"artifact": wanted})),
+        )))
     }
 }
 
@@ -790,7 +813,7 @@ impl Store {
         to: &str,
         body: &str,
         artifact: &serde_json::Value,
-        exact: Option<ExactShare>,
+        exact: ExactShare,
         now: &str,
         readable: impl Fn(&serde_json::Value) -> bool,
     ) -> Result<(super::types::CoordinationEvent, bool, bool), StoreError> {
@@ -819,8 +842,8 @@ impl Store {
                 return Err(invalid().into());
             }
             let identity = serde_json::json!({"session":artifact["session"], "id":artifact["id"], "version":artifact["version"]});
-            if let Some(exact) = exact.filter(|_| !replay) {
-                exact.check(&item, &identity)?;
+            if let Some(version) = exact.request_version.filter(|_| !replay) {
+                exact.check_binding(version, &item, &identity)?;
                 if item.selected_artifact.is_none() {
                     // Same transaction as the post: a failed share leaves nothing bound.
                     tx.execute(
@@ -886,6 +909,7 @@ impl Store {
                 }
                 let refreshed = !readable(&prior["url"]);
                 if refreshed {
+                    exact.require_intact(&identity)?;
                     if !readable(&artifact["url"]) {
                         return Err(rusqlite::Error::InvalidParameterName(
                             "Original file link has expired and could not be refreshed".into(),
