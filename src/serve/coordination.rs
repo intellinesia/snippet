@@ -1544,19 +1544,20 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
                 eprintln!("[coordination] no inbox for `{agent_id}`: {error}");
                 return;
             }
-            if urgent {
-                direct::deliver_by_urgency(
-                    &daemon,
-                    &target.session,
-                    envelope,
-                    &payload,
-                    from_human,
-                )
-                .await;
+            let delivered = if urgent {
+                direct::deliver_by_urgency(&daemon, &target.session, envelope, &payload, from_human)
+                    .await
             } else {
                 daemon
                     .deliver(&target.session, LoopInput::UserMessage(envelope))
-                    .await;
+                    .await
+                    .map(drop)
+            };
+            if let Err(error) = delivered {
+                eprintln!(
+                    "[coordination] room wake undeliverable to `{}`: {error}",
+                    target.session
+                );
             }
         });
     }

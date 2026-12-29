@@ -615,7 +615,8 @@ impl Tool for SteerSession {
             if waiting_approval && let Some(daemon) = crate::serve::live_daemon() {
                 daemon
                     .deliver(&session, crate::harness::LoopInput::Approve)
-                    .await;
+                    .await
+                    .map_err(ToolError::msg)?;
                 out["unblocked_pending"] = json!(true);
             } else {
                 crate::harness::grant_next_shell(&session);

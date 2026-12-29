@@ -108,7 +108,7 @@ pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
             .iter()
             .any(|queued| queued.id == item.id)
     {
-        state.queued_inputs.push(QueuedInput { id: item.id, text });
+        state.queued_inputs.push(QueuedInput { text, ..item });
     }
 }
 

@@ -29,7 +29,12 @@ pub async fn tick_loop(daemon: Shared) {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let due = recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default();
+        // Jobs stay due until they are fired, so a restart seal only postpones them.
+        let due = if daemon.daemon_draining() {
+            Vec::new()
+        } else {
+            recurring::due_jobs(&daemon.recurring_root, now).unwrap_or_default()
+        };
         let mut started = HashSet::new();
         for job in due {
             if let Some(wake) = &job.wake
@@ -46,6 +51,10 @@ pub async fn tick_loop(daemon: Shared) {
             if let Some(wake) = &job.wake
                 && let Err(error) = open_owner(&daemon, wake).await
             {
+                // An error disables a one-shot wake; a seal only means later.
+                if daemon.daemon_draining() {
+                    break;
+                }
                 let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
                 continue;
             }
@@ -76,9 +85,22 @@ pub async fn tick_loop(daemon: Shared) {
                         .attr("title", format!("Scheduled: {}", job.title.trim()))
                         .child("body", text)
                         .render();
-                    daemon
+                    if let Err(error) = daemon
                         .deliver(&job.session_id, LoopInput::UserMessage(payload))
-                        .await;
+                        .await
+                    {
+                        if let Ok(store) = recurring::store_at(&daemon.recurring_root) {
+                            let _ = store.settle_recurring_attempt(
+                                run_id,
+                                &job.session_id,
+                                "failed",
+                                Some(&error),
+                                now as i64,
+                            );
+                        }
+                        let _ = recurring::mark_error(&daemon.recurring_root, &job.id, &error);
+                        continue;
+                    }
                     let _ = recurring::mark_fired(&daemon.recurring_root, &job.id, now);
                     started.insert(job.session_id.clone());
                     tokio::spawn(watch_run(daemon.clone(), job, run_id));
@@ -375,8 +397,9 @@ async fn report_wake(
             if super::lead::open_lead(daemon, None).await.is_ok() {
                 daemon
                     .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
-                    .await;
-                Ok("lead".into())
+                    .await
+                    .map(|_| "lead".into())
+                    .map_err(|error| format!("lead: {error}"))
             } else {
                 Err("lead: unavailable".into())
             }
@@ -540,8 +563,9 @@ async fn report_run_to_lead(
     }
     daemon
         .deliver_wake(crate::lead::SESSION_ID, LoopInput::UserMessage(text))
-        .await;
-    Ok("lead".into())
+        .await
+        .map(|_| "lead".into())
+        .map_err(|error| format!("lead: {error}"))
 }
 
 #[cfg(test)]

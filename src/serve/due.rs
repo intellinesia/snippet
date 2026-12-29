@@ -46,7 +46,7 @@ pub(crate) async fn due_loop(d: Shared) {
         if sweeps % 2 == 0 {
             stall::sweep(&d.store, at, stall::probe_session);
             for (session, notice) in stall::owed_sweep(&d.store, at) {
-                d.deliver(&session, crate::harness::LoopInput::UserMessage(notice))
+                d.deliver_or_log(&session, crate::harness::LoopInput::UserMessage(notice))
                     .await;
             }
         }
@@ -60,10 +60,14 @@ async fn alert_lead(d: &Shared, body: &str) {
         .child("instructions", "Free space is running out. Route cleanup to a desk (stale worktrees, cargo target dirs) or tell the user.")
         .render();
     if super::lead::open_lead(d, None).await.is_ok() {
-        d.deliver_wake(
-            crate::lead::SESSION_ID,
-            crate::harness::LoopInput::UserMessage(text),
-        )
-        .await;
+        let sent = d
+            .deliver_wake(
+                crate::lead::SESSION_ID,
+                crate::harness::LoopInput::UserMessage(text),
+            )
+            .await;
+        if let Err(error) = sent {
+            eprintln!("[disk] alert did not reach Lead: {error}");
+        }
     }
 }

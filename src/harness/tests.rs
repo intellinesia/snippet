@@ -29,6 +29,7 @@ async fn resume_disarms_the_old_approval_without_dequeueing_a_self_wake() {
     state.queued_inputs.push(QueuedInput {
         id: "wake:test".into(),
         text: "<wake wake_id=\"test\"/>".into(),
+        source: None,
     });
     let mut question_state = state.clone();
     question_state.why = Some(StatusWhy::Question);
@@ -839,6 +840,7 @@ mod steer_and_interrupt_tests {
                     .attr("wake_id", &f.id)
                     .child("wake_note", note)
                     .render(),
+                source: None,
             }
         };
         let cancelled = stage("must not run");
@@ -1007,6 +1009,7 @@ mod steer_and_interrupt_tests {
         let item = QueuedInput {
             id: format!("checklist:{}", event.event_id),
             text: envelope.clone(),
+            source: None,
         };
         // A redelivery selected before the first durable receipt must not create
         // another turn or allow a worker to miss the changed scope mid-run.

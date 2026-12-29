@@ -31,16 +31,6 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), rusqlite::Err
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct HeldDecisionSource {
-    pub(crate) by: String,
-    pub(crate) via: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) human_direction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) request_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct HeldTaskGuard {
     pub(crate) task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +48,7 @@ pub(crate) struct HeldTaskGuard {
 pub(crate) struct HeldInput {
     pub(crate) input: LoopInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) source: Option<HeldDecisionSource>,
+    pub(crate) source: Option<crate::harness::DecisionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) guard: Option<HeldTaskGuard>,
 }
@@ -245,7 +235,10 @@ impl Store {
                 entry.get("id").and_then(serde_json::Value::as_str) == Some(item.id.as_str())
             });
             if !already {
-                queued.push(serde_json::json!({"id": item.id.clone(), "text": item.text.clone()}));
+                queued.push(
+                    serde_json::to_value(item)
+                        .map_err(|error| StoreError::ScalarEncode(error.to_string()))?,
+                );
             }
             let updated_scalar = serde_json::to_string(&value)
                 .map_err(|error| StoreError::ScalarEncode(error.to_string()))?;

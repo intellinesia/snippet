@@ -11,16 +11,6 @@ impl CodingHarness {
         }
     }
 
-    pub(super) async fn accept_user_message(
-        &self,
-        state: &mut HarnessState,
-        vars: &mut LoopVars,
-        text: String,
-    ) {
-        self.accept_user_message_with_source(state, vars, text, None)
-            .await;
-    }
-
     pub(super) async fn accept_user_message_with_source(
         &self,
         state: &mut HarnessState,

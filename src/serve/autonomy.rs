@@ -74,7 +74,7 @@ fn spawn_quick_wake(daemon: Shared, w: crate::ambient::QuickWake) {
             w.seconds,
             super::ambient_watch::escape(&w.note)
         );
-        deliver_to_lead(&daemon, envelope).await;
+        let _ = deliver_to_lead(&daemon, envelope).await;
     });
 }
 
@@ -82,16 +82,32 @@ pub async fn autonomy_loop(daemon: Shared) {
     let mut last_round = std::time::Instant::now();
     loop {
         tokio::time::sleep(TICK).await;
+        // Everything below takes work off a queue; leave it there through a restart seal.
+        if daemon.daemon_draining() {
+            continue;
+        }
         for w in crate::ambient::take_quick_wakes() {
             spawn_quick_wake(daemon.clone(), w);
         }
         for queued in mission_autonomy::take_answers() {
-            daemon
-                .deliver(
-                    &queued.session_id,
-                    LoopInput::Answer(queued.answer).with_source(queued.by, "agent"),
-                )
-                .await;
+            let input =
+                LoopInput::Answer(queued.answer.clone()).with_source(queued.by.clone(), "agent");
+            if let Err(error) = daemon.deliver(&queued.session_id, input).await {
+                eprintln!("[autonomy] answer for `{}`: {error}", queued.session_id);
+                let still_asked = daemon
+                    .store
+                    .get_session_row(&queued.session_id)
+                    .is_ok_and(|row| row.is_some_and(|row| row.status == "waiting_for_input"));
+                if still_asked
+                    && let Err(error) = mission_autonomy::queue_answer(
+                        &queued.session_id,
+                        &queued.answer,
+                        &queued.by,
+                    )
+                {
+                    eprintln!("[autonomy] could not requeue the answer: {error}");
+                }
+            }
         }
         if last_round.elapsed() < ROUND_EVERY {
             continue;
@@ -150,7 +166,9 @@ pub async fn autonomy_loop(daemon: Shared) {
             }
         });
         eprintln!("[autonomy] round fired");
-        deliver_to_lead(&daemon, envelope).await;
+        if deliver_to_lead(&daemon, envelope).await.is_err() {
+            let _ = mission_autonomy::update(|s| s.followups.extend(due));
+        }
     }
 }
 
@@ -226,24 +244,29 @@ pub(super) fn resume_after_barge_in(daemon: Shared) {
     super::attention::arm_resume(&daemon, crate::ambient::run_generation(), true);
 }
 
-pub(super) async fn deliver_to_lead(daemon: &Shared, text: String) {
+/// Failures are logged here; the result is for callers that record the delivery.
+pub(super) async fn deliver_to_lead(daemon: &Shared, text: String) -> Result<(), ()> {
     note_input();
     super::attention::delivered(crate::ambient::run_generation());
-    if let Err(error) = super::lead::open_lead(daemon, None).await {
-        eprintln!("[autonomy] could not open Lead: {error}");
-        return;
-    }
-    daemon
-        .deliver_wake(SESSION_ID, LoopInput::UserMessage(text))
-        .await;
+    let sent = match super::lead::open_lead(daemon, None).await {
+        // A seal refuses to start Lead, but still holds a message for it.
+        Err(error) if !daemon.daemon_draining() => Err(error),
+        _ => daemon
+            .deliver_wake(SESSION_ID, LoopInput::UserMessage(text))
+            .await
+            .map(drop),
+    };
+    sent.map_err(|error| eprintln!("[autonomy] message did not reach Lead: {error}"))
 }
 
 pub(super) async fn interrupt_lead(daemon: &Shared) -> bool {
     if !lead_busy() {
         return false;
     }
-    daemon.deliver(SESSION_ID, LoopInput::Interrupt).await;
-    true
+    daemon
+        .deliver(SESSION_ID, LoopInput::Interrupt)
+        .await
+        .is_ok()
 }
 
 pub(super) fn lead_busy() -> bool {

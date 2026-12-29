@@ -123,6 +123,10 @@ pub(super) enum ReviewDue {
 /// and user verdicts on their clock, and hand tasks whose reviewer went quiet
 /// to Lead.
 pub(super) async fn drive_reviews(d: &Shared) {
+    // Every step here records that it told someone, so wait out a restart seal.
+    if d.daemon_draining() {
+        return;
+    }
     let Ok(tasks) = d.store.list_tasks(None, Some(&TaskStatus::InReview)) else {
         return;
     };
@@ -216,8 +220,8 @@ async fn review_due(
             ) {
                 return;
             }
-        } else {
-            super::autonomy::deliver_to_lead(d, envelope).await;
+        } else if super::autonomy::deliver_to_lead(d, envelope).await.is_err() {
+            return;
         }
         let _ = d.store.modify_task_state(&task.id, &stamp, |s| {
             if s.review_started_at == state.review_started_at
@@ -236,9 +240,6 @@ async fn review_due(
     match action {
         ReviewDue::Nudge => {
             let nudges = state.review_nudges + 1;
-            let _ = d
-                .store
-                .modify_task_state(&task.id, &stamp, |s| s.review_nudges = nudges);
             let tool = if desk_owned {
                 "task.review"
             } else {
@@ -259,9 +260,12 @@ async fn review_due(
                     &envelope,
                     &format!("review-due:{}:{nudges}", task.id),
                 );
-            } else {
-                super::autonomy::deliver_to_lead(d, envelope).await;
+            } else if super::autonomy::deliver_to_lead(d, envelope).await.is_err() {
+                return;
             }
+            let _ = d
+                .store
+                .modify_task_state(&task.id, &stamp, |s| s.review_nudges = nudges);
         }
         ReviewDue::Escalate if desk_owned => {
             let _ = d
@@ -349,9 +353,6 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
         crate::members::seat_holder(&d.store, task);
         match crate::members::seat(&d.store, task, &member.agent_id, now) {
             Ok(session) => {
-                let _ = d
-                    .store
-                    .modify_task_state(&task.id, now, |s| s.review_started_at = now.to_string());
                 let brief = review_brief(task, state, &workspace, true);
                 let envelope = crate::envelope::Envelope::new("review_request")
                     .attr("task_id", &task.id)
@@ -359,7 +360,8 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
                     .child("note", "You are the reviewer seated on this task, in your own conversation. Only your approval finishes the work. The worker is reachable in the room with message.task (`to`).")
                     .child("brief", &brief)
                     .render();
-                d.deliver(&session, LoopInput::UserMessage(envelope)).await;
+                let sent = d.deliver(&session, LoopInput::UserMessage(envelope)).await;
+                review_started(d, task, now, sent);
             }
             Err(error) => crate::review_tools::escalate(
                 &d.store,
@@ -391,11 +393,34 @@ async fn start_review(d: &Daemon, task: &Task, state: &TaskState, now: &str) {
         profile,
         paths: Vec::new(),
     };
-    let _ = d
-        .store
-        .modify_task_state(&task.id, now, |s| s.review_started_at = now.to_string());
-    d.deliver(&task.session_id, LoopInput::SpawnLane(spec))
+    let sent = d
+        .deliver(&task.session_id, LoopInput::SpawnLane(spec))
         .await;
+    review_started(d, task, now, sent);
+}
+
+/// Start the review clock only for a reviewer that was reached. A request
+/// refused by a restart seal stays unstarted, so the next sweep sends it again.
+fn review_started(
+    d: &Daemon,
+    task: &Task,
+    now: &str,
+    sent: Result<super::DeliveryOutcome, String>,
+) {
+    match sent {
+        Ok(_) => {
+            let _ = d
+                .store
+                .modify_task_state(&task.id, now, |s| s.review_started_at = now.to_string());
+        }
+        Err(_) if d.daemon_draining() => {}
+        Err(error) => crate::review_tools::escalate(
+            &d.store,
+            &task.id,
+            &format!("no reviewer could start: {error}; check the work and tasks.review yourself"),
+            now,
+        ),
+    }
 }
 
 #[cfg(test)]

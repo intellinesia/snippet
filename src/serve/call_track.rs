@@ -1080,7 +1080,9 @@ async fn deliver_ended(
         }
     };
     let msg = ended_message(id, device, started_at, ended_at, lines, path.as_deref());
-    super::autonomy::deliver_to_lead(d, msg).await;
+    if super::autonomy::deliver_to_lead(d, msg).await.is_err() {
+        return;
+    }
     set_row_state(d, id, "summarised");
     crate::session::emit_device_event(state_event(id, "summarised"));
 }

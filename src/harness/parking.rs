@@ -1,19 +1,45 @@
 use super::LoopInput;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
+/// One closing of admission. It always has a deadline, so no owner can leave the
+/// daemon shut: committing only moves the deadline and blocks an outside release.
 #[derive(Debug)]
 pub(crate) struct Seal {
-    pub deadline: chrono::DateTime<chrono::Utc>,
-    pub committed: AtomicBool,
-    pub released: AtomicBool,
+    deadline_ms: AtomicI64,
+    committed: AtomicBool,
+    released: AtomicBool,
 }
 impl Seal {
+    pub fn new(window: std::time::Duration) -> Self {
+        Self {
+            deadline_ms: AtomicI64::new(Self::after(window)),
+            committed: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        }
+    }
+    fn after(window: std::time::Duration) -> i64 {
+        chrono::Utc::now().timestamp_millis() + window.as_millis() as i64
+    }
+    pub fn deadline(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_millis(self.deadline_ms.load(Ordering::Acquire))
+            .unwrap_or_default()
+    }
     pub fn active(&self) -> bool {
+        !self.released.load(Ordering::Acquire) && chrono::Utc::now() < self.deadline()
+    }
+    pub fn committed(&self) -> bool {
         self.committed.load(Ordering::Acquire)
-            || (!self.released.load(Ordering::Acquire) && chrono::Utc::now() < self.deadline)
+    }
+    pub fn commit(&self, exit_within: std::time::Duration) {
+        self.deadline_ms
+            .store(Self::after(exit_within), Ordering::Release);
+        self.committed.store(true, Ordering::Release);
+    }
+    pub fn release(&self) {
+        self.released.store(true, Ordering::Release);
     }
 }
 
@@ -55,11 +81,6 @@ impl Parking {
             receiver.seal = Arc::downgrade(seal);
         }
         true
-    }
-    pub fn unseal(&self) {
-        if let Ok(mut r) = self.0.lock() {
-            r.seal = Weak::new();
-        }
     }
     pub async fn wake(&self) {
         loop {

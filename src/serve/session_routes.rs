@@ -621,10 +621,12 @@ pub(crate) async fn interrupt_existing_session(
     if !live || !working {
         return serde_json::json!({"stopped": false, "status": status, "note": "the session isn't running"});
     }
-    d.deliver(session, LoopInput::Interrupt).await;
+    if let Err(error) = d.deliver(session, LoopInput::Interrupt).await {
+        return serde_json::json!({"stopped": false, "status": status, "note": error});
+    }
     if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         let (step, reasoning) = stop_decision(actor_kind, actor_id, reason);
-        d.deliver(
+        d.deliver_or_log(
             session,
             LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
         )
@@ -669,12 +671,17 @@ pub(crate) async fn rename_session(
         return api_error(StatusCode::NOT_FOUND, "no such session");
     };
     {
-        let sessions = d.sessions.lock().await;
+        let sessions = d.unsealed_sessions().await;
         if let Some(s) = sessions.get(&req.session)
             && !s.join.is_finished()
         {
-            let _ = s.input_tx.send(LoopInput::SetTitle(req.title.clone()));
-            return Json(serde_json::json!({"renamed": true})).into_response();
+            return match s
+                .parking
+                .send(&s.input_tx, LoopInput::SetTitle(req.title.clone()))
+            {
+                Ok(()) => Json(serde_json::json!({"renamed": true})).into_response(),
+                Err(error) => api_error(StatusCode::CONFLICT, error),
+            };
         }
     }
     match crate::session::set_session_title(&sp, &req.title) {
@@ -697,7 +704,9 @@ pub(crate) async fn compact_session(
     if state_path_for_id(&req.session).is_none() {
         return api_error(StatusCode::NOT_FOUND, "no such session");
     }
-    d.deliver(&req.session, LoopInput::Compact).await;
+    if let Err(error) = d.deliver(&req.session, LoopInput::Compact).await {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, error);
+    }
     Json(serde_json::json!({"compact": "queued"})).into_response()
 }
 
@@ -724,14 +733,13 @@ pub(crate) async fn wait_session(State(d): State<Shared>, Json(req): Json<WaitRe
     if chrono::DateTime::parse_from_rfc3339(&req.until).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "until must be RFC3339");
     }
-    d.deliver(
-        &req.session,
-        LoopInput::Wait {
-            on: req.on.trim().to_string(),
-            until: req.until,
-        },
-    )
-    .await;
+    let wait = LoopInput::Wait {
+        on: req.on.trim().to_string(),
+        until: req.until,
+    };
+    if let Err(error) = d.deliver(&req.session, wait).await {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, error);
+    }
     Json(serde_json::json!({"waiting": true})).into_response()
 }
 
@@ -1086,10 +1094,13 @@ mod wire_surface_tests {
     #[tokio::test]
     async fn drain_blocks_rewind_before_lookup_and_tracks_detached_restore() {
         let d = Arc::new(crate::serve::tests::test_daemon());
+        let advance = || d.advance_drain(Some("test".into()), "test", "deploy", 60);
         let restore = RestoreGuard::new(&d);
-        d.begin_daemon_drain(None, "test", "deploy", 60)
-            .await
-            .unwrap();
+        advance().await.unwrap();
+        assert!(!d.daemon_draining());
+        drop(restore);
+        advance().await.unwrap();
+        assert_eq!(drain_status_json(&d).await["safe_to_restart"], true);
         let resp = rewind_session(
             State(d.clone()),
             Json(RewindReq {
@@ -1099,9 +1110,6 @@ mod wire_surface_tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(drain_status_json(&d).await["safe_to_restart"], false);
-        drop(restore);
-        assert_eq!(drain_status_json(&d).await["safe_to_restart"], true);
     }
 
     #[test]

@@ -383,6 +383,9 @@ pub struct HumanWait {
 pub struct QueuedInput {
     pub id: String,
     pub text: String,
+    /// Who sent it, kept only for a message a restart drain turned into a queue entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DecisionSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -719,12 +722,14 @@ pub(crate) fn pending_approval_index(events: &[HarnessEvent]) -> Option<usize> {
 }
 
 /// Who resolved an approval or question, and from which surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionSource {
     pub by: String,
     pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) human_direction: Option<String>,
     /// The approval this decision was made for; `None` answers whichever is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_id: Option<String>,
 }
 

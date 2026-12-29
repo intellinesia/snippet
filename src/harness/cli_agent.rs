@@ -4130,10 +4130,15 @@ impl CodingHarness {
             {
                 let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
-                    let text = item.text;
+                    let QueuedInput { text, source, .. } = item;
                     if i == 0 {
-                        self.accept_user_message(&mut state, &mut vars, text.clone())
-                            .await;
+                        self.accept_user_message_with_source(
+                            &mut state,
+                            &mut vars,
+                            text.clone(),
+                            source,
+                        )
+                        .await;
                         let message = match state.messages.last() {
                             Some(HarnessMessage::User { content, .. }) => content.clone(),
                             _ => text,
@@ -4141,7 +4146,10 @@ impl CodingHarness {
                         outbox.push(message);
                     } else {
                         let steered = super::steer_message(&text);
-                        state.messages.push(HarnessMessage::user(steered.clone()));
+                        state.messages.push(HarnessMessage::directed_user(
+                            steered.clone(),
+                            source.and_then(|source| source.human_direction),
+                        ));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();

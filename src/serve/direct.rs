@@ -1378,8 +1378,7 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 user_waiting,
                 direction,
             )
-            .await;
-            Ok::<(), String>(())
+            .await
         }
         .await;
         if let Err(error) = &delivered {
@@ -1434,10 +1433,18 @@ pub(crate) async fn restart_continuation(d: Shared) {
                         continue;
                     }
                 }
-                if d.ensure_live(&session_id).await.is_some() {
-                    d.deliver(&session_id, LoopInput::UserMessage(resume_envelope.clone()))
-                        .await;
-                    resumed.insert(session_id);
+                if d.ensure_live(&session_id).await.is_none() {
+                    continue;
+                }
+                // Left out of `resumed` on failure, so its desk hears it was interrupted.
+                match d
+                    .deliver(&session_id, LoopInput::UserMessage(resume_envelope.clone()))
+                    .await
+                {
+                    Ok(_) => {
+                        resumed.insert(session_id);
+                    }
+                    Err(error) => eprintln!("[restart] `{session_id}` not resumed: {error}"),
                 }
             }
         }
@@ -2164,12 +2171,17 @@ pub(super) fn session_busy(d: &Shared, session_id: &str) -> bool {
 
 /// Hand an envelope to a session now: a steer when it is mid-run, so it can
 /// change course or stop, otherwise a fresh turn.
-pub(super) async fn deliver_steer(d: &Shared, session_id: &str, envelope: String) {
+pub(super) async fn deliver_steer(
+    d: &Shared,
+    session_id: &str,
+    envelope: String,
+) -> Result<(), String> {
     if !session_busy(d, session_id) {
         crate::session::wake_settled(session_id);
     }
     d.deliver(session_id, LoopInput::UserMessage(envelope))
-        .await;
+        .await
+        .map(drop)
 }
 
 pub(super) async fn deliver_by_urgency(
@@ -2178,12 +2190,11 @@ pub(super) async fn deliver_by_urgency(
     envelope: String,
     payload: &serde_json::Value,
     from_human: bool,
-) {
+) -> Result<(), String> {
     let direction = from_human
         .then(|| payload.get("body")?.as_str().map(str::to_owned))
         .flatten();
-    deliver_by_urgency_with_direction(d, session_id, envelope, payload, from_human, direction)
-        .await;
+    deliver_by_urgency_with_direction(d, session_id, envelope, payload, from_human, direction).await
 }
 
 pub(super) async fn deliver_by_urgency_with_direction(
@@ -2193,7 +2204,7 @@ pub(super) async fn deliver_by_urgency_with_direction(
     payload: &serde_json::Value,
     from_human: bool,
     direction: Option<String>,
-) {
+) -> Result<(), String> {
     let is_reaction = payload.get("reaction").is_some_and(|v| !v.is_null())
         || payload.get("kind").and_then(|v| v.as_str()) == Some("reaction");
     let from_human = from_human && !is_reaction;
@@ -2212,37 +2223,39 @@ pub(super) async fn deliver_by_urgency_with_direction(
             let item = crate::harness::QueuedInput {
                 id: uuid::Uuid::new_v4().to_string(),
                 text: envelope,
+                source: None,
             };
-            d.deliver(session_id, LoopInput::Queue(item)).await;
+            d.deliver(session_id, LoopInput::Queue(item)).await?;
         }
-        return;
+        return Ok(());
     }
     match crate::coordination::typed::urgency_of(payload) {
         crate::coordination::typed::Urgency::Urgent => {
             if busy {
-                d.deliver(session_id, LoopInput::Interrupt).await;
+                d.deliver(session_id, LoopInput::Interrupt).await?;
             }
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
         crate::coordination::typed::Urgency::Normal if busy && from_human => {
             if is_stop_command(&body_of(payload, &envelope)) {
                 let envelope = prefix_envelope_note(envelope, STOP_NOTE_PREFIX);
-                d.deliver(session_id, LoopInput::Interrupt).await;
-                d.deliver(session_id, input(envelope)).await;
+                d.deliver(session_id, LoopInput::Interrupt).await?;
+                d.deliver(session_id, input(envelope)).await?;
             } else {
                 let envelope = prefix_envelope_note(envelope, STEER_NOTE_PREFIX);
-                d.deliver(session_id, input(envelope)).await;
+                d.deliver(session_id, input(envelope)).await?;
             }
         }
         crate::coordination::typed::Urgency::Normal if busy => {
             let envelope = prefix_envelope_note(envelope, COLLEAGUE_STEER_NOTE_PREFIX);
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
         crate::coordination::typed::Urgency::Normal => {
             crate::session::wake_settled(session_id);
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
     }
+    Ok(())
 }
 
 async fn deliver_direct(
@@ -2311,6 +2324,7 @@ async fn deliver_direct(
                 let input = LoopInput::Queue(crate::harness::QueuedInput {
                     id: format!("checklist:{}", event.event_id),
                     text,
+                    source: None,
                 });
                 d.deliver_guarded(
                     &session_id,
@@ -2361,8 +2375,7 @@ async fn deliver_direct(
             {
                 return Ok(());
             }
-            deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
-            return Ok(());
+            return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
         }
         if event
             .payload
@@ -2397,7 +2410,7 @@ async fn deliver_direct(
                         .and_then(|v| v.as_str())
                         .is_some_and(|s| s.trim().starts_with("direct:agent:")),
             )
-            .await;
+            .await?;
             return Ok(());
         }
         let ask = asked_from_session(d, event, &session_id);
@@ -2444,7 +2457,7 @@ async fn deliver_direct(
                     LoopInput::UserMessage(envelope).with_source(source_by, source_via)
                 },
             )
-            .await;
+            .await?;
             return Ok(());
         }
         // By the session it came from, not the actor's name: agent `snippet`
@@ -2484,7 +2497,7 @@ async fn deliver_direct(
                 &event.payload,
                 event.actor_kind == "human",
             )
-            .await;
+            .await?;
             return Ok(());
         }
         if crate::session::is_lane_session_id(&session_id)
@@ -2550,8 +2563,7 @@ async fn deliver_direct(
     if event.payload.get("reaction").is_some() {
         let envelope = direct_message_envelope(event, &[]);
         drop(tx);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
-        return Ok(());
+        return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
     }
     // Exclude the message being delivered: the envelope carries it as `body`.
     let history = prior_dm_history(&d.store, event);
@@ -2565,14 +2577,13 @@ async fn deliver_direct(
     // wait behind it, as an agent's reply already does.
     if event.actor_kind == "human" {
         let envelope = desk_open_tasks_envelope(&d.store, agent_id, envelope);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, true).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, true).await
     } else if is_task_offer(&event.payload) {
         let envelope = desk_open_tasks_envelope(&d.store, agent_id, envelope);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await
     } else {
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await
     }
-    Ok(())
 }
 
 fn prior_dm_history(
@@ -3478,12 +3489,19 @@ pub(super) async fn direct_answer(
     let _ = d
         .store
         .set_session_user_seen(session, crate::session::now_unix_secs());
-    d.deliver(
-        session,
-        LoopInput::Answer(req.text.trim().to_string())
-            .with_human_direction("desk", req.text.trim().to_string()),
-    )
-    .await;
+    if let Err(error) = d
+        .deliver(
+            session,
+            LoopInput::Answer(req.text.trim().to_string())
+                .with_human_direction("desk", req.text.trim().to_string()),
+        )
+        .await
+    {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the answer was not delivered: {error}"),
+        );
+    }
     match record_question_answer(
         &d.store,
         session,
@@ -5583,14 +5601,14 @@ mod tests {
             &reaction_ev.payload,
             true,
         )
-        .await;
+        .await.unwrap();
         assert!(
             idle_rx.try_recv().is_err(),
             "reaction must not wake an idle session"
         );
 
         let mut busy_rx = fake_busy_session(&d, "busy-react").await;
-        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true).await.unwrap();
         assert!(
             matches!(busy_rx.try_recv(), Ok(LoopInput::Queue(_))),
             "reaction to busy session still queues"
@@ -5727,7 +5745,7 @@ mod tests {
 
         let human_ev = event(1, "local", "use sqlite instead", "agent:a");
         let human_env = direct_message_envelope(&human_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await.unwrap();
         let (input, source) = rx
             .try_recv()
             .expect("human normal message delivered")
@@ -5752,7 +5770,7 @@ mod tests {
         let mut agent_ev = event(2, "peer", "status update", "agent:a");
         agent_ev.actor_kind = "agent".into();
         let agent_env = direct_message_envelope(&agent_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false).await;
+        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false).await.unwrap();
         match rx.try_recv().expect("agent normal message steers") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<body>status update</body>"), "{text}");
@@ -5767,7 +5785,7 @@ mod tests {
 
         let design = event(3, "local", "Stop button color looks wrong", "agent:a");
         let env = direct_message_envelope(&design, &[]);
-        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await.unwrap();
         let (input, _) = rx.try_recv().expect("ordinary steer").unwrap_source();
         assert!(
             matches!(input, LoopInput::UserMessage(text) if text.contains("Stop button color looks wrong") && text.contains("steer:"))
@@ -5779,7 +5797,7 @@ mod tests {
 
         let stop_ev = event(4, "local", "stop now", "agent:a");
         let stop_env = direct_message_envelope(&stop_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await.unwrap();
         assert!(matches!(
             rx.try_recv().expect("interrupt first"),
             LoopInput::Interrupt

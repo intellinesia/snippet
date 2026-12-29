@@ -1507,6 +1507,17 @@ impl Store {
         })
     }
 
+    /// Give back a claimed nonce whose request was not accepted, so a resend works.
+    pub fn release_request_nonce(&self, session_id: &str, nonce: &str) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM request_nonces WHERE session_id = ?1 AND nonce = ?2",
+                params![session_id, nonce],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Append events to the log, continuing from the current maximum ordinal.
     pub fn append_conversation_events(
         &self,

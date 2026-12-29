@@ -211,8 +211,8 @@ pub(crate) struct Daemon {
     /// for every connected client; the harness later persists the real removal.
     queue_hidden: std::sync::Mutex<HashMap<String, Vec<String>>>,
     queue_revision: AtomicU64,
-    /// Deploy/restart admission lease. Acquisition is serialized with
-    /// `sessions` so no work can slip between the drain check and the lease.
+    /// Deploy/restart admission lease. Sealing is serialized with `sessions` so
+    /// no work can slip between the idle scan and the closed door.
     drain: DrainControl,
     lead_root: PathBuf,
     store: crate::store::Store,
@@ -238,7 +238,7 @@ type Shared = Arc<Daemon>;
 
 // A stale task brief is acknowledged; a delivery failure must stay retryable.
 #[derive(Debug, PartialEq, Eq)]
-enum DeliveryOutcome {
+pub(crate) enum DeliveryOutcome {
     Delivered,
     /// Accepted durably while the daemon drains for restart; the drain-start
     /// flusher owns exactly one later delivery attempt.
@@ -299,35 +299,6 @@ pub(crate) fn wakes_settled(input: &LoopInput) -> bool {
 }
 
 impl Daemon {
-    /// Acquire the daemon-wide drain lease while holding the session-admission
-    /// mutex. Callers that check the lease under the same mutex cannot race the
-    /// lease's creation; this ordering is the core final-check race fix.
-    pub(crate) async fn begin_daemon_drain(
-        &self,
-        lease_id: Option<String>,
-        owner: &str,
-        reason: &str,
-        timeout_secs: u64,
-    ) -> Result<DrainLease, String> {
-        let _admission = self.sessions.lock().await;
-        match self.drain.begin(lease_id, owner, reason, timeout_secs)? {
-            DrainBegin::Acquired(lease) => Ok(lease),
-            DrainBegin::Busy(lease) => Err(format!(
-                "drain lease `{}` is already active for `{}`",
-                lease.id, lease.owner
-            )),
-        }
-    }
-
-    pub(crate) async fn release_daemon_drain(&self, lease_id: &str) -> bool {
-        let _admission = self.sessions.lock().await;
-        self.drain.release(lease_id).unwrap_or(false)
-    }
-
-    pub(crate) fn daemon_draining(&self) -> bool {
-        self.drain.admission_closed()
-    }
-
     fn authed(&self, token: &Option<String>) -> bool {
         token
             .as_deref()
@@ -362,6 +333,16 @@ impl Daemon {
         }
         map.insert(key, std::time::Instant::now());
         true
+    }
+
+    fn forget_nonce(&self, session_id: &str, nonce: &str) {
+        self.seen_nonces
+            .lock()
+            .unwrap()
+            .remove(&format!("{session_id}:{nonce}"));
+        if let Err(error) = self.store.release_request_nonce(session_id, nonce) {
+            eprintln!("[nonce] `{session_id}` cannot resend a refused input: {error}");
+        }
     }
 
     /// Re-read the on-disk config so provider profiles added or removed out-of-band
@@ -836,14 +817,14 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            d.deliver(&id, LoopInput::UserMessage(steer)).await;
+            d.deliver_or_log(&id, LoopInput::UserMessage(steer)).await;
             for _ in 0..GRACE_POLLS {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if !running(&d, &id) {
                     return;
                 }
             }
-            d.deliver(&id, LoopInput::Interrupt).await;
+            d.deliver_or_log(&id, LoopInput::Interrupt).await;
         });
     }
 
@@ -1124,10 +1105,10 @@ impl Daemon {
     /// before the input reaches the harness, so every model/provider receives the
     /// same transcript plus the original attachment reference.
     pub(crate) async fn broadcast_mode(&self, mode: crate::harness::ApprovalMode) {
-        let sessions = self.sessions.lock().await;
+        let sessions = self.unsealed_sessions().await;
         for s in sessions.values() {
             if !s.join.is_finished() {
-                let _ = s.input_tx.send(LoopInput::SetMode(mode));
+                let _ = s.parking.send(&s.input_tx, LoopInput::SetMode(mode));
             }
         }
     }
@@ -1143,19 +1124,36 @@ impl Daemon {
 
     /// A wake with nobody there to choose: the session's resume mode decides
     /// whether a lapsed cache continues lean first.
-    pub(crate) async fn deliver_wake(&self, id: &str, input: LoopInput) {
+    pub(crate) async fn deliver_wake(
+        &self,
+        id: &str,
+        input: LoopInput,
+    ) -> Result<DeliveryOutcome, String> {
         let lean = match input.inner() {
             LoopInput::UserMessage(text) => !skip_lean_for_voice(text) && resume_lean(id, false),
             _ => false,
         };
-        if lean {
-            Box::pin(self.deliver(id, LoopInput::ContinueLean)).await;
+        if lean && let Err(error) = Box::pin(self.deliver(id, LoopInput::ContinueLean)).await {
+            eprintln!("[deliver] `{id}` wakes without lean context: {error}");
         }
-        Box::pin(self.deliver(id, input)).await;
+        Box::pin(self.deliver(id, input)).await
     }
 
-    pub(crate) async fn deliver(&self, id: &str, input: LoopInput) {
-        let _ = self.deliver_guarded(id, input, None).await;
+    /// `Ok` means the input reached the session or is held durably for it; on
+    /// `Err` nothing was accepted, so a caller must not record it as sent.
+    pub(crate) async fn deliver(
+        &self,
+        id: &str,
+        input: LoopInput,
+    ) -> Result<DeliveryOutcome, String> {
+        self.deliver_guarded(id, input, None).await
+    }
+
+    /// `deliver` for a caller with nobody to tell and nothing to retry.
+    pub(crate) async fn deliver_or_log(&self, id: &str, input: LoopInput) {
+        if let Err(error) = self.deliver(id, input).await {
+            eprintln!("[deliver] `{id}` did not take an input: {error}");
+        }
     }
 
     fn task_delivery_current(
@@ -1208,7 +1206,15 @@ impl Daemon {
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
     ) -> Result<DeliveryOutcome, String> {
-        self.deliver_guarded_inner(id, input, guard, false).await
+        let hide = match input.inner() {
+            LoopInput::Unqueue(queued) | LoopInput::SteerQueued(queued) => Some(queued.clone()),
+            _ => None,
+        };
+        let outcome = self.deliver_guarded_inner(id, input, guard, false).await?;
+        if let Some(queued) = hide {
+            self.hide_queued(id, &queued).await;
+        }
+        Ok(outcome)
     }
 
     /// Replay one already-durable drain row. If another drain starts before the
@@ -1236,12 +1242,6 @@ impl Daemon {
                 .map_err(|e| e.to_string())?
         {
             return Ok(DeliveryOutcome::Stale);
-        }
-        match input.inner() {
-            LoopInput::Unqueue(queue_id) | LoopInput::SteerQueued(queue_id) => {
-                self.hide_queued(id, queue_id).await
-            }
-            _ => {}
         }
         let wake = wakes_settled(&input);
         if guard.is_none() && wake {
@@ -1284,16 +1284,11 @@ impl Daemon {
         // This check is intentionally inside the sessions mutex. Drain lease
         // acquisition takes the same mutex, so a start cannot pass this check
         // in the gap between the deployer's final idle check and the swap.
-        let target_live = sessions
-            .get(id)
-            .is_some_and(|session| !session.join.is_finished() && !session.input_tx.is_closed());
         if drain_replay {
             if self.daemon_draining() {
                 return Ok(DeliveryOutcome::Held);
             }
-        } else if let Some(outcome) =
-            self.admit_input_for_drain_locked(id, &input, guard, target_live)?
-        {
+        } else if let Some(outcome) = self.admit_input_for_drain_locked(id, &input, guard)? {
             return Ok(outcome);
         }
         if let Some(s) = sessions.get(id)
@@ -1714,15 +1709,13 @@ pub async fn run_serve(
         }));
     }
 
-    // Background self-update: periodically check for a newer release, replace the
-    // binary in place, wait for every session to be between turns (so nothing
-    // in-flight is lost), then restart to run the new code.
+    // Background self-update: periodically check for a newer release and replace
+    // the binary in place; the binary watch below restarts onto it.
     if !crate::update::disabled() {
-        let d = daemon.clone();
-        tokio::spawn(async move { self_update_loop(d, supervised).await });
+        tokio::spawn(self_update_loop());
     }
     // Binary watch: detect external replacement (manual `cp` + `mv`) and
-    // auto-restart so the new binary takes effect within ~30s.
+    // restart onto it once every session is between turns.
     {
         let d = daemon.clone();
         tokio::spawn(async move { binary_watch_loop(d, supervised).await });

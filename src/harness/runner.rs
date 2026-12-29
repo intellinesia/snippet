@@ -298,6 +298,7 @@ impl CodingHarness {
                                 state.queued_inputs.push(QueuedInput {
                                     id: uuid::Uuid::new_v4().simple().to_string(),
                                     text,
+                                    source: None,
                                 });
                                 needs_persist = true;
                             } else {
@@ -362,14 +363,16 @@ impl CodingHarness {
             {
                 let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
-                    let text = item.text;
+                    let QueuedInput { text, source, .. } = item;
                     if i == 0 {
-                        self.accept_user_message(&mut state, &mut vars, text).await;
+                        self.accept_user_message_with_source(&mut state, &mut vars, text, source)
+                            .await;
                         consecutive_errors = 0;
                     } else {
-                        state
-                            .messages
-                            .push(HarnessMessage::user(steer_message(&text)));
+                        state.messages.push(HarnessMessage::directed_user(
+                            steer_message(&text),
+                            source.and_then(|source| source.human_direction),
+                        ));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();
@@ -687,6 +690,7 @@ impl CodingHarness {
                                 state.queued_inputs.push(QueuedInput {
                                     id: uuid::Uuid::new_v4().simple().to_string(),
                                     text,
+                                    source: None,
                                 });
                                 self.persist(&mut state, &lanes).await?;
                                 continue;

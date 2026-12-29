@@ -46,6 +46,7 @@ async fn prepare(
         LoopInput::Queue(QueuedInput {
             id: format!("wake:{}", f.id),
             text: wake_envelope(f),
+            source: None,
         }),
     ))
 }

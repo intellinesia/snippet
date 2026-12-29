@@ -221,14 +221,17 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
             if d.ensure_live(&session_id).await.is_none() {
                 continue;
             }
-            super::direct::deliver_by_urgency(
+            if let Err(error) = super::direct::deliver_by_urgency(
                 &d,
                 &session_id,
                 envelope.clone(),
                 &serde_json::json!({}),
                 false,
             )
-            .await;
+            .await
+            {
+                eprintln!("[coordination] group notice for {agent_id} not delivered: {error}");
+            }
         }
     });
 }
@@ -875,7 +878,7 @@ async fn deliver_group(
             return Err(format!("could not start inbox session `{session_id}`"));
         };
         drop(tx);
-        super::direct::deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        super::direct::deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await?;
         return Ok(GroupWake::Delivered);
     }
     if pending.recipient_kind == "group_deferred" {
@@ -1053,7 +1056,7 @@ async fn deliver_group(
     };
     drop(tx);
     if wake == GroupWakeKind::Peer {
-        super::direct::deliver_steer(d, &session_id, envelope).await;
+        super::direct::deliver_steer(d, &session_id, envelope).await?;
     } else {
         let direction = (wake == GroupWakeKind::Asked)
             .then(|| group_human_direction(event))
@@ -1066,7 +1069,7 @@ async fn deliver_group(
             event.actor_kind == "human",
             direction,
         )
-        .await;
+        .await?;
     }
     Ok(GroupWake::Delivered)
 }

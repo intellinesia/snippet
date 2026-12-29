@@ -357,7 +357,8 @@ async fn request_brief(d: &Shared, session: &str, to: &str, mut pending: Pending
         return;
     }
     let text = brief_request_envelope(to, &pending.by, &pending.note);
-    d.deliver(session, crate::harness::LoopInput::UserMessage(text))
+    // On failure the timeout below still switches the session, without a brief.
+    d.deliver_or_log(session, crate::harness::LoopInput::UserMessage(text))
         .await;
     let d = d.clone();
     let session = session.to_string();
