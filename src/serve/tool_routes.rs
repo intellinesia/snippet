@@ -405,7 +405,10 @@ pub(crate) async fn run_tool(State(d): State<Shared>, Json(req): Json<ToolRunReq
         );
     }
     let is_allowed = if resolved.seat == Seat::Desk {
-        !matches!(exec_name.as_str(), "bash" | "change_files" | "view_image")
+        !matches!(
+            exec_name.as_str(),
+            "bash" | "change_files" | "view_image" | "read_output"
+        )
             && resolved
                 .registry
                 .definitions()

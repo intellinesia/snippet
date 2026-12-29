@@ -252,6 +252,7 @@ pub fn sweep_all() {
         return;
     }
     let now = SystemTime::now();
+    crate::output_handles::sweep_expired();
     let primary = shadow_root();
     let mut shadows = crate::checkpoint::sweep_shadows(&primary, now, false);
     let legacy = legacy_shadow_root();

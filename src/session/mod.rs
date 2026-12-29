@@ -519,6 +519,7 @@ impl AgentRuntime {
 pub(crate) fn lead_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.insert(crate::builtins::BashTool);
+    tools.insert(crate::builtins::ReadOutputTool);
     tools.insert(crate::builtins::ViewImageTool);
     // Lead may research current docs and issues while routing work.
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
@@ -593,6 +594,7 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     tools.insert(crate::followup_tool::SessionWakeTool);
     tools.insert(crate::profiles::ListProfiles);
     tools.insert(crate::builtins::BashTool);
+    tools.insert(crate::builtins::ReadOutputTool);
     tools.insert(crate::builtins::ChangeFilesTool);
     tools.insert(crate::builtins::ViewImageTool);
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
