@@ -27,6 +27,9 @@ pub struct Version {
     pub entry: String,
     pub hash: String,
     pub source: String,
+    /// What was stored, as opposed to `hash`, which describes the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +343,24 @@ fn hash_path(path: &Path) -> Result<String, String> {
         .collect())
 }
 
+fn stored_hash(dir: &Path, entry: &str) -> Option<String> {
+    Some(format!(
+        "{}-{}",
+        hash_path(&dir.join(entry)).ok()?,
+        hash_path(dir).ok()?
+    ))
+}
+
+/// Whether a version still holds what was presented. None when it was stored
+/// before `stored_hash` existed and its files cannot be checked.
+pub fn version_intact(session: &str, id: &str, version: &Version) -> Option<bool> {
+    let dir = version_dir(&session_dir_name(session), id, version.n)?;
+    match &version.stored_hash {
+        Some(stored) => Some(stored_hash(&dir, &version.entry).as_ref() == Some(stored)),
+        None => (hash_path(&dir.join(&version.entry)).ok()? == version.hash).then_some(true),
+    }
+}
+
 fn collect(base: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -454,7 +475,11 @@ pub fn present(
                 .collect()
         }
     };
-    if let Some(last) = artifact.latest().filter(|v| v.hash == hash) {
+    // A damaged copy is stored again, so the caller gets a version that holds.
+    if let Some(last) = artifact
+        .latest()
+        .filter(|v| v.hash == hash && version_intact(session, &artifact.id, v) != Some(false))
+    {
         let version = last.n;
         return Ok(Presented {
             artifact,
@@ -514,6 +539,7 @@ pub fn present(
     artifact.versions.push(Version {
         n,
         created_at: chrono::Utc::now().timestamp(),
+        stored_hash: stored_hash(&dest, &entry),
         entry,
         hash,
         source: source.display().to_string(),
