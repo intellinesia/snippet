@@ -1252,7 +1252,14 @@ async fn drive_reflection(daemon: &Shared) {
         let Some((tx, _, _)) = daemon.ensure_live(&inbox).await else {
             continue;
         };
-        if inbox_busy(&agent.id) {
+        let sessions = daemon.sessions.lock().await;
+        let Some(live) = sessions
+            .get(&inbox)
+            .filter(|l| l.input_tx.same_channel(&tx))
+        else {
+            continue;
+        };
+        if daemon.daemon_draining() || inbox_busy(&agent.id) {
             continue;
         }
         let envelope = crate::reflection::review_envelope(home.root(), &input, mark.last_at, now);
@@ -1261,8 +1268,10 @@ async fn drive_reflection(daemon: &Shared) {
         if daemon.store.set_reflection_mark(&agent.id, &next).is_err() {
             continue;
         }
-        if tx
+        if live
+            .parking
             .send(
+                &tx,
                 crate::harness::LoopInput::UserMessage(envelope)
                     .with_source("daemon", "self_review"),
             )

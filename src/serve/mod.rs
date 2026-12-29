@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -119,10 +119,7 @@ pub(crate) struct LiveSession {
     /// harness so /attach can push partial answer/thinking without waiting for
     /// the next state write.
     stream: crate::llm::StreamHandle,
-    /// Nanosecond timestamp of the latest admitted input capable of starting
-    /// work. Restart scans compare it with the persisted state's `updated_at`
-    /// so a just-admitted turn cannot hide behind scheduling latency.
-    last_start_admission_ns: AtomicI64,
+    parking: crate::harness::parking::Parking,
     /// Interactive human PTYs for this session (not used by the agent bash tool).
     terms: Arc<SessionTerms>,
 }
@@ -151,7 +148,7 @@ pub(crate) fn live_from_handle(
         stream: handle.stream.unwrap_or_else(|| {
             std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default()))
         }),
-        last_start_admission_ns: AtomicI64::new(0),
+        parking: handle.parking,
         terms: SessionTerms::new(cwd),
     }
 }
@@ -295,23 +292,9 @@ pub(crate) fn wakes_settled(input: &LoopInput) -> bool {
         input.inner(),
         LoopInput::UserMessage(_)
             | LoopInput::Answer(_)
+            | LoopInput::DrainQueue { .. }
             | LoopInput::Queue(_)
             | LoopInput::SteerQueued(_)
-    )
-}
-
-fn input_starts_work(input: &LoopInput) -> bool {
-    matches!(
-        input.inner(),
-        LoopInput::UserMessage(_)
-            | LoopInput::Answer(_)
-            | LoopInput::Queue(_)
-            | LoopInput::SteerQueued(_)
-            | LoopInput::Compact
-            | LoopInput::ContinueLean
-            | LoopInput::Rewind { .. }
-            | LoopInput::SpawnLane(_)
-            | LoopInput::RetryLane { .. }
     )
 }
 
@@ -336,7 +319,8 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn release_daemon_drain(&self, lease_id: &str) -> bool {
+    pub(crate) async fn release_daemon_drain(&self, lease_id: &str) -> bool {
+        let _admission = self.sessions.lock().await;
         self.drain.release(lease_id).unwrap_or(false)
     }
 
@@ -1021,20 +1005,12 @@ impl Daemon {
                 .append_conversation_events(session, &[ev], &now)
                 .map_err(|e| e.to_string())?;
         }
-        // Role-aware restart keeps Lead and agent identities intact. An argv
-        // initial prompt bypasses the channel send path, so stamp the same
-        // admission epoch the restart scan uses to close the process-start race.
-        let initial_admission_ns = initial
-            .as_ref()
-            .map(|_| crate::serve::maintenance::timestamp_ns(chrono::Utc::now()));
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         if persist && let Some(name) = profile {
             crate::session::write_session_profile_in(&self.store, &sp, name);
         }
         let live = live_from_handle(handle, profile.map(str::to_string));
-        if let Some(ns) = initial_admission_ns {
-            live.last_start_admission_ns.store(ns, Ordering::Release);
-        }
+
         sessions.insert(session.to_string(), live);
         Ok(())
     }
@@ -1202,29 +1178,11 @@ impl Daemon {
         guard: Option<TaskDeliveryGuard<'_>>,
         wake: bool,
     ) -> Result<DeliveryOutcome, String> {
-        let starts_work = input_starts_work(&input);
         let send = || {
             if matches!(input.inner(), LoopInput::Interrupt) {
                 crate::checkpoint::cancel_session(id);
             }
-            // Mark before the send. If the harness is scheduled immediately it
-            // may persist Running before this critical section ends; the scan
-            // must still see the admission as older than that acknowledgement.
-            if starts_work {
-                live.last_start_admission_ns.store(
-                    crate::serve::maintenance::timestamp_ns(chrono::Utc::now()),
-                    Ordering::Release,
-                );
-            }
-            match live.input_tx.send(input) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    if starts_work {
-                        live.last_start_admission_ns.store(0, Ordering::Release);
-                    }
-                    Err(format!("session `{id}` closed before input delivery"))
-                }
-            }
+            live.parking.send(&live.input_tx, input)
         };
         if let Some(task) = guard {
             let Some(sent) = self
@@ -1391,18 +1349,11 @@ impl Daemon {
         // an agent's inbox got bash and workspace tools it must never have, and a
         // specialized agent lost its identity. The role is a property of the
         // session, and a delivery is not a reason to change it.
-        let initial_admission_ns = initial
-            .as_ref()
-            .map(|_| crate::serve::maintenance::timestamp_ns(chrono::Utc::now()))
-            .unwrap_or(0);
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         // Control inputs weren't consumed as the first turn — hand them to the
         // freshly-parked loop so it acts on them (idle-arm compaction, goal, etc.).
         let live = live_from_handle(handle, profile);
-        if !forward && initial_admission_ns != 0 {
-            live.last_start_admission_ns
-                .store(initial_admission_ns, Ordering::Release);
-        }
+
         sessions.insert(id.to_string(), live);
         if forward {
             let live = sessions.get(id).expect("newly revived session is present");
@@ -1482,6 +1433,211 @@ fn compression()
             .and(NotForContentType::const_new("video/"))
             .and(NotForContentType::const_new("application/zip")),
     )
+}
+
+fn daemon_router(daemon: &Shared) -> Router {
+    // The upload endpoint carries the file base64-encoded inside a JSON body, which
+    // inflates it by ~4/3. Size the request-body limit so a ~1 GB file still fits
+    // once encoded (≈1.33 GB) plus headroom for the JSON envelope. Every other route
+    // keeps axum's small default body limit.
+    const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
+    const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_FILE_BYTES / 3 * 4 + 64 * 1024;
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/build", get(build_info))
+        .route("/drain", get(drain_status).post(begin_drain))
+        .route("/drain/release", post(release_drain))
+        .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/{agent_id}/now", get(agent_now::agent_now))
+        .route("/agents/{agent_id}/board", get(agent_board))
+        .route("/agents/{agent_id}/inbox", get(agent_inbox))
+        .route("/agents/{agent_id}/status", post(set_agent_status))
+        .route("/agents/{agent_id}/color", post(set_agent_color))
+        .route("/agents/{agent_id}/character", post(set_agent_character))
+        .route("/agents/{agent_id}/nickname", post(set_agent_nickname))
+        .route("/agents/{agent_id}/profile", post(set_agent_profile))
+        .route(
+            "/agents/{agent_id}/desk-profile",
+            post(set_agent_desk_profile),
+        )
+        .route(
+            "/agents/{agent_id}/context",
+            post(agent_routes::set_agent_context),
+        )
+        .route(
+            "/agents/{agent_id}/overflow",
+            post(agent_routes::set_agent_overflow),
+        )
+        .route(
+            "/agents/{agent_id}/reach",
+            get(get_agent_reach).put(put_agent_reach),
+        )
+        .route(
+            "/agents/{agent_id}/sessions/{session_id}/release",
+            post(agent_routes::release_agent_session),
+        )
+        .route("/agents/{agent_id}", axum::routing::delete(delete_agent))
+        .merge(coordination::router())
+        .merge(groups::router())
+        .merge(loose_ends::router())
+        .route(
+            "/coordination/direct/messages",
+            get(direct::direct_list_messages).post(direct::direct_send_message),
+        )
+        .route(
+            "/coordination/direct/threads",
+            get(direct::direct_list_threads),
+        )
+        .route("/coordination/direct/read", post(direct::direct_mark_read))
+        .route(
+            "/coordination/direct/read-through",
+            post(direct::direct_mark_read_through),
+        )
+        .route(
+            "/coordination/messages/{event_id}/unsend",
+            post(direct::unsend_message),
+        )
+        .route("/coordination/direct/answer", post(direct::direct_answer))
+        .route("/sessions", get(list_sessions).post(open_session))
+        .route("/usage", get(usage_summary))
+        .route("/notifications", get(notification_replay))
+        .route("/obligations/health", get(obligations_health))
+        .merge(agent_wakes::router())
+        .merge(memory_routes::router())
+        .merge(artifact_routes::router())
+        .merge(link_preview::router())
+        .merge(canvas_routes::router())
+        .merge(references::router())
+        .merge(github_routes::router())
+        .merge(lead::router())
+        .route("/fs", get(browse_fs))
+        .route("/fs/file", get(read_fs_file))
+        .route("/fs/files", get(list_fs_files))
+        .route(
+            "/fs/upload",
+            post(upload_fs_file).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
+        .route("/fs/write", post(write_fs_file))
+        .route("/fs/mkdir", post(make_fs_dir))
+        .route("/fs/delete", post(delete_fs_path))
+        .route("/fs/rename", post(rename_fs_path))
+        .route("/fs/download", get(download_fs_file))
+        .route("/attach", get(attach_ws))
+        .route("/shells", get(shells_ws))
+        .route("/events", get(events_ws))
+        .route("/config", get(get_config))
+        .route("/config/profile", put(put_profile).delete(delete_profile))
+        .route("/config/keep_task_profile", post(set_keep_task_profile))
+        .route(
+            "/config/tool_mode",
+            post(config_routes::set_universal_tool_mode),
+        )
+        .route("/config/manual_approval", post(set_manual_approval))
+        .route("/config/voice", post(config_routes::set_voice))
+        .merge(config_routes::classifier_router())
+        .route("/config/web_search", post(config_routes::set_web_search))
+        .route("/config/routing", post(set_routing))
+        .route("/provider/models", post(provider_models))
+        .route(
+            "/vault",
+            get(vault_list).put(vault_set).delete(vault_delete),
+        )
+        .merge(vault_rules::router())
+        .route("/ambient/events", get(ambient_routes::list))
+        .route("/ambient/stream", get(ambient_stream::stream))
+        .route("/ambient/lease", post(ambient_routes::lease))
+        .route(
+            "/ambient/recording",
+            get(recording_routes::get).post(recording_routes::set),
+        )
+        .route("/ambient/recordings/delete", post(recording_routes::delete))
+        .route("/ambient/call", get(call_track::status))
+        .route("/ambient/call/{call_id}/track", post(call_track::track))
+        .route("/ambient/call/{call_id}/ignore", post(call_track::ignore))
+        .route("/ambient/call/{call_id}/stop", post(call_track::stop))
+        .route(
+            "/ambient/tuning",
+            get(ambient_routes::get_tuning)
+                .post(ambient_routes::set_tuning)
+                .delete(ambient_routes::clear_tuning),
+        )
+        .route(
+            "/ambient/settings",
+            get(ambient_routes::get_settings).post(ambient_routes::set_settings),
+        )
+        .route(
+            "/ambient/voiceprints",
+            post(ambient_routes::enroll_voiceprint).delete(ambient_routes::delete_voiceprint),
+        )
+        .route("/accounts", get(account_routes::list_accounts))
+        .route("/accounts/add", post(account_routes::add_account))
+        .route("/accounts/complete", post(account_routes::complete_account))
+        .route("/accounts/remove", post(account_routes::remove_account))
+        .route("/accounts/update", post(account_routes::update_account))
+        .route("/xai/login", post(xai_login))
+        .route("/xai/status", get(xai_status))
+        .route("/xai/logout", post(xai_logout))
+        .route("/chatgpt/login", post(chatgpt_login))
+        .route("/chatgpt/status", get(chatgpt_status))
+        .route("/cli-agent/status", get(cli_agent_status))
+        .route("/reasoning", get(reasoning_spec))
+        .route("/chatgpt/logout", post(chatgpt_logout))
+        .route("/session/model", post(set_session_model))
+        .route("/session/limit", post(routing_routes::resolve_limit))
+        .route("/session/rewind", post(rewind_session))
+        .route("/session/fork", post(fork_session))
+        .route("/session/exec", post(exec_in_session))
+        .route("/session/delete", post(delete_session))
+        .route("/session/settle", post(settle_routes::settle_route))
+        .route("/session/keep_awake", post(settle_routes::keep_awake_route))
+        .route(
+            "/session/tool_mode",
+            get(config_routes::get_session_tool_mode).post(config_routes::set_session_tool_mode),
+        )
+        .route(
+            "/session/resume_mode",
+            post(settle_routes::resume_mode_route),
+        )
+        .route("/session/cache", get(settle_routes::cache_route))
+        .route("/session/unsettle", post(settle_routes::unsettle_route))
+        .route(
+            "/session/interrupt",
+            post(session_routes::interrupt_session),
+        )
+        .route("/session/rename", post(rename_session))
+        .route("/session/compact", post(session_routes::compact_session))
+        .route("/session/wait", post(session_routes::wait_session))
+        .route("/session/seen", post(session_routes::seen_session))
+        .route("/session/handoff", post(handoff::handoff_route))
+        .route("/git/worktrees", get(git_worktrees))
+        .route("/git/status", get(git_status))
+        .route("/git/diff", get(git_diff))
+        .route("/git/log", get(git_log))
+        .route("/git/branches", get(git_branches))
+        .route("/git/stage", post(git_stage))
+        .route("/git/unstage", post(git_unstage))
+        .route("/git/commit", post(git_commit))
+        .route("/git/checkout", post(git_checkout))
+        .route("/git/push", post(git_push))
+        .route("/git/pull", post(git_pull))
+        .route("/bg", get(bg_list))
+        .route("/bg/kill", post(bg_kill))
+        .route("/bg/log", get(bg_log))
+        .route("/git/stash", post(git_stash))
+        .route("/git/discard", post(git_discard))
+        .route("/session/checkpoint-stats", post(checkpoint_stats))
+        .route("/session/lane", get(session_routes::lane_detail))
+        .route("/session/lane/cancel", post(session_routes::cancel_lane))
+        .route("/session/lane/retry", post(session_routes::retry_lane))
+        .route("/git/init", post(git_init))
+        .route("/api/tools", get(tool_routes::list_tools))
+        .route("/api/tools/run", post(tool_routes::run_tool))
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            require_token,
+        ))
+        .layer(compression())
+        .with_state(daemon.clone())
 }
 
 /// Run the daemon's HTTP/WS server on `127.0.0.1:port`, bring up the tunnel, and
@@ -1630,205 +1786,7 @@ pub async fn run_serve(
         let d = daemon.clone();
         tokio::spawn(async move { routing_routes::routing_loop(d, rx).await });
     }
-    // The upload endpoint carries the file base64-encoded inside a JSON body, which
-    // inflates it by ~4/3. Size the request-body limit so a ~1 GB file still fits
-    // once encoded (≈1.33 GB) plus headroom for the JSON envelope. Every other route
-    // keeps axum's small default body limit.
-    const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
-    const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_FILE_BYTES / 3 * 4 + 64 * 1024;
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/build", get(build_info))
-        .route("/drain", get(drain_status).post(begin_drain))
-        .route("/drain/release", post(release_drain))
-        .route("/agents", get(list_agents).post(create_agent))
-        .route("/agents/{agent_id}/now", get(agent_now::agent_now))
-        .route("/agents/{agent_id}/board", get(agent_board))
-        .route("/agents/{agent_id}/inbox", get(agent_inbox))
-        .route("/agents/{agent_id}/status", post(set_agent_status))
-        .route("/agents/{agent_id}/color", post(set_agent_color))
-        .route("/agents/{agent_id}/character", post(set_agent_character))
-        .route("/agents/{agent_id}/nickname", post(set_agent_nickname))
-        .route("/agents/{agent_id}/profile", post(set_agent_profile))
-        .route(
-            "/agents/{agent_id}/desk-profile",
-            post(set_agent_desk_profile),
-        )
-        .route(
-            "/agents/{agent_id}/context",
-            post(agent_routes::set_agent_context),
-        )
-        .route(
-            "/agents/{agent_id}/overflow",
-            post(agent_routes::set_agent_overflow),
-        )
-        .route(
-            "/agents/{agent_id}/reach",
-            get(get_agent_reach).put(put_agent_reach),
-        )
-        .route(
-            "/agents/{agent_id}/sessions/{session_id}/release",
-            post(agent_routes::release_agent_session),
-        )
-        .route("/agents/{agent_id}", axum::routing::delete(delete_agent))
-        .merge(coordination::router())
-        .merge(groups::router())
-        .merge(loose_ends::router())
-        .route(
-            "/coordination/direct/messages",
-            get(direct::direct_list_messages).post(direct::direct_send_message),
-        )
-        .route(
-            "/coordination/direct/threads",
-            get(direct::direct_list_threads),
-        )
-        .route("/coordination/direct/read", post(direct::direct_mark_read))
-        .route("/coordination/direct/read-through", post(direct::direct_mark_read_through))
-        .route(
-            "/coordination/messages/{event_id}/unsend",
-            post(direct::unsend_message),
-        )
-        .route("/coordination/direct/answer", post(direct::direct_answer))
-        .route("/sessions", get(list_sessions).post(open_session))
-        .route("/usage", get(usage_summary))
-        .route("/notifications", get(notification_replay))
-        .route("/obligations/health", get(obligations_health))
-        .merge(agent_wakes::router())
-        .merge(memory_routes::router())
-        .merge(artifact_routes::router())
-        .merge(link_preview::router())
-        .merge(canvas_routes::router())
-        .merge(references::router())
-        .merge(github_routes::router())
-        .merge(lead::router())
-        .route("/fs", get(browse_fs))
-        .route("/fs/file", get(read_fs_file))
-        .route("/fs/files", get(list_fs_files))
-        .route(
-            "/fs/upload",
-            post(upload_fs_file).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
-        )
-        .route("/fs/write", post(write_fs_file))
-        .route("/fs/mkdir", post(make_fs_dir))
-        .route("/fs/delete", post(delete_fs_path))
-        .route("/fs/rename", post(rename_fs_path))
-        .route("/fs/download", get(download_fs_file))
-        .route("/attach", get(attach_ws))
-        .route("/shells", get(shells_ws))
-        .route("/events", get(events_ws))
-        .route("/config", get(get_config))
-        .route("/config/profile", put(put_profile).delete(delete_profile))
-        .route("/config/keep_task_profile", post(set_keep_task_profile))
-        .route(
-            "/config/tool_mode",
-            post(config_routes::set_universal_tool_mode),
-        )
-        .route("/config/manual_approval", post(set_manual_approval))
-        .route("/config/voice", post(config_routes::set_voice))
-        .merge(config_routes::classifier_router())
-        .route("/config/web_search", post(config_routes::set_web_search))
-        .route("/config/routing", post(set_routing))
-        .route("/provider/models", post(provider_models))
-        .route(
-            "/vault",
-            get(vault_list).put(vault_set).delete(vault_delete),
-        )
-        .merge(vault_rules::router())
-        .route("/ambient/events", get(ambient_routes::list))
-        .route("/ambient/stream", get(ambient_stream::stream))
-        .route("/ambient/lease", post(ambient_routes::lease))
-        .route(
-            "/ambient/recording",
-            get(recording_routes::get).post(recording_routes::set),
-        )
-        .route("/ambient/recordings/delete", post(recording_routes::delete))
-        .route("/ambient/call", get(call_track::status))
-        .route("/ambient/call/{call_id}/track", post(call_track::track))
-        .route("/ambient/call/{call_id}/ignore", post(call_track::ignore))
-        .route("/ambient/call/{call_id}/stop", post(call_track::stop))
-        .route(
-            "/ambient/tuning",
-            get(ambient_routes::get_tuning)
-                .post(ambient_routes::set_tuning)
-                .delete(ambient_routes::clear_tuning),
-        )
-        .route(
-            "/ambient/settings",
-            get(ambient_routes::get_settings).post(ambient_routes::set_settings),
-        )
-        .route(
-            "/ambient/voiceprints",
-            post(ambient_routes::enroll_voiceprint).delete(ambient_routes::delete_voiceprint),
-        )
-        .route("/accounts", get(account_routes::list_accounts))
-        .route("/accounts/add", post(account_routes::add_account))
-        .route("/accounts/complete", post(account_routes::complete_account))
-        .route("/accounts/remove", post(account_routes::remove_account))
-        .route("/accounts/update", post(account_routes::update_account))
-        .route("/xai/login", post(xai_login))
-        .route("/xai/status", get(xai_status))
-        .route("/xai/logout", post(xai_logout))
-        .route("/chatgpt/login", post(chatgpt_login))
-        .route("/chatgpt/status", get(chatgpt_status))
-        .route("/cli-agent/status", get(cli_agent_status))
-        .route("/reasoning", get(reasoning_spec))
-        .route("/chatgpt/logout", post(chatgpt_logout))
-        .route("/session/model", post(set_session_model))
-        .route("/session/limit", post(routing_routes::resolve_limit))
-        .route("/session/rewind", post(rewind_session))
-        .route("/session/fork", post(fork_session))
-        .route("/session/exec", post(exec_in_session))
-        .route("/session/delete", post(delete_session))
-        .route("/session/settle", post(settle_routes::settle_route))
-        .route("/session/keep_awake", post(settle_routes::keep_awake_route))
-        .route(
-            "/session/tool_mode",
-            get(config_routes::get_session_tool_mode).post(config_routes::set_session_tool_mode),
-        )
-        .route(
-            "/session/resume_mode",
-            post(settle_routes::resume_mode_route),
-        )
-        .route("/session/cache", get(settle_routes::cache_route))
-        .route("/session/unsettle", post(settle_routes::unsettle_route))
-        .route(
-            "/session/interrupt",
-            post(session_routes::interrupt_session),
-        )
-        .route("/session/rename", post(rename_session))
-        .route("/session/compact", post(session_routes::compact_session))
-        .route("/session/wait", post(session_routes::wait_session))
-        .route("/session/seen", post(session_routes::seen_session))
-        .route("/session/handoff", post(handoff::handoff_route))
-        .route("/git/worktrees", get(git_worktrees))
-        .route("/git/status", get(git_status))
-        .route("/git/diff", get(git_diff))
-        .route("/git/log", get(git_log))
-        .route("/git/branches", get(git_branches))
-        .route("/git/stage", post(git_stage))
-        .route("/git/unstage", post(git_unstage))
-        .route("/git/commit", post(git_commit))
-        .route("/git/checkout", post(git_checkout))
-        .route("/git/push", post(git_push))
-        .route("/git/pull", post(git_pull))
-        .route("/bg", get(bg_list))
-        .route("/bg/kill", post(bg_kill))
-        .route("/bg/log", get(bg_log))
-        .route("/git/stash", post(git_stash))
-        .route("/git/discard", post(git_discard))
-        .route("/session/checkpoint-stats", post(checkpoint_stats))
-        .route("/session/lane", get(session_routes::lane_detail))
-        .route("/session/lane/cancel", post(session_routes::cancel_lane))
-        .route("/session/lane/retry", post(session_routes::retry_lane))
-        .route("/git/init", post(git_init))
-        .route("/api/tools", get(tool_routes::list_tools))
-        .route("/api/tools/run", post(tool_routes::run_tool))
-        .layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            require_token,
-        ))
-        .layer(compression())
-        .with_state(daemon.clone());
+    let app = daemon_router(&daemon);
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;

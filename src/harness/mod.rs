@@ -648,6 +648,12 @@ pub enum LoopInput {
     /// Hold a message until the current run ends (idle / interrupted). Shown on
     /// every attached client. Does not steer the in-flight turn.
     Queue(QueuedInput),
+    #[serde(skip)]
+    DrainQueue {
+        id: String,
+        item: QueuedInput,
+        receipt: std::sync::Arc<()>,
+    },
     /// Drop one held message by its stable ID.
     Unqueue(String),
     /// Send one held message now as a mid-run steer and remove it by ID.
@@ -969,7 +975,9 @@ enum MetaControl {
     },
 }
 
+pub(crate) mod parking;
 pub struct CodingHarness {
+    pub(crate) parking: parking::Parking,
     pub(super) config: HarnessConfig,
     pub(super) tools: ToolRegistry,
     pub(super) context: ToolContext,

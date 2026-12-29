@@ -175,17 +175,6 @@ impl Store {
         })
     }
 
-    pub(crate) fn complete_drain_start(&self, id: &str, now: &str) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE drain_starts SET state = 'completed', state_reason = NULL, updated_at = ?2
-                 WHERE id = ?1",
-                params![id, now],
-            )?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn fail_drain_start(
         &self,
         id: &str,
@@ -195,7 +184,7 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "UPDATE drain_starts SET state = 'failed', state_reason = ?2, updated_at = ?3
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND state = 'pending'",
                 params![id, reason, now],
             )?;
             Ok(())
@@ -218,6 +207,10 @@ impl Store {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            // A consumed queue ID is no longer in the scalar. The drain row is its receipt.
+            if tx.execute("UPDATE drain_starts SET state='completed', state_reason=NULL, updated_at=?3 WHERE id=?1 AND session_id=?2 AND state='pending'",params![drain_id,session_id,now])? == 0 {
+                return Ok(false);
+            }
             let scalar: Option<String> = tx
                 .query_row(
                     "SELECT state_json FROM sessions WHERE id = ?1",
@@ -260,13 +253,8 @@ impl Store {
                 "UPDATE sessions SET state_json = ?2, updated_at = ?3 WHERE id = ?1",
                 params![session_id, updated_scalar, now],
             )?;
-            tx.execute(
-                "UPDATE drain_starts SET state = 'completed', state_reason = NULL, updated_at = ?2
-                 WHERE id = ?1",
-                params![drain_id, now],
-            )?;
             tx.commit()?;
-            Ok(!already)
+            Ok(true)
         })
     }
 }

@@ -143,15 +143,22 @@ pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
 }
 
 async fn send_input(d: &Daemon, id: &str, text: String) {
-    let tx = d
-        .sessions
-        .lock()
-        .await
-        .get(id)
-        .filter(|s| !s.join.is_finished())
-        .map(|s| s.input_tx.clone());
-    if let Some(tx) = tx {
-        let _ = tx.send(LoopInput::UserMessage(text));
+    let sessions = d.sessions.lock().await;
+    if let Some(live) = sessions.get(id).filter(|s| !s.join.is_finished()) {
+        let input = LoopInput::UserMessage(text);
+        if d.daemon_draining() {
+            let _ = d.store.enqueue_drain_start(
+                id,
+                &crate::drain::HeldInput {
+                    input,
+                    guard: None,
+                    source: None,
+                },
+                &chrono::Utc::now().to_rfc3339(),
+            );
+        } else {
+            let _ = live.parking.send(&live.input_tx, input);
+        }
     }
 }
 

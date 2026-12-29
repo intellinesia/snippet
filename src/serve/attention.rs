@@ -518,6 +518,7 @@ mod tests {
             Err("never".to_string())
         });
         let handle = crate::session::SessionHandle {
+            parking: Default::default(),
             input_tx: tx,
             join,
             state_path: PathBuf::new(),

@@ -63,10 +63,19 @@ pub(super) async fn deliver_due(d: &Shared) {
     for f in due {
         let prepared = prepare(d, &f).await;
         let at = crate::coordination::followups::now_rfc3339();
+        let sessions = d.sessions.lock().await;
+        if d.daemon_draining() {
+            continue;
+        }
         let mut accepted = false;
         match d.store.attempt_followup(&f.id, &at, || {
             let (tx, input) = prepared?;
-            tx.send(input)
+            let live = sessions
+                .get(&f.session_id)
+                .filter(|l| l.input_tx.same_channel(&tx))
+                .ok_or("session replaced")?;
+            live.parking
+                .send(&tx, input)
                 .map_err(|_| "session stopped before accepting wake".to_owned())?;
             accepted = true;
             Ok(())
@@ -116,7 +125,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
-                last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
+                parking: Default::default(),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );

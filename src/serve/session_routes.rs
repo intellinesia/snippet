@@ -168,6 +168,20 @@ pub(crate) struct RewindReq {
     checkpoint: String,
 }
 
+// The blocking restore can outlive cancellation of the HTTP request.
+struct RestoreGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl RestoreGuard {
+    fn new(d: &Daemon) -> Self {
+        d.drain.restores.fetch_add(1, Ordering::AcqRel);
+        Self(d.drain.restores.clone())
+    }
+}
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 // POST /session/rewind {session, checkpoint} — restore workspace files AND
 // truncate conversation history to that checkpoint. Always updates the state
 // file so clients (mobile/TUI) see the truncated transcript immediately; also
@@ -176,6 +190,10 @@ pub(crate) async fn rewind_session(
     State(d): State<Shared>,
     Json(req): Json<RewindReq>,
 ) -> Response {
+    let sessions = d.sessions.lock().await;
+    if d.daemon_draining() {
+        return api_error(StatusCode::CONFLICT, "rewind unavailable during drain");
+    }
     let (sp, workspace) = match load_session_workspace(&req.session) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -208,20 +226,25 @@ pub(crate) async fn rewind_session(
         );
     }
     // Keep a live loop in sync (it may overwrite disk on its next persist otherwise).
+    if let Some(s) = sessions.get(&req.session)
+        && !s.join.is_finished()
     {
-        let sessions = d.sessions.lock().await;
-        if let Some(s) = sessions.get(&req.session)
-            && !s.join.is_finished()
-        {
-            let _ = s.input_tx.send(LoopInput::Rewind {
+        if let Err(error) = s.parking.send(
+            &s.input_tx,
+            LoopInput::Rewind {
                 checkpoint: checkpoint_id.clone(),
-            });
+            },
+        ) {
+            return api_error(StatusCode::CONFLICT, error);
         }
     }
+    let restore = RestoreGuard::new(&d);
+    drop(sessions);
 
     // Restore workspace files to the shadow commit.
     let checkpoint_for_restore = checkpoint_id.clone();
     let result = crate::checkpoint::spawn(Some(req.session.clone()), move || {
+        let _restore = restore;
         crate::checkpoint::restore(&workspace, &checkpoint_for_restore)
     })
     .await;
@@ -890,15 +913,28 @@ fn lane_control_error(msg: String) -> Response {
 }
 
 async fn run_live_lane_control(
+    d: &Daemon,
+    session: &str,
     tx: UnboundedSender<LoopInput>,
     request_id: String,
     input: LoopInput,
 ) -> Result<String, Response> {
+    let sessions = d.sessions.lock().await;
+    if d.daemon_draining() && matches!(input, LoopInput::RetryLane { .. }) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "lane retry unavailable during drain",
+        ));
+    }
     let rx = crate::lanes::register_control(&request_id);
-    if tx.send(input).is_err() {
+    if !sessions
+        .get(session)
+        .is_some_and(|s| s.input_tx.same_channel(&tx) && s.parking.send(&tx, input).is_ok())
+    {
         crate::lanes::complete_control(&request_id, Err("session closed".into()));
         return Err(api_error(StatusCode::GONE, "session closed"));
     }
+    drop(sessions);
     match tokio::time::timeout(LANE_CONTROL_TIMEOUT, rx).await {
         Ok(Ok(Ok(val))) => Ok(val),
         Ok(Ok(Err(msg))) => Err(lane_control_error(msg)),
@@ -931,6 +967,8 @@ pub(crate) async fn cancel_lane(
     if let Some(tx) = live_tx {
         let request_id = format!("lc-{}", uuid::Uuid::new_v4().simple());
         return match run_live_lane_control(
+            &d,
+            &req.session,
             tx,
             request_id.clone(),
             LoopInput::CancelLane {
@@ -1000,6 +1038,8 @@ pub(crate) async fn retry_lane(
     };
     let request_id = format!("lr-{}", uuid::Uuid::new_v4().simple());
     match run_live_lane_control(
+        &d,
+        &req.session,
         tx,
         request_id.clone(),
         LoopInput::RetryLane {
@@ -1042,6 +1082,27 @@ mod wire_surface_tests {
     use super::*;
     use crate::harness::HarnessEvent;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn drain_blocks_rewind_before_lookup_and_tracks_detached_restore() {
+        let d = Arc::new(crate::serve::tests::test_daemon());
+        let restore = RestoreGuard::new(&d);
+        d.begin_daemon_drain(None, "test", "deploy", 60)
+            .await
+            .unwrap();
+        let resp = rewind_session(
+            State(d.clone()),
+            Json(RewindReq {
+                session: "missing".into(),
+                checkpoint: "missing".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(drain_status_json(&d).await["safe_to_restart"], false);
+        drop(restore);
+        assert_eq!(drain_status_json(&d).await["safe_to_restart"], true);
+    }
 
     #[test]
     fn persisted_running_lanes_cancel_with_a_scope_revalidation_report() {

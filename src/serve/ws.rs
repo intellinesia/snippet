@@ -1278,7 +1278,7 @@ mod tests {
                 state_path: dir.path().join("missing.json"),
                 profile: None,
                 stream: Default::default(),
-                last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
+                parking: Default::default(),
                 terms: terms.clone(),
             },
         );

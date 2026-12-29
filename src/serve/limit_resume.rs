@@ -227,18 +227,6 @@ pub(crate) fn session_running(store: &Store, session: &str) -> bool {
         .is_some_and(|row| row.status == "running")
 }
 
-async fn live_input(
-    d: &Shared,
-    session: &str,
-) -> Option<tokio::sync::mpsc::UnboundedSender<LoopInput>> {
-    d.sessions
-        .lock()
-        .await
-        .get(session)
-        .filter(|live| !live.join.is_finished() && !live.input_tx.is_closed())
-        .map(|live| live.input_tx.clone())
-}
-
 fn reset_envelope(profile: &str, reset: i64) -> String {
     crate::envelope::Envelope::new("routing")
         .attr("kind", "window_reset")
@@ -325,11 +313,19 @@ pub(crate) async fn send_reset(
     if reset_started(&d.store, session, &text, episode) {
         return Ok(());
     }
-    if let Some(tx) = live_input(d, session).await {
+    let sessions = d.sessions.lock().await;
+    if d.daemon_draining() {
+        return Err("reset deferred during drain".into());
+    }
+    if let Some(live) = sessions
+        .get(session)
+        .filter(|live| !live.join.is_finished() && !live.input_tx.is_closed())
+    {
+        let tx = live.input_tx.clone();
         if reset_already_queued(session, reset, episode, &tx) {
             return Ok(());
         }
-        return match tx.send(LoopInput::UserMessage(text)) {
+        return match live.parking.send(&tx, LoopInput::UserMessage(text)) {
             Ok(()) => {
                 remember_reset(session, reset, episode, tx);
                 Ok(())
@@ -340,6 +336,7 @@ pub(crate) async fn send_reset(
             }
         };
     }
+    drop(sessions);
     d.restart_session_with_profile(session, Some(profile), false, None, Some(text.clone()))
         .await?;
     for _ in 0..50 {
@@ -597,7 +594,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
-                last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
+                parking: Default::default(),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );

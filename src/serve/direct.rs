@@ -4448,7 +4448,7 @@ mod tests {
             state_path: std::path::PathBuf::new(),
             profile: None,
             stream: std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default())),
-            last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
+            parking: Default::default(),
             terms: crate::term::SessionTerms::new(std::env::temp_dir()),
         };
         d.sessions.lock().await.insert(id.to_string(), live);
@@ -5544,7 +5544,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
-                last_start_admission_ns: std::sync::atomic::AtomicI64::new(0),
+                parking: Default::default(),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );

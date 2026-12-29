@@ -952,7 +952,9 @@ impl CodingHarness {
                 false
             }
             // Spawned by `drain_pending`, which holds the lane manager.
-            LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => false,
+            LoopInput::DrainQueue { .. } | LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => {
+                false
+            }
             LoopInput::CancelLane { request_id, .. } | LoopInput::RetryLane { request_id, .. } => {
                 crate::lanes::complete_control(
                     &request_id,

@@ -21,6 +21,7 @@ use crate::prompts::{conversation_prompt, lead_system_prompt};
 use crate::tools::{ToolContext, ToolError, ToolRegistry};
 
 pub struct SessionHandle {
+    pub(crate) parking: crate::harness::parking::Parking,
     pub input_tx: mpsc::UnboundedSender<LoopInput>,
     pub join: tokio::task::JoinHandle<Result<HarnessState, String>>,
     pub state_path: PathBuf,
@@ -644,6 +645,8 @@ fn start_session_with_role(
     let sp = state_path.clone();
     let stream_out = stream.clone();
 
+    let parking = crate::harness::parking::Parking::default();
+    let receiver = parking.clone();
     let join = tokio::spawn(async move {
         let durable_id = Some(session_id_for_state_path(&sp));
         let mut model = model_config.build_model_for_session(durable_id.clone());
@@ -675,7 +678,7 @@ fn start_session_with_role(
         )
         .map_err(|e| e.to_string())?;
 
-        let harness = CodingHarness::new(
+        let mut harness = CodingHarness::new(
             HarnessConfig {
                 system_prompt: runtime.prompt,
                 state_path: Some(sp.clone()),
@@ -695,6 +698,7 @@ fn start_session_with_role(
             runtime.tools,
             runtime.context,
         );
+        harness.parking = receiver;
         if let Some(mut profile) = cli_profile {
             profile.context_window = crate::agent_context::effective_context_window(
                 profile.context_window,
@@ -726,6 +730,7 @@ fn start_session_with_role(
     });
 
     SessionHandle {
+        parking,
         input_tx,
         join,
         state_path,

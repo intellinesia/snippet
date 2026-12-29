@@ -402,6 +402,7 @@ pub(super) fn dummy_live_session(
     (
         live_from_handle(
             crate::session::SessionHandle {
+                parking: Default::default(),
                 input_tx,
                 join,
                 state_path,

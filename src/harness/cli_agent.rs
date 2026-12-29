@@ -4442,8 +4442,21 @@ impl CodingHarness {
                 }
             }
 
+            self.parking.park(
+                &input_rx,
+                state.status.is_parked()
+                    && state.queued_inputs.is_empty()
+                    && state.pending_question.is_none()
+                    && running.is_empty()
+                    && outbox.is_empty()
+                    && !compact_wanted
+                    && compaction == CliCompaction::Idle
+                    && !memory_saving
+                    && pending_approval.is_none(),
+            );
             tokio::select! {
                 _ = tokio::time::sleep_until(last_heard + CLI_STALL_AFTER), if cli_stall_watched(&state, process.is_some(), !running.is_empty()) => {
+                    self.parking.wake().await;
                     if let Some(mut p) = process.take() {
                         let _ = p.child.start_kill();
                     }
@@ -4493,6 +4506,7 @@ impl CodingHarness {
                     }
                 }
                 _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)), if save_at.is_some() && state.status.is_parked() && outbox.is_empty() && lanes.active_count() == 0 => {
+                    self.parking.wake().await;
                     save_at = None;
                     if super::memory_reflection::reflection_scope(&state).is_some()
                         && session.started
@@ -4510,11 +4524,13 @@ impl CodingHarness {
                     }
                 }
                 input = input_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(input) = input else { break };
                     save_at = None;
                     let (input, source) = input.unwrap_source();
                     let Some(input)=self.checklist_input(&state,input, pending_approval.is_none() && !lane_prompt_shown && process.is_some()) else {continue};
                     match input {
+                        LoopInput::DrainQueue {id,item,receipt} => self.receive_drain(&mut state,id,item,receipt),
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             let text = text.trim().to_string();
                             if text.is_empty() {
@@ -4767,6 +4783,7 @@ impl CodingHarness {
                     }
                 }
                 line = line_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(line) = line else { continue };
                     match line {
                         CliLine::Event(g, event) if g == generation => {
@@ -5098,13 +5115,15 @@ impl CodingHarness {
                         _ => {}
                     }
                 }
-                Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
+                Some(request) = lane_approval_rx.recv() => {self.parking.wake().await; lane_approvals.push_back(request)},
                 Some(result) = lane_rx.recv() => {
+                    self.parking.wake().await;
                     self.inject_lane_result(&mut state, &mut lanes, &result);
                     self.wake_with_last_message(&mut state, &mut outbox);
                     self.persist(&mut state, &lanes).await?;
                 }
                 Some(progress) = progress_rx.recv() => {
+                    self.parking.wake().await;
                     lanes.record_progress(&progress);
                     if progress.kind == "message" {
                         self.inject_lane_message(&mut state, &lanes, &progress);
@@ -5113,11 +5132,13 @@ impl CodingHarness {
                     self.persist(&mut state, &lanes).await?;
                 }
                 Some(event) = watch_rx.recv() => {
+                    self.parking.wake().await;
                     self.inject_watch_event(&mut state, &mut watches, &event);
                     self.wake_with_last_message(&mut state, &mut outbox);
                     self.persist(&mut state, &lanes).await?;
                 }
                 call = mcp_rx.recv() => {
+                    self.parking.wake().await;
                     let Some(mut call) = call else { continue };
                     last_heard = tokio::time::Instant::now();
                     if is_desk_inbox && !call.inner {
@@ -5470,6 +5491,7 @@ impl CodingHarness {
                     }
                 }
                 Some(()) = running.next(), if !running.is_empty() => {
+                    self.parking.wake().await;
                     last_heard = tokio::time::Instant::now();
                     if let Ok(mut log) = inner_log.lock() {
                         state.events.append(&mut log);

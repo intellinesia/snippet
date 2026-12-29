@@ -8,6 +8,7 @@ impl CodingHarness {
             context,
             written_messages: std::sync::atomic::AtomicUsize::new(0),
             written_events: std::sync::atomic::AtomicUsize::new(0),
+            parking: Default::default(),
             presence: Default::default(),
         }
     }
@@ -208,6 +209,9 @@ impl CodingHarness {
                         continue;
                     };
                     match inner {
+                        LoopInput::DrainQueue { id, item, receipt } => {
+                            self.receive_drain(&mut state, id, item, receipt)
+                        }
                         // Buffered /compact must actually run — `apply_input`
                         // treated it as a no-op, silently swallowing the request.
                         LoopInput::Compact => wants_compact = true,
@@ -662,9 +666,15 @@ impl CodingHarness {
                     lane_prompt_shown = true;
                     self.persist(&mut state, &lanes).await?;
                 }
+                self.parking.park(
+                    &input_rx,
+                    state.status.is_parked()
+                        && state.queued_inputs.is_empty()
+                        && state.pending_question.is_none(),
+                );
                 tokio::select! {
                     biased;
-                    input = input_rx.recv() => match input.map(LoopInput::unwrap_source) {
+                    input = input_rx.recv() => { self.parking.wake().await; match input.map(LoopInput::unwrap_source) {
                         Some((LoopInput::UserMessage(text) | LoopInput::Answer(text), source)) => {
                             let text = text.trim().to_string();
                             if text.is_empty() {
@@ -773,6 +783,7 @@ impl CodingHarness {
                                 self.persist(&mut state, &lanes).await?;
                             }
                         }
+                        Some((LoopInput::DrainQueue {id,item,receipt}, _)) => self.receive_drain(&mut state,id,item,receipt),
                         Some((LoopInput::Queue(item), _)) => {
                             queue_held(&mut state, item);
                             self.persist(&mut state, &lanes).await?;
@@ -848,9 +859,10 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                             break;
                         }
-                    },
-                    Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
+                    }},
+                    Some(request) = lane_approval_rx.recv() => {self.parking.wake().await; lane_approvals.push_back(request)},
                     Some(result) = lane_rx.recv() => {
+                    self.parking.wake().await;
                         self.inject_lane_result(&mut state, &mut lanes, &result);
                         // A lane reporting in while idle is new information to act on.
                         if state.status.is_parked() {
@@ -859,6 +871,7 @@ impl CodingHarness {
                         self.persist(&mut state, &lanes).await?;
                     }
                     Some(progress) = progress_rx.recv() => {
+                    self.parking.wake().await;
                         lanes.record_progress(&progress);
                         if progress.kind == "message" {
                             self.inject_lane_message(&mut state, &lanes, &progress);
@@ -869,6 +882,7 @@ impl CodingHarness {
                         self.persist(&mut state, &lanes).await?;
                     }
                     Some(event) = watch_rx.recv() => {
+                    self.parking.wake().await;
                         // A watched file grew (and matched its filter) while idle —
                         // wake the agent with the appended text.
                         self.inject_watch_event(&mut state, &mut watches, &event);
