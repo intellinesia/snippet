@@ -654,8 +654,8 @@ impl Store {
             )?;
             for member in members {
                 tx.execute(
-                    "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
-                     VALUES (?1, ?2, 'agent')",
+                    "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind, read_through)
+                     VALUES (?1, ?2, 'agent', 0)",
                     params![thread_id, member],
                 )?;
             }
@@ -823,8 +823,9 @@ impl Store {
     pub fn add_group_member(&self, thread_id: &str, agent_id: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
-                 VALUES (?1, ?2, 'agent')",
+                "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind, read_through)
+                 VALUES (?1, ?2, 'agent',
+                         (SELECT COALESCE(MAX(sequence), 0) FROM board_events WHERE thread_id = ?1))",
                 params![thread_id, agent_id],
             )?;
             Ok(())

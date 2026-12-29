@@ -1324,14 +1324,36 @@ impl Tool for ReadCoordinationThread {
         let db = db(ctx)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
-        Ok(ToolResult::success(thread_page(
-            &db,
-            &thread_id,
-            args.after_sequence,
-            limit,
-            false,
-            detail,
-        )?))
+        let page = thread_page(&db, &thread_id, args.after_sequence, limit, false, detail)?;
+        note_opened_page(ctx, &db, &thread_id, &page);
+        Ok(ToolResult::success(page))
+    }
+}
+
+fn note_opened_page(ctx: &ToolContext, db: &Store, thread_id: &str, page: &Value) {
+    let posts = page["messages"].as_array().map_or(&[][..], Vec::as_slice);
+    note_opened(ctx, db, thread_id, page, posts);
+}
+
+/// Only the agent's own desk opens a channel; a failure never fails the read.
+fn note_opened(ctx: &ToolContext, db: &Store, thread_id: &str, page: &Value, posts: &[Value]) {
+    let (Ok(agent), Some(first), Some(last)) = (
+        question_owner(ctx),
+        page["oldest_sequence"].as_u64(),
+        page["newest_sequence"].as_u64(),
+    ) else {
+        return;
+    };
+    if first == 0 {
+        return;
+    }
+    let clipped = posts
+        .iter()
+        .filter(|p| p["body_clipped"] == true || p["payload"]["body_clipped"] == true)
+        .filter_map(|p| p["sequence"].as_u64())
+        .collect();
+    if let Err(error) = db.note_group_opened(&agent, thread_id, first, last, &clipped) {
+        eprintln!("[unread] opened_through for {agent}: {error}");
     }
 }
 
@@ -3353,12 +3375,12 @@ impl Tool for GroupThread {
                 let page =
                     group_read_page(&db, thread_id, &events, after, limit, more).map_err(failed)?;
                 events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
-                let mut result = ToolResult::success(json!(
-                    events
-                        .iter()
-                        .map(|event| raw_event_detail(event, detail))
-                        .collect::<Vec<_>>()
-                ));
+                let posts: Vec<Value> = events
+                    .iter()
+                    .map(|event| raw_event_detail(event, detail))
+                    .collect();
+                note_opened(ctx, &db, thread_id, &page, &posts);
+                let mut result = ToolResult::success(json!(posts));
                 // Beside `data`, which stays the plain array callers already read.
                 result.value["page"] = page;
                 Ok(result)
@@ -4518,6 +4540,7 @@ impl Tool for ReadChat {
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
         let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true, detail)?;
         page["thread_kind"] = json!(chat_thread_kind(&db, &thread_id).unwrap_or("room"));
+        note_opened_page(ctx, &db, &thread_id, &page);
         Ok(ToolResult::success(page))
     }
 }
@@ -4533,6 +4556,7 @@ pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventList);
     registry.insert(DeskQuestions);
     registry.insert(WithdrawDeskQuestion);
+    registry.insert(MarkChannelRead);
     registry.insert(DeskEventAck);
     registry.insert(DeskEventNoop);
     registry.insert(DeskEventDefer);
@@ -4705,6 +4729,45 @@ impl Tool for WithdrawDeskQuestion {
             crate::session::emit_device_event(json!({"kind":"agent_attention","agent_id":owner}));
         }
         Ok(ToolResult::success(json!({"id":val("id"),"status":status})))
+    }
+}
+
+pub struct MarkChannelRead;
+#[async_trait]
+impl Tool for MarkChannelRead {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "mark_channel_read".into(),
+            description: "Move your group bookmark to post `through`. Later posts stay unread. It answers and settles nothing.".into(),
+            input_schema: schema(
+                json!({
+                    "thread_id": {"type": "string"},
+                    "through": {"type": "integer", "minimum": 0},
+                    "skip": {"type": "boolean"}
+                }),
+                &["thread_id", "through"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = question_owner(ctx)
+            .map_err(|_| ToolError::msg("only the agent's own desk can mark a channel read"))?;
+        let thread_id = args["thread_id"].as_str().unwrap_or("").trim();
+        let through = args["through"]
+            .as_u64()
+            .filter(|n| i64::try_from(*n).is_ok())
+            .ok_or_else(|| {
+                ToolError::msg("`through` is required: the sequence of the last post you read")
+            })?;
+        let skip = args["skip"].as_bool().unwrap_or(false);
+        let mark = db(ctx)?
+            .mark_group_read_through(&agent, thread_id, through, skip)
+            .map_err(|e| crate::actionable::store_tool_error(e, "mark channel read", None))?;
+        eprintln!(
+            "[unread] mark agent={agent} group={thread_id} through={} moved={} marked={} skipped={} skipped_from_user={}",
+            mark.read_through, mark.moved, mark.marked, mark.skipped, mark.skipped_from_user
+        );
+        Ok(ToolResult::success(json!(mark)))
     }
 }
 
@@ -8378,6 +8441,77 @@ mod tests {
         // A cursor inside a hole still pages back over everything at or below it.
         let (seen, _) = walk(json!({"after_sequence": 90, "limit": 200})).await;
         assert_eq!(seen, left);
+    }
+
+    #[tokio::test]
+    async fn only_the_desk_opens_and_marks_a_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let group = db
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let post = |body: &str, key: &str| {
+            db.post_group_message(&group, ("agent", "a"), body, &[], None, key, CHAT_T0)
+                .unwrap()
+        };
+        post("one", "k1");
+        post(&"long ".repeat(300), "k2");
+        post("three", "k3");
+        let desk = context(dir.path(), "inbox-b").with_agent_id("b");
+        let work = context(dir.path(), "work").with_agent_id("b");
+        let through = |n: u64| json!({"thread_id": group, "through": n});
+        let opened = || db.group_unread("b", &Default::default()).unwrap()[0].opened;
+
+        let read = json!({"action": "read", "thread_id": group, "detail": "all"});
+        GroupThread.execute(&work, read.clone()).await.unwrap();
+        assert_eq!(
+            opened(),
+            0,
+            "a work session does not open the desk's channel"
+        );
+        let refused = MarkChannelRead
+            .execute(&work, through(3))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("own desk"), "{refused}");
+        for bad in [
+            json!({"thread_id": group}),
+            json!({"thread_id": group, "through": "all"}),
+        ] {
+            assert!(MarkChannelRead.execute(&desk, bad).await.is_err());
+        }
+
+        ReadChat
+            .execute(&desk, json!({"thread_id": group}))
+            .await
+            .unwrap();
+        assert_eq!(opened(), 1, "a clipped post is not opened");
+        let refused = MarkChannelRead
+            .execute(&desk, through(3))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("never opened"), "{refused}");
+        GroupThread.execute(&desk, read).await.unwrap();
+        assert_eq!(opened(), 3);
+
+        let mark = MarkChannelRead.execute(&desk, through(3)).await.unwrap();
+        assert_eq!(mark.value["data"]["marked"], 3);
+        assert_eq!(mark.value["data"]["skipped"], 0);
+        assert!(
+            db.group_unread("b", &Default::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

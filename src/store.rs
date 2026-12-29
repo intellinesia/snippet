@@ -246,6 +246,7 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     fold_wakes(connection)?;
     fold_leases(connection)?;
     fold_desk_fallbacks(connection)?;
+    crate::coordination::unread::backfill(connection)?;
     crate::coordination::timers::install(connection)
 }
 
