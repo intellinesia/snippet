@@ -33,19 +33,28 @@ fn desk_event_msg_ids(text: &str) -> Vec<String> {
         if !trimmed.starts_with("<event ") {
             continue;
         }
-        let mut rest = trimmed;
-        while let Some(pos) = rest.find("[msg:") {
-            let after = &rest[pos + 5..];
-            if let Some(end) = after.find(']') {
-                let id = after[..end].trim();
-                if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
-                    ids.push(id.to_string());
-                }
-                rest = &after[end + 1..];
-            } else {
-                break;
+        for id in message_ids(trimmed) {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
+    }
+    ids
+}
+
+/// The ids of every `[msg:<event_id>]` in `text`, in order.
+pub(crate) fn message_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("[msg:") {
+        let Some((id, tail)) = after.split_once(']') else {
+            break;
+        };
+        let id = id.trim();
+        if !id.is_empty() {
+            ids.push(id.to_string());
+        }
+        rest = tail;
     }
     ids
 }
