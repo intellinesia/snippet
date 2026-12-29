@@ -89,7 +89,21 @@ fn own_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-pub(super) fn remove(world: &World, worktree: &Path) -> Result<(), String> {
+/// Why a target stayed.
+#[derive(Debug)]
+pub(super) struct Refusal {
+    pub why: String,
+    /// Sessions or processes could not be read, so nothing was decided.
+    pub blind: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Self { why, blind: false }
+    }
+}
+
+pub(super) fn remove(world: &World, worktree: &Path) -> Result<(), Refusal> {
     let trash = detach(world, worktree)?;
     delete(&world.root, &trash).unwrap_or_else(|e| {
         eprintln!("[build-cache] {e}; it is retried on the next pass");
@@ -99,20 +113,22 @@ pub(super) fn remove(world: &World, worktree: &Path) -> Result<(), String> {
 
 /// Move an idle target into the reap folder. Never waits: a busy gate, a held
 /// lock or a failed check leaves it where it is.
-pub(super) fn detach(world: &World, worktree: &Path) -> Result<PathBuf, String> {
+pub(super) fn detach(world: &World, worktree: &Path) -> Result<PathBuf, Refusal> {
     let _gate = gate(worktree)
         .try_write_owned()
         .map_err(|_| "a shell command is running".to_string())?;
     let closed = Instant::now();
     let seen = checks::genuine(&world.root, worktree)?;
-    checks::unused(world, &checks::View::take(world)?, worktree)?;
+    let view = checks::View::take(world).map_err(|why| Refusal { why, blind: true })?;
+    checks::unused(world, &view, worktree)?;
     let target = worktree.join("target");
+    checks::no_checkout(&target)?;
     let _locks = checks::cargo_locks(&target)?;
     let reap = world.root.join(REAP_DIR);
     own_dir(&reap)?;
     let trash = reap.join(uuid::Uuid::new_v4().simple().to_string());
     if closed.elapsed() > REAPER_HOLD {
-        return Err("checking it took too long".into());
+        return Err("checking it took too long".to_string().into());
     }
     std::fs::rename(&target, &trash).map_err(|e| format!("could not move it: {e}"))?;
     let same = trash
@@ -120,7 +136,7 @@ pub(super) fn detach(world: &World, worktree: &Path) -> Result<PathBuf, String> 
         .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (seen.dev(), seen.ino()));
     if !same {
         let _ = std::fs::rename(&trash, &target);
-        return Err("it changed while being moved".into());
+        return Err("it changed while being moved".to_string().into());
     }
     if own_dir(&reap.join(COLD_DIR)).is_ok() {
         let _ = std::fs::write(cold_marker(&world.root, worktree), b"");

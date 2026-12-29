@@ -217,7 +217,7 @@ impl Fixture {
     }
 
     fn kept(&self) -> String {
-        self.with_world(|w| match inventory(w).remove(0).state {
+        self.with_world(|w| match inventory(w).0.remove(0).state {
             State::Kept(why) => why,
             State::Eligible => "eligible".into(),
         })
@@ -225,6 +225,7 @@ impl Fixture {
 
     fn remove(&self) -> Result<(), String> {
         self.with_world(|w| reap::remove(w, &self.worktree))
+            .map_err(|refusal| refusal.why)
     }
 
     fn target(&self) -> PathBuf {
@@ -316,7 +317,7 @@ fn the_main_checkout_is_never_eligible() {
     let f = Fixture::new();
     fake_target(&f.main);
     f.with_world(|w| {
-        assert!(inventory(w).is_empty());
+        assert!(inventory(w).0.is_empty());
         assert!(reap::remove(w, &f.main).is_err());
     });
     // Nor a plain clone that happens to sit in the worktrees folder.
@@ -415,7 +416,11 @@ fn cargo_locks_and_running_binaries_keep_a_real_target() {
             .contains("lock")
     );
     // A Cargo queued on the lock counts as a build, not as idle.
-    std::fs::write(f.worktree.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        f.worktree.join("src/main.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(61)); }\n",
+    )
+    .unwrap();
     let mut waiting = f.cargo(&["build"]).spawn().unwrap();
     until("waiting cargo is seen", || {
         f.remove().unwrap_err().contains("process")
@@ -424,10 +429,10 @@ fn cargo_locks_and_running_binaries_keep_a_real_target() {
     drop(locks);
     assert!(waiting.wait().unwrap().success());
 
-    std::fs::copy("/bin/sleep", f.target().join("debug/deps/tiny-test")).unwrap();
+    // Cargo's own output: a binary this process had just written could still be
+    // open for writing in another test's fork, and would then refuse to run.
     let running = Kill(
-        Command::new(f.target().join("debug/deps/tiny-test"))
-            .arg("60")
+        Command::new(f.target().join("debug/tiny"))
             .current_dir("/")
             .spawn()
             .unwrap(),
@@ -517,4 +522,68 @@ async fn the_bash_tool_holds_the_gate_and_passes_on_the_cold_note() {
             .unwrap()
             .contains("starts cold")
     );
+}
+
+#[test]
+fn a_git_checkout_inside_the_target_keeps_it() {
+    let f = Fixture::faked();
+    let nested = f.target().join("debug/review-wt");
+    let path = nested.to_str().unwrap();
+    git(&f.main, &["worktree", "add", "-q", "--detach", path]);
+    std::fs::write(nested.join("wip.txt"), "uncommitted").unwrap();
+    assert!(f.kept().contains("git checkout"), "{}", f.kept());
+    // Removal checks for itself, not only the inventory before it.
+    assert!(f.remove().unwrap_err().contains("git checkout"));
+    assert!(nested.join("wip.txt").exists());
+
+    git(&f.main, &["worktree", "remove", "--force", path]);
+    git(&f.root, &["clone", "-q", f.main.to_str().unwrap(), path]);
+    assert!(f.remove().unwrap_err().contains("git checkout"));
+    std::fs::remove_dir_all(&nested).unwrap();
+    f.remove().unwrap();
+}
+
+#[test]
+fn a_process_list_with_a_gap_is_an_error_not_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc = dir.path();
+    let scan = || checks::scan_proc(proc, Path::new("/nowhere")).map(|(seen, _)| seen.len());
+    assert!(scan().unwrap_err().contains("incomplete"), "not even us");
+
+    let own = std::process::id().to_string();
+    std::os::unix::fs::symlink(Path::new("/proc").join(&own), proc.join(&own)).unwrap();
+    // One that ended while we looked.
+    std::os::unix::fs::symlink("/proc/none", proc.join("4000001")).unwrap();
+    std::fs::create_dir(proc.join("4000002")).unwrap();
+    assert_eq!(scan(), Ok(1));
+
+    std::fs::create_dir_all(proc.join("4000003/comm")).unwrap();
+    assert!(scan().unwrap_err().contains("4000003"), "unreadable name");
+    std::fs::remove_dir_all(proc.join("4000003")).unwrap();
+    std::os::unix::fs::symlink("4000004", proc.join("4000004")).unwrap();
+    assert!(scan().unwrap_err().contains("4000004"), "unreadable owner");
+}
+
+#[test]
+fn losing_sight_of_sessions_midway_counts_as_a_blind_pass() {
+    let f = Fixture::faked();
+    let looks = std::cell::Cell::new(0);
+    f.with_world(|w| {
+        let world = World {
+            live: &|| {
+                looks.set(looks.get() + 1);
+                match looks.get() {
+                    1 => Ok(HashSet::new()),
+                    _ => Err("live sessions are changing".into()),
+                }
+            },
+            root: w.root.clone(),
+            ..*w
+        };
+        let out = pass(&world, Mode::On, 5.0, LOW_FREE_PCT);
+        assert!(out.reclaimed.is_empty() && out.blind.is_some());
+        assert!(f.target().exists());
+        let out = pass(w, Mode::On, 5.0, LOW_FREE_PCT);
+        assert!(out.reclaimed.len() == 1 && out.blind.is_none());
+    });
 }

@@ -111,14 +111,15 @@ impl<'a> World<'a> {
     }
 }
 
-/// Every build target in a Snippet-made worktree, with why it is kept, if it is.
-pub fn inventory(world: &World) -> Vec<Target> {
+/// Every build target in a Snippet-made worktree, with why it is kept, if it
+/// is. The second value says why no target could be judged at all.
+pub fn inventory(world: &World) -> (Vec<Target>, Option<String>) {
     let found = checks::worktrees_with_target(&world.root);
     if found.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let view = checks::View::take(world);
-    found
+    let targets = found
         .into_iter()
         .map(|worktree| {
             let size = checks::measure(&worktree.join("target"));
@@ -141,7 +142,8 @@ pub fn inventory(world: &World) -> Vec<Target> {
                 state,
             }
         })
-        .collect()
+        .collect();
+    (targets, view.err())
 }
 
 /// Which eligible targets to remove, in order. Kept targets count towards the
@@ -198,6 +200,8 @@ pub struct Outcome {
     pub reclaimed: Vec<Item>,
     /// Still on disk, with the reason.
     pub kept: Vec<Item>,
+    /// Why sessions or processes could not be read. Such a pass decided nothing.
+    pub blind: Option<String>,
 }
 
 fn total(items: &[Item]) -> u64 {
@@ -222,6 +226,9 @@ fn list(items: &[Item]) -> String {
 impl Outcome {
     pub fn summary(&self, mode: Mode) -> String {
         let mut parts = Vec::new();
+        if let Some(why) = &self.blind {
+            parts.push(format!("Could not check the build targets: {why}."));
+        }
         if !self.reclaimed.is_empty() {
             let verb = if mode == Mode::On {
                 "Reclaimed"
@@ -251,7 +258,8 @@ pub fn pass(world: &World, mode: Mode, free_pct: f64, low_pct: f64) -> Outcome {
     if mode == Mode::Off {
         return out;
     }
-    let targets = inventory(world);
+    let (targets, blind) = inventory(world);
+    out.blind = blind;
     let chosen = choose(&targets, free_pct, low_pct, world.now);
     for (i, reason) in &chosen {
         let target = &targets[*i];
@@ -263,7 +271,12 @@ pub fn pass(world: &World, mode: Mode, free_pct: f64, low_pct: f64) -> Outcome {
             Ok(()) => out
                 .reclaimed
                 .push(Item::new(target, world.now, reason.label().into())),
-            Err(why) => out.kept.push(Item::new(target, world.now, why)),
+            Err(refusal) => {
+                if refusal.blind {
+                    out.blind = Some(refusal.why.clone());
+                }
+                out.kept.push(Item::new(target, world.now, refusal.why));
+            }
         }
     }
     for (i, target) in targets.iter().enumerate() {
@@ -286,7 +299,7 @@ pub fn doctor_lines(store: &Store) -> Vec<String> {
     let Some(world) = World::new(store, &live) else {
         return Vec::new();
     };
-    let mut targets = inventory(&world);
+    let (mut targets, _) = inventory(&world);
     if targets.is_empty() {
         return Vec::new();
     }

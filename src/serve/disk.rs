@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const THREAD: &str = "system:disk";
 const HYSTERESIS_PCT: f64 = 2.0;
@@ -191,9 +191,74 @@ fn pass_due(minute: u64, free_pct: f64, low_pct: f64) -> bool {
     minute >= SETTLE_MINUTES && (free_pct < low_pct || minute % PASS_EVERY_MINUTES == 0)
 }
 
+// Long enough for the settle time and a few tries, short enough that a stuck
+// pass cannot silence the alert.
+const ALERT_HOLD: Duration = Duration::from_secs(300);
+
+/// What a pass over the build targets came to.
+#[derive(Default)]
+struct Pass {
+    summary: String,
+    /// It read the sessions and processes, so what it left really is in use.
+    inspected: bool,
+}
+
+#[derive(Default)]
+struct Monitor {
+    watch: Watch,
+    minute: u64,
+    held_since: Option<Instant>,
+}
+
+impl Monitor {
+    /// `builds` is the space where the targets are, `home` where the data is.
+    async fn look(&mut self, d: &Shared, mode: Mode, home: Space, builds: Space) -> Pass {
+        let minute = self.minute;
+        self.minute += 1;
+        if mode == Mode::Off {
+            return Pass {
+                inspected: true,
+                ..Pass::default()
+            };
+        }
+        let low_pct = low_water(min_free_pct());
+        let free_pct = home.free_pct().min(builds.free_pct());
+        if !pass_due(minute, free_pct, low_pct) || d.daemon_draining() {
+            return Pass::default();
+        }
+        reclaim(d, mode, builds, low_pct).await
+    }
+
+    /// While space is low, wait for a pass that inspected the targets.
+    fn may_alert(&mut self, low: bool, inspected: bool, now: Instant) -> bool {
+        if !low || inspected {
+            self.held_since = None;
+            return true;
+        }
+        let since = *self.held_since.get_or_insert(now);
+        now.duration_since(since) >= ALERT_HOLD
+    }
+
+    fn alert(
+        &mut self,
+        store: &Store,
+        home: &Path,
+        space: Space,
+        pass: &Pass,
+        now: (DateTime<Utc>, Instant),
+    ) -> Option<String> {
+        let low_pct = min_free_pct();
+        if !self.may_alert(space.free_pct() < low_pct, pass.inspected, now.1) {
+            return None;
+        }
+        self.watch
+            .observe(store, home, space, now.0, low_pct, &pass.summary)
+    }
+}
+
 pub(crate) async fn watch_loop(d: Shared) {
     let home = crate::config::snippet_home();
-    let mut watch = Watch::default();
+    let mut monitor = Monitor::default();
     // Finish what a stopped daemon had already moved aside.
     tokio::task::spawn_blocking(|| {
         if let Ok(root) = crate::config::worktrees_root().canonicalize() {
@@ -202,21 +267,17 @@ pub(crate) async fn watch_loop(d: Shared) {
     });
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut minute = 0u64;
     loop {
         tick.tick().await;
-        let low_pct = low_water(min_free_pct());
-        let builds = match statvfs(&crate::config::worktrees_root()) {
-            Some(space) if pass_due(minute, space.free_pct(), low_pct) && !d.daemon_draining() => {
-                reclaim(&d, Mode::from_env(), space, low_pct).await
-            }
-            _ => String::new(),
+        let Some(before) = statvfs(&home) else {
+            continue;
         };
-        minute += 1;
+        let builds = statvfs(&crate::config::worktrees_root()).unwrap_or(before);
+        let pass = monitor.look(&d, Mode::from_env(), before, builds).await;
         if let Some(_pass) = d.queue_pass().await
             && let Some(space) = statvfs(&home)
             && let Some(body) =
-                watch.observe(&d.store, &home, space, Utc::now(), min_free_pct(), &builds)
+                monitor.alert(&d.store, &home, space, &pass, (Utc::now(), Instant::now()))
         {
             alert_lead(&d, &body).await;
         }
@@ -240,8 +301,11 @@ impl Drop for Running {
 }
 
 /// Run one pass and say what it did, for the alert.
-async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> String {
-    let still_running = || "A pass over the idle build targets is still running.".to_string();
+async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> Pass {
+    let still_running = || Pass {
+        summary: "A pass over the build targets is still running.".into(),
+        inspected: false,
+    };
     let Some(running) = Running::start() else {
         return still_running();
     };
@@ -250,18 +314,24 @@ async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> String 
         let _running = running;
         let live = || super::admitted_sessions(&d);
         let Some(world) = build_cache::World::new(&d.store, &live) else {
-            return String::new();
+            return Pass {
+                inspected: true,
+                ..Pass::default()
+            };
         };
         build_cache::recover(&world.root);
         let outcome = build_cache::pass(&world, mode, before.free_pct(), low_pct);
         record(&d.store, &world.root, mode, before, &outcome, Utc::now());
-        outcome.summary(mode)
+        Pass {
+            summary: outcome.summary(mode),
+            inspected: outcome.blind.is_none(),
+        }
     });
     match tokio::time::timeout(PASS_WAIT, work).await {
-        Ok(Ok(summary)) => summary,
+        Ok(Ok(pass)) => pass,
         Ok(Err(e)) => {
             eprintln!("[build-cache] pass failed: {e}");
-            String::new()
+            Pass::default()
         }
         Err(_) => still_running(),
     }
@@ -430,7 +500,7 @@ mod tests {
                 idle_secs: 7200,
                 why: "low disk".into(),
             }],
-            kept: vec![],
+            ..Outcome::default()
         };
         let root = Path::new("/");
         record(&store, root, Mode::Report, space(8), &outcome, at(0));
@@ -464,9 +534,9 @@ mod tests {
         let d: Shared = std::sync::Arc::new(daemon);
         let target = f.worktree.join("target");
 
-        let report = reclaim(&d, Mode::Report, space(5), 15.0).await;
+        let report = reclaim(&d, Mode::Report, space(5), 15.0).await.summary;
         assert!(report.contains("daemon01") && target.exists(), "{report}");
-        let done = reclaim(&d, Mode::On, space(5), 15.0).await;
+        let done = reclaim(&d, Mode::On, space(5), 15.0).await.summary;
         let events = d.store.events_for_thread(THREAD, 0, 10).unwrap();
         // A host may run a process of ours that no one may inspect.
         if done.contains("cannot be inspected") {
@@ -475,5 +545,72 @@ mod tests {
             assert!(!target.exists(), "{done}");
             assert_eq!(events.len(), 1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_low_disk_alert_waits_for_a_pass_that_could_look() {
+        let f = crate::build_cache::tests::Fixture::in_test_home("daemon02");
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = f.store.clone();
+        let d: Shared = std::sync::Arc::new(daemon);
+        let home = Path::new("/home/x/.snippet");
+        let start = Instant::now();
+        let clock = |min: u64| (at(min as i64), start + Duration::from_secs(60 * min));
+        let mut m = Monitor::default();
+
+        // Sessions are still being resumed: no pass, so no alert either.
+        for min in 0..2 {
+            let pass = m.look(&d, Mode::Report, space(8), space(8)).await;
+            assert!(pass.summary.is_empty());
+            assert_eq!(m.alert(&d.store, home, space(8), &pass, clock(min)), None);
+        }
+        // A pass that cannot see the live sessions has not looked.
+        let busy = d.sessions.lock().await;
+        let pass = m.look(&d, Mode::Report, space(8), space(8)).await;
+        drop(busy);
+        assert!(!pass.inspected && pass.summary.contains("live sessions are changing"));
+        assert_eq!(m.alert(&d.store, home, space(8), &pass, clock(2)), None);
+        assert!(d.store.events_for_thread(THREAD, 0, 10).unwrap().is_empty());
+
+        let pass = m.look(&d, Mode::Report, space(8), space(8)).await;
+        assert!(pass.summary.contains("daemon02"), "{}", pass.summary);
+        // A host may run a process of ours that no one may inspect.
+        if pass.inspected {
+            let body = m.alert(&d.store, home, space(8), &pass, clock(3)).unwrap();
+            assert!(body.contains("Could reclaim"), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_pass_cannot_silence_the_alert() {
+        let store = Store::open_in_memory().unwrap();
+        let home = Path::new("/home/x/.snippet");
+        let start = Instant::now();
+        let stuck = Pass {
+            summary: "still running".into(),
+            inspected: false,
+        };
+        let mut m = Monitor::default();
+        let mut alert = |m: &mut Monitor, avail, min: u64| {
+            let clock = (at(min as i64), start + Duration::from_secs(60 * min));
+            m.alert(&store, home, space(avail), &stuck, clock)
+        };
+        assert_eq!(alert(&mut m, 8, 0), None);
+        assert_eq!(alert(&mut m, 20, 3), None, "space came back");
+        for min in 4..9 {
+            assert_eq!(alert(&mut m, 8, min), None, "minute {min}");
+        }
+        assert!(alert(&mut m, 8, 9).unwrap().contains("still running"));
+        assert!(alert(&mut m, 4, 10).unwrap().contains("critical"));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_held_when_reclaim_is_off() {
+        let d: Shared = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        let pass = Monitor::default()
+            .look(&d, Mode::Off, space(8), space(8))
+            .await;
+        assert!(pass.inspected && pass.summary.is_empty());
     }
 }

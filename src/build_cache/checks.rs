@@ -163,6 +163,7 @@ pub struct Quiet {
 pub fn idle(world: &World, view: &View, worktree: &Path) -> Result<Quiet, String> {
     genuine(&world.root, worktree)?;
     let quiet = unused(world, view, worktree)?;
+    no_checkout(&worktree.join("target"))?;
     cargo_locks(&worktree.join("target"))?;
     Ok(quiet)
 }
@@ -221,6 +222,25 @@ pub fn genuine(root: &Path, worktree: &Path) -> Result<Metadata, String> {
         return Err("target is not git-ignored".into());
     }
     Ok(meta)
+}
+
+/// Someone may have put a clone or worktree in the target. Its uncommitted
+/// work could not be rebuilt, so any `.git` keeps the whole target.
+pub fn no_checkout(target: &Path) -> Result<(), String> {
+    let unreadable = |e: std::io::Error| format!("target unreadable: {e}");
+    let mut stack = vec![target.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            if entry.file_name() == ".git" {
+                return Err(format!("it holds a git checkout at {}", dir.display()));
+            }
+            if entry.file_type().map_err(unreadable)?.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn git(worktree: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -417,10 +437,15 @@ pub type Processes = (Vec<ProcessUse>, Vec<(u32, String)>);
 
 #[cfg(target_os = "linux")]
 pub fn scan_processes(root: &Path) -> Result<Processes, String> {
+    scan_proc(Path::new("/proc"), root)
+}
+
+#[cfg(target_os = "linux")]
+pub fn scan_proc(proc: &Path, root: &Path) -> Result<Processes, String> {
     let me = unsafe { libc::geteuid() };
     let mut seen = Vec::new();
     let mut hidden = Vec::new();
-    for entry in std::fs::read_dir("/proc").map_err(|e| format!("/proc unreadable: {e}"))? {
+    for entry in std::fs::read_dir(proc).map_err(|e| format!("/proc unreadable: {e}"))? {
         let entry = entry.map_err(|e| format!("/proc unreadable: {e}"))?;
         let Some(pid) = entry
             .file_name()
@@ -431,13 +456,18 @@ pub fn scan_processes(root: &Path) -> Result<Processes, String> {
         };
         let dir = entry.path();
         // A process that ends while we look is no longer using anything.
-        if !dir.metadata().is_ok_and(|m| m.uid() == me) {
-            continue;
+        let unreadable = |e: std::io::Error| format!("process {pid} unreadable: {e}");
+        match dir.metadata() {
+            Ok(meta) if meta.uid() == me => {}
+            Ok(_) => continue,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(unreadable(e)),
         }
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
-            continue;
+        let comm = match std::fs::read_to_string(dir.join("comm")) {
+            Ok(comm) => comm.trim().to_string(),
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(unreadable(e)),
         };
-        let comm = comm.trim().to_string();
         match inspect(&dir, root) {
             Ok((cwd, paths)) => seen.push(ProcessUse {
                 pid,
@@ -446,8 +476,13 @@ pub fn scan_processes(root: &Path) -> Result<Processes, String> {
                 paths,
             }),
             Err(e) if gone(&e) => {}
-            Err(_) => hidden.push((pid, comm)),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => hidden.push((pid, comm)),
+            Err(e) => return Err(unreadable(e)),
         }
+    }
+    let own = std::process::id();
+    if !seen.iter().any(|p| p.pid == own) && !hidden.iter().any(|(pid, _)| *pid == own) {
+        return Err("the process list is incomplete".into());
     }
     Ok((seen, hidden))
 }
