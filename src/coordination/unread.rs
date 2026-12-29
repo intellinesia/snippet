@@ -194,12 +194,12 @@ fn unread_posts(
 }
 
 fn holds_body(part: &str, tail: &str, body: &str) -> bool {
+    // A cut part spends the whole prose budget and gains an ellipsis; markers alone can exceed it uncut.
+    if part.contains('…') && part.chars().count() > super::desk_inbox::SUMMARY_PART_CHARS {
+        return false;
+    }
     // Assignment summaries render the original body, not the audio substitution.
     if let Some(assignment) = tail.strip_prefix(" (assigned to you by ") {
-        // Clipping consumes the entire prose budget before appending an ellipsis.
-        if part.chars().count() > super::desk_inbox::SUMMARY_PART_CHARS {
-            return false;
-        }
         // Anchor the separator to the known full body, never to text inside the note.
         let body = crate::attachments::clip(body, usize::MAX, "");
         let suffix = format!("; you lead this round and post first): {body}");
@@ -754,6 +754,61 @@ mod tests {
             db.group_unread("a", &HashSet::from([cut])).unwrap()[0].posts,
             1
         );
+    }
+
+    #[test]
+    fn a_clipped_title_cannot_pass_as_an_earlier_post() {
+        let (db, g) = setup();
+        let limit = crate::coordination::desk_inbox::SUMMARY_PART_CHARS;
+        let quoted = |id: &str| format!("old [msg:{id}]: ");
+        let room = limit - 1 - quoted(&uuid::Uuid::new_v4().to_string()).len();
+        let body = format!("{}…", "é".repeat(room));
+        let (earlier, seq) = post(&db, &g, ("human", "human"), &body);
+        let (new, _) = post(&db, &g, ("human", "human"), "never shown");
+        let title = format!("{}{}", quoted(&earlier), "é".repeat(room + 50));
+        let row = present(
+            &db,
+            &g,
+            "a",
+            format!("[{title}] human [msg:{new}]: never shown"),
+        );
+        let summary = db.get_desk_event("a", &row).unwrap().unwrap().summary;
+        assert_eq!(summary, format!("[{}{body}", quoted(&earlier)));
+
+        let pending = db.group_unread("a", &HashSet::from([row])).unwrap();
+        assert_eq!((pending[0].posts, pending[0].from_user), (2, 2));
+        assert_eq!(db.mark_group_seen("a", &[earlier], LATER).unwrap().len(), 1);
+        assert_eq!(count(&db, "a"), 2);
+        let mark = db.mark_group_read_through("a", &g, seq, false);
+        assert_eq!(code(mark.unwrap_err()), "read_mark_unopened");
+    }
+
+    #[test]
+    fn the_clip_guard_counts_characters_and_spares_uncut_parts() {
+        let limit = crate::coordination::desk_inbox::SUMMARY_PART_CHARS;
+        let marker = "[attached file — Q3 report.pdf; read it at this exact path: /u/0a1b.pdf]";
+        for (extra, tail, unread) in [
+            (0, "", 0),
+            (0, "…", 0),
+            (1, "", 1),
+            (1, "…", 1),
+            (0, marker, 0),
+        ] {
+            let (db, g) = setup();
+            let header = |id: &str| format!("[build] human [msg:{id}]: ");
+            let used = header(&uuid::Uuid::new_v4().to_string()).len();
+            let ellipsis = usize::from(tail == "…");
+            let mut body = "é".repeat(limit - used - ellipsis + extra);
+            if tail == marker {
+                body.push(' ');
+            }
+            body.push_str(tail);
+            let (id, _) = post(&db, &g, ("human", "human"), &body);
+            let row = present(&db, &g, "a", format!("{}{body}", header(&id)));
+            let pending = db.group_unread("a", &HashSet::from([row])).unwrap();
+            let pending: usize = pending.iter().map(|g| g.posts).sum();
+            assert_eq!(pending, unread, "extra {extra}, tail {tail:?}");
+        }
     }
 
     #[test]
