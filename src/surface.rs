@@ -291,7 +291,7 @@ const READ: Surface = Surface {
             "group",
             "group_thread",
             "read",
-            "group by thread_id.",
+            "newest group posts.",
         ),
         act(
             "session",

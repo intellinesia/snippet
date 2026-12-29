@@ -3041,6 +3041,53 @@ fn require_group_member(
     )))
 }
 
+fn group_read_cursor(arguments: &Value, thread_id: &str) -> Result<Option<u64>, ToolError> {
+    let Some(raw) = arguments.get("after_sequence").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    raw.as_u64()
+        .filter(|after| i64::try_from(*after).is_ok())
+        .map(Some)
+        .ok_or_else(|| {
+            crate::actionable::invalid_input(
+                "group_read_cursor_invalid",
+                "`after_sequence` must be a whole number, 0 or higher. Omit it for the newest posts; 0 starts from the oldest.",
+                "after_sequence",
+                vec![crate::actionable::next_action(
+                    "read.group",
+                    json!({"thread_id": thread_id}),
+                    "read the newest posts",
+                )],
+            )
+        })
+}
+
+/// Cursors cover the raw page, unsent posts included, so paging never skips.
+/// `older` is the exact window before this page, whatever is posted meanwhile.
+fn group_read_page(
+    events: &[CoordinationEvent],
+    after: Option<u64>,
+    limit: u32,
+    more: bool,
+) -> Value {
+    let first = events
+        .first()
+        .map(|e| e.sequence)
+        .or(after.map(|after| after.saturating_add(1)))
+        .unwrap_or(0);
+    let mut page = json!({
+        "oldest_sequence": events.first().map_or(0, |e| e.sequence),
+        "newest_sequence": events.last().map_or(after.unwrap_or(0), |e| e.sequence),
+        "may_have_more": more,
+        "direction": if after.is_some() { "forward" } else { "recent" },
+    });
+    if first > 1 {
+        let start = (first - 1).saturating_sub(u64::from(limit));
+        page["older"] = json!({"after_sequence": start, "limit": first - 1 - start});
+    }
+    page
+}
+
 /// An address as the envelopes write it (`agent:snippet`, `human:local`) in
 /// the bare form the tools take (`snippet`, `human`).
 pub(crate) fn bare_address(raw: &str) -> &str {
@@ -3273,10 +3320,7 @@ impl Tool for GroupThread {
                     .ok_or_else(|| ToolError::msg("`thread_id` is required"))?;
                 let group = require_group(&db, thread_id)?;
                 require_group_member(&group, &agent_id)?;
-                let after = arguments
-                    .get("after_sequence")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let after = group_read_cursor(&arguments, thread_id)?;
                 let limit = arguments
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -3287,22 +3331,33 @@ impl Tool for GroupThread {
                     "read.group",
                     json!({"thread_id": thread_id, "detail":"all"}),
                 )?;
-                let mut events =
-                    db.events_for_thread(thread_id, after, limit)
-                        .map_err(|error| {
-                            ToolError::actionable(crate::actionable::store_error(
-                                error,
-                                "group thread read",
-                                Some(json!({"thread_id": thread_id, "after_sequence": after})),
-                            ))
-                        })?;
+                // One row past the page tells an exactly full page from one with more.
+                let mut events = match after {
+                    Some(after) => db.events_for_thread(thread_id, after, limit + 1),
+                    None => db.recent_events_for_thread(thread_id, limit + 1),
+                }
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "group thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                })?;
+                let more = events.len() > limit as usize;
+                if more {
+                    events.remove(if after.is_some() { limit as usize } else { 0 });
+                }
+                let page = group_read_page(&events, after, limit, more);
                 events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
-                Ok(ToolResult::success(json!(
+                let mut result = ToolResult::success(json!(
                     events
                         .iter()
                         .map(|event| raw_event_detail(event, detail))
                         .collect::<Vec<_>>()
-                )))
+                ));
+                // Beside `data`, which stays the plain array callers already read.
+                result.value["page"] = page;
+                Ok(result)
             }
             "post" => {
                 let thread_id = arguments
@@ -8119,6 +8174,139 @@ mod tests {
             .unwrap();
         assert!(full_long["payload"]["body"].as_str().unwrap().len() > 800);
         assert!(full_long["payload"].get("body_clipped").is_none());
+    }
+
+    #[tokio::test]
+    async fn group_read_starts_at_the_newest_posts_and_pages_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let group = |title: &str| {
+            db.create_group(title, ("human", "human"), &["a".into()], None, CHAT_T0)
+                .unwrap()
+                .id
+        };
+        let post = |group: &str, n: u64| {
+            let body = format!("p{n}");
+            db.post_group_message(group, ("human", "human"), &body, &[], None, &body, CHAT_T0)
+                .unwrap()
+        };
+        let member = context(dir.path(), "s-a").with_agent_id("a");
+        let read = |thread: String, extra: Value| {
+            let ctx = member.clone();
+            async move {
+                let mut args = json!({"action": "read", "thread_id": thread});
+                for (key, value) in extra.as_object().unwrap() {
+                    args[key.as_str()] = value.clone();
+                }
+                GroupThread.execute(&ctx, args).await.map(|r| r.value)
+            }
+        };
+        let seqs = |value: &Value| -> Vec<u64> {
+            value["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["sequence"].as_u64().unwrap())
+                .collect()
+        };
+
+        let id = group("Busy");
+        let empty = read(id.clone(), json!({})).await.unwrap();
+        assert!(seqs(&empty).is_empty());
+        assert_eq!(
+            empty["page"],
+            json!({"oldest_sequence": 0, "newest_sequence": 0, "may_have_more": false, "direction": "recent"})
+        );
+
+        for n in 1..=50 {
+            post(&id, n);
+        }
+        let small = read(id.clone(), json!({"limit": 60})).await.unwrap();
+        assert_eq!(seqs(&small), (1..=50).collect::<Vec<_>>());
+        for value in [&small, &read(id.clone(), json!({})).await.unwrap()] {
+            assert_eq!(seqs(value).len(), 50);
+            assert_eq!(value["page"]["may_have_more"], false);
+            assert!(value["page"].get("older").is_none());
+        }
+
+        for n in 51..=125 {
+            post(&id, n);
+        }
+        let newest = read(id.clone(), json!({})).await.unwrap();
+        assert_eq!(seqs(&newest), (76..=125).collect::<Vec<_>>());
+        assert_eq!(newest["page"]["may_have_more"], true);
+        assert_eq!(newest["page"]["newest_sequence"], 125);
+
+        db.unsend_message(
+            &db.events_for_thread(&id, 74, 1).unwrap()[0].event_id,
+            None,
+            ("human", "human"),
+            CHAT_T0,
+        )
+        .unwrap();
+        post(&id, 126);
+        let mut walked = seqs(&newest);
+        let mut page = newest["page"].clone();
+        while let Some(older) = page.get("older") {
+            let value = read(id.clone(), older.clone()).await.unwrap();
+            let mut batch = seqs(&value);
+            batch.extend(walked);
+            walked = batch;
+            page = value["page"].clone();
+        }
+        assert_eq!(
+            walked,
+            (1..=125).filter(|n| *n != 75).collect::<Vec<_>>(),
+            "no gaps or repeats, and a post made meanwhile does not shift the window"
+        );
+
+        let next = read(id.clone(), json!({"after_sequence": 125}))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&next), [126]);
+        assert_eq!(next["page"]["direction"], "forward");
+        let caught_up = read(id.clone(), json!({"after_sequence": 126}))
+            .await
+            .unwrap();
+        assert!(seqs(&caught_up).is_empty());
+        assert_eq!(caught_up["page"]["newest_sequence"], 126);
+        let start = read(id.clone(), json!({"after_sequence": 0, "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&start), [1, 2]);
+        assert_eq!(start["page"]["may_have_more"], true);
+        let last_two = read(id.clone(), json!({"after_sequence": 124, "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(last_two["page"]["may_have_more"], false);
+
+        for bad in [
+            json!(-1),
+            json!("12"),
+            json!(1.5),
+            json!([]),
+            json!(u64::MAX),
+        ] {
+            let error = read(id.clone(), json!({"after_sequence": bad}))
+                .await
+                .unwrap_err()
+                .error_value();
+            assert_eq!(error["error"]["code"], "group_read_cursor_invalid", "{bad}");
+        }
+
+        let outsider = context(dir.path(), "s-b").with_agent_id("b");
+        for cursor in [json!(null), json!(0), json!("bad")] {
+            let error = GroupThread
+                .execute(
+                    &outsider,
+                    json!({"action": "read", "thread_id": id, "after_sequence": cursor}),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a member"), "{error}");
+        }
+        assert!(read("group:nope".into(), json!({})).await.is_err());
     }
 
     #[tokio::test]
