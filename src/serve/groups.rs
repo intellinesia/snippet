@@ -82,6 +82,9 @@ fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response 
         crate::store::StoreError::InvalidInput(message) => {
             api_error(StatusCode::BAD_REQUEST, message)
         }
+        crate::store::StoreError::Refused(refusal) => {
+            api_error(StatusCode::BAD_REQUEST, refusal.message)
+        }
         other => api_error(status, format!("group: {other}")),
     }
 }
@@ -1565,6 +1568,22 @@ mod tests {
         )
         .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let bad_target = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: "look".into(),
+                mentions: Vec::new(),
+                in_reply_to: Some("nope".into()),
+                reaction: None,
+                remove: false,
+                idempotency_key: None,
+                attachments: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_target.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
             1

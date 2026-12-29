@@ -13,9 +13,12 @@ use std::collections::HashMap;
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::types::CoordinationEvent;
 use super::{Store, StoreError};
+use crate::actionable::{next_action, simple_action};
+use crate::tools::ActionableError;
 
 // Only ordinary questions from this desk to the local human. Session relays,
 // approvals and explicitly tracked Open Threads have their own lifecycles.
@@ -27,6 +30,24 @@ const DESK_QUESTION: &str = "e.thread_id=?1 AND e.actor_kind='agent' AND e.actor
     AND COALESCE(json_extract(e.payload_json, '$.system'),0)=0
     AND json_extract(e.payload_json, '$.attention_post') IS NULL
     AND json_extract(e.payload_json, '$.open_threads') IS NULL";
+
+/// ?1 thread, ?2 human id, ?3 this desk as recipient.
+const HUMAN_DM: &str = "thread_id=?1 AND event_type='direct_message.sent'
+    AND actor_kind='human' AND actor_id=?2
+    AND json_extract(payload_json,'$.recipient')=?3 AND json_extract(payload_json,'$.unsent') IS NULL
+    AND json_extract(payload_json,'$.reaction') IS NULL AND json_extract(payload_json,'$.auto') IS NULL
+    AND COALESCE(json_extract(payload_json,'$.system'),0)=0
+    AND COALESCE(json_extract(payload_json,'$.kind'),'result') IN ('result','note')";
+
+/// ?4 question sequence, ?5 question id. A reply about another message is no evidence for this ask.
+const ABOUT_QUESTION: &str =
+    "sequence>?4 AND COALESCE(json_extract(payload_json,'$.reply_to'),?5)=?5";
+
+const READ_THESE: usize = 3;
+
+fn refused(code: &str, field: &str, message: impl Into<String>) -> ActionableError {
+    ActionableError::new(code, message).field(field)
+}
 
 /// Ignore attachment metadata and empty STT results. A caption or actual
 /// transcript supplies words; the fact that a file arrived does not.
@@ -40,6 +61,184 @@ fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
                 || line.starts_with("[Audio transcription unavailable:"))
                 && line.ends_with(']'))
     })
+}
+
+struct AskedQuestion<'a> {
+    id: &'a str,
+    thread: &'a str,
+    desk: &'a str,
+    seq: i64,
+    task: Option<&'a str>,
+}
+
+impl AskedQuestion<'_> {
+    /// Name the failed check. Runs only after a refusal, so it can never allow one.
+    fn explain(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        evidence: &str,
+    ) -> Result<ActionableError, rusqlite::Error> {
+        let task_status: Option<String> = match self.task {
+            Some(id) => tx
+                .query_row("SELECT status FROM tasks WHERE id=?1", [id], |r| r.get(0))
+                .optional()?,
+            None => None,
+        };
+        let error = if let Some(msg) = evidence.strip_prefix("message:").filter(|m| !m.is_empty()) {
+            self.explain_message(tx, msg)?
+        } else if let Some(id) = evidence.strip_prefix("task:").filter(|t| !t.is_empty()) {
+            if Some(id) != self.task {
+                refused(
+                    "question_task_not_linked",
+                    "evidence",
+                    match self.task {
+                        Some(_) => "that task is not linked to this question",
+                        None => "this question has no linked task, so a task cannot close it",
+                    },
+                )
+            } else if matches!(task_status.as_deref(), Some("done" | "cancelled")) {
+                refused(
+                    "question_task_finished_earlier",
+                    "evidence",
+                    "the linked task finished before you asked, so it does not answer this question",
+                )
+            } else {
+                refused(
+                    "question_task_unfinished",
+                    "evidence",
+                    "the linked task is not done or cancelled",
+                )
+            }
+        } else {
+            refused(
+                "question_evidence_invalid",
+                "evidence",
+                "evidence must be message:<later human DM id> or task:<linked task id>",
+            )
+        };
+        let read_these = self.read_these(tx)?;
+        let mut next: Vec<serde_json::Value> = read_these
+            .iter()
+            .map(|(_, sequence, _)| {
+                next_action(
+                    "read.thread",
+                    json!({"thread_id": self.thread, "after_sequence": sequence - 1, "limit": 1}),
+                    "read this later message and judge whether it answers the question",
+                )
+            })
+            .collect();
+        next.push(simple_action(
+            "keep_question_open",
+            "Leave the question open unless a message you have read, or its finished linked task, settles it.",
+        ));
+        let mut message = format!("{}. The question stays open.", error.message);
+        if let Some(id) = self.task {
+            let status = task_status.as_deref().unwrap_or("missing");
+            message.push_str(&format!(" Its linked task `{id}` is {status}."));
+        }
+        if !read_these.is_empty() {
+            let ids: Vec<&str> = read_these.iter().map(|(id, ..)| id.as_str()).collect();
+            message.push_str(&format!(
+                " Later messages to read before deciding: {}.",
+                ids.join(", ")
+            ));
+        }
+        let mut details = json!({
+            "read_these": read_these
+                .iter()
+                .map(|(id, sequence, at)| json!({"event_id": id, "sequence": sequence, "at": at}))
+                .collect::<Vec<_>>(),
+        });
+        if let Some(id) = self.task {
+            details["linked_task"] = json!({"id": id, "status": task_status});
+        }
+        Ok(ActionableError {
+            message,
+            ..error
+        }
+        .allowed_next_actions(next)
+        .details(details))
+    }
+
+    fn explain_message(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        msg: &str,
+    ) -> Result<ActionableError, rusqlite::Error> {
+        let checks: Option<(bool, bool, bool)> = tx
+            .query_row(
+                &format!(
+                    "SELECT sequence>?4, COALESCE(({HUMAN_DM}),0),
+                            COALESCE(json_extract(payload_json,'$.reply_to'),?5)=?5
+                     FROM board_events WHERE event_id=?6 AND thread_id=?1"
+                ),
+                params![
+                    self.thread,
+                    super::LOCAL_HUMAN_ID,
+                    self.desk,
+                    self.seq,
+                    self.id,
+                    msg
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match checks {
+            None => refused(
+                "question_evidence_wrong_chat",
+                "evidence",
+                "that id is not a message in the chat where you asked",
+            ),
+            Some((false, ..)) => refused(
+                "question_evidence_too_early",
+                "evidence",
+                "that message is not later than the question",
+            ),
+            Some((_, false, _)) => refused(
+                "question_evidence_not_human_message",
+                "evidence",
+                "that is not a message the user wrote to you, or it was unsent",
+            ),
+            Some((.., false)) => refused(
+                "question_evidence_other_message",
+                "evidence",
+                "that message replies to a different message",
+            ),
+            Some(_) => refused(
+                "question_quote_mismatch",
+                "quote",
+                "the quote must be 1-240 characters copied exactly from one line of that message, not from attachment details",
+            ),
+        })
+    }
+
+    fn read_these(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<Vec<(String, i64, String)>, rusqlite::Error> {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT event_id,sequence,created_at,json_extract(payload_json,'$.body') FROM board_events
+             WHERE {HUMAN_DM} AND {ABOUT_QUESTION}
+             ORDER BY sequence"
+        ))?;
+        let mut rows = stmt.query(params![
+            self.thread,
+            super::LOCAL_HUMAN_ID,
+            self.desk,
+            self.seq,
+            self.id
+        ])?;
+        let mut found = Vec::new();
+        while found.len() < READ_THESE
+            && let Some(row) = rows.next()?
+        {
+            let body: Option<String> = row.get(3)?;
+            if body.is_some_and(|body| answer_lines(&body).next().is_some()) {
+                found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// A participant reference in its canonical wire form: `kind:id`.
@@ -696,14 +895,23 @@ impl Store {
     ) -> Result<&'static str, StoreError> {
         let reason = reason.trim();
         if reason.is_empty() || reason.chars().count() > 240 {
-            return Err(StoreError::InvalidInput(
-                "give a brief reason (1-240 characters)".into(),
-            ));
+            return Err(StoreError::Refused(Box::new(
+                refused(
+                    "question_reason_invalid",
+                    "reason",
+                    "give a brief reason (1-240 characters)",
+                )
+                .allowed_next_actions(vec![simple_action(
+                    "correct_input",
+                    "say in one line why the question is no longer needed",
+                )]),
+            )));
         }
         let human = ("human", super::LOCAL_HUMAN_ID);
         let peer = actor_ref(human.0, human.1);
         let thread = direct_thread_id(("agent", owner), human);
-        let outcome = self.with_connection(|c| {
+        let desk = actor_ref("agent", owner);
+        self.with_connection_store(|c| {
             let tx = c.unchecked_transaction()?;
             let target: Option<(i64, Option<String>, String, bool)> = tx.query_row(
                 &format!("SELECT e.sequence,json_extract(e.payload_json,'$.about_task'),e.created_at,
@@ -711,19 +919,22 @@ impl Store {
                           ON d.event_id=e.event_id WHERE {DESK_QUESTION} AND d.recipient=?3 AND e.event_id=?4"),
                 params![thread, owner, peer, question], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
             ).optional()?;
-            let Some((seq, task, asked_at, open)) = target else {return Ok("not_yours")};
+            let Some((seq, task, asked_at, open)) = target else {
+                return Err(StoreError::Refused(Box::new(
+                    refused("question_not_yours", "id", "not your ordinary direct question")
+                        .allowed_next_actions(vec![next_action(
+                            "message.questions",
+                            json!({}),
+                            "list the questions you can withdraw",
+                        )]),
+                )));
+            };
             if !open { return Ok("already_closed"); }
             let grounded: bool = if let Some(msg) = evidence.strip_prefix("message:") {
-                // A substantive later human message in the original conversation.
-                // A reply explicitly about another message isn't evidence for this ask.
-                tx.query_row("SELECT json_extract(payload_json,'$.body') FROM board_events WHERE event_id=?1 AND thread_id=?2
-                    AND sequence>?3 AND event_type='direct_message.sent' AND actor_kind='human' AND actor_id=?4
-                    AND json_extract(payload_json,'$.recipient')=?5 AND json_extract(payload_json,'$.unsent') IS NULL
-                    AND json_extract(payload_json,'$.reaction') IS NULL AND json_extract(payload_json,'$.auto') IS NULL
-                    AND COALESCE(json_extract(payload_json,'$.system'),0)=0
-                    AND COALESCE(json_extract(payload_json,'$.kind'),'result') IN ('result','note')
-                    AND COALESCE(json_extract(payload_json,'$.reply_to'),?6)=?6",
-                    params![msg,thread,seq,human.1,actor_ref("agent",owner),question], |r|r.get::<_,String>(0))
+                tx.query_row(
+                    &format!("SELECT json_extract(payload_json,'$.body') FROM board_events
+                              WHERE event_id=?6 AND {HUMAN_DM} AND {ABOUT_QUESTION}"),
+                    params![thread,human.1,desk,seq,question,msg], |r|r.get::<_,String>(0))
                     .optional()?.is_some_and(|body| !quote.trim().is_empty() && quote.chars().count()<=240
                         && answer_lines(&body).any(|line| line.contains(quote.trim())))
             } else if let Some(id) = evidence.strip_prefix("task:").filter(|id| Some(*id)==task.as_deref()) {
@@ -731,19 +942,17 @@ impl Store {
                               AND julianday(COALESCE(completed_at,updated_at))>=julianday(?2))",
                     params![id,asked_at], |r|r.get(0))?
             } else { false };
-            if !grounded { return Ok("unsupported"); }
+            if !grounded {
+                let asked = AskedQuestion { id: question, thread: &thread, desk: &desk, seq, task: task.as_deref() };
+                return Err(StoreError::Refused(Box::new(asked.explain(&tx, evidence)?)));
+            }
             tx.execute("UPDATE message_deliveries SET awaiting_reply=NULL,
                        question_closure_json=json_object('by',?3,'at',?4,'evidence',?5)
                        WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
                        params![question,peer,owner,now,evidence])?;
             tx.commit()?;
             Ok("withdrawn")
-        })?;
-        match outcome {
-            "withdrawn" | "already_closed" => Ok(outcome),
-            "not_yours" => Err(StoreError::InvalidInput("not your ordinary direct question".into())),
-            _ => Err(StoreError::InvalidInput("keep this question open: quote the relevant words from a later human message in its DM, or cite its own subsequently completed/cancelled linked task".into())),
-        }
+        })
     }
 
     /// The newest still-owed question a desk asked directly of the human.
@@ -1422,6 +1631,247 @@ mod tests {
             status: AgentStatus::Active,
             capabilities: vec![],
         }
+    }
+
+    #[test]
+    fn a_refused_withdrawal_names_the_failed_check_and_what_to_read() {
+        use crate::coordination::{LOCAL_HUMAN_ID, TaskStatus};
+        let db = Store::open_in_memory().unwrap();
+        let at = "2026-01-01T00:00:00Z";
+        let desk = ("agent", "scout");
+        let human = ("human", LOCAL_HUMAN_ID);
+        let say =
+            |from: (&str, &str), to: (&str, &str), body: &str, task, extra: serde_json::Value| {
+                db.send_direct_message_typed(
+                    from,
+                    to,
+                    body,
+                    body,
+                    at,
+                    None,
+                    None,
+                    task,
+                    extra.as_object().unwrap().clone(),
+                )
+                .unwrap()
+                .event_id
+            };
+        let task = |id: &str, created: &str| {
+            db.create_task(&crate::coordination::Task::dispatched_to(
+                id.into(),
+                format!("session-{id}"),
+                "Pick".into(),
+                "Pick".into(),
+                vec![],
+                crate::coordination::HandoffMode::Resume,
+                "agent",
+                "scout",
+                created.into(),
+            ))
+            .unwrap();
+        };
+        task("linked", at);
+        task("early", "2025-01-01T00:00:00Z");
+        db.move_task(
+            "early",
+            TaskStatus::Cancelled,
+            "dropped",
+            "2025-01-02T00:00:00Z",
+        )
+        .unwrap();
+        let before = say(human, desk, "Earlier words", None, json!({}));
+        let q = say(
+            desk,
+            human,
+            "Which format?",
+            Some("linked"),
+            json!({"kind":"question"}),
+        );
+        let other_q = say(
+            desk,
+            human,
+            "Ship it?",
+            Some("early"),
+            json!({"kind":"question"}),
+        );
+        let bare_q = say(desk, human, "Which day?", None, json!({"kind":"question"}));
+        let approval = say(
+            desk,
+            human,
+            "Approve?",
+            None,
+            json!({"kind":"question","auto":"approval"}),
+        );
+        let theirs = say(
+            ("agent", "rival"),
+            human,
+            "Rival asks",
+            None,
+            json!({"kind":"question"}),
+        );
+        let own = say(desk, human, "Checking", None, json!({"kind":"status"}));
+        let elsewhere = say(human, ("agent", "rival"), "Private words", None, json!({}));
+        let about_other = say(human, desk, "Yes ship", None, json!({"reply_to": own}));
+        say(
+            human,
+            desk,
+            "[attached file: /uploads/a.m4a]",
+            None,
+            json!({}),
+        );
+        let later: Vec<String> = (1..=4)
+            .map(|n| say(human, desk, &format!("Later words {n}"), None, json!({})))
+            .collect();
+
+        let refuse = |question: &str, evidence: &str, quote: &str, reason: &str| match db
+            .withdraw_desk_question("scout", question, evidence, quote, reason, at)
+        {
+            Err(StoreError::Refused(refusal)) => *refusal,
+            other => panic!("{question} {evidence}: {other:?}"),
+        };
+        let words = format!("message:{}", later[0]);
+        for (question, evidence, quote, reason, code) in [
+            (
+                q.as_str(),
+                words.clone(),
+                "Later words",
+                "",
+                "question_reason_invalid",
+            ),
+            (
+                "nope",
+                words.clone(),
+                "Later words",
+                "r",
+                "question_not_yours",
+            ),
+            (
+                &approval,
+                words.clone(),
+                "Later words",
+                "r",
+                "question_not_yours",
+            ),
+            (
+                &theirs,
+                words.clone(),
+                "Later words",
+                "r",
+                "question_not_yours",
+            ),
+            (&q, "answered".into(), "", "r", "question_evidence_invalid"),
+            (
+                &q,
+                "message:nope".into(),
+                "Later words",
+                "r",
+                "question_evidence_wrong_chat",
+            ),
+            (
+                &q,
+                format!("message:{elsewhere}"),
+                "Private words",
+                "r",
+                "question_evidence_wrong_chat",
+            ),
+            (
+                &q,
+                format!("message:{before}"),
+                "Earlier words",
+                "r",
+                "question_evidence_too_early",
+            ),
+            (
+                &q,
+                format!("message:{own}"),
+                "Checking",
+                "r",
+                "question_evidence_not_human_message",
+            ),
+            (
+                &q,
+                format!("message:{about_other}"),
+                "Yes ship",
+                "r",
+                "question_evidence_other_message",
+            ),
+            (
+                &q,
+                words.clone(),
+                "Other words",
+                "r",
+                "question_quote_mismatch",
+            ),
+            (&q, words.clone(), "", "r", "question_quote_mismatch"),
+            (&q, "task:early".into(), "", "r", "question_task_not_linked"),
+            (
+                &bare_q,
+                "task:linked".into(),
+                "",
+                "r",
+                "question_task_not_linked",
+            ),
+            (
+                &q,
+                "task:linked".into(),
+                "",
+                "r",
+                "question_task_unfinished",
+            ),
+            (
+                &other_q,
+                "task:early".into(),
+                "",
+                "r",
+                "question_task_finished_earlier",
+            ),
+        ] {
+            let refusal = refuse(question, &evidence, quote, reason);
+            assert_eq!(refusal.code, code, "{evidence}: {}", refusal.message);
+            let wire = refusal.error_json().to_string();
+            assert!(
+                !wire.contains(&elsewhere) && !wire.contains("words"),
+                "{wire}"
+            );
+            if matches!(code, "question_not_yours" | "question_reason_invalid") {
+                assert!(refusal.details.is_none(), "{wire}");
+            }
+        }
+        for asked in [&q, &other_q, &bare_q] {
+            assert!(
+                db.open_desk_questions("scout", None)
+                    .unwrap()
+                    .iter()
+                    .any(|open| &open.event_id == asked)
+            );
+        }
+
+        let details = refuse(&q, "message:nope", "x", "r").details.unwrap();
+        let ids: Vec<&str> = details["read_these"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [&later[0], &later[1], &later[2]],
+            "substantive messages only, three at most"
+        );
+        assert_eq!(details["linked_task"]["id"], "linked");
+        assert_ne!(details["linked_task"]["status"], "done");
+        assert_eq!(
+            db.withdraw_desk_question(
+                "scout",
+                &q,
+                &words,
+                "Later words",
+                "r",
+                at
+            )
+            .unwrap(),
+            "withdrawn"
+        );
     }
 
     #[test]

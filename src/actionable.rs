@@ -100,6 +100,7 @@ pub fn store_error(err: StoreError, operation: &str, subject: Option<Value>) -> 
             operation,
             subject,
         ),
+        StoreError::Refused(error) => with_context(*error, operation, subject),
         StoreError::AlreadyTerminal { id, status } => with_context(
             ActionableError::new(
                 "task_already_terminal",

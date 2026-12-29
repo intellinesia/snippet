@@ -3388,7 +3388,7 @@ impl Tool for GroupThread {
                         &now_rfc3339(),
                         extra,
                     )
-                    .map_err(|e| ToolError::msg(format!("post to group: {e}")))?;
+                    .map_err(|e| crate::actionable::store_tool_error(e, "post to group", None))?;
                 crate::session::emit_device_event(json!({
                     "kind": "coordination_event",
                     "event": event.clone(),
@@ -4641,7 +4641,7 @@ impl Tool for WithdrawDeskQuestion {
                 val("reason"),
                 &now_rfc3339(),
             )
-            .map_err(|e| ToolError::msg(e.to_string()))?;
+            .map_err(|e| crate::actionable::store_tool_error(e, "withdraw question", None))?;
         if status == "withdrawn" {
             crate::session::emit_device_event(json!({"kind":"agent_attention","agent_id":owner}));
         }
