@@ -21,41 +21,95 @@ fn target(name: &str, gib: u64, idle_hours: i64) -> Target {
     }
 }
 
-fn names(targets: &[Target], free_pct: f64) -> Vec<(String, Reason)> {
-    choose(targets, free_pct, LOW_FREE_PCT, NOW)
-        .into_iter()
-        .map(|(i, r)| (targets[i].name.clone(), r))
-        .collect()
+/// 100 GiB in all, so a GiB is a point.
+fn disk(free_pct: f64) -> Disk {
+    Disk {
+        total: 100 * GIB,
+        avail: (free_pct * GIB as f64) as u64,
+        low_pct: LOW_FREE_PCT,
+        critical_pct: 5.0,
+    }
+}
+
+fn picks(targets: &[Target], free_pct: f64) -> Vec<(&str, Reason)> {
+    let mut out = Vec::new();
+    choose(targets, &disk(free_pct), NOW, |i, reason| {
+        out.push((targets[i].name.as_str(), reason));
+        true
+    });
+    out
 }
 
 #[test]
-fn policy_takes_aged_then_least_recent_and_open_tasks_last() {
+fn policy_takes_aged_then_least_recent_until_within_budget() {
     let mut set = vec![
         target("new", 12, 1),
         target("older", 12, 5),
-        target("oldest-open-task", 12, 9),
+        target("open-task", 12, 30),
         target("busy", 30, 0),
     ];
     set[2].open_task = true;
     set[3].state = State::Kept("running".into());
-    // 66 GiB: removing the least recent without a task leaves 54, one more is needed.
+    // 66 GiB: removing one leaves 54, so both without a task go.
     assert_eq!(
-        names(&set, 40.0),
-        [
-            ("older".into(), Reason::Budget),
-            ("new".into(), Reason::Budget)
-        ]
+        picks(&set, 40.0),
+        [("older", Reason::Budget), ("new", Reason::Budget)]
     );
     set[3].bytes = 14 * GIB;
-    assert!(names(&set, 40.0).is_empty(), "exactly on budget");
+    assert!(picks(&set, 40.0).is_empty(), "exactly on budget");
     set[1].last_used = NOW - 24 * HOUR;
-    assert_eq!(names(&set, 40.0), [("older".into(), Reason::Age)]);
-    let low: Vec<String> = names(&set, 14.9).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(picks(&set, 40.0), [("older", Reason::Age)]);
+}
+
+#[test]
+fn a_low_disk_takes_only_enough_to_recover() {
+    let set = [target("a", 1, 9), target("b", 2, 8), target("c", 2, 7)];
     assert_eq!(
-        low,
-        ["older", "new", "oldest-open-task"],
+        picks(&set, 14.5),
+        [("a", Reason::LowDisk), ("b", Reason::LowDisk)],
+        "15.5 is over the line but not clear of it"
+    );
+    assert_eq!(picks(&set, 13.0).len(), 3);
+    assert!(picks(&set, 15.0).is_empty());
+
+    // What could not be removed frees nothing, so the next one is tried.
+    let mut tried = Vec::new();
+    choose(&set, &disk(14.5), NOW, |i, _| {
+        tried.push(i);
+        i != 1
+    });
+    assert_eq!(tried, [0, 1, 2]);
+}
+
+#[test]
+fn recent_and_open_task_targets_go_only_when_critical() {
+    let mut set = [
+        target("open-task", 1, 48),
+        target("recent", 1, 0),
+        target("cold", 1, 2),
+        target("busy", 9, 48),
+    ];
+    set[0].open_task = true;
+    set[1].last_used = NOW - GRACE_SECS + 1;
+    set[3].state = State::Kept("running".into());
+    assert_eq!(picks(&set, 6.0), [("cold", Reason::LowDisk)]);
+    assert_eq!(
+        picks(&set, 4.5),
+        [
+            ("cold", Reason::LowDisk),
+            ("recent", Reason::Critical),
+            ("open-task", Reason::Critical)
+        ],
         "never the busy one"
     );
+    set[2].bytes = 3 * GIB;
+    assert_eq!(
+        picks(&set, 4.5),
+        [("cold", Reason::LowDisk)],
+        "no longer critical once the cold one is gone"
+    );
+    set[1].last_used = NOW - GRACE_SECS;
+    assert_eq!(picks(&set, 6.0).len(), 2, "the grace period is over");
 }
 
 #[test]
@@ -271,13 +325,17 @@ fn an_idle_target_is_reported_but_only_on_removes_it() {
     let f = Fixture::faked();
     std::fs::write(f.worktree.join("wip.txt"), "uncommitted").unwrap();
     f.with_world(|w| {
-        let report = pass(w, Mode::Report, 5.0, LOW_FREE_PCT);
+        let report = pass(w, Mode::Report, &disk(4.0));
         assert_eq!(report.reclaimed.len(), 1);
         assert!(report.summary(Mode::Report).contains("nothing removed"));
         assert!(f.target().exists() && !f.root.join(".reap").exists());
-        assert!(pass(w, Mode::Off, 5.0, LOW_FREE_PCT).reclaimed.is_empty());
+        assert!(pass(w, Mode::Off, &disk(4.0)).reclaimed.is_empty());
 
-        let done = pass(w, Mode::On, 5.0, LOW_FREE_PCT);
+        let spared = pass(w, Mode::On, &disk(8.0));
+        assert!(spared.reclaimed.is_empty() && f.target().exists());
+        assert!(spared.kept[0].why.contains("last half hour"));
+
+        let done = pass(w, Mode::On, &disk(4.0));
         assert_eq!(done.reclaimed[0].worktree, "repo/aaaa1111");
         assert!(done.reclaimed[0].bytes >= 64 * 1024);
     });
@@ -580,10 +638,147 @@ fn losing_sight_of_sessions_midway_counts_as_a_blind_pass() {
             root: w.root.clone(),
             ..*w
         };
-        let out = pass(&world, Mode::On, 5.0, LOW_FREE_PCT);
+        let out = pass(&world, Mode::On, &disk(4.0));
         assert!(out.reclaimed.is_empty() && out.blind.is_some());
         assert!(f.target().exists());
-        let out = pass(w, Mode::On, 5.0, LOW_FREE_PCT);
+        let out = pass(w, Mode::On, &disk(4.0));
         assert!(out.reclaimed.len() == 1 && out.blind.is_none());
     });
+}
+
+#[test]
+fn a_survey_names_the_owner_of_shared_and_tmp_targets_and_touches_neither() {
+    let f = Fixture::faked();
+    let seat = |id: &str, dir: &Path, agent: Option<&str>, active: i64| {
+        f.store
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT INTO sessions
+                     (id, workspace_key, workspace, status, created_at, updated_at,
+                      agent_id, last_active)
+                     VALUES (?1, 'k', ?2, 'idle', '', '', ?3, ?4)",
+                    rusqlite::params![id, dir.display().to_string(), agent, active],
+                )
+            })
+            .unwrap();
+    };
+    fake_target(&f.main);
+    let member = f.main.join("src/member");
+    fake_target(&member);
+    // Not Cargo's: some other tool's output folder.
+    std::fs::create_dir_all(f.main.join("src/target")).unwrap();
+    seat("old", &f.main, None, 1);
+    seat("new", &member, Some("cadence"), 2);
+    // Above every checkout, so it says nothing about who owns them.
+    seat("above", f.main.parent().unwrap(), Some("lead"), 3);
+
+    let tmp = f.main.parent().unwrap().join("tmp");
+    fake_target(&tmp.join("clone"));
+    std::fs::create_dir_all(tmp.join("review-target")).unwrap();
+    std::fs::write(tmp.join("review-target/.rustc_info.json"), "{}").unwrap();
+    seat("t", &tmp.join("clone"), Some("acra"), 4);
+
+    let found = survey(&f.store, &f.root, Some(&tmp)).unwrap();
+    let owners = |set: &[Found]| -> Vec<(PathBuf, Option<String>)> {
+        let mut out: Vec<_> = set
+            .iter()
+            .map(|t| (t.path.clone(), t.owner.clone()))
+            .collect();
+        out.sort();
+        out
+    };
+    let cadence = Some("cadence".to_string());
+    assert_eq!(
+        owners(&found.shared),
+        [
+            (member.join("target"), cadence.clone()),
+            (f.main.join("target"), cadence)
+        ],
+        "worktree targets are the reclaimer's"
+    );
+    let in_tmp = found.tmp.as_ref().unwrap();
+    assert_eq!(
+        owners(&in_tmp.targets),
+        [
+            (tmp.join("clone/target"), Some("acra".into())),
+            (tmp.join("review-target"), None)
+        ]
+    );
+    let text = found.summary(NOW);
+    assert!(text.contains("report only") && text.contains("owner unknown"));
+
+    // However full the disk, a pass leaves all of them.
+    f.with_world(|w| pass(w, Mode::On, &disk(0.0)));
+    assert!(!f.target().exists());
+    for kept in found.shared.iter().chain(&in_tmp.targets) {
+        assert!(kept.path.exists());
+    }
+}
+
+#[test]
+fn a_task_closed_just_now_counts_as_recent_use() {
+    let f = Fixture::faked();
+    let last_used = || f.with_world(|w| inventory(w).0.remove(0).last_used);
+    let written = last_used();
+    let closed = chrono::DateTime::from_timestamp(written - 5, 0).unwrap();
+    f.store
+        .with_connection(|c| {
+            c.execute(
+                "INSERT INTO tasks (id, title, description, status, created_by_kind,
+                     created_by_id, created_at, updated_at, completed_at, thread_id, session_id)
+                 VALUES ('t', 't', '', 'done', 'agent', 'a', '', '', ?1, 'task:t', 's1')",
+                [closed.to_rfc3339()],
+            )
+        })
+        .unwrap();
+    let quiet = f.with_world(|w| {
+        let view = checks::View::take(w).unwrap();
+        checks::unused(w, &view, &f.worktree).unwrap()
+    });
+    assert_eq!((quiet.last_used, quiet.open_task), (written - 5, false));
+}
+
+#[test]
+fn a_target_that_could_not_be_deleted_frees_nothing_and_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::faked();
+    let next = f.root.join("repo/bbbb2222");
+    let path = next.to_str().unwrap();
+    git(&f.main, &["worktree", "add", "-q", "-b", "snippet/b", path]);
+    fake_target(&next);
+    let aged = Command::new("find")
+        .arg(f.target())
+        .args(["-exec", "touch", "-d", "2 hours ago", "{}", "+"])
+        .status();
+    assert!(aged.unwrap().success());
+    // Nothing can be removed from a read-only folder.
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&f.target().join("debug/deps"), 0o500);
+
+    // Small enough that either target alone would end the critical state.
+    let disk = Disk {
+        total: 1 << 20,
+        avail: (1 << 20) / 25,
+        ..disk(4.0)
+    };
+    let out = f.with_world(|w| pass(w, Mode::On, &disk));
+    let trash: Vec<PathBuf> = std::fs::read_dir(f.root.join(".reap"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with("cold"))
+        .collect();
+    for dir in &trash {
+        mode(&dir.join("debug/deps"), 0o700);
+    }
+    let names =
+        |items: &[Item]| -> Vec<String> { items.iter().map(|i| i.worktree.clone()).collect() };
+    assert_eq!(names(&out.reclaimed), ["repo/bbbb2222"]);
+    assert_eq!(names(&out.kept), ["repo/aaaa1111"]);
+    assert!(out.kept[0].why.contains("not deleted"), "{:?}", out.kept);
+    assert!(out.blind.is_none() && !next.join("target").exists());
+
+    assert_eq!((trash.len(), recover(&f.root)), (1, 1), "tried again");
+    assert!(!trash[0].exists());
 }

@@ -199,15 +199,7 @@ pub fn genuine(root: &Path, worktree: &Path) -> Result<Metadata, String> {
     if meta.dev() != root_meta.dev() {
         return Err("target is on another filesystem".into());
     }
-    let tag = target.join("CACHEDIR.TAG");
-    let mut text = String::new();
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&tag)
-        .and_then(|f| f.take(4096).read_to_string(&mut text))
-        .map_err(|_| "no Cargo cache tag".to_string())?;
-    if !text.starts_with(CACHE_TAG) || !text.contains("cargo") {
+    if !tagged(&target) {
         return Err("no Cargo cache tag".into());
     }
     let tracked = git(worktree, &["ls-files", "-z", "--", "target"])?;
@@ -222,6 +214,17 @@ pub fn genuine(root: &Path, worktree: &Path) -> Result<Metadata, String> {
         return Err("target is not git-ignored".into());
     }
     Ok(meta)
+}
+
+/// Cargo marked this folder as its cache when it made it.
+pub fn tagged(target: &Path) -> bool {
+    let mut text = String::new();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target.join("CACHEDIR.TAG"))
+        .and_then(|f| f.take(4096).read_to_string(&mut text))
+        .is_ok_and(|_| text.starts_with(CACHE_TAG) && text.contains("cargo"))
 }
 
 /// Someone may have put a clone or worktree in the target. Its uncommitted
@@ -332,12 +335,20 @@ fn session_quiet(store: &Store, s: &Session) -> Result<(), String> {
     Err(format!("{}: {busy}", s.id))
 }
 
-/// Whether the session has an unfinished task, and when it last did anything.
+/// Whether the session has an unfinished task, and when it last did anything
+/// or had a task closed.
 fn session_history(store: &Store, id: &str) -> Result<(bool, i64), crate::store::StoreError> {
-    let open = store
-        .tasks_worked_in(id, None)?
+    let tasks = store.tasks_worked_in(id, None)?;
+    let open = tasks.iter().any(|t| !t.status.is_terminal());
+    let unix = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .ok()
+            .map(|at| at.timestamp())
+    };
+    let closed = tasks
         .iter()
-        .any(|t| !t.status.is_terminal());
+        .filter_map(|t| unix(t.completed_at.as_deref()?))
+        .max();
     let (active, finished, moved) = store.with_read_connection(|conn| {
         conn.query_row(
             "SELECT last_active, finished_at,
@@ -353,10 +364,11 @@ fn session_history(store: &Store, id: &str) -> Result<(bool, i64), crate::store:
             },
         )
     })?;
-    let moved = moved
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
-        .map(|at| at.timestamp());
-    let last = [active, finished, moved].into_iter().flatten().max();
+    let moved = moved.and_then(|at| unix(&at));
+    let last = [active, finished, moved, closed]
+        .into_iter()
+        .flatten()
+        .max();
     Ok((open, last.unwrap_or(0)))
 }
 

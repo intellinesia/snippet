@@ -439,13 +439,13 @@ pub fn coordination_lines() -> Vec<String> {
     lines
 }
 
-fn build_cache_lines() -> Vec<String> {
+fn build_cache_lines(lines: fn(&crate::store::Store) -> Vec<String>) -> Vec<String> {
     let path = crate::store::default_db_path();
     if !path.exists() {
         return Vec::new();
     }
     crate::store::Store::open(&path)
-        .map(|store| crate::build_cache::doctor_lines(&store))
+        .map(|store| lines(&store))
         .unwrap_or_default()
 }
 
@@ -470,11 +470,21 @@ pub fn run(tsv: bool, pm: Option<Pm>, prefetch_assets: bool) {
                 println!("  {line}");
             }
         }
-        let lines = build_cache_lines();
-        if !lines.is_empty() {
-            println!("\nbuild targets in worktrees:");
-            for line in lines {
-                println!("  {line}");
+        for (title, lines) in [
+            (
+                "build targets in worktrees",
+                build_cache_lines(crate::build_cache::doctor_lines),
+            ),
+            (
+                "build targets elsewhere (report only)",
+                build_cache_lines(crate::build_cache::doctor_survey_lines),
+            ),
+        ] {
+            if !lines.is_empty() {
+                println!("\n{title}:");
+                for line in lines {
+                    println!("  {line}");
+                }
             }
         }
     }
