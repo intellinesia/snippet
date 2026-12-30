@@ -4562,6 +4562,54 @@ struct ReadChatArgs {
     limit: Option<u32>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    unread: bool,
+}
+
+/// Must fit the 20,000 bytes a desk shell shows, or posts count as opened unseen.
+const UNREAD_PAGE_BYTES: usize = 14_000;
+
+/// The posts this desk was never shown, whole and oldest first.
+fn unread_page(
+    ctx: &ToolContext,
+    db: &Store,
+    thread_id: &str,
+    args: &ReadChatArgs,
+) -> Result<Value, ToolError> {
+    let agent = question_owner(ctx)
+        .map_err(|_| ToolError::msg("only the agent's own desk has unread channels"))?;
+    let page = db
+        .group_unread_page(
+            &agent,
+            thread_id,
+            args.after_sequence.unwrap_or(0).min(i64::MAX as u64),
+            args.limit.unwrap_or(100).clamp(1, 100) as usize,
+            UNREAD_PAGE_BYTES,
+        )
+        .map_err(|e| crate::actionable::store_tool_error(e, "read unread posts", None))?;
+    let messages: Vec<Value> = page
+        .posts
+        .iter()
+        .map(|event| {
+            let mut out = flatten_event_detail(event, ReadDetail::All);
+            if let Some(standing) = page.standing.get(&event.event_id) {
+                out["standing"] = json!(standing);
+            }
+            out
+        })
+        .collect();
+    let mut out = json!({
+        "thread_id": thread_id,
+        "messages": messages,
+        "still_unread_after_page": page.remaining,
+    });
+    if let Some(last) = page.posts.last().map(|e| e.sequence) {
+        // The page holds every unread post from the cursor on, so nothing is skipped.
+        let read = json!({"oldest_sequence": page.after + 1, "newest_sequence": last});
+        note_opened(ctx, db, thread_id, &read, &[]);
+        out["mark_through"] = json!(last);
+    }
+    Ok(out)
 }
 
 /// Read any chat thread — the general form of `read_agent_thread` and
@@ -4578,7 +4626,8 @@ impl Tool for ReadChat {
                     "thread_id": {"type": "string"},
                     "after_sequence": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]}
+                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]},
+                    "unread": {"type": "boolean", "description": "a group's posts you were never shown, oldest first; then read.mark"}
                 }),
                 &["thread_id"],
             ),
@@ -4594,6 +4643,11 @@ impl Tool for ReadChat {
         }
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
+        if args.unread {
+            return Ok(ToolResult::success(unread_page(
+                ctx, &db, &thread_id, &args,
+            )?));
+        }
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
         let detail = read_detail(
             args.detail.as_deref(),
@@ -8979,6 +9033,126 @@ mod tests {
         // A cursor inside a hole still pages back over everything at or below it.
         let (seen, _) = walk(json!({"after_sequence": 90, "limit": 200})).await;
         assert_eq!(seen, left);
+    }
+
+    #[tokio::test]
+    async fn an_unread_page_holds_only_missed_posts_and_leads_to_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b", "c"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let group = db
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                Some("a"),
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let key = std::cell::Cell::new(0);
+        let post = |actor: (&str, &str), body: &str, reply: Option<&str>| {
+            key.set(key.get() + 1);
+            db.post_group_message(
+                &group,
+                actor,
+                body,
+                &[],
+                reply,
+                &key.get().to_string(),
+                CHAT_T0,
+            )
+            .unwrap()
+            .event_id
+        };
+        let human = ("human", "human");
+        let done = post(human, "is it done?", None);
+        post(("agent", "a"), "yes, it shipped", Some(&done));
+        post(("agent", "b"), "my own post", None);
+        post(("agent", "a"), &"long ".repeat(300), None);
+        post(human, "what next?", None);
+        let seen = post(human, "shown live", None);
+        db.enqueue_desk_event(
+            &crate::coordination::desk_inbox::NewDeskEvent {
+                agent_id: "b".into(),
+                kind: "group".into(),
+                thread_id: Some(group.clone()),
+                summary: format!("[build] human [msg:{seen}]: shown live"),
+                wake: true,
+                ..Default::default()
+            },
+            CHAT_T0,
+        )
+        .unwrap();
+        let batch = db.due_desk_batches("2026-01-02T00:00:00Z").unwrap();
+        let row = batch.into_iter().find(|b| b.agent_id == "b").unwrap();
+        db.claim_desk_batch(&row, CHAT_T0).unwrap();
+        db.mark_group_seen("b", &[seen], CHAT_T0).unwrap();
+
+        let desk = context(dir.path(), "inbox-b").with_agent_id("b");
+        let read = |more: Value| {
+            let mut args = json!({"thread_id": group, "unread": true});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            args
+        };
+        for ctx in [
+            context(dir.path(), "work").with_agent_id("b"),
+            context(dir.path(), "inbox-c").with_agent_id("c"),
+        ] {
+            assert!(ReadChat.execute(&ctx, read(json!({}))).await.is_err());
+        }
+
+        let page = ReadChat
+            .execute(&desk, read(json!({"limit": 2})))
+            .await
+            .unwrap();
+        let page = &page.value["data"];
+        assert_eq!(page["messages"][0]["standing"], "answered by a");
+        assert_eq!(page["messages"][1]["body"], "yes, it shipped");
+        assert_eq!(
+            (&page["mark_through"], &page["still_unread_after_page"]),
+            (&json!(2), &json!(2))
+        );
+
+        let rest = ReadChat
+            .execute(&desk, read(json!({"after_sequence": 2})))
+            .await
+            .unwrap();
+        let rest = &rest.value["data"];
+        let sequences: Vec<u64> = rest["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sequences, [4, 5], "own and shown posts are left out");
+        assert!(rest["messages"][0]["body"].as_str().unwrap().len() > 1_000);
+        assert_eq!(rest["messages"][1]["standing"], "unanswered, with a");
+        assert_eq!(
+            db.group_unread("b", &Default::default()).unwrap()[0].opened,
+            4
+        );
+
+        post(human, "one more", None);
+        let mark = MarkChannelRead
+            .execute(&desk, json!({"thread_id": group, "through": 5}))
+            .await
+            .unwrap();
+        let mark = &mark.value["data"];
+        assert_eq!(
+            (&mark["marked"], &mark["skipped"], &mark["still_unread"]),
+            (&json!(4), &json!(0), &json!(1))
+        );
+        let last = ReadChat.execute(&desk, read(json!({}))).await.unwrap();
+        assert_eq!(last.value["data"]["mark_through"], 7);
+        assert!(
+            db.open_group_round(&group).unwrap().is_some(),
+            "marking read settles nothing"
+        );
     }
 
     #[tokio::test]

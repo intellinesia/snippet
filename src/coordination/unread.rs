@@ -11,20 +11,38 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::direct::{EVENT_COLUMNS_QUALIFIED, event_from_row};
+use super::types::CoordinationEvent;
 use super::{Store, StoreError};
 use crate::actionable::next_action;
 use crate::tools::ActionableError;
 
-/// One group's unread posts for one agent. Counts only, never text.
+/// One group's unread posts for one agent. Never message text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupUnread {
     pub thread_id: String,
+    pub title: String,
     pub posts: usize,
     pub from_user: usize,
+    /// Posts that named the agent or were handed to it; they also have a desk event.
+    pub to_agent: usize,
     /// Fetched by the agent but not marked read yet.
     pub opened: usize,
     pub oldest_at: String,
+    pub newest_at: String,
+    pub oldest_sequence: u64,
     pub newest_sequence: u64,
+}
+
+/// Unread posts of one group, oldest first.
+#[derive(Debug)]
+pub struct UnreadPage {
+    pub posts: Vec<CoordinationEvent>,
+    /// How each user post stands, by event id, so a late reader does not answer twice.
+    pub standing: HashMap<String, String>,
+    /// Every unread post after this one, up to the last returned, is in `posts`.
+    pub after: u64,
+    pub remaining: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -38,9 +56,13 @@ pub struct ReadMark {
     pub still_unread: usize,
 }
 
+/// Ids, times and layout printed around each post.
+const POST_OVERHEAD_BYTES: usize = 400;
+
 struct UnreadPost {
     sequence: u64,
     from_user: bool,
+    to_agent: bool,
     created_at: String,
 }
 
@@ -123,7 +145,10 @@ fn unread_posts(
                 EXISTS (SELECT 1 FROM message_deliveries d
                         WHERE d.event_id = e.event_id AND d.recipient_id = ?2
                           AND d.recipient_kind IN ('group', 'group_peer', 'group_deferred', 'group_unanswered')
-                          AND d.read_at IS NOT NULL)
+                          AND d.read_at IS NOT NULL),
+                EXISTS (SELECT 1 FROM message_deliveries d
+                        WHERE d.event_id = e.event_id AND d.recipient_id = ?2
+                          AND d.recipient_kind = 'group')
          FROM board_events e
          WHERE e.thread_id = ?1 AND e.sequence > ?3 AND e.event_type = 'group_message'
            AND NOT (e.actor_kind = 'agent' AND e.actor_id = ?2)
@@ -139,6 +164,7 @@ fn unread_posts(
                 sequence: row.get(0)?,
                 from_user: row.get(1)?,
                 created_at: row.get(2)?,
+                to_agent: row.get(6)?,
             },
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
@@ -248,15 +274,17 @@ impl Store {
         self.with_connection(|conn| {
             let threads = conn
                 .prepare_cached(
-                    "SELECT p.thread_id FROM board_participants p
+                    "SELECT p.thread_id, t.title FROM board_participants p
                      JOIN board_threads t ON t.id = p.thread_id AND t.scope = 'group'
                      WHERE p.actor_id = ?1 AND p.actor_kind = 'agent'
                      ORDER BY p.thread_id",
                 )?
-                .query_map(params![agent_id], |row| row.get::<_, String>(0))?
+                .query_map(params![agent_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut out = Vec::new();
-            for thread_id in threads {
+            for (thread_id, title) in threads {
                 let Some(mark) = bookmark(conn, agent_id, &thread_id)? else {
                     continue;
                 };
@@ -267,13 +295,59 @@ impl Store {
                 out.push(GroupUnread {
                     posts: posts.len(),
                     from_user: posts.iter().filter(|p| p.from_user).count(),
+                    to_agent: posts.iter().filter(|p| p.to_agent).count(),
                     opened: posts.iter().filter(|p| p.sequence <= mark.opened).count(),
                     oldest_at: first.created_at.clone(),
+                    newest_at: last.created_at.clone(),
+                    oldest_sequence: first.sequence,
                     newest_sequence: last.sequence,
                     thread_id,
+                    title,
                 });
             }
             Ok(out)
+        })
+    }
+
+    /// The unread posts of one group after the bookmark, or after `after` when that
+    /// is later. Stops at `limit` posts or `max_bytes`, but returns at least one.
+    pub fn group_unread_page(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        after: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<UnreadPage, StoreError> {
+        self.with_connection_store(|conn| {
+            let Some(mark) = bookmark(conn, agent_id, thread_id)? else {
+                return Err(not_available(thread_id));
+            };
+            let after = after.max(mark.read);
+            let unread = unread_posts(conn, agent_id, thread_id, after, &HashSet::new())?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_events e
+                 WHERE e.thread_id = ?1 AND e.sequence = ?2"
+            ))?;
+            let (mut posts, mut used) = (Vec::new(), 0);
+            for post in unread.iter().take(limit) {
+                let event = stmt.query_row(params![thread_id, post.sequence], event_from_row)?;
+                used += event.payload.to_string().len() + POST_OVERHEAD_BYTES;
+                if used > max_bytes && !posts.is_empty() {
+                    break;
+                }
+                posts.push(event);
+            }
+            let standing = match unread[..posts.len()].iter().find(|p| p.from_user) {
+                Some(first) => super::asks::standing(conn, thread_id, first.sequence as i64)?,
+                None => HashMap::new(),
+            };
+            Ok(UnreadPage {
+                standing,
+                after,
+                remaining: unread.len() - posts.len(),
+                posts,
+            })
         })
     }
 

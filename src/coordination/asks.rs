@@ -256,6 +256,29 @@ fn thread_asks(conn: &Connection, thread: &str, from: i64) -> rusqlite::Result<V
     Ok(asks)
 }
 
+/// How each user message from `from` on stands, in words a late reader can act on.
+pub(super) fn standing(
+    conn: &Connection,
+    thread: &str,
+    from: i64,
+) -> rusqlite::Result<HashMap<String, String>> {
+    Ok(thread_asks(conn, thread, from)?
+        .into_iter()
+        .map(|ask| {
+            let text = match ask.state {
+                AskState::Unseen => format!("unanswered, with {}", ask.owner),
+                AskState::Engaged { .. } => format!("being handled by {}", ask.owner),
+                AskState::WaitingOnUser => format!("{} asked the user back", ask.owner),
+                AskState::Closed("answered" | "later_post") => {
+                    format!("answered by {}", ask.owner)
+                }
+                AskState::Closed(_) => format!("settled, with {}", ask.owner),
+            };
+            (ask.id, text)
+        })
+        .collect())
+}
+
 /// Outcomes that are not posts: a follow-up took over, the lead released the
 /// round, or the owner settled its own wake.
 fn settled_elsewhere(conn: &Connection, ask: &Ask) -> rusqlite::Result<Option<&'static str>> {

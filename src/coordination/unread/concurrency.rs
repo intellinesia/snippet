@@ -54,6 +54,37 @@ fn race(mark: bool) {
 }
 
 #[test]
+fn paging_and_marking_while_posts_land_misses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snippet.db");
+    let poster = Store::open(&path).unwrap();
+    let group = group_in(&poster, &["a", "b"]);
+    let reader = Store::open(&path).unwrap();
+    let mut read = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1..=100 {
+                post(&poster, &group, ("agent", "a"), &format!("racing {n}"));
+            }
+        });
+        while read.len() < 100 {
+            let page = reader.group_unread_page("b", &group, 0, 7, 10_000).unwrap();
+            let Some(last) = page.posts.last().map(|e| e.sequence) else {
+                std::thread::yield_now();
+                continue;
+            };
+            open(&reader, &group, "b", page.after + 1, last);
+            let mark = reader
+                .mark_group_read_through("b", &group, last, false)
+                .unwrap();
+            assert_eq!((mark.marked, mark.skipped), (page.posts.len(), 0));
+            read.extend(page.posts.iter().map(|e| e.sequence));
+        }
+    });
+    assert_eq!(read, (1..=100).collect::<Vec<_>>());
+}
+
+#[test]
 fn posts_and_note_group_opened_survive_wal_write_pressure() {
     race(false);
 }

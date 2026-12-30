@@ -1400,12 +1400,12 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 batch.agent_id
             );
         }
-        log_unread_shadow(d, &batch, now);
+        log_unread(d, &batch, now);
     }
 }
 
-/// Measures what an unread list would have said at this steer. Nothing is shown.
-fn log_unread_shadow(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, now: &str) {
+/// Counts behind the unread list at this steer, for measuring it. Never text.
+fn log_unread(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, now: &str) {
     let showing = batch
         .events
         .iter()
@@ -1415,7 +1415,7 @@ fn log_unread_shadow(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBa
     let groups = match d.store.group_unread(&batch.agent_id, &showing) {
         Ok(groups) => groups,
         Err(error) => {
-            eprintln!("[unread shadow] {}: {error}", batch.agent_id);
+            eprintln!("[unread steer] {}: {error}", batch.agent_id);
             return;
         }
     };
@@ -1427,7 +1427,7 @@ fn log_unread_shadow(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBa
     let user_waiting = batch.events.iter().any(awaits_user_reply);
     for g in groups {
         eprintln!(
-            "[unread shadow] agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
+            "[unread steer] agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
             batch.agent_id,
             g.thread_id,
             g.posts,
@@ -5229,7 +5229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missed_group_posts_neither_wake_a_desk_nor_show_in_its_steer() {
+    async fn missed_group_posts_wake_nobody_and_show_as_one_line_without_text() {
         let d = test_daemon();
         for id in ["a", "b"] {
             d.store.create_agent(&agent(id)).unwrap();
@@ -5251,7 +5251,7 @@ mod tests {
                 .post_group_message(
                     &group,
                     ("agent", "b"),
-                    &format!("missed {n}"),
+                    &format!("private body {n}"),
                     &[],
                     None,
                     &format!("k{n}"),
@@ -5270,11 +5270,53 @@ mod tests {
         else {
             panic!("expected a steer");
         };
-        assert!(!text.contains("unread"), "{text}");
-        assert!(!text.contains("missed"), "{text}");
+        assert_eq!(text.matches(&group).count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("- build {group}: 100 missed #1-100, newest ")),
+            "{text}"
+        );
+        assert!(!text.contains("private body"), "{text}");
+        assert!(text.contains("user_waiting=\"yes\""), "{text}");
+        assert!(text.find("unread, awareness only").unwrap() < text.find("<desk_events").unwrap());
         assert!(desk_rx.try_recv().is_err());
         let unread = d.store.group_unread("a", &Default::default()).unwrap();
         assert_eq!(unread[0].posts, 100);
+
+        d.store
+            .mark_group_read_through("a", &group, 100, true)
+            .unwrap();
+        let post = d
+            .store
+            .post_group_message(
+                &group,
+                ("human", "human"),
+                "shown live",
+                &["a".into()],
+                None,
+                "live",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        d.store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "group".into(),
+                    thread_id: Some(group.clone()),
+                    summary: format!("[build] human [msg:{}]: shown live", post.event_id),
+                    wake: true,
+                    ..Default::default()
+                },
+                &after,
+            )
+            .unwrap();
+        super::present_desk_batches(&d, &after).await;
+        let LoopInput::UserMessage(text) = desk_rx.try_recv().expect("the post wakes the desk")
+        else {
+            panic!("expected a steer");
+        };
+        assert!(text.contains("shown live"), "{text}");
+        assert!(!text.contains("unread, awareness only"), "{text}");
     }
 
     #[tokio::test]
