@@ -2,13 +2,14 @@
 //! targets are reclaimed first, so Lead hears only about space that stays low.
 
 use super::Shared;
-use crate::build_cache::{self, Mode, Outcome};
+use crate::build_cache::{self, Mode, Outcome, Survey};
 use crate::coordination::types::CoordinationEvent;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) const THREAD: &str = "system:disk";
@@ -53,7 +54,7 @@ pub(super) fn min_free_pct() -> f64 {
 
 // Worsening is immediate; easing needs a margin so a level does not flap at the edge.
 fn next_level(prev: Level, free_pct: f64, low_pct: f64) -> Level {
-    let critical_pct = low_pct / 2.0;
+    let critical_pct = critical_water(low_pct);
     let raw = if free_pct < critical_pct {
         Level::Critical
     } else if free_pct < low_pct {
@@ -183,6 +184,10 @@ const SETTLE_MINUTES: u64 = 2;
 // A slow pass carries on by itself; the alert does not wait for it.
 const PASS_WAIT: Duration = Duration::from_secs(60);
 
+fn critical_water(alert_pct: f64) -> f64 {
+    alert_pct / 2.0
+}
+
 fn low_water(alert_pct: f64) -> f64 {
     build_cache::LOW_FREE_PCT.max(alert_pct)
 }
@@ -256,9 +261,100 @@ impl Monitor {
     }
 }
 
+const SURVEY_EVERY: Duration = Duration::from_secs(3600);
+
+/// Looks at the targets no pass may remove. It runs beside the passes, so that
+/// walking a large shared target cannot hold up an alert.
+#[derive(Default)]
+struct Surveyor {
+    started: Option<Instant>,
+    tmp: Option<Level>,
+    latest: Arc<Mutex<Option<Survey>>>,
+    job: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Surveyor {
+    /// Hourly, and at once when a `/tmp` held in memory runs lower.
+    fn due(&mut self, tmp: Option<Space>, low_pct: f64, now: Instant) -> bool {
+        let prev = self.tmp.unwrap_or(Level::Ok);
+        let level = tmp.map_or(Level::Ok, |s| next_level(prev, s.free_pct(), low_pct));
+        self.tmp = Some(level);
+        let due = level > prev
+            || self
+                .started
+                .is_none_or(|at| now.duration_since(at) >= SURVEY_EVERY);
+        if due {
+            self.started = Some(now);
+        }
+        due
+    }
+
+    fn tick(&mut self, d: &Shared) {
+        if self.job.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let tmp = build_cache::memory_tmp();
+        if !self.due(tmp.and_then(statvfs), min_free_pct(), Instant::now()) {
+            return;
+        }
+        let (d, latest) = (d.clone(), self.latest.clone());
+        let level = self.tmp.unwrap_or(Level::Ok);
+        self.job = Some(tokio::task::spawn_blocking(
+            move || match build_cache::survey(&d.store, &crate::config::worktrees_root(), tmp) {
+                Ok(found) => {
+                    record_survey(&d.store, &found, level, Utc::now());
+                    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                }
+                Err(why) => eprintln!("[build-cache] could not survey shared targets: {why}"),
+            },
+        ));
+    }
+
+    fn summary(&self, now: DateTime<Utc>) -> String {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|found| found.summary(now.timestamp()))
+            .unwrap_or_default()
+    }
+}
+
+/// On the board once a day, and again that day if `/tmp` gets worse. Wakes no one.
+fn record_survey(store: &Store, found: &Survey, tmp: Level, now: DateTime<Utc>) {
+    let body = found.summary(now.timestamp());
+    if body.is_empty() {
+        return;
+    }
+    let targets: Vec<_> = found
+        .shared
+        .iter()
+        .chain(found.tmp.iter().flat_map(|t| &t.targets))
+        .map(|t| {
+            serde_json::json!({
+                "path": t.path, "owner": t.owner, "bytes": t.size, "written": t.written,
+            })
+        })
+        .collect();
+    let label = match tmp {
+        Level::Ok => "daily",
+        Level::Low => "tmp-low",
+        Level::Critical => "tmp-critical",
+    };
+    let key = format!("build_cache_survey:{label}:{}", now.format("%Y-%m-%d"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let payload = serde_json::json!({"body": body, "targets": targets});
+    match store.append_event(&event(&id, "system.build_cache_survey", payload, key, now)) {
+        Ok(saved) if saved.event_id == id => eprintln!("[build-cache] {body}"),
+        Ok(_) => {}
+        Err(e) => eprintln!("[build-cache] could not record the survey: {e}"),
+    }
+}
+
 pub(crate) async fn watch_loop(d: Shared) {
     let home = crate::config::snippet_home();
     let mut monitor = Monitor::default();
+    let mut surveyor = Surveyor::default();
     // Finish what a stopped daemon had already moved aside.
     tokio::task::spawn_blocking(|| {
         if let Ok(root) = crate::config::worktrees_root().canonicalize() {
@@ -273,7 +369,13 @@ pub(crate) async fn watch_loop(d: Shared) {
             continue;
         };
         let builds = statvfs(&crate::config::worktrees_root()).unwrap_or(before);
-        let pass = monitor.look(&d, Mode::from_env(), before, builds).await;
+        let mode = Mode::from_env();
+        let mut pass = monitor.look(&d, mode, before, builds).await;
+        if mode != Mode::Off {
+            surveyor.tick(&d);
+            let elsewhere = surveyor.summary(Utc::now());
+            pass.summary = format!("{} {elsewhere}", pass.summary).trim().to_string();
+        }
         if let Some(_pass) = d.queue_pass().await
             && let Some(space) = statvfs(&home)
             && let Some(body) =
@@ -309,6 +411,12 @@ async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> Pass {
     let Some(running) = Running::start() else {
         return still_running();
     };
+    let disk = build_cache::Disk {
+        total: before.total,
+        avail: before.avail,
+        low_pct,
+        critical_pct: critical_water(min_free_pct()),
+    };
     let d = d.clone();
     let work = tokio::task::spawn_blocking(move || {
         let _running = running;
@@ -320,7 +428,7 @@ async fn reclaim(d: &Shared, mode: Mode, before: Space, low_pct: f64) -> Pass {
             };
         };
         build_cache::recover(&world.root);
-        let outcome = build_cache::pass(&world, mode, before.free_pct(), low_pct);
+        let outcome = build_cache::pass(&world, mode, &disk);
         record(&d.store, &world.root, mode, before, &outcome, Utc::now());
         Pass {
             summary: outcome.summary(mode),
@@ -491,6 +599,52 @@ mod tests {
     }
 
     #[test]
+    fn a_survey_runs_hourly_and_at_once_when_tmp_runs_lower() {
+        let mut s = Surveyor::default();
+        let start = Instant::now();
+        let mut due = |avail, min: u64| {
+            s.due(
+                Some(space(avail)),
+                10.0,
+                start + Duration::from_secs(60 * min),
+            )
+        };
+        assert!(due(50, 0) && !due(50, 1));
+        assert!(due(8, 2) && !due(8, 3), "low, told once");
+        assert!(due(3, 4) && !due(3, 5), "critical");
+        assert!(!due(50, 63) && due(50, 64));
+    }
+
+    #[test]
+    fn a_survey_reaches_the_board_once_a_day_and_when_tmp_worsens() {
+        let store = Store::open_in_memory().unwrap();
+        let found = Survey {
+            shared: vec![build_cache::Found {
+                path: "/code/app/target".into(),
+                owner: Some("cadence".into()),
+                size: 63 * GIB,
+                complete: true,
+                written: at(-60).timestamp(),
+            }],
+            tmp: None,
+        };
+        record_survey(&store, &Survey::default(), Level::Ok, at(0));
+        for min in [0, 60] {
+            record_survey(&store, &found, Level::Ok, at(min));
+        }
+        record_survey(&store, &found, Level::Low, at(61));
+        record_survey(&store, &found, Level::Ok, at(24 * 60));
+        let events = store.events_for_thread(THREAD, 0, 10).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].payload["targets"][0]["owner"], "cadence");
+        let body = events[0].payload["body"].as_str().unwrap();
+        assert!(
+            body.contains("63.0 GiB (owner cadence, last written 1h00m ago)"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn a_pass_that_frees_enough_is_recorded_without_an_alert() {
         let store = Store::open_in_memory().unwrap();
         let outcome = Outcome {
@@ -534,9 +688,9 @@ mod tests {
         let d: Shared = std::sync::Arc::new(daemon);
         let target = f.worktree.join("target");
 
-        let report = reclaim(&d, Mode::Report, space(5), 15.0).await.summary;
+        let report = reclaim(&d, Mode::Report, space(4), 15.0).await.summary;
         assert!(report.contains("daemon01") && target.exists(), "{report}");
-        let done = reclaim(&d, Mode::On, space(5), 15.0).await.summary;
+        let done = reclaim(&d, Mode::On, space(4), 15.0).await.summary;
         let events = d.store.events_for_thread(THREAD, 0, 10).unwrap();
         // A host may run a process of ours that no one may inspect.
         if done.contains("cannot be inspected") {
@@ -573,7 +727,8 @@ mod tests {
         assert_eq!(m.alert(&d.store, home, space(8), &pass, clock(2)), None);
         assert!(d.store.events_for_thread(THREAD, 0, 10).unwrap().is_empty());
 
-        let pass = m.look(&d, Mode::Report, space(8), space(8)).await;
+        // Just built, so only a critical disk would take it.
+        let pass = m.look(&d, Mode::Report, space(8), space(4)).await;
         assert!(pass.summary.contains("daemon02"), "{}", pass.summary);
         // A host may run a process of ours that no one may inspect.
         if pass.inspected {

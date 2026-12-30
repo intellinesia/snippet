@@ -4,6 +4,7 @@
 
 mod checks;
 mod reap;
+mod survey;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests;
 
@@ -13,11 +14,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub use reap::{ShellPass, enter_shell, recover};
+pub use survey::{Found, Survey, memory_tmp, survey};
 
 pub const MODE_ENV: &str = "SNIPPET_BUILD_REAP";
 pub const BUDGET_BYTES: u64 = 50 << 30;
 pub const MAX_IDLE_SECS: i64 = 24 * 3600;
 pub const LOW_FREE_PCT: f64 = 15.0;
+/// A target used this recently is left warm for the next turn.
+pub const GRACE_SECS: i64 = 30 * 60;
+/// Stop this far above a line, so the next build does not cross it again.
+pub const RECOVER_PCT: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -67,8 +73,22 @@ pub struct Target {
     pub state: State,
 }
 
+impl Target {
+    /// Why an idle target is still worth keeping, unless space is critical.
+    fn warm(&self, now: i64) -> Option<&'static str> {
+        if self.open_task {
+            Some("idle, but its task is open")
+        } else if now - self.last_used < GRACE_SECS {
+            Some("idle, but used in the last half hour")
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
+    Critical,
     LowDisk,
     Age,
     Budget,
@@ -77,6 +97,7 @@ pub enum Reason {
 impl Reason {
     fn label(self) -> &'static str {
         match self {
+            Self::Critical => "critically low disk",
             Self::LowDisk => "low disk",
             Self::Age => "idle for a day",
             Self::Budget => "over budget",
@@ -146,33 +167,61 @@ pub fn inventory(world: &World) -> (Vec<Target>, Option<String>) {
     (targets, view.err())
 }
 
-/// Which eligible targets to remove, in order. Kept targets count towards the
-/// budget but are never chosen.
-pub fn choose(targets: &[Target], free_pct: f64, low_pct: f64, now: i64) -> Vec<(usize, Reason)> {
+/// The filesystem holding the targets, and the free-space lines to act on.
+#[derive(Debug, Clone, Copy)]
+pub struct Disk {
+    pub total: u64,
+    pub avail: u64,
+    pub low_pct: f64,
+    pub critical_pct: f64,
+}
+
+impl Disk {
+    fn free_pct(&self, freed: u64) -> f64 {
+        if self.total == 0 {
+            100.0
+        } else {
+            (self.avail + freed) as f64 * 100.0 / self.total as f64
+        }
+    }
+
+    /// Below `line` at the start, and not yet clear of it by the margin.
+    fn short(&self, line: f64, freed: u64) -> bool {
+        self.free_pct(0) < line && self.free_pct(freed) < line + RECOVER_PCT
+    }
+}
+
+/// Offer eligible targets to `take`, in order, while there is a reason to. Only
+/// what it says it took counts as freed. Kept targets count towards the budget
+/// but are never offered; warm ones only while space is critical.
+pub fn choose(
+    targets: &[Target],
+    disk: &Disk,
+    now: i64,
+    mut take: impl FnMut(usize, Reason) -> bool,
+) {
     let mut order: Vec<usize> = (0..targets.len())
         .filter(|&i| targets[i].state == State::Eligible)
         .collect();
     order.sort_by_key(|&i| (targets[i].open_task, targets[i].last_used));
-    if free_pct < low_pct {
-        return order.into_iter().map(|i| (i, Reason::LowDisk)).collect();
-    }
-    let (aged, rest): (Vec<_>, Vec<_>) = order
-        .into_iter()
-        .partition(|&i| now - targets[i].last_used >= MAX_IDLE_SECS);
-    let mut left: u64 = targets.iter().map(|t| t.bytes).sum();
-    let mut out = Vec::new();
-    for i in aged {
-        left -= targets[i].bytes;
-        out.push((i, Reason::Age));
-    }
-    for i in rest {
-        if left <= BUDGET_BYTES {
-            break;
+    let held: u64 = targets.iter().map(|t| t.bytes).sum();
+    let mut freed = 0;
+    for i in order {
+        let target = &targets[i];
+        let reason = if target.warm(now).is_some() {
+            disk.short(disk.critical_pct, freed)
+                .then_some(Reason::Critical)
+        } else if disk.short(disk.low_pct, freed) {
+            Some(Reason::LowDisk)
+        } else if now - target.last_used >= MAX_IDLE_SECS {
+            Some(Reason::Age)
+        } else {
+            (held - freed > BUDGET_BYTES).then_some(Reason::Budget)
+        };
+        if reason.is_some_and(|reason| take(i, reason)) {
+            freed += target.bytes;
         }
-        left -= targets[i].bytes;
-        out.push((i, Reason::Budget));
     }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -253,38 +302,45 @@ impl Outcome {
 }
 
 /// One pass. Blocking. Deletes only when `mode` is `On`.
-pub fn pass(world: &World, mode: Mode, free_pct: f64, low_pct: f64) -> Outcome {
+pub fn pass(world: &World, mode: Mode, disk: &Disk) -> Outcome {
     let mut out = Outcome::default();
     if mode == Mode::Off {
         return out;
     }
     let (targets, blind) = inventory(world);
     out.blind = blind;
-    let chosen = choose(&targets, free_pct, low_pct, world.now);
-    for (i, reason) in &chosen {
-        let target = &targets[*i];
+    let mut offered = HashSet::new();
+    choose(&targets, disk, world.now, |i, reason| {
+        offered.insert(i);
+        let target = &targets[i];
         let result = match mode {
             Mode::On => reap::remove(world, &target.worktree),
             _ => Ok(()),
         };
         match result {
-            Ok(()) => out
-                .reclaimed
-                .push(Item::new(target, world.now, reason.label().into())),
+            Ok(()) => {
+                out.reclaimed
+                    .push(Item::new(target, world.now, reason.label().into()));
+                true
+            }
             Err(refusal) => {
                 if refusal.blind {
                     out.blind = Some(refusal.why.clone());
                 }
                 out.kept.push(Item::new(target, world.now, refusal.why));
+                false
             }
         }
-    }
+    });
     for (i, target) in targets.iter().enumerate() {
-        if chosen.iter().any(|(c, _)| *c == i) {
+        if offered.contains(&i) {
             continue;
         }
         let why = match &target.state {
-            State::Eligible => "idle, within budget".to_string(),
+            State::Eligible => target
+                .warm(world.now)
+                .unwrap_or("idle, space not needed")
+                .to_string(),
             State::Kept(why) => why.clone(),
         };
         out.kept.push(Item::new(target, world.now, why));
@@ -314,8 +370,10 @@ pub fn doctor_lines(store: &Store) -> Vec<String> {
     for t in targets {
         let idle = (world.now - t.last_used).max(0);
         let state = match &t.state {
-            State::Eligible if t.open_task => "idle, open task: removed last".to_string(),
-            State::Eligible => "idle, can be reclaimed".to_string(),
+            State::Eligible => match t.warm(world.now) {
+                Some(why) => format!("{why}: only if disk is critical"),
+                None => "idle, can be reclaimed".to_string(),
+            },
             State::Kept(why) => format!("kept: {why}"),
         };
         lines.push(format!(
@@ -327,4 +385,12 @@ pub fn doctor_lines(store: &Store) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// The report-only counterpart: targets no pass may remove.
+pub fn doctor_survey_lines(store: &Store) -> Vec<String> {
+    match survey(store, &crate::config::worktrees_root(), memory_tmp()) {
+        Ok(found) => found.lines(chrono::Utc::now().timestamp()),
+        Err(why) => vec![why],
+    }
 }
