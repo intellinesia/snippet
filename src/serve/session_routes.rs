@@ -1373,5 +1373,107 @@ mod redaction_tests {
             }
             assert!(vault.set("OTHER", "another-synthetic").is_err());
         }
+
+        // Snippet's own credential files: valid ones redact, broken ones withhold.
+        std::fs::remove_dir(&vault_file).unwrap();
+        let toml = format!("[profiles.a]\napi_key = \"{SECRET}\"\n");
+        let json = format!("{{\"access_token\": \"{SECRET}\"}}");
+        for (name, valid) in [
+            ("config.toml", &toml),
+            ("serve.json", &json),
+            ("serve.json.bak", &json),
+            ("xai_auth.json", &json),
+            ("chatgpt_auth.json", &json),
+        ] {
+            let file = vault_file.with_file_name(name);
+            std::fs::write(&file, valid).unwrap();
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            let text = body["log"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("[secret:{name} ")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains(SECRET), "{name}");
+
+            let truncated = valid.trim_end_matches(['"', '}', '\n']).as_bytes().to_vec();
+            let not_utf8 = [valid.as_bytes(), b"#\xff"].concat();
+            for broken in [Some(truncated), Some(not_utf8), None] {
+                std::fs::remove_file(&file).unwrap();
+                match &broken {
+                    Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+                    None => std::fs::create_dir(&file).unwrap(),
+                }
+                // Twice: the second answer comes from the parse cache.
+                for _ in 0..2 {
+                    let (status, body) = log(ws, None).await;
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                    assert!(body.to_string().contains(name), "{body}");
+                    assert!(!body.to_string().contains(SECRET), "{name}");
+                }
+                for encoding in ["text", "base64"] {
+                    let error = read(encoding).await.unwrap_err().to_string();
+                    assert!(error.contains("redaction is unavailable"), "{error}");
+                }
+                vault
+                    .set("OTHER", "unrelated-value")
+                    .expect("the vault itself is fine");
+            }
+            std::fs::remove_dir(&file).unwrap();
+            let (_, body) = log(ws, None).await;
+            assert_eq!(body["log"], SECRET, "nothing is configured");
+        }
+
+        // Files that parse but hide a credential from a plain key lookup.
+        let mut leaks = Vec::new();
+        for (name, hidden) in [
+            ("serve.json", r#"{"token": {"value": "S"}}"#),
+            ("serve.json", r#"{"a": [{"token": [{"value": "S"}]}]}"#),
+            ("serve.json", r#"{"token": ["S"]}"#),
+            ("serve.json", r#"{"token": 12345678901234567890123}"#),
+            ("serve.json", r#"{"token": "S", "token": "other-value"}"#),
+            (
+                "serve.json",
+                r#"{"a": [{"token": "S", "tok\u0065n": null}]}"#,
+            ),
+            ("serve.json", r#"{"a": {"token": "S"}, "a": {}}"#),
+            ("config.toml", "[model.api_key]\nvalue = \"S\""),
+            ("config.toml", "[[setups.a.api_key]]\nvalue = \"S\""),
+            // A profile or setup name gets no exception.
+            ("config.toml", "[setups.work_token]\nvalue = \"S\""),
+            ("config.toml", "[profiles.work_token.a.b]\nvalue = \"S\""),
+            ("config.toml", "[profiles.token]\nvalue = [[\"S\"]]"),
+            ("config.toml", "[[setups.api_key]]\nvalue = \"S\""),
+            ("config.toml", "[setups]\npassword = [\"S\"]"),
+            ("config.toml", "[setups]\npassword = 1234567890"),
+            ("serve.json", r#"{"setups": {"token": {"value": "S"}}}"#),
+            ("serve.json", r#"{"profiles": {"a_token": {"b": ["S"]}}}"#),
+            ("serve.json", r#"{"profiles": {"secret": [{"b": "S"}]}}"#),
+            ("serve.json", r#"{"setups": {"api_key": 1234567890}}"#),
+        ] {
+            let file = vault_file.with_file_name(name);
+            std::fs::write(&file, hidden.replace('S', SECRET)).unwrap();
+            let (status, body) = log(ws, None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE || !body.to_string().contains(name) {
+                leaks.push(hidden);
+            }
+            std::fs::remove_file(&file).unwrap();
+        }
+        // The vault itself: the first value would be lost, then saved over.
+        for repeated in [
+            r#"{"KEY": "S", "KEY": "other-value"}"#,
+            r#"{"KEY": "S", "K\u0045Y": "other-value"}"#,
+        ] {
+            let text = repeated.replace('S', SECRET);
+            std::fs::write(&vault_file, &text).unwrap();
+            let (status, _) = log(ws, None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || vault.set("OTHER", "unrelated-value").is_ok()
+                || std::fs::read_to_string(&vault_file).unwrap() != text
+            {
+                leaks.push(repeated);
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }

@@ -220,7 +220,7 @@ enum VaultAction {
 
 fn vault_cli(action: VaultAction) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal, Write};
-    let mut vault = snippet::vault::Vault::load_strict()?;
+    let mut vault = snippet::vault::Vault::load_editable()?;
     match action {
         VaultAction::Set { name } => {
             let value = if std::io::stdin().is_terminal() {
