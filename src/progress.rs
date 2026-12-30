@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::coordination::unread::UnreadMode;
 use crate::coordination::{
     BoardEntry, BoardEntryKind, BoardQuery, NewBoardEntry, SNIPPET_AGENT_ID, TaskStatus,
 };
@@ -524,6 +525,14 @@ pub fn desk_state_render_excluding(
 /// Groups with posts the agent was never shown: counts and names, never text.
 /// `showing` are the desk rows in the steer going out now.
 fn unread_lines(db: &Store, agent_id: &str, showing: &[&str]) -> String {
+    match db.unread_mode(agent_id) {
+        Ok(UnreadMode::On) => {}
+        Ok(_) => return String::new(),
+        Err(error) => {
+            eprintln!("[unread] mode for {agent_id}: {error}");
+            return String::new();
+        }
+    }
     let showing = showing.iter().map(|id| id.to_string()).collect();
     let mut groups = match db.group_unread(agent_id, &showing) {
         Ok(groups) => groups,
@@ -647,6 +656,13 @@ mod desk_state_tests {
                 )
                 .unwrap();
         }
+        for mode in [UnreadMode::Shadow, UnreadMode::Off] {
+            store.set_unread_mode("a", mode).unwrap();
+            assert!(!desk_state_render(&store, "a").contains("unread"));
+        }
+        store
+            .with_connection(|c| c.execute("UPDATE agent_unread_modes SET mode = 'on'", []))
+            .unwrap();
         let out = desk_state_render(&store, "a");
         let unread = &out[out.find("\n  unread, awareness only").unwrap()..];
         assert!(

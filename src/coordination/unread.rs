@@ -17,6 +17,37 @@ use super::{Store, StoreError};
 use crate::actionable::next_action;
 use crate::tools::ActionableError;
 
+/// Whether an agent sees its unread list. Agents nobody has set stay in shadow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnreadMode {
+    /// Neither shown nor logged.
+    Off,
+    /// Logged but not shown.
+    #[default]
+    Shadow,
+    On,
+}
+
+impl UnreadMode {
+    pub fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "off" => Some(Self::Off),
+            "shadow" => Some(Self::Shadow),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
 /// One group's unread posts for one agent. Never message text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupUnread {
@@ -264,7 +295,73 @@ fn not_available(thread_id: &str) -> StoreError {
     ))
 }
 
+fn mode_of(conn: &Connection, agent_id: &str) -> Result<UnreadMode, rusqlite::Error> {
+    let mode: Option<String> = conn
+        .query_row(
+            "SELECT mode FROM agent_unread_modes WHERE agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(mode
+        .and_then(|m| UnreadMode::parse(&m))
+        .unwrap_or_default())
+}
+
 impl Store {
+    pub fn unread_mode(&self, agent_id: &str) -> Result<UnreadMode, StoreError> {
+        self.with_connection(|conn| mode_of(conn, agent_id))
+    }
+
+    /// Only agents with a stored mode; the rest are in the default.
+    pub fn unread_modes(&self) -> Result<HashMap<String, UnreadMode>, StoreError> {
+        self.with_connection(|conn| {
+            conn.prepare("SELECT agent_id, mode FROM agent_unread_modes")?
+                .query_map([], |row| {
+                    let mode: String = row.get(1)?;
+                    Ok((row.get(0)?, UnreadMode::parse(&mode).unwrap_or_default()))
+                })?
+                .collect()
+        })
+    }
+
+    /// Returns whether the agent exists. Turning it on starts the agent caught
+    /// up; any other change leaves its bookmarks alone.
+    pub fn set_unread_mode(&self, agent_id: &str, mode: UnreadMode) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            // Reserve the writer before taking a WAL snapshot that cannot be upgraded.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+                params![agent_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(false);
+            }
+            if mode == UnreadMode::On && mode_of(&tx, agent_id)? != UnreadMode::On {
+                tx.execute(
+                    &format!(
+                        "UPDATE board_participants SET read_through = {HEAD}
+                         WHERE actor_kind = 'agent' AND actor_id = ?1
+                           AND thread_id IN (SELECT id FROM board_threads WHERE scope = 'group')"
+                    ),
+                    params![agent_id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO agent_unread_modes (agent_id, mode) VALUES (?1, ?2)
+                 ON CONFLICT(agent_id) DO UPDATE SET mode = excluded.mode",
+                params![agent_id, mode.as_str()],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     /// `showing` contains claimed desk row IDs, never post IDs quoted in message text.
     pub fn group_unread(
         &self,
@@ -1065,6 +1162,45 @@ mod tests {
         let mark = db.mark_group_read_through("b", &g, seq, true).unwrap();
         assert_eq!((mark.skipped, mark.skipped_from_user), (1, 0));
         assert_eq!(count(&db, "b"), 0);
+    }
+
+    #[test]
+    fn unread_stays_in_shadow_until_turned_on_and_then_starts_caught_up() {
+        let (db, g) = setup();
+        let mode = |agent: &str| db.unread_mode(agent).unwrap();
+        assert_eq!((mode("a"), mode("b")), (UnreadMode::Shadow, UnreadMode::Shadow));
+        post(&db, &g, ("agent", "a"), "before");
+        assert!(db.set_unread_mode("b", UnreadMode::Off).unwrap());
+        assert_eq!(count(&db, "b"), 1);
+
+        assert!(db.set_unread_mode("b", UnreadMode::On).unwrap());
+        assert_eq!((mode("a"), mode("b")), (UnreadMode::Shadow, UnreadMode::On));
+        assert_eq!(count(&db, "b"), 0, "nobody starts with a backlog");
+        post(&db, &g, ("agent", "a"), "after");
+        db.set_unread_mode("b", UnreadMode::On).unwrap();
+        assert_eq!(count(&db, "b"), 1, "setting it again hides nothing");
+
+        assert!(!db.set_unread_mode("ghost", UnreadMode::On).unwrap());
+        db.delete_agent("b").unwrap();
+        assert_eq!(mode("b"), UnreadMode::Shadow);
+    }
+
+    #[test]
+    fn standing_does_not_depend_on_where_the_page_starts() {
+        let (db, g) = setup();
+        let user = ("human", "human");
+        let (_, first) = post(&db, &g, user, "ask one");
+        let (second, _) = post(&db, &g, user, "ask two");
+        post(&db, &g, ("agent", "a"), "looking at both");
+        post(&db, &g, ("agent", "a"), "the first one is done");
+        let standing = |after: u64| {
+            let page = db.group_unread_page("b", &g, after, 100, 10_000).unwrap();
+            page.standing[&second].clone()
+        };
+        assert_eq!(standing(0), "being handled by a");
+        assert_eq!(standing(first), "being handled by a");
+        db.mark_group_read_through("b", &g, first, true).unwrap();
+        assert_eq!(standing(0), "being handled by a");
     }
 
     #[test]

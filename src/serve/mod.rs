@@ -1450,6 +1450,10 @@ fn daemon_router(daemon: &Shared) -> Router {
             post(agent_routes::set_agent_overflow),
         )
         .route(
+            "/agents/{agent_id}/unread",
+            post(agent_routes::set_agent_unread),
+        )
+        .route(
             "/agents/{agent_id}/reach",
             get(get_agent_reach).put(put_agent_reach),
         )

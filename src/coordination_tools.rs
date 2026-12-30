@@ -4578,6 +4578,23 @@ fn unread_page(
 ) -> Result<Value, ToolError> {
     let agent = question_owner(ctx)
         .map_err(|_| ToolError::msg("only the agent's own desk has unread channels"))?;
+    let mode = db
+        .unread_mode(&agent)
+        .map_err(|e| ToolError::msg(format!("read unread mode: {e}")))?;
+    if mode != crate::coordination::unread::UnreadMode::On {
+        return Err(ToolError::actionable(
+            ActionableError::new(
+                "unread_not_on",
+                "Unread is not turned on for you. Read the thread without `unread`",
+            )
+            .field("unread")
+            .allowed_next_actions(vec![crate::actionable::next_action(
+                "read.thread",
+                json!({"thread_id": thread_id}),
+                "read the newest posts",
+            )]),
+        ));
+    }
     let page = db
         .group_unread_page(
             &agent,
@@ -9105,6 +9122,11 @@ mod tests {
         ] {
             assert!(ReadChat.execute(&ctx, read(json!({}))).await.is_err());
         }
+
+        let refused = ReadChat.execute(&desk, read(json!({}))).await.unwrap_err();
+        assert!(refused.to_string().contains("not turned on"), "{refused}");
+        db.with_connection(|c| c.execute("INSERT INTO agent_unread_modes VALUES ('b', 'on')", []))
+            .unwrap();
 
         let page = ReadChat
             .execute(&desk, read(json!({"limit": 2})))

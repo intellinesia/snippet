@@ -208,6 +208,10 @@ impl Store {
             )?;
             tx.execute("DELETE FROM desk_overflow WHERE agent_id = ?1", params![id])?;
             tx.execute(
+                "DELETE FROM agent_unread_modes WHERE agent_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
                 "DELETE FROM agent_reach_policy WHERE agent_id = ?1",
                 params![id],
             )?;

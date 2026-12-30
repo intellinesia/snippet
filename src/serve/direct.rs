@@ -1406,6 +1406,16 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
 
 /// Counts behind the unread list at this steer, for measuring it. Never text.
 fn log_unread(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, now: &str) {
+    use crate::coordination::unread::UnreadMode;
+    let tag = match d.store.unread_mode(&batch.agent_id) {
+        Ok(UnreadMode::Off) => return,
+        Ok(UnreadMode::Shadow) => "[unread shadow]",
+        Ok(UnreadMode::On) => "[unread steer]",
+        Err(error) => {
+            eprintln!("[unread] mode for {}: {error}", batch.agent_id);
+            return;
+        }
+    };
     let showing = batch
         .events
         .iter()
@@ -1415,7 +1425,7 @@ fn log_unread(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, no
     let groups = match d.store.group_unread(&batch.agent_id, &showing) {
         Ok(groups) => groups,
         Err(error) => {
-            eprintln!("[unread steer] {}: {error}", batch.agent_id);
+            eprintln!("{tag} {}: {error}", batch.agent_id);
             return;
         }
     };
@@ -1427,7 +1437,7 @@ fn log_unread(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, no
     let user_waiting = batch.events.iter().any(awaits_user_reply);
     for g in groups {
         eprintln!(
-            "[unread steer] agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
+            "{tag} agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
             batch.agent_id,
             g.thread_id,
             g.posts,
@@ -5245,6 +5255,9 @@ mod tests {
             )
             .unwrap()
             .id;
+        d.store
+            .set_unread_mode("a", crate::coordination::unread::UnreadMode::On)
+            .unwrap();
         let mut desk_rx = fake_session(&d, "inbox-a").await;
         for n in 0..100 {
             d.store
