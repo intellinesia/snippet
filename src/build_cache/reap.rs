@@ -105,10 +105,10 @@ impl From<String> for Refusal {
 
 pub(super) fn remove(world: &World, worktree: &Path) -> Result<(), Refusal> {
     let trash = detach(world, worktree)?;
-    delete(&world.root, &trash).unwrap_or_else(|e| {
+    delete(&world.root, &trash).map_err(|e| {
         eprintln!("[build-cache] {e}; it is retried on the next pass");
-    });
-    Ok(())
+        format!("moved aside but not deleted yet: {e}").into()
+    })
 }
 
 /// Move an idle target into the reap folder. Never waits: a busy gate, a held

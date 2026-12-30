@@ -737,3 +737,48 @@ fn a_task_closed_just_now_counts_as_recent_use() {
     });
     assert_eq!((quiet.last_used, quiet.open_task), (written - 5, false));
 }
+
+#[test]
+fn a_target_that_could_not_be_deleted_frees_nothing_and_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::faked();
+    let next = f.root.join("repo/bbbb2222");
+    let path = next.to_str().unwrap();
+    git(&f.main, &["worktree", "add", "-q", "-b", "snippet/b", path]);
+    fake_target(&next);
+    let aged = Command::new("find")
+        .arg(f.target())
+        .args(["-exec", "touch", "-d", "2 hours ago", "{}", "+"])
+        .status();
+    assert!(aged.unwrap().success());
+    // Nothing can be removed from a read-only folder.
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&f.target().join("debug/deps"), 0o500);
+
+    // Small enough that either target alone would end the critical state.
+    let disk = Disk {
+        total: 1 << 20,
+        avail: (1 << 20) / 25,
+        ..disk(4.0)
+    };
+    let out = f.with_world(|w| pass(w, Mode::On, &disk));
+    let trash: Vec<PathBuf> = std::fs::read_dir(f.root.join(".reap"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with("cold"))
+        .collect();
+    for dir in &trash {
+        mode(&dir.join("debug/deps"), 0o700);
+    }
+    let names =
+        |items: &[Item]| -> Vec<String> { items.iter().map(|i| i.worktree.clone()).collect() };
+    assert_eq!(names(&out.reclaimed), ["repo/bbbb2222"]);
+    assert_eq!(names(&out.kept), ["repo/aaaa1111"]);
+    assert!(out.kept[0].why.contains("not deleted"), "{:?}", out.kept);
+    assert!(out.blind.is_none() && !next.join("target").exists());
+
+    assert_eq!((trash.len(), recover(&f.root)), (1, 1), "tried again");
+    assert!(!trash[0].exists());
+}
