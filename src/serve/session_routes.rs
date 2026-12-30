@@ -1378,14 +1378,12 @@ mod redaction_tests {
         std::fs::remove_dir(&vault_file).unwrap();
         let toml = format!("[profiles.a]\napi_key = \"{SECRET}\"\n");
         let json = format!("{{\"access_token\": \"{SECRET}\"}}");
-        let listed = format!("{{\"access_token\": [\"{SECRET}\"]}}");
         for (name, valid) in [
             ("config.toml", &toml),
             ("serve.json", &json),
             ("serve.json.bak", &json),
             ("xai_auth.json", &json),
             ("chatgpt_auth.json", &json),
-            ("chatgpt_auth.json", &listed),
         ] {
             let file = vault_file.with_file_name(name);
             std::fs::write(&file, valid).unwrap();
@@ -1424,6 +1422,45 @@ mod redaction_tests {
             std::fs::remove_dir(&file).unwrap();
             let (_, body) = log(ws, None).await;
             assert_eq!(body["log"], SECRET, "nothing is configured");
+        }
+
+        // Files that parse but hide a credential from a plain key lookup.
+        for (name, hidden) in [
+            ("serve.json", r#"{"token": {"value": "S"}}"#),
+            ("serve.json", r#"{"a": [{"token": [{"value": "S"}]}]}"#),
+            ("serve.json", r#"{"token": ["S"]}"#),
+            ("serve.json", r#"{"token": 12345678901234567890123}"#),
+            ("serve.json", r#"{"token": "S", "token": "other-value"}"#),
+            (
+                "serve.json",
+                r#"{"a": [{"token": "S", "tok\u0065n": null}]}"#,
+            ),
+            ("serve.json", r#"{"a": {"token": "S"}, "a": {}}"#),
+            ("config.toml", "[model.api_key]\nvalue = \"S\""),
+            ("config.toml", "[[setups.a.api_key]]\nvalue = \"S\""),
+        ] {
+            let file = vault_file.with_file_name(name);
+            std::fs::write(&file, hidden.replace('S', SECRET)).unwrap();
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{hidden}");
+            assert!(body.to_string().contains(name), "{body}");
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // A profile's name is the user's choice, not a credential key.
+        for table in ["setups", "profiles"] {
+            let file = vault_file.with_file_name("config.toml");
+            let named = format!(
+                "[{table}.work_token]\nmodel = \"plain-model-name\"\napi_key = \"{SECRET}\"\n"
+            );
+            std::fs::write(&file, named).unwrap();
+            std::fs::write(&log_file, format!("plain-model-name {SECRET}")).unwrap();
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let text = body["log"].as_str().unwrap();
+            assert!(text.starts_with("plain-model-name [secret:"), "{text}");
+            assert!(!text.contains(SECRET));
+            std::fs::remove_file(&file).unwrap();
         }
     }
 }

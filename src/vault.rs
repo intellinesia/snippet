@@ -313,34 +313,98 @@ fn sensitive_key(key: &str) -> bool {
         || k.ends_with("password")
 }
 
-/// A sensitive key of the wrong type is still collected: a mistyped credential
-/// is a credential.
-fn collect_credentials(
-    value: &Value,
-    path: &str,
-    sensitive: bool,
-    out: &mut Vec<(String, String)>,
-) {
+/// JSON or TOML with repeated keys refused: `Value` keeps only the last one,
+/// which would hide a credential held by the first.
+struct UniqueKeys(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueKeysVisitor)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a value without repeated keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_unit<E>(self) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(Value::Null))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueKeys, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueKeys(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(UniqueKeys(Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<UniqueKeys, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some((key, UniqueKeys(value))) = map.next_entry::<String, _>()? {
+            if out.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("repeated key"));
+            }
+        }
+        Ok(UniqueKeys(Value::Object(out)))
+    }
+}
+
+/// Collects the text under every credential key. `None` when such a key holds
+/// anything else, since the secret could be anywhere inside it.
+fn collect_credentials(value: &Value, path: &str, out: &mut Vec<(String, String)>) -> Option<()> {
     match value {
         Value::Object(map) => {
+            // Profiles are named by the user, so a name is not a credential key.
+            let named_by_user = matches!(path, "setups" | "profiles");
             for (k, v) in map {
                 let p = if path.is_empty() {
                     k.clone()
                 } else {
                     format!("{path}.{k}")
                 };
-                collect_credentials(v, &p, sensitive_key(k), out);
+                match v {
+                    Value::Object(_) if named_by_user => collect_credentials(v, &p, out)?,
+                    Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
+                    Value::Null => {}
+                    _ if sensitive_key(k) => return None,
+                    _ => collect_credentials(v, &p, out)?,
+                }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_credentials(item, path, sensitive, out);
+                collect_credentials(item, path, out)?;
             }
         }
-        Value::String(s) if sensitive => out.push((path.to_string(), s.clone())),
-        Value::Number(n) if sensitive => out.push((path.to_string(), n.to_string())),
         _ => {}
     }
+    Some(())
 }
 
 /// Every credential in one of Snippet's own files, or `None` when the file
@@ -350,13 +414,13 @@ fn file_credentials(name: &str, bytes: &[u8]) -> Option<Vec<(String, String)>> {
     if name == "serve.token" {
         return Some(vec![("value".to_string(), text.trim().to_string())]);
     }
-    let value: Value = if name.ends_with(".toml") {
+    let UniqueKeys(value) = if name.ends_with(".toml") {
         toml::from_str(text).ok()?
     } else {
         serde_json::from_str(text).ok()?
     };
     let mut found = Vec::new();
-    collect_credentials(value.is_object().then_some(&value)?, "", false, &mut found);
+    collect_credentials(value.is_object().then_some(&value)?, "", &mut found)?;
     Some(found)
 }
 
