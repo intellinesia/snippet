@@ -771,9 +771,9 @@ mod tests {
                 None
             }
         }
-        let dir = TempDir::new().unwrap();
+        // The timed-out render still writes its cache, which would recreate a dropped TempDir.
         let svc = std::sync::Arc::new(CanvasService::new(
-            dir.path().to_path_buf(),
+            crate::test_dirs::fixture_dir(),
             std::sync::Arc::new(SlowRenderer),
         ));
         {

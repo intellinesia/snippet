@@ -81,6 +81,8 @@ pub mod surface;
 pub mod task_state_tools;
 mod task_checklist_tool;
 pub mod term;
+#[cfg(test)]
+mod test_dirs;
 pub mod tools;
 pub mod tts;
 pub mod tts_stream;

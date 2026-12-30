@@ -78,14 +78,7 @@ pub enum StoreError {
 pub fn default_db_path() -> PathBuf {
     #[cfg(test)]
     {
-        static TEST_DB: OnceLock<PathBuf> = OnceLock::new();
-        TEST_DB
-            .get_or_init(|| {
-                let dir = std::env::temp_dir().join(format!("snippet-test-{}", std::process::id()));
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join("snippet.db")
-            })
-            .clone()
+        crate::test_dirs::root().join("snippet.db")
     }
     #[cfg(not(test))]
     {
