@@ -118,14 +118,8 @@ fn is_login_home(home: &Path) -> bool {
 }
 
 #[cfg(test)]
-fn test_snippet_home() -> PathBuf {
-    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| {
-        std::env::temp_dir()
-            .join(format!("snippet-test-home-{}", std::process::id()))
-            .join(".snippet")
-    })
-    .clone()
+pub(crate) fn test_snippet_home() -> PathBuf {
+    crate::test_dirs::root().join("home/.snippet")
 }
 
 /// The default config file: `~/.snippet/config.toml`.

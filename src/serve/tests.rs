@@ -13,12 +13,12 @@ pub(super) fn test_daemon() -> Daemon {
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
         drain: DrainControl::default(),
-        lead_root: tempfile::tempdir().expect("temporary directory").keep(),
+        lead_root: crate::test_dirs::fixture_dir(),
         store: crate::store::Store::open_in_memory().unwrap(),
         coordination_events: tokio::sync::broadcast::channel(256).0,
-        recurring_root: tempfile::tempdir().expect("temporary directory").keep(),
+        recurring_root: crate::test_dirs::fixture_dir(),
         canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-            tempfile::tempdir().expect("temporary directory").keep(),
+            crate::test_dirs::fixture_dir(),
         )),
     }
 }

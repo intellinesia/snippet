@@ -505,12 +505,12 @@ mod tests {
             queue_hidden: Mutex::new(HashMap::new()),
             queue_revision: AtomicU64::new(0),
             drain: crate::serve::DrainControl::default(),
-            lead_root: tempfile::tempdir().unwrap().keep(),
+            lead_root: crate::test_dirs::fixture_dir(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
-            recurring_root: tempfile::tempdir().unwrap().keep(),
+            recurring_root: crate::test_dirs::fixture_dir(),
             canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().unwrap().keep(),
+                crate::test_dirs::fixture_dir(),
             )),
         });
 
