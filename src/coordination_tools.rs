@@ -4811,28 +4811,40 @@ impl Tool for DeskQuestions {
         NativeToolDefinition {
             name: "desk_questions".into(),
             description:
-                "List your open human DM questions, oldest first. Continue using after_sequence."
+                "List your open human DM questions, oldest first. Continue using after_sequence. With `id`, show that one question and, if you withdrew it, its closure record."
                     .into(),
             input_schema: schema(
-                json!({"after_sequence":{"type":"integer","minimum":0}}),
+                json!({"id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0}}),
                 &[],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let owner = question_owner(ctx)?;
+        let row = |q: &crate::coordination::types::CoordinationEvent| {
+            json!({"id":q.event_id, "thread_id":q.thread_id,
+            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
+        };
+        if let Some(id) = args["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let (event, open, closure) = db(ctx)?
+                .desk_question(&owner, id)
+                .map_err(|e| crate::actionable::store_tool_error(e, "read question", None))?;
+            let mut question = row(&event);
+            question["open"] = json!(open);
+            question["closure"] = json!(closure);
+            return Ok(ToolResult::success(
+                json!({"questions":[question],"next_after_sequence":null}),
+            ));
+        }
         let events = db(ctx)?
             .desk_questions_page(&owner, Some(11), args["after_sequence"].as_i64(), true)
             .map_err(|e| ToolError::msg(e.to_string()))?;
         let next = (events.len() > 10).then(|| events[9].sequence);
-        let questions: Vec<_> = events
-            .iter()
-            .take(10)
-            .map(|q| {
-                json!({"id":q.event_id, "thread_id":q.thread_id,
-            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
-            })
-            .collect();
+        let questions: Vec<_> = events.iter().take(10).map(row).collect();
         Ok(ToolResult::success(
             json!({"questions":questions,"next_after_sequence":next}),
         ))

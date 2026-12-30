@@ -1179,10 +1179,40 @@ mod tests {
             d.store.event_by_id(id).unwrap().unwrap().payload["about_task"],
             "edit"
         );
-        let receipt:String=d.store.with_read_connection(|c|c.query_row(
-            "SELECT json_extract(question_closure_json,'$.evidence') FROM message_deliveries WHERE event_id=?1 AND recipient_kind='human'",
-            [&first.event_id],|r|r.get(0))).unwrap();
-        assert_eq!(receipt, format!("message:{}", answer.event_id));
+        let closed = json!({"id":first.event_id});
+        let (status, traced) = call("inbox-scout", "message.questions", closed.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{traced}");
+        let traced = &traced["data"]["questions"][0];
+        assert_eq!(traced["id"], first.event_id);
+        assert_eq!(traced["open"], false);
+        let closure = &traced["closure"];
+        assert_eq!(closure["by"], "scout");
+        assert_eq!(closure["authority"], "asking_desk");
+        assert_eq!(closure["evidence"], format!("message:{}", answer.event_id));
+        assert_eq!(
+            closure["reason"],
+            "The user replaced the inaccessible reference with the storyboard."
+        );
+        assert!(
+            !closure.to_string().contains("Use the storyboard format."),
+            "the receipt refers to the user's message, never copies it"
+        );
+        let (_, open) = call(
+            "inbox-scout",
+            "message.questions",
+            json!({"id":real_decision.event_id}),
+        )
+        .await;
+        assert_eq!(open["data"]["questions"][0]["open"], true);
+        assert!(open["data"]["questions"][0]["closure"].is_null());
+        for (owner, id) in [
+            ("inbox-other", closed),
+            ("inbox-scout", json!({"id":relay.event_id})),
+        ] {
+            let (status, refusal) = call(owner, "message.questions", id).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+            assert_eq!(refusal["code"], "question_not_yours");
+        }
     }
 
     #[tokio::test]

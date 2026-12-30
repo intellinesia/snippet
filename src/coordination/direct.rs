@@ -49,6 +49,24 @@ fn refused(code: &str, field: &str, message: impl Into<String>) -> ActionableErr
     ActionableError::new(code, message).field(field)
 }
 
+/// Closure authority: only the desk that asked may withdraw its question.
+const ASKING_DESK: &str = "asking_desk";
+
+fn question_not_yours() -> StoreError {
+    StoreError::Refused(Box::new(
+        refused(
+            "question_not_yours",
+            "id",
+            "not your ordinary direct question",
+        )
+        .allowed_next_actions(vec![next_action(
+            "message.questions",
+            json!({}),
+            "list the questions you can withdraw",
+        )]),
+    ))
+}
+
 /// Ignore attachment metadata and empty STT results. A caption or actual
 /// transcript supplies words; the fact that a file arrived does not.
 fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
@@ -920,14 +938,7 @@ impl Store {
                 params![thread, owner, peer, question], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
             ).optional()?;
             let Some((seq, task, asked_at, open)) = target else {
-                return Err(StoreError::Refused(Box::new(
-                    refused("question_not_yours", "id", "not your ordinary direct question")
-                        .allowed_next_actions(vec![next_action(
-                            "message.questions",
-                            json!({}),
-                            "list the questions you can withdraw",
-                        )]),
-                )));
+                return Err(question_not_yours());
             };
             if !open { return Ok("already_closed"); }
             let grounded: bool = if let Some(msg) = evidence.strip_prefix("message:") {
@@ -947,12 +958,53 @@ impl Store {
                 return Err(StoreError::Refused(Box::new(asked.explain(&tx, evidence)?)));
             }
             tx.execute("UPDATE message_deliveries SET awaiting_reply=NULL,
-                       question_closure_json=json_object('by',?3,'at',?4,'evidence',?5)
+                       question_closure_json=json_object('by',?3,'at',?4,'evidence',?5,
+                         'reason',?6,'authority',?7)
                        WHERE event_id=?1 AND recipient=?2 AND awaiting_reply IS NOT NULL",
-                       params![question,peer,owner,now,evidence])?;
+                       params![question,peer,owner,now,evidence,reason,ASKING_DESK])?;
             tx.commit()?;
             Ok("withdrawn")
         })
+    }
+
+    /// One of the desk's own questions, whether it is still open, and its withdrawal receipt.
+    pub(crate) fn desk_question(
+        &self,
+        owner: &str,
+        question: &str,
+    ) -> Result<(CoordinationEvent, bool, Option<serde_json::Value>), StoreError> {
+        let human = ("human", super::LOCAL_HUMAN_ID);
+        let found = self.with_read_connection(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED}, d.awaiting_reply IS NOT NULL AS open,
+                            d.question_closure_json
+                     FROM board_events e JOIN message_deliveries d ON d.event_id=e.event_id
+                     WHERE {DESK_QUESTION} AND d.recipient=?3 AND e.event_id=?4"
+                ),
+                params![
+                    direct_thread_id(("agent", owner), human),
+                    owner,
+                    actor_ref(human.0, human.1),
+                    question
+                ],
+                |r| {
+                    Ok((
+                        event_from_row(r)?,
+                        r.get("open")?,
+                        r.get("question_closure_json")?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        let (event, open, closure): (_, _, Option<String>) =
+            found.ok_or_else(question_not_yours)?;
+        let closure = closure
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        Ok((event, open, closure))
     }
 
     /// The newest still-owed question a desk asked directly of the human.
@@ -1844,6 +1896,8 @@ mod tests {
                     .iter()
                     .any(|open| &open.event_id == asked)
             );
+            let (_, open, closure) = db.desk_question("scout", asked).unwrap();
+            assert!(open && closure.is_none(), "a refusal leaves no closure");
         }
 
         let details = refuse(&q, "message:nope", "x", "r").details.unwrap();
@@ -1930,6 +1984,21 @@ mod tests {
         db.move_task("linked", TaskStatus::Cancelled, "no longer needed", later)
             .unwrap();
         assert_eq!(withdraw("task:linked").unwrap(), "withdrawn");
+        let (_, open, closure) = db.desk_question("scout", &q.event_id).unwrap();
+        let first = closure.unwrap();
+        assert!(!open);
+        assert_eq!(
+            first,
+            json!({"by":"scout","at":later,"evidence":"task:linked","authority":"asking_desk",
+                   "reason":"Cancelled scope no longer needs a format"})
+        );
+        assert_eq!(withdraw("task:unrelated").unwrap(), "already_closed");
+        let (_, _, closure) = db.desk_question("scout", &q.event_id).unwrap();
+        assert_eq!(
+            closure.unwrap(),
+            first,
+            "a replay cannot rewrite the receipt"
+        );
         assert!(db.latest_open_desk_question("scout").unwrap().is_none());
     }
 
