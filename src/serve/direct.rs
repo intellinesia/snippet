@@ -1095,6 +1095,8 @@ pub(crate) fn with_aliases(store: &crate::store::Store, self_id: &str, envelope:
     }
 }
 
+const SHELL_APPROVAL_NOTE: &str = "A shell_approval line approves the one command in its allow_next_shell. Run it exactly as written, and only if the user already authorized that command; otherwise leave it to the user.";
+
 /// One `<desk_events>` envelope for a batch, most pressing first, with one
 /// `<roster>` line per group it touches so ownership survives compaction.
 pub(crate) fn desk_events_envelope(
@@ -1181,6 +1183,19 @@ pub(crate) fn desk_events_envelope(
             }
         }
         envelope = envelope.child_with("event", &attrs, &body);
+        if e.payload["shell_approval"].is_object() {
+            envelope = envelope.child_with(
+                "shell_approval",
+                &[("event", e.id.as_str())],
+                shell_approval_call(&e.payload["shell_approval"]),
+            );
+        }
+    }
+    if events
+        .iter()
+        .any(|e| e.payload["shell_approval"].is_object())
+    {
+        envelope = envelope.child("note", SHELL_APPROVAL_NOTE);
     }
     envelope
         .child(
@@ -1574,14 +1589,13 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
     Some((index, format!("{tool_name}: {line}")))
 }
 
-/// Id and full command of an ordinary shell approval, when short enough for a
-/// desk to read whole. A clipped command is never offered for approval.
-fn shell_request<'a>(
+/// Id and exact command of an ordinary shell approval a desk may answer.
+fn shell_request(
     store: &crate::store::Store,
     session_id: &str,
-    state: &'a crate::harness::HarnessState,
+    state: &crate::harness::HarnessState,
     index: usize,
-) -> Option<(String, &'a str)> {
+) -> Option<serde_json::Value> {
     let crate::harness::HarnessEvent::ApprovalRequest {
         command: Some(command),
         ..
@@ -1589,14 +1603,28 @@ fn shell_request<'a>(
     else {
         return None;
     };
-    if command.chars().count() > 2000 {
+    if command.chars().count() > crate::mission_tools::SHELL_APPROVAL_MAX_CHARS {
         return None;
     }
     let stamp = store
         .event_stamps(session_id, index, index + 1)
         .ok()?
         .pop()??;
-    Some((format!("{index}:{stamp}"), command))
+    Some(json!({
+        "session_id": session_id,
+        "approval_id": format!("{index}:{stamp}"),
+        "allow_next_shell": command,
+    }))
+}
+
+/// The call that answers a shell approval, as one line a desk can run verbatim:
+/// JSON escapes keep newlines, and leave nothing for XML or the shell to change.
+fn shell_approval_call(args: &serde_json::Value) -> String {
+    let mut json = args.to_string();
+    for c in ['\'', '&', '<', '>'] {
+        json = json.replace(c, &format!("\\u{:04x}", c as u32));
+    }
+    format!("snippet tool task.session '{json}'")
 }
 
 /// When an agent-managed session stops, tell the desk that manages it. The
@@ -1722,6 +1750,7 @@ pub(crate) fn relay_stop(
         envelope = envelope.child("last_said", text);
     }
     let mut desk_decides = false;
+    let mut shell_approval = None;
     let mut note =
         format!("a session you manage stopped. message.send to session:{session_id} reaches it.");
     if let Some((index, summary)) = approval {
@@ -1740,12 +1769,7 @@ pub(crate) fn relay_stop(
                 DESK_FALLBACK_SECS / 60
             ));
         }
-        if let Some((id, command)) = shell_request(store, session_id, state, index) {
-            envelope = envelope.attr("approval_id", &id).child("command", command);
-            note.push_str(&format!(
-                " If the user already authorized exactly this command, task.session session_id={session_id} approval_id={id} allow_next_shell='<the command above, unescaped>' approves it once."
-            ));
-        }
+        shell_approval = shell_request(store, session_id, state, index);
         if crate::coordination::origin::managing_desk(store, session_id).is_some() {
             let mut extra = serde_json::Map::new();
             extra.insert("kind".into(), json!("notice"));
@@ -1796,6 +1820,9 @@ pub(crate) fn relay_stop(
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), json!("status"));
     extra.insert("auto".into(), json!("session_stopped"));
+    if let Some(approval) = shell_approval {
+        extra.insert("shell_approval".into(), approval);
+    }
     extra.insert(
         "wake".into(),
         json!(stop_wakes_desk(
@@ -2820,6 +2847,10 @@ fn enqueue_direct_for_desk(
     }
     if let Some(reply_to) = event.payload.get("reply_to").and_then(|v| v.as_str()) {
         payload["reply_to"] = serde_json::json!(reply_to);
+    }
+    // The summary is clipped and flattened; an exact command has to survive both.
+    if auto == Some("session_stopped") && event.payload["shell_approval"].is_object() {
+        payload["shell_approval"] = event.payload["shell_approval"].clone();
     }
     payload["origin_message_id"] = serde_json::json!(event.event_id);
     payload["open_thread_eligible"] = serde_json::json!(
@@ -6699,26 +6730,93 @@ mod tests {
         let body = stopped[0].payload["body"].as_str().unwrap();
         assert!(body.contains("desk_may_answer=\"no\""));
         assert!(body.contains("approvals stay with the user"));
-        assert!(!body.contains("allow_next_shell"), "vault is never offered");
+        assert!(stopped[0].payload.get("shell_approval").is_none(), "vault");
+    }
 
-        if let Some(E::ApprovalRequest { command, .. }) = state.events.last_mut() {
-            *command = Some("git push\ngit status".into());
-        }
-        store
-            .import_session("sess-shell", "wk", &state, &Default::default())
+    #[test]
+    fn a_desk_gets_a_shell_approval_it_can_run_back_exactly() {
+        use crate::mission_tools::{SHELL_APPROVAL_MAX_CHARS, shell_approval};
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let steer = |id: &str, command: &str| {
+            let mut state = crate::harness::HarnessState::blank("/tmp", Some("Ship".into()));
+            state.status = crate::harness::HarnessStatus::WaitingForInput;
+            state.events.push(E::AssistantText {
+                text: "Long update. ".repeat(200),
+                quiet: false,
+            });
+            state.events.push(E::ApprovalRequest {
+                tool_name: "bash".into(),
+                summary: command.into(),
+                index: 1,
+                total: 1,
+                title: Some("Tidy up".into()),
+                reason: None,
+                rule: None,
+                command: Some(command.into()),
+            });
+            store
+                .import_session(id, "wk", &state, &Default::default())
+                .unwrap();
+            store.set_session_managed_by(id, "agent").unwrap();
+            super::relay_stop(&store, id, "waiting_for_input", &state);
+            let thread =
+                crate::coordination::direct_thread_id(("agent", "snippet"), ("session", id));
+            let stopped = store.recent_direct_thread_events(&thread, 50).unwrap();
+            super::enqueue_direct_for_desk(&store, "snippet", &stopped[0]).unwrap();
+            let open = store.list_open_desk_events("snippet", 50).unwrap();
+            let rows: Vec<_> = open
+                .into_iter()
+                .filter(|e| e.source_ref.as_deref() == Some(stopped[0].event_id.as_str()))
+                .collect();
+            assert_eq!(rows.len(), 1);
+            super::desk_events_envelope(&rows, &[])
+        };
+
+        let command = format!(
+            "cat <<'EOF' > \"a b\"\n\tit's $(x) `y` &amp; [msg:e1]\nEOF\n\n  git add . && echo '{}é' \\\n  | wc\n",
+            "x".repeat(1200)
+        );
+        let text = steer("wk/conversations/one", &command);
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("<shell_approval "))
+            .and_then(|l| l.split_once('>'))
+            .and_then(|(_, l)| l.strip_suffix("</shell_approval>"))
+            .expect("the approval is one line of its own");
+        assert!(crate::harness::desk_cap::desk_command(line), "{line}");
+        let argument = line.strip_prefix("snippet tool task.session ").unwrap();
+        let shell = std::process::Command::new("bash")
+            .args(["-c", &format!("printf %s {argument}")])
+            .output()
             .unwrap();
-        store.set_session_managed_by("sess-shell", "agent").unwrap();
-        super::relay_stop(&store, "sess-shell", "waiting_for_input", &state);
+        let args: serde_json::Value = serde_json::from_slice(&shell.stdout).unwrap();
+        assert_eq!(args["allow_next_shell"], command);
+        let answer = |command: &str| {
+            shell_approval(
+                &store,
+                args["session_id"].as_str().unwrap(),
+                args["approval_id"].as_str().unwrap(),
+                command,
+                "snippet",
+            )
+        };
+        assert!(answer(args["allow_next_shell"].as_str().unwrap()).is_ok());
+        assert!(answer(command.trim_end()).is_err());
+
+        let long = "x".repeat(SHELL_APPROVAL_MAX_CHARS + 1);
+        assert!(!steer("wk/conversations/two", &long).contains("shell_approval"));
         let waiting = store
-            .current_attention_request("sess-shell")
+            .current_attention_request("wk/conversations/two")
             .unwrap()
             .unwrap();
-        let thread =
-            crate::coordination::direct_thread_id(("agent", "snippet"), ("session", "sess-shell"));
-        let stopped = store.recent_direct_thread_events(&thread, 50).unwrap();
-        let body = stopped[0].payload["body"].as_str().unwrap();
-        assert!(body.contains(&format!("approval_id=\"{}\"", waiting.id)));
-        assert!(body.contains("git push\ngit status"));
+        let refused = shell_approval(
+            &store,
+            "wk/conversations/two",
+            &waiting.id,
+            &long,
+            "snippet",
+        );
+        assert!(refused.unwrap_err().contains("only the user"));
     }
 
     #[test]

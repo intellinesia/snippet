@@ -533,6 +533,9 @@ pub(crate) fn desk_managed_session(
     Ok(row.id)
 }
 
+/// Longer commands are left to the user, so a desk never answers one it was not shown whole.
+pub(crate) const SHELL_APPROVAL_MAX_CHARS: usize = 2000;
+
 /// The answer to the one ordinary shell approval waiting under this id for this
 /// exact command. It names the request, so the loop drops it if that changed.
 pub(crate) fn shell_approval(
@@ -555,8 +558,12 @@ pub(crate) fn shell_approval(
     let asked = waiting.payload["command"].as_str().ok_or(
         "this approval is not an ordinary shell command (vault, new tool, lane or other action); only the user can answer it",
     )?;
-    // The envelope and the CLI both strip newlines at the ends.
-    if asked.trim_matches('\n') != command.trim_matches('\n') {
+    if asked.chars().count() > SHELL_APPROVAL_MAX_CHARS {
+        return Err(format!(
+            "the waiting command is over {SHELL_APPROVAL_MAX_CHARS} characters; only the user can answer it"
+        ));
+    }
+    if asked != command {
         return Err(
             "the waiting command is not exactly the one you gave; nothing was approved".into(),
         );
@@ -577,7 +584,7 @@ impl Tool for SteerSession {
                 "session_id": {"type": "string"},
                 "profile": {"type": "string"},
                 "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"]},
-                "allow_next_shell": {"type": "string", "description": "The exact waiting command. Never vault or new-tool approvals."},
+                "allow_next_shell": {"type": "string", "description": "The exact waiting command, up to 2000 characters. Never vault or new-tool approvals."},
                 "approval_id": {"type": "string", "description": "The approval_id it waits under; required with allow_next_shell."},
                 "resume": {"type": "boolean"},
                 "to_agent": {"type": "string"},
@@ -659,6 +666,9 @@ impl Tool for SteerSession {
                 .await
                 .map_err(ToolError::msg)?;
             out["approval_sent"] = json!(args.approval_id);
+            out["note"] = json!(
+                "sent, not yet run: the session drops it if that request is no longer waiting"
+            );
         }
         if profile.is_none() && to_agent.is_none() {
             return Ok(ToolResult::success(out));
