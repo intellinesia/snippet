@@ -2600,7 +2600,7 @@ fn complete_operation(state: &McpState, operation: &std::sync::Arc<DedupeOperati
             error_result(
                 "redaction_unavailable",
                 &format!(
-                    "The call finished, but its result is withheld because {e}. Ask the user to repair the vault file."
+                    "The call finished, but its result is withheld because {e}. Ask the user to repair that file."
                 ),
             ),
             crate::vault::Vault::default(),

@@ -177,7 +177,7 @@ fn scrub_vault(result: &mut Value) {
         Ok(vault) => vault.scrub_value(result),
         Err(e) => {
             *result = execution_error(ToolError::msg(format!(
-                "The call finished, but its result is withheld because {e}. Ask the user to repair the vault file."
+                "The call finished, but its result is withheld because {e}. Ask the user to repair that file."
             )))
         }
     }

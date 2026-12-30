@@ -171,6 +171,9 @@ pub enum VaultUnavailable {
     Unreadable,
     #[error("secret redaction is unavailable: the vault file (~/.snippet/vault.json) is not valid")]
     Invalid,
+    /// One of [`HARNESS_FILES`]; the vault itself is fine.
+    #[error("secret redaction is unavailable: ~/.snippet/{0} could not be read or is not valid")]
+    Credentials(&'static str),
 }
 
 /// `None` only when there really is no vault file.
@@ -292,20 +295,14 @@ fn lock_vault() -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn harness_files() -> Vec<PathBuf> {
-    let home = crate::config::snippet_home();
-    [
-        "serve.json",
-        "serve.json.bak",
-        "serve.token",
-        "config.toml",
-        "xai_auth.json",
-        "chatgpt_auth.json",
-    ]
-    .iter()
-    .map(|f| home.join(f))
-    .collect()
-}
+const HARNESS_FILES: [&str; 6] = [
+    "serve.json",
+    "serve.json.bak",
+    "serve.token",
+    "config.toml",
+    "xai_auth.json",
+    "chatgpt_auth.json",
+];
 
 fn sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
@@ -316,7 +313,14 @@ fn sensitive_key(key: &str) -> bool {
         || k.ends_with("password")
 }
 
-fn collect_json(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
+/// A sensitive key of the wrong type is still collected: a mistyped credential
+/// is a credential.
+fn collect_credentials(
+    value: &Value,
+    path: &str,
+    sensitive: bool,
+    out: &mut Vec<(String, String)>,
+) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
@@ -325,66 +329,56 @@ fn collect_json(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
                 } else {
                     format!("{path}.{k}")
                 };
-                match v {
-                    Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
-                    _ => collect_json(v, &p, out),
-                }
+                collect_credentials(v, &p, sensitive_key(k), out);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_json(item, path, out);
+                collect_credentials(item, path, sensitive, out);
             }
         }
+        Value::String(s) if sensitive => out.push((path.to_string(), s.clone())),
+        Value::Number(n) if sensitive => out.push((path.to_string(), n.to_string())),
         _ => {}
     }
 }
 
-fn collect_toml(value: &toml::Value, path: &str, out: &mut Vec<(String, String)>) {
-    match value {
-        toml::Value::Table(map) => {
-            for (k, v) in map {
-                let p = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                match v {
-                    toml::Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
-                    _ => collect_toml(v, &p, out),
-                }
-            }
-        }
-        toml::Value::Array(items) => {
-            for item in items {
-                collect_toml(item, path, out);
-            }
-        }
-        _ => {}
+/// Every credential in one of Snippet's own files, or `None` when the file
+/// can't be understood and so may hold some we don't know about.
+fn file_credentials(name: &str, bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if name == "serve.token" {
+        return Some(vec![("value".to_string(), text.trim().to_string())]);
     }
+    let value: Value = if name.ends_with(".toml") {
+        toml::from_str(text).ok()?
+    } else {
+        serde_json::from_str(text).ok()?
+    };
+    let mut found = Vec::new();
+    collect_credentials(value.is_object().then_some(&value)?, "", false, &mut found);
+    Some(found)
 }
+
+type HarnessFile = (&'static str, Result<Option<Vec<u8>>, VaultUnavailable>);
 
 /// The credentials in Snippet's own config files, named for the redaction
-/// marker (`[secret:serve.json token]`). Values shorter than a real secret are
-/// skipped so ordinary text isn't shredded.
-fn harness_secrets(files: &[(PathBuf, Vec<u8>)]) -> Vec<(String, String)> {
+/// marker (`[secret:serve.json token]`), and the first file that is present but
+/// unusable. Values shorter than a real secret are skipped so ordinary text
+/// isn't shredded.
+fn harness_secrets(files: &[HarnessFile]) -> (Vec<(String, String)>, Option<VaultUnavailable>) {
     let mut out = Vec::new();
-    for (path, bytes) in files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config");
-        let text = String::from_utf8_lossy(bytes);
-        let mut found = Vec::new();
-        if name == "serve.token" {
-            found.push(("value".to_string(), text.trim().to_string()));
-        } else if name.ends_with(".toml") {
-            if let Ok(value) = text.parse::<toml::Value>() {
-                collect_toml(&value, "", &mut found);
-            }
-        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            collect_json(&value, "", &mut found);
-        }
+    let mut fault = None;
+    for (name, read) in files {
+        let found = match read {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => file_credentials(name, bytes),
+            Err(_) => None,
+        };
+        let Some(found) = found else {
+            fault.get_or_insert(VaultUnavailable::Credentials(name));
+            continue;
+        };
         for (key, value) in found {
             if value.len() >= PARTIAL_SEED
                 && !out.iter().any(|(_, v): &(String, String)| *v == value)
@@ -393,19 +387,28 @@ fn harness_secrets(files: &[(PathBuf, Vec<u8>)]) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    (out, fault)
 }
 
 impl Vault {
-    /// Broken vault → empty, so never redact with this; use [`Vault::load_strict`].
+    /// Skips whatever is broken, so never redact with this; use [`Vault::load_strict`].
     pub fn load() -> Self {
         Self::load_parts().0
     }
 
-    /// Missing vault → no secrets; a broken one is an error, so callers withhold output.
+    /// A missing file → no secrets; a broken vault or credential file is an error, so
+    /// callers withhold output.
     pub fn load_strict() -> Result<Self, VaultUnavailable> {
         match Self::load_parts() {
             (vault, None) => Ok(vault),
+            (_, Some(fault)) => Err(fault),
+        }
+    }
+
+    /// For listing and editing the vault, which a broken credential file doesn't affect.
+    pub fn load_editable() -> Result<Self, VaultUnavailable> {
+        match Self::load_parts() {
+            (vault, None | Some(VaultUnavailable::Credentials(_))) => Ok(vault),
             (_, Some(fault)) => Err(fault),
         }
     }
@@ -415,7 +418,8 @@ impl Vault {
         // same-length value within one timestamp tick must never be served
         // stale, or scrubbing would miss the new value. The file is small, so
         // reading it is cheap; only the parse is skipped.
-        static CACHE: std::sync::Mutex<Option<(Vec<u8>, Vault)>> = std::sync::Mutex::new(None);
+        type Cached = (Vec<u8>, Vault, Option<VaultUnavailable>);
+        static CACHE: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
         let read = read_vault_file(&vault_path());
         let mut fault = read.as_ref().err().copied();
         let file = read.ok().flatten();
@@ -424,33 +428,35 @@ impl Vault {
             BTreeMap::new()
         });
         let bytes = file.unwrap_or_default();
-        let files: Vec<(PathBuf, Vec<u8>)> = harness_files()
-            .into_iter()
-            .map(|p| {
-                let b = std::fs::read(&p).unwrap_or_default();
-                (p, b)
-            })
-            .collect();
+        let home = crate::config::snippet_home();
+        let files = HARNESS_FILES.map(|name| (name, read_vault_file(&home.join(name))));
         let mut key = bytes.clone();
-        for (_, b) in &files {
+        for (_, read) in &files {
+            let (state, b): (u8, &[u8]) = match read {
+                Ok(None) => (0, &[]),
+                Ok(Some(b)) => (1, b),
+                Err(_) => (2, &[]),
+            };
+            key.push(state);
             key.extend_from_slice(&(b.len() as u64).to_le_bytes());
             key.extend_from_slice(b);
         }
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached, vault)) = cache.as_ref()
+        if let Some((cached, vault, harness_fault)) = cache.as_ref()
             && *cached == key
         {
-            return (vault.clone(), fault);
+            return (vault.clone(), fault.or(*harness_fault));
         }
         let mut policy_generations = read_policy_generations(&bytes);
         policy_generations.retain(|name, _| secrets.contains_key(name));
+        let (harness, harness_fault) = harness_secrets(&files);
         let vault = Self {
             secrets,
             policy_generations,
-            harness: harness_secrets(&files),
+            harness,
         };
-        *cache = Some((key, vault.clone()));
-        (vault, fault)
+        *cache = Some((key, vault.clone(), harness_fault));
+        (vault, fault.or(harness_fault))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -484,7 +490,7 @@ impl Vault {
         }
         let lock = lock_vault()?;
         // Saving over a vault we could not read would destroy its other secrets.
-        let mut next = Self::load_strict().map_err(|e| e.to_string())?;
+        let mut next = Self::load_editable().map_err(|e| e.to_string())?;
         let previous = next.policy_generations.remove(name);
         next.secrets
             .insert(name.to_string(), value.trim().to_string());
@@ -499,7 +505,7 @@ impl Vault {
 
     pub fn remove(&mut self, name: &str) -> Result<bool, String> {
         let lock = lock_vault()?;
-        let mut next = Self::load_strict().map_err(|e| e.to_string())?;
+        let mut next = Self::load_editable().map_err(|e| e.to_string())?;
         if next.secrets.remove(name).is_none() {
             return Ok(false);
         }
@@ -519,7 +525,7 @@ impl Vault {
 
     pub(crate) fn ensure_policy_generation(name: &str) -> Result<Option<String>, String> {
         let _lock = lock_vault()?;
-        let mut fresh = Self::load_strict().map_err(|e| e.to_string())?;
+        let mut fresh = Self::load_editable().map_err(|e| e.to_string())?;
         if !fresh.secrets.contains_key(name) {
             return Ok(None);
         }
