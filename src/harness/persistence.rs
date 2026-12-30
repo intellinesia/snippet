@@ -321,6 +321,16 @@ impl CodingHarness {
             .flatten()
             .map(|row| row.status)
             .unwrap_or_default();
+        // A prompt that replaces another never leaves waiting, so no transition announces it.
+        let approval_replaced = prev_status == "waiting_for_input"
+            && status == "waiting_for_input"
+            && state.pending_question.is_none()
+            && !state.events_rewritten
+            && pending_approval_index(&state.events).is_some_and(|at| {
+                at >= self
+                    .written_events
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
 
         let result = async {
             on_busy(|| {
@@ -468,6 +478,8 @@ impl CodingHarness {
                         })
                         .await;
                     }
+                } else if approval_replaced {
+                    crate::serve::relay_stop(&store, &id, &status, state);
                 }
                 crate::session::emit_status_transition(
                     &id,

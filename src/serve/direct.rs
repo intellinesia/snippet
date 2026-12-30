@@ -1758,10 +1758,17 @@ pub(crate) fn relay_stop(
             .child("approval", &summary)
             .attr("desk_may_answer", "no")
             .child("held_for_user", "approvals stay with the user");
+        let replaced = matches!(
+            state.events[..index].last(),
+            Some(E::Decision { request, outcome, .. })
+                if request == "approval" && outcome == "outdated"
+        );
         {
             note.push_str(&format!(
                 " {}Do not post prose telling them to approve it; the daemon posts it in chat after {} minutes if still pending.",
-                if crate::session::session_may_alert(store, session_id) {
+                if replaced {
+                    "It replaced an earlier approval, which can no longer be answered; the user gets no new alert. "
+                } else if crate::session::session_may_alert(store, session_id) {
                     "The user is alerted directly. "
                 } else {
                     "The user's notification setting does not alert them for this session. "
