@@ -947,18 +947,6 @@ impl CodingHarness {
                 None => approval_summary(&tool_name, &args),
             };
             Self::record_rule_decision(state, &tool_name, summary, label);
-        } else if !lane_approved
-            && manual_gated
-            && tool_name == "bash"
-            && super::take_ordinary_shell_grant(self.session_id().as_deref(), force_vault_approval)
-        {
-            let summary = approval_summary(&tool_name, &args);
-            Self::record_rule_decision(
-                state,
-                &tool_name,
-                summary,
-                "one-time desk grant".to_string(),
-            );
         } else if !lane_approved && (force_vault_approval || manual_gated) {
             *approval_index += 1;
             while approval_rx.try_recv().is_ok() {}
@@ -984,6 +972,9 @@ impl CodingHarness {
                     .map(str::to_string)
                     .or_else(|| super::allow_rules::reason(&args)),
                 rule,
+                command: (!force_vault_approval && custom.is_none())
+                    .then(|| super::prompts::shell_command(&tool_name, &args))
+                    .flatten(),
             });
             transition(
                 state,

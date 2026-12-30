@@ -244,6 +244,9 @@ pub enum HarnessEvent {
         /// The session allow-rule `approve_rule` would grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<allow_rules::AllowRule>,
+        /// The exact command, only when this is an ordinary shell approval.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     /// Record of how an approval or question request was resolved.
     Decision {
@@ -1053,28 +1056,4 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
         return true;
     }
     crate::envelope::kind(first).is_some_and(|tag| tag != "ambient_turn")
-}
-
-static NEXT_SHELL_GRANTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Arm an ordinary, one-time shell approval. This never authorizes use of Vault.
-pub fn grant_next_shell(session_id: &str) {
-    if let Ok(mut set) = NEXT_SHELL_GRANTS.lock() {
-        set.insert(session_id.to_string());
-    }
-}
-
-/// Consume a pending one-time shell grant for `session_id`.
-pub fn take_next_shell(session_id: &str) -> bool {
-    NEXT_SHELL_GRANTS
-        .lock()
-        .map(|mut set| set.remove(session_id))
-        .unwrap_or(false)
-}
-
-/// A desk grant is for the ordinary shell approval only. A separate Vault or
-/// first-use decision must go to its existing human approval path instead.
-pub(crate) fn take_ordinary_shell_grant(session_id: Option<&str>, separate_approval: bool) -> bool {
-    !separate_approval && session_id.is_some_and(take_next_shell)
 }

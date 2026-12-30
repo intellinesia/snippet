@@ -1875,6 +1875,7 @@ mod d1_decision_record_harness_tests {
             title: None,
             reason: None,
             rule: Some(rule.clone()),
+            command: None,
         });
         store
             .import_session("s1", "wk", &state, &Default::default())
@@ -1954,6 +1955,7 @@ mod d1_decision_record_harness_tests {
             title: None,
             reason: None,
             rule: None,
+            command: None,
         };
         store
             .append_conversation_events("s1", &[req.clone()], "2026-11-16T00:02:00Z")

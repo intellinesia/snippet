@@ -33,6 +33,7 @@ fn persist_wait(store: &crate::store::Store, question: bool, stamp: &str) {
             title: None,
             reason: None,
             rule: None,
+            command: None,
         }
     };
     store
@@ -248,6 +249,7 @@ fn an_approval_alert_carries_the_whole_command_and_never_another_calls() {
                         title: None,
                         reason: None,
                         rule: None,
+                        command: None,
                     },
                 ],
                 stamp,

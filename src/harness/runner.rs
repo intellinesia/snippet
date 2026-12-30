@@ -677,6 +677,7 @@ impl CodingHarness {
                         title: None,
                         reason: None,
                         rule: None,
+                        command: None,
                     });
                     transition(
                         &mut state,

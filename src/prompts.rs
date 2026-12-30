@@ -640,6 +640,7 @@ mod seat_layer_tests {
         let arg_allow: BTreeSet<&str> = [
             "agent_id",
             "allow_next_shell",
+            "approval_id",
             "artifact_id",
             "blocked_by",
             "continuation_of",

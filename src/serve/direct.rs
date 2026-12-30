@@ -1574,6 +1574,31 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
     Some((index, format!("{tool_name}: {line}")))
 }
 
+/// Id and full command of an ordinary shell approval, when short enough for a
+/// desk to read whole. A clipped command is never offered for approval.
+fn shell_request<'a>(
+    store: &crate::store::Store,
+    session_id: &str,
+    state: &'a crate::harness::HarnessState,
+    index: usize,
+) -> Option<(String, &'a str)> {
+    let crate::harness::HarnessEvent::ApprovalRequest {
+        command: Some(command),
+        ..
+    } = state.events.get(index)?
+    else {
+        return None;
+    };
+    if command.chars().count() > 2000 {
+        return None;
+    }
+    let stamp = store
+        .event_stamps(session_id, index, index + 1)
+        .ok()?
+        .pop()??;
+    Some((format!("{index}:{stamp}"), command))
+}
+
 /// When an agent-managed session stops, tell the desk that manages it. The
 /// session's `why` decides: a reported turn, a user interrupt, a restart, a
 /// stale sweep or a usage limit (routing owns those) stays quiet; a question,
@@ -1706,13 +1731,19 @@ pub(crate) fn relay_stop(
             .child("held_for_user", "approvals stay with the user");
         {
             note.push_str(&format!(
-                " {}Do not post prose telling them to approve it; the daemon posts it in chat after {} minutes if still pending. If the user already authorized this single shell command, task.session session_id={session_id} allow_next_shell=true unblocks it once.",
+                " {}Do not post prose telling them to approve it; the daemon posts it in chat after {} minutes if still pending.",
                 if crate::session::session_may_alert(store, session_id) {
                     "The user is alerted directly. "
                 } else {
                     "The user's notification setting does not alert them for this session. "
                 },
                 DESK_FALLBACK_SECS / 60
+            ));
+        }
+        if let Some((id, command)) = shell_request(store, session_id, state, index) {
+            envelope = envelope.attr("approval_id", &id).child("command", command);
+            note.push_str(&format!(
+                " If the user already authorized exactly this command, task.session session_id={session_id} approval_id={id} allow_next_shell='<the command above, unescaped>' approves it once."
             ));
         }
         if crate::coordination::origin::managing_desk(store, session_id).is_some() {
@@ -6634,6 +6665,7 @@ mod tests {
             title: None,
             reason: None,
             rule: None,
+            command: None,
         });
         for id in ["sess-agent", "sess-human"] {
             store
@@ -6667,6 +6699,26 @@ mod tests {
         let body = stopped[0].payload["body"].as_str().unwrap();
         assert!(body.contains("desk_may_answer=\"no\""));
         assert!(body.contains("approvals stay with the user"));
+        assert!(!body.contains("allow_next_shell"), "vault is never offered");
+
+        if let Some(E::ApprovalRequest { command, .. }) = state.events.last_mut() {
+            *command = Some("git push\ngit status".into());
+        }
+        store
+            .import_session("sess-shell", "wk", &state, &Default::default())
+            .unwrap();
+        store.set_session_managed_by("sess-shell", "agent").unwrap();
+        super::relay_stop(&store, "sess-shell", "waiting_for_input", &state);
+        let waiting = store
+            .current_attention_request("sess-shell")
+            .unwrap()
+            .unwrap();
+        let thread =
+            crate::coordination::direct_thread_id(("agent", "snippet"), ("session", "sess-shell"));
+        let stopped = store.recent_direct_thread_events(&thread, 50).unwrap();
+        let body = stopped[0].payload["body"].as_str().unwrap();
+        assert!(body.contains(&format!("approval_id=\"{}\"", waiting.id)));
+        assert!(body.contains("git push\ngit status"));
     }
 
     #[test]

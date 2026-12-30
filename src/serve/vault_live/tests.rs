@@ -230,6 +230,7 @@ async fn actual_harness(ctx: &ToolContext, args: Value, executor: &'static str) 
         },
         tools::{Tool, ToolError, ToolRegistry, ToolResult},
     };
+    let command = args["command"].as_str().unwrap().to_string();
     struct NoShell;
     #[async_trait::async_trait]
     impl Tool for NoShell {
@@ -315,6 +316,11 @@ async fn actual_harness(ctx: &ToolContext, args: Value, executor: &'static str) 
                 {
                     assert_eq!(p["reason"], expected);
                     assert!(p["rule"].is_null());
+                    assert!(p["command"].is_null());
+                    let refused = crate::mission_tools::shell_approval(
+                        &store, &sid, &id, &command, "scout",
+                    );
+                    assert!(refused.unwrap_err().contains("only the user"));
                     previous = id;
                     break;
                 }

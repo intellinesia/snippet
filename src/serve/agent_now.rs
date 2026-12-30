@@ -1065,6 +1065,7 @@ mod tests {
                 title: None,
                 reason: None,
                 rule: None,
+                command: None,
             }),
         );
         let (presence, needs_you) = agent_presence_and_needs(&store, "w");

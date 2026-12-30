@@ -286,7 +286,9 @@ struct SteerSessionArgs {
     #[serde(default)]
     tool_mode: Option<String>,
     #[serde(default)]
-    allow_next_shell: bool,
+    allow_next_shell: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
     #[serde(default)]
     resume: bool,
     recovery_event: Option<String>,
@@ -531,18 +533,52 @@ pub(crate) fn desk_managed_session(
     Ok(row.id)
 }
 
+/// The answer to the one ordinary shell approval waiting under this id for this
+/// exact command. It names the request, so the loop drops it if that changed.
+pub(crate) fn shell_approval(
+    store: &crate::store::Store,
+    session: &str,
+    approval_id: &str,
+    command: &str,
+    desk: &str,
+) -> Result<crate::harness::LoopInput, String> {
+    let waiting = store
+        .current_attention_request(session)
+        .map_err(|e| e.to_string())?
+        .filter(|request| request.kind == "approval_request")
+        .ok_or("no shell approval is waiting; nothing was approved and nothing is granted ahead")?;
+    if waiting.id != approval_id {
+        return Err(format!(
+            "approval `{approval_id}` is no longer the one waiting; nothing was approved"
+        ));
+    }
+    let asked = waiting.payload["command"].as_str().ok_or(
+        "this approval is not an ordinary shell command (vault, new tool, lane or other action); only the user can answer it",
+    )?;
+    // The envelope and the CLI both strip newlines at the ends.
+    if asked.trim_matches('\n') != command.trim_matches('\n') {
+        return Err(
+            "the waiting command is not exactly the one you gave; nothing was approved".into(),
+        );
+    }
+    Ok(crate::harness::LoopInput::Approve
+        .with_source(desk, "desk")
+        .with_request_id(Some(waiting.id)))
+}
+
 pub struct SteerSession;
 #[async_trait]
 impl Tool for SteerSession {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "steer_session".into(),
-            description: "A session your desk manages: profile sets its model; resume=true with profile and re=<event> restarts idle task work once and confirms start; tool_mode (code|direct|inherit) applies next turn; allow_next_shell grants one shell command; to_agent hands it on.".into(),
+            description: "A session your desk manages: profile sets its model; resume=true with profile and re=<event> restarts idle task work once and confirms start; tool_mode (code|direct|inherit) applies next turn; allow_next_shell with approval_id approves the one waiting shell command the user already authorized; to_agent hands it on.".into(),
             input_schema: schema(json!({
                 "session_id": {"type": "string"},
                 "profile": {"type": "string"},
                 "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"]},
-                "allow_next_shell": {"type": "boolean"},
+                "allow_next_shell": {"type": "string", "description": "The exact waiting command. Never vault or new-tool approvals."},
+                "approval_id": {"type": "string", "description": "The approval_id it waits under; required with allow_next_shell."},
                 "resume": {"type": "boolean"},
                 "to_agent": {"type": "string"},
                 "note": {"type": "string", "description": crate::prompts::HANDOFF_TEXT}
@@ -577,7 +613,7 @@ impl Tool for SteerSession {
                 args.recovery_event.as_deref(),
                 to_agent,
                 tool_mode.as_ref(),
-                args.allow_next_shell,
+                args.allow_next_shell.is_some() || args.approval_id.is_some(),
             ) else {
                 return Err(ToolError::msg(
                     "resume requires only session_id, profile and re=<event>",
@@ -594,8 +630,19 @@ impl Tool for SteerSession {
                 json!({"session":session,"profile":profile,"recovery":result}),
             ));
         }
-        if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && !args.allow_next_shell
-        {
+        let approval = match (&args.allow_next_shell, &args.approval_id) {
+            (Some(command), Some(id)) => Some(
+                shell_approval(&store, &session, id.trim(), command, &desk)
+                    .map_err(ToolError::msg)?,
+            ),
+            (None, None) => None,
+            _ => {
+                return Err(ToolError::msg(
+                    "allow_next_shell (the exact command) and approval_id go together",
+                ));
+            }
+        };
+        if profile.is_none() && to_agent.is_none() && tool_mode.is_none() && approval.is_none() {
             return Err(ToolError::msg(
                 "give profile, tool_mode, allow_next_shell, to_agent or a mix",
             ));
@@ -605,23 +652,13 @@ impl Tool for SteerSession {
             set_work_session_tool_mode(&session, mode)?;
             out["tool_mode"] = json!(mode);
         }
-        if args.allow_next_shell {
-            let waiting_approval = crate::session::state_path_for_id(&session)
-                .and_then(|p| crate::session::read_session_meta(&p))
-                .is_some_and(|s| {
-                    s.status == crate::harness::HarnessStatus::WaitingForInput
-                        && s.pending_question.is_none()
-                });
-            if waiting_approval && let Some(daemon) = crate::serve::live_daemon() {
-                daemon
-                    .deliver(&session, crate::harness::LoopInput::Approve)
-                    .await
-                    .map_err(ToolError::msg)?;
-                out["unblocked_pending"] = json!(true);
-            } else {
-                crate::harness::grant_next_shell(&session);
-            }
-            out["allow_next_shell"] = json!(true);
+        if let Some(approval) = approval {
+            crate::serve::live_daemon()
+                .ok_or_else(|| ToolError::msg("the daemon is not running"))?
+                .deliver(&session, approval)
+                .await
+                .map_err(ToolError::msg)?;
+            out["approval_sent"] = json!(args.approval_id);
         }
         if profile.is_none() && to_agent.is_none() {
             return Ok(ToolResult::success(out));

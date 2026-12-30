@@ -731,27 +731,6 @@ mod surface_tests {
             assert_eq!(result["mode"], "preview_only");
             assert!(!result.to_string().contains(fixture));
         }
-        // After a successful preview the live authority still needs Vault
-        // consent. Even an independently armed *ordinary* desk grant only
-        // applies to the next ordinary shell action; no command is run.
-        let session = "fixture-ordinary-permission";
-        assert!(!crate::harness::take_ordinary_shell_grant(
-            Some(session),
-            false
-        ));
-        crate::harness::grant_next_shell(session);
-        assert!(!crate::harness::take_ordinary_shell_grant(
-            Some(session),
-            true
-        ));
-        assert!(crate::harness::take_ordinary_shell_grant(
-            Some(session),
-            false
-        ));
-        assert!(!crate::harness::take_ordinary_shell_grant(
-            Some(session),
-            false
-        ));
         // A multi-secret payload cannot turn a single-secret preview into a grant.
         let (s,_)=call("POST",preview_path,json!({"name":key,"names":[key,"OTHER"],"revision":doc["revision"],"intent":"read_status","provider":"local"})).await;
         assert!(!s.is_success());

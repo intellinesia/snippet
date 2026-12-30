@@ -326,7 +326,8 @@ mod tests {
         }
         for suffix in [
             "resume=true",
-            "allow_next_shell=true",
+            "allow_next_shell=ls",
+            "approval_id=1:x",
             "to_agent=b",
             "tool_mode=code",
             "profile=x",

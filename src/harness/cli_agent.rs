@@ -4145,6 +4145,7 @@ impl CodingHarness {
                     title: None,
                     reason: None,
                     rule: None,
+                    command: None,
                 });
                 transition(
                     &mut state,
@@ -5363,6 +5364,7 @@ impl CodingHarness {
                                 rule: (!gated)
                                     .then(|| super::allow_rules::offer(&call.name, &call.arguments, true))
                                     .flatten(),
+                                command: None,
                             });
                             let waiting_on = if gated { StatusWhy::Vault } else { StatusWhy::Approval };
                             transition(&mut state, HarnessStatus::WaitingForInput, Some(waiting_on));
@@ -5520,10 +5522,12 @@ impl CodingHarness {
                                 title: super::allow_rules::title("bash", &call.arguments),
                                 reason: super::allow_rules::reason(&call.arguments),
                                 rule: None,
+                                command: None,
                             });
                             transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Vault));
                             pending_approval = Some(call);
                             pending_vault = true;
+                            pending_custom = None;
                             self.persist(&mut state, &lanes).await?;
                         }
                         name if state.approval_mode == ApprovalMode::Manual
@@ -5551,9 +5555,13 @@ impl CodingHarness {
                                 title: super::allow_rules::title(name, &call.arguments),
                                 reason: super::allow_rules::reason(&call.arguments),
                                 rule: super::allow_rules::offer(name, &call.arguments, false),
+                                command: super::prompts::shell_command(name, &call.arguments),
                             });
                             transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Approval));
                             pending_approval = Some(call);
+                            // A request this one replaced must not be approved along with it.
+                            pending_vault = false;
+                            pending_custom = None;
                             self.persist(&mut state, &lanes).await?;
                         }
                         _ => running.push(Box::pin(self.execute_cli_call(call, &streak))),

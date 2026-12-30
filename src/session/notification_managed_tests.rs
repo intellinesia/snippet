@@ -56,6 +56,7 @@ fn approval() -> HarnessEvent {
         title: None,
         reason: None,
         rule: None,
+        command: None,
     }
 }
 

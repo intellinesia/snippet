@@ -25,6 +25,7 @@ async fn resume_disarms_the_old_approval_without_dequeueing_a_self_wake() {
         title: None,
         reason: None,
         rule: None,
+        command: None,
     });
     state.queued_inputs.push(QueuedInput {
         id: "wake:test".into(),
@@ -1610,6 +1611,251 @@ mod allow_rule_flow_tests {
                 ("denied", fourth.as_str()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_desk_approves_only_the_exact_shell_request_it_names() {
+        use crate::mission_tools::shell_approval;
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("tools");
+        std::fs::create_dir(&custom).unwrap();
+        std::fs::write(
+            custom.join("fresh.json"),
+            json!({"name": "fresh", "description": "new", "command": "echo fresh"}).to_string(),
+        )
+        .unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        tools.insert(FakeBash(ran.clone()));
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                manual_approval: true,
+                ..HarnessConfig::default()
+            },
+            tools.with_custom_dir(Some(custom.clone())),
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        let id = harness.session_id().unwrap();
+        let store = harness.store().unwrap();
+        let [one, _] = bash_turn("echo a\nrm b", "c1");
+        let [two, _] = bash_turn("two", "c2");
+        let [mut fresh, done] = bash_turn("echo fresh", "c3");
+        fresh.calls[0].tool_name = "fresh".into();
+        fresh.calls[0].arguments = json!({});
+        let [ask, asked] = bash_turn("two", "c4");
+        let mut model = Scripted([one, two, fresh, done, ask, asked].into());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run_harness = harness.clone();
+        let join = tokio::spawn(async move {
+            run_harness
+                .run_interactive(&mut model, None, rx, None, None)
+                .await
+                .unwrap()
+        });
+        let waiting = async |not: &str| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(request) = store.current_attention_request(&id).unwrap()
+                        && request.id != not
+                    {
+                        return request.id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("an approval is waiting")
+        };
+        let answer = |at: &str, command: &str| shell_approval(&store, &id, at, command, "scout");
+
+        assert!(
+            answer("0:x", "two")
+                .unwrap_err()
+                .contains("no shell approval")
+        );
+        tx.send(LoopInput::UserMessage("go".into())).unwrap();
+        let first = waiting("").await;
+        assert!(answer(&first, "two").is_err());
+        assert!(answer(&first, "echo a rm b").is_err(), "newlines matter");
+        let approve = || answer(&first, "echo a\nrm b").unwrap();
+        let late = approve();
+        tx.send(approve()).unwrap();
+        let second = waiting(&first).await;
+        assert!(answer(&first, "two").unwrap_err().contains("no longer"));
+        // Built while the first waited, delivered once the second does.
+        tx.send(late).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(waiting("").await, second);
+        assert_eq!(*ran.lock().unwrap(), ["echo a\nrm b"]);
+
+        tx.send(answer(&second, "two").unwrap()).unwrap();
+        let third = waiting(&second).await;
+        assert!(
+            answer(&third, "echo fresh")
+                .unwrap_err()
+                .contains("only the user")
+        );
+        assert!(!custom.join(".approved.json").exists());
+        tx.send(LoopInput::Deny).unwrap();
+        wait_status(&store, &id, "idle").await;
+        assert!(answer(&third, "two").is_err());
+
+        // An approval already used, or refused, leaves nothing behind for the same command.
+        tx.send(LoopInput::UserMessage("again".into())).unwrap();
+        let fourth = waiting(&third).await;
+        assert_ne!(fourth, second);
+        tx.send(LoopInput::Deny).unwrap();
+        wait_status(&store, &id, "idle").await;
+        drop(tx);
+        let state = join.await.unwrap();
+        assert_eq!(*ran.lock().unwrap(), ["echo a\nrm b", "two"]);
+        assert!(state.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::Decision { by, via, outcome, .. }
+                if by == "scout" && via == "desk" && outcome == "approved"
+        )));
+    }
+
+    const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, sys, threading, time, urllib.request
+config = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])
+url = next(iter(config["mcpServers"].values()))["url"]
+def emit(kind, **event):
+    print(json.dumps({"type": kind, **event}), flush=True)
+def call(name, arguments):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}
+    request = urllib.request.Request(url, json.dumps(body).encode(), {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream"})
+    try:
+        urllib.request.urlopen(request).read()
+    except Exception:
+        pass
+sys.stdin.readline()
+emit("system", subtype="init", session_id="fake")
+threading.Thread(target=call, args=("custom_tool", {"name": "fresh", "arguments": {}}), daemon=True).start()
+time.sleep(1)
+call("bash", {"command": "echo plain", "label": "plain"})
+call("bash", {"command": "echo $DESK_TEST_KEY", "label": "secret"})
+emit("result", subtype="success", result="done", is_error=False)
+sys.stdin.read()
+"#;
+
+    /// Vault and the CLI binary are found through the environment, which
+    /// parallel tests share, so this runs itself again in its own process.
+    #[test]
+    fn a_desk_shell_approval_never_covers_a_new_tool_or_vault_in_a_cli_loop() {
+        use crate::mission_tools::shell_approval;
+        const NESTED: &str = "SNIPPET_TEST_DESK_APPROVAL";
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os(NESTED).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.path().join("claude");
+            std::fs::write(&bin, FAKE_CLAUDE).unwrap();
+            std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "a_desk_shell_approval_never_covers_a_new_tool_or_vault_in_a_cli_loop",
+                    "--nocapture",
+                ])
+                .env("HOME", dir.path())
+                .env("SNIPPET_CLAUDE_BIN", &bin)
+                .env(NESTED, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout);
+            let errors = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{text}\n{errors}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        crate::vault::Vault::load()
+            .set("DESK_TEST_KEY", "synthetic-value")
+            .unwrap();
+        let custom = dir.path().join("tools");
+        std::fs::create_dir(&custom).unwrap();
+        std::fs::write(
+            custom.join("fresh.json"),
+            json!({"name": "fresh", "description": "new", "command": "echo fresh"}).to_string(),
+        )
+        .unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        tools.insert(FakeBash(ran.clone()));
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                manual_approval: true,
+                ..HarnessConfig::default()
+            },
+            tools.with_custom_dir(Some(custom.clone())),
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let id = harness.session_id().unwrap();
+            let store = harness.store().unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let run_harness = harness.clone();
+            let join = tokio::spawn(async move {
+                let profile = crate::config::InferenceProfileConfig {
+                    provider: "claude-code".into(),
+                    ..Default::default()
+                };
+                run_harness
+                    .run_cli_agent(profile, Some("go".into()), rx, None, None)
+                    .await
+            });
+            let waiting = async |not: &str| {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        if let Some(request) = store.current_attention_request(&id).unwrap()
+                            && request.id != not
+                        {
+                            return request.id;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("an approval is waiting")
+            };
+            let answer =
+                |at: &str, command: &str| shell_approval(&store, &id, at, command, "scout");
+
+            let fresh = waiting("").await;
+            assert!(
+                answer(&fresh, "echo fresh")
+                    .unwrap_err()
+                    .contains("only the user")
+            );
+            let plain = waiting(&fresh).await;
+            assert!(answer(&fresh, "echo plain").is_err());
+            tx.send(answer(&plain, "echo plain").unwrap()).unwrap();
+            wait_ran(&ran, 1).await;
+            assert!(
+                !custom.join(".approved.json").exists(),
+                "the new tool it replaced stays unapproved"
+            );
+            let secret = waiting(&plain).await;
+            assert!(
+                answer(&secret, "echo $DESK_TEST_KEY")
+                    .unwrap_err()
+                    .contains("only the user")
+            );
+            tx.send(LoopInput::Deny).unwrap();
+            wait_status(&store, &id, "idle").await;
+            assert_eq!(*ran.lock().unwrap(), ["echo plain"]);
+            drop(tx);
+            join.abort();
+        });
     }
 
     #[tokio::test]
