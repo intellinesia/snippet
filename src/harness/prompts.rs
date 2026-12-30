@@ -319,6 +319,14 @@ pub(super) fn approval_summary(tool_name: &str, args: &Value) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The command a shell call would run, unabridged.
+pub(super) fn shell_command(tool_name: &str, args: &Value) -> Option<String> {
+    (tool_name == "bash")
+        .then(|| args.get("command").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_string)
+}
+
 /// The short form a decision record keeps. Vault names stay whole because a
 /// denial is matched on them.
 pub(super) fn decided_summary(summary: &str) -> String {

@@ -478,7 +478,7 @@ mod tests {
             ("recovery_event", json!("")),
             ("to_agent", json!("other")),
             ("tool_mode", json!("direct")),
-            ("allow_next_shell", json!(true)),
+            ("allow_next_shell", json!("ls")),
         ] {
             let mut invalid = args.clone();
             invalid[key] = value;

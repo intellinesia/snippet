@@ -43,7 +43,7 @@
 - Session lifecycle, for sessions your desk manages:
   - `session.create workspace=<folder> title=... profile=... tool_mode=...` opens an idle session (own worktree by default, `isolation=folder` to work in place) and returns its `link`; give it work with `task.start session=<id>`.
   - `task.session session_id=<id> profile=<name>` moves it to another provider or model (it restarts and loses its prompt cache): rescue a limited or struggling session or escalate outgrown work.
-  - `task.session session_id=<id> allow_next_shell=true` grants one shell command (or unblocks one pending approval) when already authorized; never post prose asking the user to approve in a session.
+  - Run a `<shell_approval>` line as written to approve that one shell command, only if the user already authorized it; never post prose asking the user to approve in a session.
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
   - `session.stop session_id=<id> reason=...` ends a run like the stop button; its task stays on the board.
   - `session.delete session_id=<id>` removes an idle session with no open task; user-managed, other desks' and your own desk's sessions are refused.

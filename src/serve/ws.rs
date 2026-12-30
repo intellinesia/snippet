@@ -1412,6 +1412,7 @@ mod tests {
                 title: None,
                 reason: None,
                 rule: None,
+                command: None,
             },
         ];
         state.updated_at = "2026-12-23T16:00:00Z".into();

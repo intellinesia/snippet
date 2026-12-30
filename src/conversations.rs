@@ -2119,6 +2119,7 @@ mod tests {
                     title: None,
                     reason: None,
                     rule: None,
+                    command: None,
                 },
                 crate::harness::HarnessEvent::Decision {
                     request: "approval".into(),
