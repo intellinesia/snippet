@@ -65,6 +65,7 @@ mod canvas_routes;
 mod canvas_share_routes;
 mod fs;
 mod git;
+mod github_batch;
 mod github_routes;
 mod lifecycle;
 mod link_preview;
