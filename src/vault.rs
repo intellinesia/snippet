@@ -172,7 +172,9 @@ pub enum VaultUnavailable {
     #[error("secret redaction is unavailable: the vault file (~/.snippet/vault.json) is not valid")]
     Invalid,
     /// One of [`HARNESS_FILES`]; the vault itself is fine.
-    #[error("secret redaction is unavailable: ~/.snippet/{0} could not be read or is not valid")]
+    #[error(
+        "secret redaction is unavailable: ~/.snippet/{0} could not be read, is not valid, repeats a key, or has a credential-like name that holds something other than text"
+    )]
     Credentials(&'static str),
 }
 
@@ -194,7 +196,11 @@ fn read_vault_file(path: &std::path::Path) -> Result<Option<Vec<u8>>, VaultUnava
 fn parse_secrets(bytes: Option<&[u8]>) -> Result<BTreeMap<String, String>, VaultUnavailable> {
     bytes.map_or_else(
         || Ok(BTreeMap::new()),
-        |b| serde_json::from_slice(b).map_err(|_| VaultUnavailable::Invalid),
+        |b| {
+            serde_json::from_slice(b)
+                .and_then(|UniqueKeys(value)| serde_json::from_value(value))
+                .map_err(|_| VaultUnavailable::Invalid)
+        },
     )
 }
 
@@ -380,8 +386,6 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
 fn collect_credentials(value: &Value, path: &str, out: &mut Vec<(String, String)>) -> Option<()> {
     match value {
         Value::Object(map) => {
-            // Profiles are named by the user, so a name is not a credential key.
-            let named_by_user = matches!(path, "setups" | "profiles");
             for (k, v) in map {
                 let p = if path.is_empty() {
                     k.clone()
@@ -389,7 +393,6 @@ fn collect_credentials(value: &Value, path: &str, out: &mut Vec<(String, String)
                     format!("{path}.{k}")
                 };
                 match v {
-                    Value::Object(_) if named_by_user => collect_credentials(v, &p, out)?,
                     Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
                     Value::Null => {}
                     _ if sensitive_key(k) => return None,

@@ -1425,6 +1425,7 @@ mod redaction_tests {
         }
 
         // Files that parse but hide a credential from a plain key lookup.
+        let mut leaks = Vec::new();
         for (name, hidden) in [
             ("serve.json", r#"{"token": {"value": "S"}}"#),
             ("serve.json", r#"{"a": [{"token": [{"value": "S"}]}]}"#),
@@ -1438,29 +1439,41 @@ mod redaction_tests {
             ("serve.json", r#"{"a": {"token": "S"}, "a": {}}"#),
             ("config.toml", "[model.api_key]\nvalue = \"S\""),
             ("config.toml", "[[setups.a.api_key]]\nvalue = \"S\""),
+            // A profile or setup name gets no exception.
+            ("config.toml", "[setups.work_token]\nvalue = \"S\""),
+            ("config.toml", "[profiles.work_token.a.b]\nvalue = \"S\""),
+            ("config.toml", "[profiles.token]\nvalue = [[\"S\"]]"),
+            ("config.toml", "[[setups.api_key]]\nvalue = \"S\""),
+            ("config.toml", "[setups]\npassword = [\"S\"]"),
+            ("config.toml", "[setups]\npassword = 1234567890"),
+            ("serve.json", r#"{"setups": {"token": {"value": "S"}}}"#),
+            ("serve.json", r#"{"profiles": {"a_token": {"b": ["S"]}}}"#),
+            ("serve.json", r#"{"profiles": {"secret": [{"b": "S"}]}}"#),
+            ("serve.json", r#"{"setups": {"api_key": 1234567890}}"#),
         ] {
             let file = vault_file.with_file_name(name);
             std::fs::write(&file, hidden.replace('S', SECRET)).unwrap();
             let (status, body) = log(ws, None).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{hidden}");
-            assert!(body.to_string().contains(name), "{body}");
+            if status != StatusCode::SERVICE_UNAVAILABLE || !body.to_string().contains(name) {
+                leaks.push(hidden);
+            }
             std::fs::remove_file(&file).unwrap();
         }
-
-        // A profile's name is the user's choice, not a credential key.
-        for table in ["setups", "profiles"] {
-            let file = vault_file.with_file_name("config.toml");
-            let named = format!(
-                "[{table}.work_token]\nmodel = \"plain-model-name\"\napi_key = \"{SECRET}\"\n"
-            );
-            std::fs::write(&file, named).unwrap();
-            std::fs::write(&log_file, format!("plain-model-name {SECRET}")).unwrap();
-            let (status, body) = log(ws, None).await;
-            assert_eq!(status, StatusCode::OK);
-            let text = body["log"].as_str().unwrap();
-            assert!(text.starts_with("plain-model-name [secret:"), "{text}");
-            assert!(!text.contains(SECRET));
-            std::fs::remove_file(&file).unwrap();
+        // The vault itself: the first value would be lost, then saved over.
+        for repeated in [
+            r#"{"KEY": "S", "KEY": "other-value"}"#,
+            r#"{"KEY": "S", "K\u0045Y": "other-value"}"#,
+        ] {
+            let text = repeated.replace('S', SECRET);
+            std::fs::write(&vault_file, &text).unwrap();
+            let (status, _) = log(ws, None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || vault.set("OTHER", "unrelated-value").is_ok()
+                || std::fs::read_to_string(&vault_file).unwrap() != text
+            {
+                leaks.push(repeated);
+            }
         }
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }
