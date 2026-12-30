@@ -518,6 +518,10 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
              cap_pressure_at TEXT,
              updated_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS agent_unread_modes (
+             agent_id TEXT PRIMARY KEY NOT NULL,
+             mode TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS session_progress (
              session_id TEXT PRIMARY KEY,
              agent_id TEXT,

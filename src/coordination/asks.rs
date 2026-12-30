@@ -256,6 +256,43 @@ fn thread_asks(conn: &Connection, thread: &str, from: i64) -> rusqlite::Result<V
     Ok(asks)
 }
 
+/// How each user message from `first` on stands, in words a late reader can act
+/// on. Reads from the ask window before `first`: an earlier ask that is still
+/// open decides whether a later post answered this one.
+pub(super) fn standing(
+    conn: &Connection,
+    thread: &str,
+    first: i64,
+) -> rusqlite::Result<HashMap<String, String>> {
+    let at: String = conn.query_row(
+        "SELECT created_at FROM board_events WHERE thread_id=?1 AND sequence=?2",
+        params![thread, first],
+        |r| r.get(0),
+    )?;
+    let from: i64 = conn.query_row(
+        "SELECT COALESCE(MIN(sequence),?2) FROM board_events
+         WHERE thread_id=?1 AND sequence<=?2 AND event_type='group_message'
+           AND actor_kind='human' AND created_at>=?3",
+        params![thread, first, plus(&at, -ASK_WINDOW_DAYS * 24 * 60)],
+        |r| r.get(0),
+    )?;
+    Ok(thread_asks(conn, thread, from)?
+        .into_iter()
+        .map(|ask| {
+            let text = match ask.state {
+                AskState::Unseen => format!("unanswered, with {}", ask.owner),
+                AskState::Engaged { .. } => format!("being handled by {}", ask.owner),
+                AskState::WaitingOnUser => format!("{} asked the user back", ask.owner),
+                AskState::Closed("answered" | "later_post") => {
+                    format!("answered by {}", ask.owner)
+                }
+                AskState::Closed(_) => format!("settled, with {}", ask.owner),
+            };
+            (ask.id, text)
+        })
+        .collect())
+}
+
 /// Outcomes that are not posts: a follow-up took over, the lead released the
 /// round, or the owner settled its own wake.
 fn settled_elsewhere(conn: &Connection, ask: &Ask) -> rusqlite::Result<Option<&'static str>> {

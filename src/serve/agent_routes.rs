@@ -50,6 +50,7 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
             desk_models.retain(|_, name| known.contains(name));
             let context_limits = d.store.agent_context_limits().unwrap_or_default();
             let overflow = d.store.desk_overflow_policies().unwrap_or_default();
+            let unread_modes = d.store.unread_modes().unwrap_or_default();
             let mut last_messages = d.store.agent_last_messages().unwrap_or_default();
             let mut desks = d.desk_profiles().await;
             desks.retain(|_, name| known.contains(name));
@@ -123,6 +124,12 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
                                 .map(String::as_str)
                                 .unwrap_or(crate::coordination::desk_inbox::DEFAULT_OVERFLOW_POLICY)
                                 .into(),
+                        );
+                        object.insert(
+                            "unread_mode".into(),
+                            serde_json::json!(
+                                unread_modes.get(&agent.id).copied().unwrap_or_default()
+                            ),
                         );
                         let (presence, needs_you_items) =
                             super::agent_now::agent_presence_and_items(&d.store, &agent.id);
@@ -821,6 +828,33 @@ pub(crate) async fn set_agent_overflow(
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("read overflow: {error}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentUnreadReq {
+    pub(crate) mode: String,
+}
+
+/// POST /agents/{id}/unread: whether the desk is shown the group posts it missed
+/// (`on`), only has them logged (`shadow`, the default), or neither (`off`).
+pub(crate) async fn set_agent_unread(
+    State(d): State<Shared>,
+    axum::extract::Path(agent_id): axum::extract::Path<String>,
+    Json(req): Json<AgentUnreadReq>,
+) -> Response {
+    let Some(mode) = crate::coordination::unread::UnreadMode::parse(req.mode.trim()) else {
+        return api_error(StatusCode::BAD_REQUEST, "mode must be off, shadow or on");
+    };
+    match d.store.set_unread_mode(&agent_id, mode) {
+        Ok(true) => {
+            Json(serde_json::json!({ "id": agent_id, "unread_mode": mode })).into_response()
+        }
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "no such agent"),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("set unread mode: {error}"),
         ),
     }
 }

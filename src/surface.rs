@@ -982,6 +982,16 @@ pub fn advertise(
             reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
         }
     }
+    // Only a desk has unread channels.
+    if role != SeatRole::Desk
+        && let Some(read) = internal.iter_mut().find(|d| d.name == "read_chat")
+        && let Some(props) = read
+            .input_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+    {
+        props.remove("unread");
+    }
     let by_name: HashMap<&str, &NativeToolDefinition> =
         internal.iter().map(|d| (d.name.as_str(), d)).collect();
     let mut out = Vec::new();
