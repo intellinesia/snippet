@@ -1836,8 +1836,37 @@ sys.stdin.read()
                     .unwrap_err()
                     .contains("only the user")
             );
+            // The desk takes over with the first prompt already up, so only the one replacing it is news.
+            store.set_session_managed_by(&id, "agent").unwrap();
+            let relayed = || {
+                let row = store.get_session_row(&id).unwrap().unwrap();
+                let desk = crate::session::owner_agent_id_for(&row.id, row.agent_id.as_deref());
+                let thread =
+                    crate::coordination::direct_thread_id(("agent", &desk), ("session", &id));
+                store
+                    .recent_direct_thread_events(&thread, 50)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.payload["auto"] == "session_stopped")
+                    .map(|e| e.payload)
+                    .collect::<Vec<_>>()
+            };
             let plain = waiting(&fresh).await;
             assert!(answer(&fresh, "echo plain").is_err());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while relayed().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the desk is told of the prompt that replaced the first");
+            let told = relayed();
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["shell_approval"]["approval_id"], plain);
+            assert_eq!(told[0]["shell_approval"]["allow_next_shell"], "echo plain");
+            assert_eq!(told[0]["wake"], false);
+            let body = told[0]["body"].as_str().unwrap();
+            assert!(body.contains("It replaced an earlier approval"), "{body}");
             tx.send(answer(&plain, "echo plain").unwrap()).unwrap();
             wait_ran(&ran, 1).await;
             assert!(
@@ -1845,6 +1874,14 @@ sys.stdin.read()
                 "the new tool it replaced stays unapproved"
             );
             let secret = waiting(&plain).await;
+            assert_eq!(
+                relayed()
+                    .iter()
+                    .filter(|p| p["shell_approval"]["approval_id"] == plain.as_str())
+                    .count(),
+                1,
+                "told once"
+            );
             assert!(
                 answer(&secret, "echo $DESK_TEST_KEY")
                     .unwrap_err()
