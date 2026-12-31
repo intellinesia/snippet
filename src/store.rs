@@ -131,6 +131,11 @@ impl Store {
         Ok(cache.entry(path).or_insert(opened).clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn forget_cached(path: &Path) {
+        cached_stores().lock().unwrap().remove(path);
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {

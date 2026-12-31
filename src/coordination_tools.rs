@@ -722,11 +722,10 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
 
 /// Open the store the daemon owns: the path bound to this session when present,
 /// otherwise the canonical general-purpose store.
+/// The shared store. A fresh one migrates on opening, which fails when calls arrive together.
 fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
-    let path = ctx
-        .store_path()
-        .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
+    ctx.store()
+        .map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 /// The board identity of the current session. The model never supplies this: a
@@ -1191,6 +1190,31 @@ fn told_desk() -> ToolResult {
     }))
 }
 
+/// One caller at a time per key. The store saves one event per key and thread, but routing and
+/// seating happen before that save, so two calls at once could each do them.
+async fn hold_request(
+    ctx: &ToolContext,
+    scope: &str,
+    request: Option<&(String, String)>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    type Turns = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
+    static TURNS: std::sync::LazyLock<std::sync::Mutex<Turns>> =
+        std::sync::LazyLock::new(Default::default);
+    let (key, _) = request?;
+    let sender = speaks_as(ctx).map(|(_, id)| id).unwrap_or_default();
+    let turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let slot = turns.entry(format!("{sender}|{scope}|{key}")).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let turn = std::sync::Arc::default();
+            *slot = std::sync::Arc::downgrade(&turn);
+            turn
+        })
+    };
+    Some(turn.lock_owned().await)
+}
+
 /// Refuse a key that already sent something else. `request` is the stored key and fingerprint.
 fn same_request(
     saved: &CoordinationEvent,
@@ -1570,6 +1594,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 /// each invent a different conversation. The message is written durably and the
 /// daemon's delivery loop wakes the recipient — a tool call never delivers
 /// inline, or a message sent to a stopped session would be lost.
+#[derive(Default)]
 pub struct SendAgentMessage;
 
 pub(crate) const POST_BODY: &str = "Answer the latest ask in your own words. Link the result once; mention material caveats. Keep proof on the ticket.";
@@ -1678,6 +1703,7 @@ impl Tool for SendAgentMessage {
             note_closed_request(&db, saved, &mut out);
             out
         };
+        let _turn = hold_request(ctx, "", request.as_ref()).await;
         // Looked up before routing or opening a source: either can change between tries.
         if let Some((key, _)) = &request {
             for (kind, id) in item_sender(ctx) {
@@ -2519,6 +2545,7 @@ struct PostTaskCoordinationArgs {
     idempotency_key: Option<String>,
 }
 
+#[derive(Default)]
 pub struct PostTaskCoordination;
 #[async_trait]
 impl Tool for PostTaskCoordination {
@@ -2579,6 +2606,7 @@ impl Tool for PostTaskCoordination {
                     format!("{:x}", Sha256::digest(sent.to_string())),
                 )
             });
+        let _turn = hold_request(ctx, &task.thread_id, request.as_ref()).await;
         if let Some((key, _)) = &request
             && let Some(saved) = db
                 .message_for_key(&task.thread_id, &actor_id, key)
@@ -3207,6 +3235,7 @@ impl Tool for UnsendMessage {
 
 /// Group threads: rooms with several agents and the human where a post fans
 /// out and agents take turns like colleagues in a chat.
+#[derive(Default)]
 pub struct GroupThread;
 
 /// The board identity a group call speaks as. Group threads belong to agents
@@ -3588,38 +3617,11 @@ impl Tool for GroupThread {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|id| !id.is_empty());
-                if let Some(reaction) = arguments
+                let reaction = arguments
                     .get("reaction")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    if arguments.get("reply_stage").is_some_and(|v| !v.is_null()) {
-                        return Err(ToolError::msg("a reaction cannot include reply_stage"));
-                    }
-                    if arguments.get("choices").is_some_and(|v| !v.is_null()) {
-                        return Err(ToolError::msg("a reaction cannot include `choices`"));
-                    }
-                    let target = in_reply_to
-                        .ok_or_else(|| ToolError::msg("a reaction needs `in_reply_to`"))?;
-                    let event = db
-                        .post_group_reaction(
-                            thread_id,
-                            ("agent", agent_id.as_str()),
-                            target,
-                            reaction,
-                            &uuid::Uuid::new_v4().to_string(),
-                            &now_rfc3339(),
-                        )
-                        .map_err(|e| ToolError::msg(format!("react in group: {e}")))?;
-                    return Ok(ToolResult::success(json!(event)));
-                }
-                let body = arguments
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                    .ok_or_else(|| ToolError::msg("`body` is required"))?;
+                    .filter(|r| !r.is_empty());
                 // Compared before any source is opened, so a retry survives a source that has gone.
                 let request = arguments
                     .get("idempotency_key")
@@ -3629,8 +3631,9 @@ impl Tool for GroupThread {
                     .map(|key| {
                         use sha2::{Digest, Sha256};
                         let sent = json!([
-                            body,
+                            arguments["body"].as_str().map(str::trim),
                             in_reply_to,
+                            reaction,
                             arguments["mentions"],
                             arguments["reply_stage"],
                             arguments["choices"],
@@ -3646,6 +3649,7 @@ impl Tool for GroupThread {
                     note_closed_request(&db, event, &mut out);
                     ToolResult::success(out)
                 };
+                let _turn = hold_request(ctx, thread_id, request.as_ref()).await;
                 if let Some((key, _)) = &request
                     && let Some(saved) = db
                         .message_for_key(thread_id, &agent_id, key)
@@ -3654,6 +3658,39 @@ impl Tool for GroupThread {
                     same_request(&saved, request.as_ref())?;
                     return Ok(posted(&saved));
                 }
+                let key = request
+                    .as_ref()
+                    .map_or_else(|| Uuid::new_v4().to_string(), |(key, _)| key.clone());
+                if let Some(reaction) = reaction {
+                    if arguments.get("reply_stage").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::msg("a reaction cannot include reply_stage"));
+                    }
+                    if arguments.get("choices").is_some_and(|v| !v.is_null()) {
+                        return Err(ToolError::msg("a reaction cannot include `choices`"));
+                    }
+                    let target = in_reply_to
+                        .ok_or_else(|| ToolError::msg("a reaction needs `in_reply_to`"))?;
+                    let (event, _) = db
+                        .post_group_reaction_with_outcome(
+                            thread_id,
+                            ("agent", agent_id.as_str()),
+                            target,
+                            reaction,
+                            false,
+                            &key,
+                            &now_rfc3339(),
+                            request.as_ref().map(|(_, print)| print.as_str()),
+                        )
+                        .map_err(|e| ToolError::msg(format!("react in group: {e}")))?;
+                    same_request(&event, request.as_ref())?;
+                    return Ok(ToolResult::success(json!(event)));
+                }
+                let body = arguments
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| ToolError::msg("`body` is required"))?;
                 let (body, items) = split_items(body)?;
                 if items.is_empty() || !body.is_empty() {
                     check_group_post_chatter(&body).map_err(ToolError::msg)?;
@@ -3693,9 +3730,6 @@ impl Tool for GroupThread {
                     extra.insert("request_fingerprint".into(), json!(print));
                 }
                 let extra = (!extra.is_empty()).then_some(Value::Object(extra));
-                let key = request
-                    .as_ref()
-                    .map_or_else(|| Uuid::new_v4().to_string(), |(key, _)| key.clone());
                 let (event, created) = db
                     .post_group_message_with_outcome(
                         thread_id,
@@ -6440,7 +6474,9 @@ mod tests {
             .with_store_path(root.join("snippet.db"))
     }
 
+    /// Also what a restart does: the tools' shared store is opened again too.
     fn migrate(root: &std::path::Path) -> Store {
+        Store::forget_cached(&root.join("snippet.db"));
         Store::open(root.join("snippet.db")).unwrap()
     }
 
@@ -9635,6 +9671,186 @@ mod tests {
             .unwrap();
         }
         assert_eq!(rows("board_events"), 4, "without a key every send is new");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_reaction_is_saved_once_even_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["maker", "peer"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let members = ["maker".to_string(), "peer".to_string()];
+        let group = db
+            .create_group("React", ("human", "human"), &members, None, CHAT_T0)
+            .unwrap()
+            .id;
+        let human = ("human", "human");
+        let post = |key: &str| {
+            db.post_group_message(&group, human, "Ready?", &[], None, key, CHAT_T0)
+                .unwrap()
+                .event_id
+        };
+        let (target, other) = (post("p1"), post("p2"));
+        let ctx = context(dir.path(), "react-session").with_agent_id("maker");
+        let react = json!({"action": "post", "thread_id": group, "in_reply_to": target,
+            "reaction": "check", "idempotency_key": "k"});
+        let first = agent_send(&ctx, &GroupThread, react.clone()).await.unwrap();
+        drop(db);
+        let db = migrate(dir.path());
+        let again = agent_send(&ctx, &GroupThread, react.clone()).await.unwrap();
+        assert_eq!(again["event_id"], first["event_id"]);
+        for (field, value) in [
+            ("reaction", json!("eyes")),
+            ("in_reply_to", json!(other)),
+            ("reaction", Value::Null),
+        ] {
+            let mut changed = react.clone();
+            changed[field] = value;
+            let refused = agent_send(&ctx, &GroupThread, changed).await.unwrap_err();
+            assert!(
+                refused.contains("idempotency_conflict"),
+                "{field}: {refused}"
+            );
+        }
+        assert_eq!(db.events_for_thread(&group, 0, 9).unwrap().len(), 3);
+
+        let react = json!({"to": "peer", "reaction": "check", "reply_to": target,
+            "idempotency_key": "k"});
+        let first = agent_send(&ctx, &SendAgentMessage, react.clone())
+            .await
+            .unwrap();
+        let again = agent_send(&ctx, &SendAgentMessage, react.clone())
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        let mut changed = react;
+        changed["reaction"] = json!("eyes");
+        let refused = agent_send(&ctx, &SendAgentMessage, changed)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("idempotency_conflict"), "{refused}");
+    }
+
+    /// Runs every call at once and returns the saved event ids and the refusals.
+    async fn at_once<T: Tool + Default + 'static>(
+        ctx: &std::sync::Arc<ToolContext>,
+        calls: Vec<Value>,
+    ) -> (std::collections::HashSet<String>, Vec<String>) {
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(calls.len()));
+        let mut running = tokio::task::JoinSet::new();
+        for call in calls {
+            let (ctx, gate) = (ctx.clone(), gate.clone());
+            running.spawn(async move {
+                gate.wait().await;
+                agent_send(&ctx, &T::default(), call).await
+            });
+        }
+        let (mut ids, mut refused) = (std::collections::HashSet::new(), Vec::new());
+        for reply in running.join_all().await {
+            match reply {
+                Ok(sent) => {
+                    let event = sent.get("event").unwrap_or(&sent);
+                    ids.insert(event["event_id"].as_str().unwrap().to_string());
+                }
+                Err(error) => refused.push(error),
+            }
+        }
+        (ids, refused)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn identical_sends_at_the_same_moment_are_saved_and_seated_once() {
+        let dir = tempfile::tempdir().unwrap();
+        migrate(dir.path());
+        // The daemon's one shared store, open before any call arrives.
+        let db = crate::store::Store::open_cached(dir.path().join("snippet.db")).unwrap();
+        for id in ["maker", "peer"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let members = ["maker".to_string(), "peer".to_string()];
+        let group = db
+            .create_group("Busy", ("human", "human"), &members, None, CHAT_T0)
+            .unwrap()
+            .id;
+        let target = db
+            .post_group_message(
+                &group,
+                ("human", "human"),
+                "Ready?",
+                &[],
+                None,
+                "p",
+                CHAT_T0,
+            )
+            .unwrap()
+            .event_id;
+        let ctx = std::sync::Arc::new(context(dir.path(), "busy").with_agent_id("maker"));
+        let count = |sql: String| -> i64 {
+            db.with_connection(|c| c.query_row(&sql, [], |r| r.get(0)))
+                .unwrap()
+        };
+        let sessions = || count("SELECT COUNT(*) FROM sessions".into());
+
+        for round in 0..12 {
+            let key = format!("k{round}");
+            let task = format!("t{round}");
+            let work = format!("work{round}");
+            db.import_session(
+                &work,
+                "wk",
+                &crate::harness::HarnessState::blank(dir.path().to_str().unwrap(), None),
+                &Default::default(),
+            )
+            .unwrap();
+            let mut row = crate::coordination::Task::filed_by_human(
+                task.clone(),
+                "Rows".into(),
+                "count".into(),
+                work.clone(),
+                0,
+                CHAT_T0.into(),
+            );
+            row.status = TaskStatus::InProgress;
+            db.create_task(&row).unwrap();
+            db.add_task_agent_full(&task, "maker", "", Some(&work), "", "active", CHAT_T0)
+                .unwrap();
+            db.add_task_agent_full(&task, "peer", "", None, "", "waiting", CHAT_T0)
+                .unwrap();
+            let before = sessions();
+            let direct = json!({"to": "peer", "body": "Twelve pass.", "idempotency_key": key});
+            let post = json!({"action": "post", "thread_id": group, "body": "Twelve pass.",
+                "idempotency_key": key});
+            let react = json!({"action": "post", "thread_id": group, "in_reply_to": target,
+                "reaction": "check", "idempotency_key": format!("r{round}")});
+            let note = json!({"task_id": task, "to": ["peer"], "body": "Twelve pass.",
+                "idempotency_key": key});
+            for (ids, refused) in [
+                at_once::<SendAgentMessage>(&ctx, vec![direct.clone(); 8]).await,
+                at_once::<GroupThread>(&ctx, vec![post; 8]).await,
+                at_once::<GroupThread>(&ctx, vec![react; 8]).await,
+                at_once::<PostTaskCoordination>(&ctx, vec![note; 8]).await,
+            ] {
+                assert_eq!((ids.len(), refused), (1, vec![]), "round {round}");
+            }
+            assert_eq!(sessions(), before + 1, "one seat for the peer");
+
+            let rivals = (0..8)
+                .map(|n| {
+                    let mut call = direct.clone();
+                    call["body"] = json!(format!("{n} pass."));
+                    call["idempotency_key"] = json!(format!("rival{round}"));
+                    call
+                })
+                .collect();
+            let (ids, refused) = at_once::<SendAgentMessage>(&ctx, rivals).await;
+            assert_eq!((ids.len(), refused.len()), (1, 7));
+            assert!(refused.iter().all(|e| e.contains("idempotency_conflict")));
+        }
+        let sent = "SELECT COUNT(*) FROM board_events WHERE actor_id = 'maker'";
+        assert_eq!(count(sent.into()), 12 * 5);
+        let waiting = "SELECT COUNT(*) FROM message_deliveries WHERE recipient = 'agent:peer'";
+        assert_eq!(count(waiting.into()), 12 * 2);
     }
 
     #[tokio::test]
