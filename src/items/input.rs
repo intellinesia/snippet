@@ -456,26 +456,25 @@ struct MetaLink {
 }
 
 fn meta_links(text: &str) -> Vec<MetaLink> {
-    let mask = code_mask(text);
     let bytes = text.as_bytes();
+    let brackets = Brackets::scan(bytes);
+    if brackets.labels.is_empty() {
+        return Vec::new();
+    }
+    let mask = code_mask(text);
     let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] == b'['
-            && !mask[pos]
-            && !backslash_escaped(bytes, pos)
-            && !image_link_start(bytes, pos)
-            && let Some(link) = parse_inline_link(text, pos)
-        {
-            let target = &text[link.target_start..link.target_end];
-            let end = link.end;
-            if target.starts_with("meta:") {
-                out.push(link);
-            }
-            pos = end;
+    let mut cursor = 0;
+    for &(start, label_end) in &brackets.labels {
+        if start < cursor || mask[start] || image_link_start(bytes, start) {
             continue;
         }
-        pos += 1;
+        let Some(link) = parse_inline_link(bytes, start, label_end, &brackets) else {
+            continue;
+        };
+        cursor = link.end;
+        if text[link.target_start..link.target_end].starts_with("meta:") {
+            out.push(link);
+        }
     }
     out
 }
@@ -484,50 +483,68 @@ fn image_link_start(bytes: &[u8], pos: usize) -> bool {
     pos > 0 && bytes[pos - 1] == b'!' && !backslash_escaped(bytes, pos - 1)
 }
 
-fn parse_inline_link(text: &str, start: usize) -> Option<MetaLink> {
-    let bytes = text.as_bytes();
-    let mut pos = start + 1;
-    let mut depth = 1usize;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\\' => {
-                pos += 2;
+/// Found in one pass, so an unmatched bracket never rescans the rest of the text.
+struct Brackets {
+    /// `[` and its `]` for each label followed by `(`, in order of `[`.
+    labels: Vec<(usize, usize)>,
+    parens: Vec<usize>,
+    angles: Vec<usize>,
+}
+
+impl Brackets {
+    fn scan(bytes: &[u8]) -> Self {
+        let mut labels = Vec::new();
+        let mut parens = Vec::new();
+        let mut angles = Vec::new();
+        let mut open = Vec::new();
+        let mut escaped = false;
+        for (pos, &byte) in bytes.iter().enumerate() {
+            // A backslash does not escape the `>` that ends a `<target>`.
+            if byte == b'>' {
+                angles.push(pos);
+            }
+            if escaped {
+                escaped = false;
                 continue;
             }
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
+            match byte {
+                b'\\' => escaped = true,
+                b'[' => open.push(pos),
+                b']' => {
+                    if let Some(start) = open.pop()
+                        && bytes.get(pos + 1) == Some(&b'(')
+                    {
+                        labels.push((start, pos));
+                    }
                 }
+                b')' => parens.push(pos),
+                _ => {}
             }
-            _ => {}
         }
-        pos += 1;
-    }
-    if pos >= bytes.len() || depth != 0 || bytes.get(pos + 1) != Some(&b'(') {
-        return None;
-    }
-    let label_end = pos;
-    let open = pos + 1;
-    pos = open + 1;
-    let mut close = None;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\\' => {
-                pos += 2;
-                continue;
-            }
-            b')' => {
-                close = Some(pos);
-                break;
-            }
-            _ => {}
+        labels.sort_unstable();
+        Self {
+            labels,
+            parens,
+            angles,
         }
-        pos += 1;
     }
-    let close = close?;
-    let (target_start, target_end) = link_target(text, open + 1, close)?;
+}
+
+fn first_from(positions: &[usize], from: usize) -> Option<usize> {
+    positions
+        .get(positions.partition_point(|&pos| pos < from))
+        .copied()
+}
+
+fn parse_inline_link(
+    bytes: &[u8],
+    start: usize,
+    label_end: usize,
+    brackets: &Brackets,
+) -> Option<MetaLink> {
+    let target_from = label_end + 2;
+    let close = first_from(&brackets.parens, target_from)?;
+    let (target_start, target_end) = link_target(bytes, target_from, close, &brackets.angles)?;
     Some(MetaLink {
         start,
         end: close + 1,
@@ -538,8 +555,12 @@ fn parse_inline_link(text: &str, start: usize) -> Option<MetaLink> {
     })
 }
 
-fn link_target(text: &str, mut start: usize, end: usize) -> Option<(usize, usize)> {
-    let bytes = text.as_bytes();
+fn link_target(
+    bytes: &[u8],
+    mut start: usize,
+    end: usize,
+    angles: &[usize],
+) -> Option<(usize, usize)> {
     while start < end && bytes[start].is_ascii_whitespace() {
         start += 1;
     }
@@ -547,14 +568,8 @@ fn link_target(text: &str, mut start: usize, end: usize) -> Option<(usize, usize
         return None;
     }
     if bytes[start] == b'<' {
-        let mut pos = start + 1;
-        while pos < end && bytes[pos] != b'>' {
-            pos += 1;
-        }
-        if pos < end && pos > start + 1 {
-            return Some((start + 1, pos));
-        }
-        return None;
+        let close = first_from(angles, start + 1)?;
+        return (close < end && close > start + 1).then_some((start + 1, close));
     }
     let mut target_end = start;
     while target_end < end && !bytes[target_end].is_ascii_whitespace() {
@@ -661,13 +676,16 @@ fn extract_tags(text: &str) -> Result<(String, Vec<Input>, Vec<usize>), Refusal>
     let mut lines = Vec::new();
     let mut cursor = 0;
     let mut pos = 0;
+    let mut line = 1;
     while pos < text.len() {
         if !mask[pos] && line_meta_open_at(text, pos) {
             body.push_str(&text[cursor..pos]);
-            let line = line_number(text, pos);
+            // Counted from the last tag, so many tags stay linear.
+            line += line_number(&text[cursor..], pos - cursor) - 1;
             let (item, end) = parse_item_tag(text, pos, line, &mask)?;
             items.push(item);
             lines.push(line);
+            line += line_number(&text[pos..], end - pos) - 1;
             cursor = end;
             pos = end;
         } else {
@@ -1545,5 +1563,61 @@ mod tests {
         }
         shown.push_str(&stream.finish());
         assert_eq!(shown, "before\n\nafter");
+    }
+
+    #[test]
+    fn unmatched_brackets_keep_later_links() {
+        for (text, visible, targets) in [
+            ("[[[ [a](meta:a)", "[[[ a", &["a"][..]),
+            ("]] [a](meta:a) [", "]] a [", &["a"]),
+            ("[a [b](meta:b)", "[a b", &["b"]),
+            ("[a [b](x)](meta:a)", "a [b](x)", &["a"]),
+            ("[[b](meta:b)]( )", "[b]( )", &["b"]),
+            ("[a](<meta:a [b](meta:b)", "[a](<meta:a b", &["b"]),
+            (r"[a](<meta:a\>)", r"a", &[r"a\"]),
+            (r"[a\](meta:x) [b](meta:b)", r"[a\](meta:x) b", &["b"]),
+            (
+                r"\[a](meta:a) [b\]](meta:b\))",
+                r"\[a](meta:a) b\]",
+                &[r"b\)"],
+            ),
+            (
+                "![a](meta:a) [b](https://x) [c](meta:c",
+                "![a](meta:a) [b](https://x) [c](meta:c",
+                &[],
+            ),
+            ("`[` [a](meta:a) `]`", "`[` a `]`", &["a"]),
+        ] {
+            assert_eq!(visible_words(text), visible, "{text}");
+            assert_eq!(links(text), targets, "{text}");
+        }
+        let error = normalize("[[[\n[a](meta:gone)", &mut []).unwrap_err();
+        assert_eq!((error.code, error.line), ("missing_item", Some(2)));
+    }
+
+    #[test]
+    fn pathological_text_is_scanned_in_bounded_time() {
+        const SIZE: usize = 512 * 1024;
+        let started = std::time::Instant::now();
+        for unit in ["[", "[a](", "[a](<", "[]", "\\[", "![", "[`"] {
+            let text = unit.repeat(SIZE / unit.len());
+            assert_eq!(visible_words(&text), text, "{unit}");
+            // The closing `)` gives every `[a](<` a target to look for.
+            assert_eq!(
+                links(&format!("{text} )\n[a](meta:a)")).last().unwrap(),
+                "a"
+            );
+        }
+        let nested = format!("{}{}", "[".repeat(SIZE / 4), "](<)".repeat(SIZE / 4));
+        assert!(links(&nested).is_empty());
+
+        let tag = "<meta id=a ref=x>\n";
+        let error = parse_tags(&tag.repeat(SIZE / tag.len())).unwrap_err();
+        assert_eq!(error.code, "too_many_items");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
