@@ -128,8 +128,7 @@ pub(crate) fn announce_shown(shown: &[String]) {
     }
 }
 
-/// How an update reads in the digest. The one place to add what a message
-/// carries besides its body.
+/// How an update reads in the digest.
 fn update_text(event: &CoordinationEvent) -> String {
     let body = event.payload["body"].as_str().unwrap_or_default();
     let mut text: String = body.chars().take(MAX_BODY_CHARS).collect();
@@ -138,6 +137,10 @@ fn update_text(event: &CoordinationEvent) -> String {
     }
     if text.trim().is_empty() {
         text = "(no text; see the thread)".into();
+    }
+    if let Some(items) = crate::items::summary(event) {
+        text.push('\n');
+        text.push_str(&items);
     }
     text
 }
@@ -511,12 +514,28 @@ mod tests {
     }
 
     #[test]
+    fn an_update_lists_the_items_it_carries() {
+        let db = Store::open_in_memory().unwrap();
+        let meta = json!([{"id": "log", "kind": "note", "title": "Build log", "size": 9, "ref": "x", "attach": true}]);
+        let with = send(&db, ("agent", "a"), LEAD, "with", json!({"kind": "status", "meta": meta}));
+        let digest = db.lead_digest(&[]).unwrap().unwrap().text;
+        assert!(digest.contains(&format!("read.item event_id={with} ")), "{digest}");
+        assert!(digest.contains("Build log"), "{digest}");
+        let db = Store::open_in_memory().unwrap();
+        send(&db, ("agent", "a"), LEAD, "plain", json!({"kind": "status"}));
+        assert!(!db.lead_digest(&[]).unwrap().unwrap().text.contains("read.item"));
+    }
+
+    #[test]
     fn a_large_backlog_is_shown_in_bounded_parts_without_loss() {
         let db = Store::open_in_memory().unwrap();
         let mut sent: Vec<String> = (0..70)
             .map(|n| {
                 let body = format!("{n} {}", "\"".repeat(1_490));
-                send(&db, ("agent", "a"), LEAD, &body, json!({"kind": "status", "about_task": "&".repeat(6000)}))
+                let items: Vec<_> = (0..8)
+                    .map(|i| json!({"id": format!("i{i}"), "kind": "note", "title": "\"".repeat(200), "size": 9, "ref": "x", "attach": true}))
+                    .collect();
+                send(&db, ("agent", "a"), LEAD, &body, json!({"kind": "status", "about_task": "&".repeat(6000), "meta": items}))
             })
             .collect();
         let mut shown = Vec::new();

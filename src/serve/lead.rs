@@ -1342,9 +1342,26 @@ fn task_artifacts_block(session_id: &str, created_at: &str) -> String {
     }
 }
 
-fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+/// The room post a blocker notice is about, while it is still there to open.
+fn blocker_post(
+    store: &crate::store::Store,
+    marker: &crate::coordination::NotificationMarker,
+) -> Option<crate::coordination::types::CoordinationEvent> {
+    let blocker = marker.blocker.as_ref()?;
+    store
+        .event_by_id(blocker.post.as_ref().unwrap_or(&blocker.blocker))
+        .ok()
+        .flatten()
+        .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
+}
+
+fn report_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    items: Option<String>,
+) -> String {
     if marker.kind == crate::coordination::BLOCKER_ESCALATED || task.created_by_kind == "human" {
-        return relay_text(task, marker);
+        return relay_text(task, marker, items);
     }
     crate::envelope::Envelope::new("mission_task_report")
         .attr("task_id", &task.id)
@@ -1363,17 +1380,25 @@ fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) ->
 const NOTICE_CHARS: usize = 500;
 
 fn notice_text(message: &str) -> String {
-    if message.chars().count() <= NOTICE_CHARS {
+    clip_notice(message, NOTICE_CHARS)
+}
+
+fn clip_notice(message: &str, max: usize) -> String {
+    if message.chars().count() <= max {
         return message.to_string();
     }
-    let mut text: String = message.chars().take(NOTICE_CHARS).collect();
+    let mut text: String = message.chars().take(max).collect();
     text.push_str("… (the task room has the full post)");
     text
 }
 
 /// A relay names the blocker and its owner and nothing else: Lead is passing it
 /// on, not picking the task up.
-fn relay_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+fn relay_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    items: Option<String>,
+) -> String {
     crate::envelope::Envelope::new(crate::coordination::blockers::RELAY_TAG)
         .attr("task_id", &task.id)
         .attr("title", &task.title)
@@ -1383,14 +1408,28 @@ fn relay_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> 
             "note",
             "Relay only. Get this to someone who can settle it, or tell the user. The task stays with its owner.",
         )
+        .child_opt("items", items)
         .child("blocker", notice_text(&marker.message))
         .render()
 }
 
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
-fn desk_report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+fn desk_report_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    post: Option<&crate::coordination::types::CoordinationEvent>,
+) -> String {
+    let tag = post
+        .map(|post| (post, crate::items::desk_tag(&post.payload)))
+        .filter(|(_, tag)| !tag.is_empty());
     // A desk row is clipped, which would cut a long post without saying so.
-    let message = if marker.kind == crate::coordination::BLOCKER {
+    let message = if let Some((post, tag)) = tag {
+        // The items go first and take from the words' room, so the row keeps both.
+        let head = format!("[msg:{}]", post.event_id);
+        let words = marker.message.strip_prefix(&head).unwrap_or(&marker.message);
+        let room = NOTICE_CHARS.saturating_sub(tag.chars().count());
+        format!("{head}{tag}: {}", clip_notice(words.trim_start(), room))
+    } else if marker.kind == crate::coordination::BLOCKER {
         notice_text(&marker.message)
     } else {
         marker.message.clone()
@@ -1520,7 +1559,9 @@ pub(super) async fn deliver_lead_reports(daemon: &Shared) {
                 if awaiting && !is_outcome_report(&marker.kind) {
                     continue;
                 }
-                let text = report_text(&task, marker);
+                let items = blocker_post(&daemon.store, marker)
+                    .and_then(|post| crate::items::summary(&post));
+                let text = report_text(&task, marker, items);
                 if let Some(relay) = relay.filter(|_| awaiting) {
                     // Keep the relay separate so its own saved input receipts it.
                     let item = crate::harness::QueuedInput {
@@ -1549,7 +1590,8 @@ pub(super) async fn deliver_lead_reports(daemon: &Shared) {
                     None => mark_delivered(&task.id, marker),
                 }
             } else {
-                let text = desk_report_text(&task, marker);
+                let post = blocker_post(&daemon.store, marker);
+                let text = desk_report_text(&task, marker, post.as_ref());
                 let now = chrono::Utc::now().to_rfc3339();
                 let reply_thread = daemon
                     .store

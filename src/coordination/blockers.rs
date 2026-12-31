@@ -73,8 +73,8 @@ pub(crate) struct OpenBlocker {
     pub presented_at: Option<String>,
 }
 
-/// How a blocker post reads in a notice. The one place to add what a post
-/// carries besides its body.
+/// A blocker post's words. Compared with the worker's report to join the two, so
+/// its items are added where the notice is rendered.
 fn post_text(event: &CoordinationEvent) -> String {
     let body = event.payload["body"].as_str().unwrap_or_default().trim();
     if body.is_empty() {

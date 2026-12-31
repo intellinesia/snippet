@@ -1733,6 +1733,74 @@ async fn a_stuck_blocker_is_relayed_unless_its_own_post_went_to_lead() {
     }
 }
 
+/// A blocker in t1's room carrying `count` readable notes.
+fn blocker_with_items(d: &Daemon, body: &str, count: usize) -> crate::coordination::types::CoordinationEvent {
+    let mut post = blocker_post(d, "rook", "setup");
+    let notes: Vec<_> = (0..count)
+        .map(|n| crate::items::Input {
+            id: format!("{:a<30}{n}", "note"),
+            md: Some(format!("log {n}")),
+            title: Some(format!("Build log {n}")),
+            ..Default::default()
+        })
+        .collect();
+    let (_, meta) = crate::items::prepare(&d.store, &[], body, &notes).unwrap();
+    post.event_id = uuid::Uuid::new_v4().to_string();
+    post.idempotency_key = post.event_id.clone();
+    post.sequence = 0;
+    post.payload["body"] = body.into();
+    post.payload["meta"] = meta;
+    d.store.append_event(&post).unwrap()
+}
+
+#[tokio::test]
+async fn blocker_notices_and_relays_list_the_items_a_post_carries() {
+    use crate::coordination::types::AgentStatus;
+    for report_first in [false, true] {
+        for words in ["no signing key".to_string(), "long ".repeat(400).trim().to_string()] {
+            let d = owner_daemon(AgentStatus::Active);
+            let mut lead_rx = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+            let post = blocker_with_items(&d, &words, 8);
+            if report_first {
+                report_blocked(&d, "work-1", &words);
+                route(&d, &post).await;
+            } else {
+                route(&d, &post).await;
+                report_blocked(&d, "work-1", &words);
+                lead::deliver_lead_reports(&d).await;
+            }
+            let case = format!("report first {report_first}, {} chars", words.len());
+            let rows = waking_rows(&d, "rook");
+            assert_eq!(rows.len(), 1, "items do not split a post from its report: {case}");
+            let row = &rows[0].summary;
+            assert!(row.contains(&format!("[msg:{}]", post.event_id)), "{case}: {row}");
+            assert!(row.contains("7; read.item opens one)"), "{case}: {row}");
+            assert!(row.contains(&words[..14]) && row.contains("</task_report>"), "{case}: {row}");
+
+            show_rows(&d, "rook", chrono::Utc::now());
+            assert_eq!(relays(&d, 25).await.len(), 1, "{case}");
+            lead::deliver_lead_reports(&d).await;
+            let relay = match lead_rx.try_recv().expect(&case) {
+                LoopInput::UserMessage(text) => text,
+                LoopInput::Queue(item) => item.text,
+                _ => panic!("{case}"),
+            };
+            assert!(relay.contains(&format!("read.item event_id={} ", post.event_id)), "{relay}");
+            assert!(relay.contains("Build log 0") && relay.contains("Build log 7"), "{relay}");
+
+            let id = post.payload["meta"][0]["id"].as_str().unwrap();
+            let opens = |agent| crate::items::read(&d.store, ("agent", agent), &post.event_id, id);
+            assert!(opens("rook").is_some(), "the owning desk can open what it is told of");
+            assert!(opens("lead").is_some());
+            assert!(opens("outsider").is_none(), "nobody else gains access");
+        }
+    }
+    let d = owner_daemon(AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    assert!(!waking_rows(&d, "rook")[0].summary.contains("read.item"));
+}
+
 #[tokio::test]
 async fn a_named_blocker_lead_could_not_be_sent_is_still_relayed() {
     let d = owner_daemon(crate::coordination::types::AgentStatus::Paused);
