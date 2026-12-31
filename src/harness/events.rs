@@ -72,7 +72,7 @@ impl CodingHarness {
                     .child("body", &text)
                     .render()
             } else {
-                text.clone()
+                self.with_lead_digest(&state.messages, &text)
             },
             human_direction: source.and_then(|source| source.human_direction),
         });

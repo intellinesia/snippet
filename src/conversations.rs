@@ -1883,6 +1883,9 @@ fn insert_message(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![session_id, ordinal, role_of(message), payload, now],
     )?;
+    if let HarnessMessage::User { content, .. } = message {
+        crate::coordination::lead_digest::receipt_shown(conn, session_id, content, now)?;
+    }
     Ok(())
 }
 

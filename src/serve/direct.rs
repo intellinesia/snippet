@@ -2713,7 +2713,12 @@ async fn deliver_direct(
         return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
     }
     // Exclude the message being delivered: the envelope carries it as `body`.
-    let history = prior_dm_history(&d.store, event);
+    let mut history = prior_dm_history(&d.store, event);
+    if agent_id == crate::lead::SESSION_ID {
+        // Lead's next turn shows these in its digest.
+        let held = d.store.held_lead_updates(u32::MAX).unwrap_or_default();
+        history.retain(|prior| !held.iter().any(|h| h.event_id == prior.event_id));
+    }
     let envelope = with_aliases(
         &d.store,
         agent_id,
@@ -4685,6 +4690,46 @@ mod tests {
             !history.contains("build the matching preview") && !history.contains("later message"),
             "{history}"
         );
+    }
+
+    #[tokio::test]
+    async fn held_updates_never_reach_lead_idle_or_busy_but_questions_and_the_user_do() {
+        for busy in [false, true] {
+            let d = test_daemon();
+            let lead = crate::lead::SESSION_ID;
+            let mut inbox = if busy {
+                fake_busy_session(&d, lead).await
+            } else {
+                fake_session(&d, lead).await
+            };
+            let send = |from: (&str, &str), kind: &str| {
+                let extra = serde_json::Map::from_iter([("kind".to_string(), json!(kind))]);
+                d.store
+                    .send_direct_message_typed(
+                        from, ("agent", lead), &format!("the {kind}"), kind,
+                        "2026-01-01T00:00:00Z", None, None, None, extra,
+                    )
+                    .unwrap();
+            };
+            for kind in ["status", "note", "result", "question", "blocker", "handoff_note"] {
+                send(("agent", "a"), kind);
+            }
+            send(("human", "local"), "note");
+            for delivery in d.store.list_pending_direct_deliveries(50, "9999").unwrap() {
+                super::deliver_direct(&d, &delivery).await.unwrap();
+            }
+            let mut heard = Vec::new();
+            while let Ok(input) = inbox.try_recv() {
+                let LoopInput::UserMessage(text) = input.unwrap_source().0 else {
+                    panic!("expected a message")
+                };
+                assert!(!text.contains("the status") && !text.contains("the result"), "{text}");
+                heard.push(crate::envelope::child(&text, "body").unwrap());
+            }
+            heard.sort();
+            assert_eq!(heard, ["the blocker", "the handoff_note", "the note", "the question"], "busy {busy}");
+            assert_eq!(d.store.held_lead_updates(50).unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]

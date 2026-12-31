@@ -467,6 +467,31 @@ fn parse_envelope(body: &str) -> (Option<String>, Option<String>, Option<String>
     )
 }
 
+/// Undelivered direct messages by recipient `p`. ?2 is the attempt limit, ?3 now.
+pub(super) const PENDING_DIRECT: &str = "FROM board_events e
+     JOIN board_threads t ON t.id = e.thread_id AND t.scope = 'direct'
+     JOIN board_participants p
+       ON p.thread_id = e.thread_id
+      AND (p.actor_id <> e.actor_id
+           OR (json_extract(e.payload_json, '$.origin_session') IS NOT NULL
+               AND json_extract(e.payload_json, '$.origin_session') <> ('inbox-' || p.actor_id)))
+     LEFT JOIN message_deliveries d
+       ON d.event_id = e.event_id
+      AND d.recipient_kind = p.actor_kind
+      AND d.recipient_id = p.actor_id
+     WHERE (d.event_id IS NULL
+            OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
+                AND d.attempts < ?2
+                AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
+       AND NOT EXISTS (
+            SELECT 1 FROM agents a
+            WHERE p.actor_kind = 'agent' AND a.id = p.actor_id
+              AND a.status IN ('paused', 'disabled'))";
+
+pub(super) fn direct_columns() -> String {
+    format!("{EVENT_COLUMNS_QUALIFIED}, p.actor_kind, p.actor_id")
+}
+
 /// One message awaiting delivery to one recipient.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingDirectMessage {
@@ -1210,7 +1235,7 @@ impl Store {
     /// self-healing rather than a silently dropped message.
     /// Messages due for delivery: never delivered, not given up on, past their
     /// retry time, and not addressed to a paused or disabled agent, whose mail
-    /// waits without holding up anyone else's.
+    /// waits without holding up anyone else's. Updates held for Lead are not due.
     pub fn list_pending_direct_deliveries(
         &self,
         limit: u32,
@@ -1218,28 +1243,11 @@ impl Store {
     ) -> Result<Vec<PendingDirectMessage>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {EVENT_COLUMNS_QUALIFIED}, p.actor_kind, p.actor_id
-                 FROM board_events e
-                 JOIN board_threads t ON t.id = e.thread_id AND t.scope = 'direct'
-                 JOIN board_participants p
-                   ON p.thread_id = e.thread_id
-                  AND (p.actor_id <> e.actor_id
-                       OR (json_extract(e.payload_json, '$.origin_session') IS NOT NULL
-                           AND json_extract(e.payload_json, '$.origin_session') <> ('inbox-' || p.actor_id)))
-                 LEFT JOIN message_deliveries d
-                   ON d.event_id = e.event_id
-                  AND d.recipient_kind = p.actor_kind
-                  AND d.recipient_id = p.actor_id
-                 WHERE (d.event_id IS NULL
-                        OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
-                            AND d.attempts < ?2
-                            AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
-                   AND NOT EXISTS (
-                        SELECT 1 FROM agents a
-                        WHERE p.actor_kind = 'agent' AND a.id = p.actor_id
-                          AND a.status IN ('paused', 'disabled'))
+                "SELECT {} {PENDING_DIRECT} AND NOT {}
                  ORDER BY e.created_at, e.sequence
-                 LIMIT ?1"
+                 LIMIT ?1",
+                direct_columns(),
+                *super::lead_digest::HELD_FOR_LEAD
             ))?;
             let rows = stmt.query_map(params![limit, MAX_DELIVERY_ATTEMPTS, now], |row| {
                 Ok(PendingDirectMessage {

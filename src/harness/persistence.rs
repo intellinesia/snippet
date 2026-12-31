@@ -70,7 +70,8 @@ impl CodingHarness {
             transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
-            state.messages.push(HarnessMessage::user(request.clone()));
+            let content = self.with_lead_digest(&state.messages, &request);
+            state.messages.push(HarnessMessage::user(content));
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
             self.persist_state(&mut state).await?;
@@ -113,7 +114,7 @@ impl CodingHarness {
         let mut events = Vec::new();
         let (running, title) = match request.as_ref() {
             Some(text) => {
-                messages.push(HarnessMessage::user(text.clone()));
+                messages.push(HarnessMessage::user(self.with_lead_digest(&[], text)));
                 events.push(HarnessEvent::UserInput { text: text.clone() });
                 (true, Some(text.clone()))
             }
@@ -169,6 +170,37 @@ impl CodingHarness {
             self.bump_activity();
         }
         Ok(state)
+    }
+
+    /// `text` as it starts a turn. For Lead, the updates held since its last
+    /// turn follow it; the receipt is written when this message is saved.
+    pub(super) fn with_lead_digest(&self, messages: &[HarnessMessage], text: &str) -> String {
+        if self.config.state_path.is_none()
+            || self.context.lane_origin().is_some()
+            || self.session_id().as_deref() != Some(crate::lead::SESSION_ID)
+        {
+            return text.to_string();
+        }
+        let saved = self
+            .written_messages
+            .load(std::sync::atomic::Ordering::Acquire);
+        let unsaved: Vec<&str> = messages
+            .iter()
+            .skip(saved)
+            .filter_map(|m| match m {
+                HarnessMessage::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .flat_map(crate::coordination::lead_digest::shown_updates)
+            .collect();
+        match self.store().map(|store| store.lead_digest(&unsaved)) {
+            Some(Ok(Some(digest))) => format!("{text}\n\n{digest}"),
+            Some(Err(error)) => {
+                eprintln!("[coordination] held updates stay for Lead's next turn: {error}");
+                text.to_string()
+            }
+            _ => text.to_string(),
+        }
     }
 
     pub(super) async fn persist(
@@ -439,6 +471,11 @@ impl CodingHarness {
         match result {
             Ok(()) => {
                 state.transitions.clear();
+                let saved = self
+                    .written_messages
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .min(state.messages.len());
+                crate::coordination::lead_digest::announce_shown(&id, &state.messages[saved..]);
                 self.written_messages
                     .store(state.messages.len(), std::sync::atomic::Ordering::Release);
                 self.written_events

@@ -18,6 +18,7 @@ mod events;
 pub mod groups;
 pub mod handoffs;
 pub mod last_message;
+pub(crate) mod lead_digest;
 pub mod typed;
 pub use last_message::LastMessage;
 pub mod desk_fallbacks;

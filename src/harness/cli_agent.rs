@@ -4634,7 +4634,11 @@ impl CodingHarness {
                             } else {
                                 self.note_turn_start();
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
-                                outbox.push(text);
+                                let message = match state.messages.last() {
+                                    Some(HarnessMessage::User { content, .. }) => content.clone(),
+                                    _ => text,
+                                };
+                                outbox.push(message);
                             }
                             if state.pending_question.is_none() {
                                 for (held, source) in held_envelopes.drain(..) {
