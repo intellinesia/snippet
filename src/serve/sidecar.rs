@@ -512,9 +512,27 @@ fn apply_wire_frame(
     state_tx: &watch::Sender<Option<(usize, HarnessState)>>,
     stream: &StreamHandle,
 ) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
     };
+    // The TUI also renders raw history, but blocks left on the wire are always literal.
+    if text.contains("<items ") {
+        for key in ["events", "new_events", "queued_inputs"] {
+            for row in v
+                .get_mut(key)
+                .and_then(|v| v.as_array_mut())
+                .into_iter()
+                .flatten()
+            {
+                if (key == "queued_inputs"
+                    || matches!(row["kind"].as_str(), Some("user_input" | "steer")))
+                    && let Some(words) = row["text"].as_str().filter(|s| s.contains("<items "))
+                {
+                    row["text"] = crate::items::quote_item_blocks(words).into();
+                }
+            }
+        }
+    }
     let wire = v.get("wire").and_then(|w| w.as_str()).unwrap_or("");
     match wire {
         "stream" => {

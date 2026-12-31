@@ -1,5 +1,123 @@
 use super::*;
 
+#[tokio::test]
+async fn session_snapshot_rolls_back_at_both_receipt_crash_windows() {
+    use crate::admission::{Admission, Receipt, Request};
+    for failure in [
+        "INSERT ON session_events",
+        "UPDATE OF pending ON request_nonces",
+    ] {
+        for with_items in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.db");
+            let start = || {
+                CodingHarness::new(
+                    HarnessConfig {
+                        state_path: Some(dir.path().join("state.json")),
+                        memory_enabled: false,
+                        ..HarnessConfig::default()
+                    },
+                    ToolRegistry::new(),
+                    ToolContext::new(dir.path())
+                        .unwrap()
+                        .with_store_path(path.clone()),
+                )
+            };
+            let harness = start();
+            let session = harness.session_id().unwrap();
+            let store = harness.store().unwrap();
+            let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+            harness.persist_state(&mut state).await.unwrap();
+            let before = store.load_session_scalar(&session).unwrap().unwrap();
+            let meta = json!([]);
+            let admit = |store: &crate::store::Store, owner: &str, fingerprint: &str| {
+                let (id, text) = crate::items::address_message("equal words", &meta);
+                let request = Request {
+                    session: &session,
+                    nonce: Some("n"),
+                    fingerprint: Some(fingerprint),
+                    owner,
+                };
+                let result = store
+                    .admit_request(
+                        &request,
+                        true,
+                        with_items.then_some((id.as_str(), &meta)),
+                        1,
+                    )
+                    .unwrap();
+                (
+                    result,
+                    if with_items {
+                        text
+                    } else {
+                        "equal words".to_string()
+                    },
+                )
+            };
+            let apply = |h: &CodingHarness, state: &mut HarnessState, text| {
+                h.apply_input(
+                    state,
+                    LoopInput::UserMessage(text).with_receipt(Receipt {
+                        session: session.clone(),
+                        nonce: "n".into(),
+                    }),
+                );
+            };
+            let (result, text) = admit(&store, "old", "same");
+            assert_eq!(result, Admission::New);
+            apply(&harness, &mut state, text);
+            state.title = Some("uncommitted".into());
+            store.with_connection(|c| c.execute_batch(&format!("CREATE TRIGGER crash BEFORE {failure} BEGIN SELECT RAISE(ABORT, 'crash window'); END;"))).unwrap();
+            assert!(
+                harness
+                    .persist_state(&mut state)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("crash window")
+            );
+            drop(harness);
+            drop(store);
+            let harness = start();
+            let store = harness.store().unwrap();
+            store
+                .with_connection(|c| c.execute_batch("DROP TRIGGER crash"))
+                .unwrap();
+            assert_eq!(
+                store.load_session_scalar(&session).unwrap().unwrap(),
+                before
+            );
+            let mut state = harness.load_from_store().await.unwrap().unwrap();
+            assert!(state.events.is_empty() && state.messages.is_empty());
+            assert_eq!(admit(&store, "new", "different").0, Admission::Conflict);
+            let (result, text) = admit(&store, "new", "same");
+            assert_eq!(result, Admission::New);
+            apply(&harness, &mut state, text);
+            harness.persist_state(&mut state).await.unwrap();
+            drop(harness);
+            drop(store);
+            let store = crate::store::Store::open(&path).unwrap();
+            assert_eq!(admit(&store, "third", "same").0, Admission::Replay);
+            assert_eq!(admit(&store, "third", "different").0, Admission::Conflict);
+            for table in ["session_events", "session_messages"] {
+                let rows: (i64, i64) = store
+                    .with_connection(|c| {
+                        c.query_row(
+                            &format!(
+                                "SELECT count(*), max(ordinal) FROM {table} WHERE session_id=?1"
+                            ),
+                            [&session],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(rows, (1, 0));
+            }
+        }
+    }
+}
+
 /// A message counts as received once it is saved, whether it was used, queued or held.
 #[tokio::test]
 async fn a_client_message_is_settled_by_the_save_that_holds_it() {

@@ -27,11 +27,12 @@ pub(crate) async fn due_loop(d: Shared) {
         }
         if sweeps % 600 == 0 {
             let (store, canvas, first) = (d.store.clone(), d.canvas.clone(), sweeps == 0);
+            let owner = d.admission_owner.clone();
             tokio::task::spawn_blocking(move || {
                 crate::scratch::sweep_all();
                 // What an earlier process left half sent. Its sends are all over by now.
                 if first {
-                    if let Err(error) = store.release_lost_items(started.timestamp()) {
+                    if let Err(error) = store.release_lost_items(&owner) {
                         eprintln!("[items] lost messages keep their items: {error}");
                     }
                     let before = started.to_rfc3339();

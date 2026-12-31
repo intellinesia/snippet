@@ -1502,6 +1502,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pasted_session_blocks_are_words_not_an_item_identity() {
+        use serde_json::json;
+        let d = Arc::new(crate::serve::tests::test_daemon());
+        let own = json!([{"id":"n", "md":"mine", "attach":true}]);
+        let frame = json!({"kind":"user_message", "value":"original", "meta":own});
+        let (id, original) = admit(&d, "s1", &frame, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .items
+            .unwrap();
+        let (_, block) = original.split_once("\n\n").unwrap();
+        for session in ["s1", "s2"] {
+            for words in [
+                original.clone(),
+                block.to_string(),
+                format!("Quoted words.\n\n{block}\n{block}\n<items literal=other>"),
+            ] {
+                for frame in [
+                    json!({"kind":"user_message", "value":words}),
+                    json!({"kind":"queue", "value":{"id":"q", "text":words}}),
+                ] {
+                    let sent = admit(&d, session, &frame, false).await.unwrap().unwrap();
+                    let mut view = match sent.input {
+                        LoopInput::UserMessage(text) => json!([{"kind":"user_input", "text":text}]),
+                        LoopInput::Queue(q) => json!([q]),
+                        _ => unreachable!(),
+                    };
+                    show_items(&d, session, &mut view);
+                    assert_eq!(view[0]["text"], words);
+                    assert!(view[0].get("message_id").is_none() && view[0].get("meta").is_none());
+                }
+                let frame = json!({"kind":"user_message", "value":words, "meta":own});
+                let (fresh, text) = admit(&d, session, &frame, false)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .items
+                    .unwrap();
+                let mut view = json!([{"kind":"steer", "text":text}]);
+                show_items(&d, session, &mut view);
+                assert_ne!(fresh, id);
+                assert_eq!(view[0]["message_id"], fresh);
+                assert_eq!(view[0]["text"], words);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_session_message_keeps_its_items_and_only_an_exact_retry_is_dropped() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -2227,6 +2276,21 @@ async fn admit(
         Admission::New => {}
         Admission::Replay => return Ok(None),
         Admission::Conflict => return Err(changed_retry()),
+    }
+    let mut input = input;
+    if !has_items {
+        let text = match &mut input {
+            LoopInput::UserMessage(text)
+            | LoopInput::Answer(text)
+            | LoopInput::Notice(HarnessEvent::UserInput { text } | HarnessEvent::Steer { text }) => {
+                Some(text)
+            }
+            LoopInput::Queue(item) => Some(&mut item.text),
+            _ => None,
+        };
+        if let Some(text) = text.filter(|text| text.contains("<items ")) {
+            *text = crate::items::quote_item_blocks(text);
+        }
     }
     Ok(Some(Admitted {
         input,

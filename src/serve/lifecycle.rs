@@ -60,6 +60,49 @@ pub(super) fn snippet_dir() -> PathBuf {
 pub(super) fn pid_path() -> PathBuf {
     snippet_dir().join("serve.pid")
 }
+
+// Keep this inode across restarts: only the kernel releases ownership, even on SIGKILL.
+pub struct DaemonOwnership {
+    _file: std::fs::File,
+}
+
+pub fn acquire_daemon_ownership(restarting: bool) -> std::io::Result<DaemonOwnership> {
+    let path = crate::store::default_db_path().with_extension("db.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match acquire_daemon_ownership_at(&path) {
+            Err(e)
+                if restarting
+                    && e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn acquire_daemon_ownership_at(path: &std::path::Path) -> std::io::Result<DaemonOwnership> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(DaemonOwnership { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("another snippet serve already owns {}", path.display()),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn log_path() -> PathBuf {
     snippet_dir().join("serve.log")
@@ -851,7 +894,16 @@ pub fn ensure_service(config_path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_binary_hash;
+    use super::{acquire_daemon_ownership_at, write_binary_hash};
+
+    struct ChildCleanup(std::process::Child);
+
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     #[test]
     fn startup_stamp_replaces_stale_hash() {
@@ -865,5 +917,72 @@ mod tests {
             std::fs::read_to_string(path).expect("read stamped hash"),
             "new-binary-hash"
         );
+    }
+
+    #[test]
+    fn daemon_lock_excludes_a_second_process_and_is_reacquired_after_abrupt_exit() {
+        const CHILD_ENV: &str = "SNIPPET_DAEMON_OWNERSHIP_FIXTURE";
+        const THIS: &str = concat!(
+            "serve::lifecycle::tests::",
+            "daemon_lock_excludes_a_second_process_and_is_reacquired_after_abrupt_exit"
+        );
+
+        if let Some(path) = std::env::var_os(CHILD_ENV) {
+            let path = std::path::PathBuf::from(path);
+            let _ownership = acquire_daemon_ownership_at(&path).expect("child acquires ownership");
+            std::fs::write(path.with_extension("ready"), std::process::id().to_string())
+                .expect("signal ownership readiness");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = dir.path().join("snippet.db.lock");
+        let ready = lock.with_extension("ready");
+        let stderr_path = dir.path().join("child.stderr");
+        let stderr = std::fs::File::create(&stderr_path).expect("create child stderr");
+        let mut child = ChildCleanup(
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", THIS, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ENV, &lock)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .expect("spawn lock-holding child"),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = child.0.try_wait().expect("poll lock-holding child") {
+                panic!(
+                    "lock-holding child exited early with {status}: {}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lock-holding child never became ready: {}",
+                std::fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        match acquire_daemon_ownership_at(&lock) {
+            Err(error) => assert!(
+                error.kind() == std::io::ErrorKind::WouldBlock,
+                "second acquisition should fail only because the child holds the lock: {error}"
+            ),
+            Ok(_) => panic!("second daemon acquired an owned lock"),
+        }
+
+        child.0.kill().expect("kill lock-holding child");
+        let status = child.0.wait().expect("wait for killed child");
+        assert!(!status.success());
+
+        let _ownership = acquire_daemon_ownership_at(&lock)
+            .expect("ownership lock is released by an abrupt process exit");
+        assert!(lock.exists());
     }
 }

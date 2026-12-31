@@ -52,6 +52,16 @@ pub(crate) fn record_message(
     Ok(())
 }
 
+// Quote the reserved opening on ingress, including literal copies of the escape itself.
+pub(crate) fn quote_item_blocks(text: &str) -> String {
+    text.replace("<items literal=", "<items literal=literal=")
+        .replace("<items message=", "<items literal=message=")
+}
+
+fn typed_words(text: &str) -> String {
+    text.replace("<items literal=", "<items ")
+}
+
 /// An id for one session message and the text to deliver, which carries it.
 pub(crate) fn address_message(body: &str, meta: &Value) -> (String, String) {
     let id = format!("sm-{}", uuid::Uuid::new_v4());
@@ -63,7 +73,7 @@ pub(crate) fn address_message(body: &str, meta: &Value) -> (String, String) {
     let text = if body.is_empty() {
         block
     } else {
-        format!("{body}\n\n{block}")
+        format!("{}\n\n{block}", quote_item_blocks(body))
     };
     (id, text)
 }
@@ -149,7 +159,7 @@ pub(crate) fn forget_message(store: &Store, id: &str) {
 
 /// A session text as people read it, without the block or item links.
 pub(crate) fn session_words(text: &str) -> String {
-    visible_words(&BLOCK.replace_all(text, ""))
+    visible_words(&typed_words(&BLOCK.replace_all(text, "")))
 }
 
 /// The items kept for `id` in `session`.
@@ -190,17 +200,18 @@ pub(crate) fn show_items<'a>(
             }
             continue;
         };
-        // The service adds its block after the typed words, so an earlier one is a pasted copy.
-        let blocks: Vec<_> = BLOCK.captures_iter(text).collect();
-        let own = blocks.iter().rev().find_map(|block| {
+        // Never fall back to an earlier quoted id when the current message is unavailable.
+        let own = BLOCK.captures_iter(text).last().and_then(|block| {
             let id = block[1].to_string();
             Some((block.get(0)?.range(), meta_in(store, session, &id)?, id))
         });
         if let Some((block, meta, id)) = own {
             let words = [&text[..block.start], &text[block.end..]].concat();
-            entry["text"] = json!(words);
+            entry["text"] = json!(typed_words(&words));
             entry["message_id"] = json!(id);
             entry["meta"] = meta;
+        } else if text.contains("<items literal=") {
+            entry["text"] = json!(typed_words(text));
         }
     }
 }
@@ -213,8 +224,9 @@ pub(crate) fn share_with_fork(
     transcript: &str,
     handoffs: &[String],
 ) -> Result<(), crate::store::StoreError> {
-    static ID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"message=\\*"(sm-[0-9a-f-]{36})"#).expect("valid regex"));
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<items message=\\*"(sm-[0-9a-f-]{36})"#).expect("valid regex")
+    });
     let held = ID
         .captures_iter(transcript)
         .filter_map(|found| found.get(1).map(|id| id.as_str()))
@@ -424,37 +436,44 @@ mod tests {
             forget_message(&store, &id);
             meta
         };
-        let claim = |nonce: &str| {
+        let claim = |nonce: &str, owner: &str| {
             let (id, text) = address_message("see", &meta(nonce));
             let request = crate::admission::Request {
                 session: "s1",
                 nonce: Some(nonce),
                 fingerprint: Some("same"),
-                owner: &uuid::Uuid::new_v4().to_string(),
+                owner,
             };
             let admission = store
                 .admit_request(&request, true, Some((&id, &meta(nonce))), 100)
                 .unwrap();
             (admission, id, text)
         };
-        let (_, lost, _) = claim("lost");
+        let (_, lost, _) = claim("lost", "first");
         // This one was saved, and the process stopped before it could say so.
-        let (_, saved, text) = claim("saved");
+        let (_, saved, text) = claim("saved", "first");
         let mut state = HarnessState::blank("/tmp", None);
         state.events = vec![HarnessEvent::UserInput { text }];
+        let (_, partial, text) = claim("partial", "first");
+        state.messages.push(HarnessMessage::user(text));
         let extras = crate::conversations::SessionExtras::default();
         store.import_session("s1", "wk", &state, &extras).unwrap();
+        assert_eq!(
+            claim("partial", "new").0,
+            crate::admission::Admission::Replay
+        );
 
-        store.release_lost_items(100).unwrap();
+        store.release_lost_items("first").unwrap();
         assert!(
             meta_in(&store, "s1", &lost).is_some(),
             "sent by this process"
         );
-        store.release_lost_items(101).unwrap();
+        store.release_lost_items("new").unwrap();
         assert!(meta_in(&store, "s1", &lost).is_none());
         assert!(meta_in(&store, "s1", &saved).is_some());
-        assert_eq!(claim("saved").0, crate::admission::Admission::Replay);
-        assert_eq!(claim("lost").0, crate::admission::Admission::New);
+        assert!(meta_in(&store, "s1", &partial).is_some());
+        assert_eq!(claim("saved", "new").0, crate::admission::Admission::Replay);
+        assert_eq!(claim("lost", "new").0, crate::admission::Admission::New);
     }
 
     #[test]

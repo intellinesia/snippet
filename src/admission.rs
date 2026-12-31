@@ -68,6 +68,8 @@ pub(crate) fn holds_message(conn: &Connection, session: &str, id: &str) -> rusql
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND instr(state_json, ?2))
              OR EXISTS(SELECT 1 FROM drain_starts
                        WHERE session_id = ?1 AND state = 'pending' AND instr(payload_json, ?2))
+             OR EXISTS(SELECT 1 FROM session_messages
+                       WHERE session_id = ?1 AND instr(payload_json, ?2))
              OR EXISTS(SELECT 1 FROM session_events
                        WHERE session_id = ?1 AND instr(payload_json, ?2))",
         params![crate::conversations::canonical_session_id(session), id],
@@ -146,6 +148,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn settle_requests(&self, receipts: &[Receipt]) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -158,15 +161,15 @@ impl Store {
 
     /// Let go of the items of messages an earlier process claimed and never saved. The
     /// claim itself stays pending: a late retry stores its items again.
-    pub(crate) fn release_lost_items(&self, claimed_before: i64) -> Result<(), StoreError> {
+    pub(crate) fn release_lost_items(&self, current_owner: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let claims: Vec<(String, String, String)> = tx
                 .prepare(
                     "SELECT session_id, nonce, message_id FROM request_nonces
-                     WHERE pending = 1 AND message_id IS NOT NULL AND accepted_at < ?1",
+                     WHERE pending = 1 AND message_id IS NOT NULL AND owner IS NOT ?1",
                 )?
-                .query_map([claimed_before], |row| {
+                .query_map([current_owner], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?
                 .collect::<Result<_, _>>()?;

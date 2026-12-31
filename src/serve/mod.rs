@@ -1617,6 +1617,7 @@ fn daemon_router(daemon: &Shared) -> Router {
 /// Run the daemon's HTTP/WS server on `127.0.0.1:port`, bring up the tunnel, and
 /// print a scannable QR + connection string. The token is the app-layer auth gate.
 pub async fn run_serve(
+    _ownership: &DaemonOwnership,
     config: SnippetConfig,
     config_path: PathBuf,
     host: &str,
