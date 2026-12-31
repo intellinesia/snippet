@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use super::{Refusal, list, sources, stored_files, stored_path, visible_words};
 use crate::coordination::Store;
 
+/// Canvases share the place column with sessions, whose ids never hold a colon.
+pub(crate) const CANVAS_PLACE: &str = "canvas:";
+
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)\s*<items message="(sm-[0-9a-f-]{36})">.*?</items>"#).expect("valid regex")
 });
@@ -75,6 +78,42 @@ pub(crate) fn save_message(
         format!("{body}\n\n{block}")
     };
     Ok((id, text))
+}
+
+/// Keep the items of a canvas comment, replacing what an interrupted send with this id left.
+pub(crate) fn replace_message(
+    store: &Store,
+    id: &str,
+    place: &str,
+    meta: &Value,
+) -> Result<(), Refusal> {
+    store
+        .with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM item_messages WHERE id = ?1", [id])?;
+            record_message(&tx, id, place, meta)?;
+            tx.commit()
+        })
+        .map_err(unsaved)
+}
+
+/// Edited words may only link to items the message already has.
+pub(crate) fn check_links(words: &str, meta: &Value) -> Result<(), Refusal> {
+    let known = |id: &str| {
+        meta.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .any(|item| item.eq_ignore_ascii_case(id))
+    };
+    match super::input::links(words).into_iter().find(|id| !known(id)) {
+        Some(id) => Err(Refusal::new(
+            "missing_item",
+            "the words link to an item this comment does not have",
+        )
+        .item(&id)),
+        None => Ok(()),
+    }
 }
 
 /// A hand-off gives the session itself away, so only other sources need checking.
@@ -234,7 +273,13 @@ pub(super) fn readable(store: &Store, reader: (&str, &str), id: &str) -> Option<
         .ok()??;
     places
         .iter()
-        .any(|session| sources::can_read_session(store, reader, session))
+        .any(|place| {
+            if place.starts_with(CANVAS_PLACE) {
+                sources::can_read_canvas(reader)
+            } else {
+                sources::can_read_session(store, reader, place)
+            }
+        })
         .then(|| serde_json::from_str(&meta).ok())?
 }
 

@@ -31,7 +31,10 @@ fn daemon(agents: &[&str]) -> Shared {
 async fn call(d: &Shared, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
     let request = axum::http::Request::builder()
         .method(method)
-        .uri(format!("{uri}?token=test-token"))
+        .uri(format!(
+            "{uri}{}token=test-token",
+            if uri.contains('?') { '&' } else { '?' }
+        ))
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
@@ -266,24 +269,274 @@ async fn words_with_a_hidden_note_send_and_the_note_opens() {
     assert_eq!(open(&d, &sent, "how").await.1["md"], "why");
 }
 
+async fn frame(d: &Shared) {
+    let ops =
+        json!([{"op": "create_frame", "id": "hero", "title": "Hero", "html": "<div>x</div>"}]);
+    let batch = json!({"canvas_id": "sh", "label": "f", "ops": ops});
+    let (status, body) = call(d, "POST", "/canvas/batch", batch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn comment(text: &str, meta: Value) -> Value {
+    json!({"canvas_id": "sh", "frame_id": "hero", "dx": 0.5, "dy": 0.5, "text": text, "meta": meta})
+}
+
+async fn share(d: &Shared) -> String {
+    let request = json!({"canvas_id": "sh", "scope": "comment"});
+    let (_, made) = call(d, "POST", "/canvas/shares", request).await;
+    made["path"].as_str().unwrap().to_string()
+}
+
+async fn open_comment(d: &Shared, comment: &Value, id: &str) -> (StatusCode, Value) {
+    let event = json!({"event_id": comment["message_id"]});
+    open(d, &event, id).await
+}
+
+fn kept(d: &Shared) -> i64 {
+    d.store
+        .with_connection(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM item_messages", [], |row| row.get(0))
+        })
+        .unwrap()
+}
+
 #[tokio::test]
-async fn places_that_cannot_keep_items_refuse_them() {
+async fn a_share_link_shows_the_words_of_a_comment_and_no_sign_of_its_items() {
     let d = daemon(&["a"]);
-    let meta = json!([{"id": "n", "md": "note"}]);
-    let pin = json!({"frame_id": "f", "dx": 0.0, "dy": 0.0, "text": "x"});
-    for (method, uri, mut request) in [
-        ("POST", "/canvas/pins", pin),
-        ("PATCH", "/canvas/pins", json!({"id": "p", "reply": "x"})),
-        ("POST", "/canvas/pins/p/replies", json!({"text": "x"})),
-    ] {
-        request["meta"] = json!([]);
-        let (_, body) = call(&d, method, uri, request.clone()).await;
-        assert_ne!(body["error"], "items_unsupported", "{uri}");
-        request["meta"] = meta.clone();
-        let (status, body) = call(&d, method, uri, request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
-        assert_eq!(body["error"], "items_unsupported", "{uri}");
+    frame(&d).await;
+    let link = share(&d).await;
+    let (file, path) = upload(&d, "secret-plan.txt", b"file words").await;
+    let meta = json!([
+        {"id": "n", "md": "hidden words", "title": "Hidden title"},
+        {"id": "f", "ref": file, "attach": true},
+    ]);
+    let (status, made) = call(
+        &d,
+        "POST",
+        "/canvas/pins",
+        comment("see [this](meta:n)", meta),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let root = made["pin"]["comments"][0].clone();
+    assert_eq!(root["text"], "see [this](meta:n)");
+    assert_eq!(root["meta"].as_array().unwrap().len(), 2);
+    let pin = made["pin"]["id"].as_str().unwrap();
+    let only_file =
+        json!({"canvas_id": "sh", "text": "", "meta": [{"id": "g", "ref": file, "attach": true}]});
+    let replies = format!("/canvas/pins/{pin}/replies");
+    let (status, body) = call(&d, "POST", &format!("{replies}?canvas_id=sh"), only_file).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // The signed-in reader opens both.
+    let (status, note) = open_comment(&d, &root, "n").await;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert!(note.to_string().contains("hidden words"));
+    assert_eq!(open_comment(&d, &root, "f").await.0, StatusCode::OK);
+
+    let guest_reply = json!({"text": "ok", "name": "Dana"});
+    let mut shown = vec![
+        call(&d, "GET", &link, Value::Null).await,
+        call(&d, "GET", &format!("{link}/pins"), Value::Null).await,
+        call(
+            &d,
+            "POST",
+            &format!("{link}/pins/{pin}/replies"),
+            guest_reply,
+        )
+        .await,
+    ];
+    shown.push(
+        call(
+            &d,
+            "POST",
+            &format!("{link}/pins"),
+            comment("mine", json!([])),
+        )
+        .await,
+    );
+    let message_id = root["message_id"].as_str().unwrap();
+    for (status, body) in &shown {
+        assert!(status.is_success(), "{body}");
+        let text = body.to_string();
+        for private in [
+            "hidden words",
+            "Hidden title",
+            "secret-plan",
+            "meta",
+            "sha256:",
+            message_id,
+            path.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
     }
+    assert_eq!(shown[1].1["pins"][0]["text"], "see this");
+    assert_eq!(shown[1].1["pins"][0]["comments"][1]["text"], "");
+
+    // The link opens no item, with or without its secret, and cannot send one.
+    let uri = format!("/coordination/messages/{message_id}/items/n");
+    for uri in [
+        uri.clone(),
+        format!("{link}{uri}"),
+        format!("{link}/items/n"),
+    ] {
+        let request = axum::http::Request::get(&uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let status = daemon_router(&d).oneshot(request).await.unwrap().status();
+        assert!(status.is_client_error(), "{uri}: {status}");
+    }
+    let note = json!([{"id": "n", "md": "note"}]);
+    for (uri, request) in [
+        (format!("{link}/pins"), comment("x", note.clone())),
+        (
+            format!("{link}/pins/{pin}/replies"),
+            json!({"text": "x", "meta": note}),
+        ),
+    ] {
+        let (status, body) = call(&d, "POST", &uri, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "items_unsupported");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_comment_is_saved_once_even_after_a_restart() {
+    let d = daemon(&["a"]);
+    frame(&d).await;
+    let (file, path) = upload(&d, "a.txt", b"one").await;
+    let mut request = comment("x", json!([{"id": "f", "ref": file, "attach": true}]));
+    request["idempotency_key"] = json!("k");
+    let (status, first) = call(&d, "POST", "/canvas/pins", request.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    std::fs::remove_file(path).unwrap();
+    let (_, again) = call(&d, "POST", "/canvas/pins", request.clone()).await;
+    assert_eq!(again, first);
+
+    let mut changed = request.clone();
+    changed["text"] = json!("y");
+    let (status, body) = call(&d, "POST", "/canvas/pins", changed).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "idempotency_conflict");
+
+    let root = d
+        .canvas
+        .store("sh")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .root()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let reopened = crate::canvas::CanvasStore::open(root, "sh").unwrap();
+    let (_, thread) = reopened.comment_request("k").unwrap();
+    assert_eq!(first["pin"]["id"], json!(thread));
+    assert_eq!(reopened.pins(None, None).len(), 1);
+    assert_eq!(kept(&d), 1);
+}
+
+#[tokio::test]
+async fn a_refused_comment_saves_nothing_and_an_edit_keeps_its_items() {
+    let d = daemon(&["a"]);
+    frame(&d).await;
+    let note = json!([{"id": "n", "md": "note"}]);
+    let (file, _) = upload(&d, "voice.m4a", b"sound").await;
+    let voice = json!([{"id": "v", "ref": file, "attach": true, "voice_note": true}]);
+    for (request, code) in [
+        (comment("", note.clone()), "nothing_visible"),
+        (comment("[x](meta:gone)", note.clone()), "missing_item"),
+        (comment("x", voice), "invalid_voice_note"),
+    ] {
+        let (status, body) = call(&d, "POST", "/canvas/pins", request).await;
+        assert!(status.is_client_error(), "{body}");
+        assert_eq!(body["error"], code, "{body}");
+    }
+    let mut astray = comment("x", note.clone());
+    astray["frame_id"] = json!("nowhere");
+    assert!(
+        call(&d, "POST", "/canvas/pins", astray)
+            .await
+            .0
+            .is_client_error()
+    );
+    assert_eq!(kept(&d), 0);
+
+    let (_, made) = call(
+        &d,
+        "POST",
+        "/canvas/pins",
+        comment("[x](meta:n)", note.clone()),
+    )
+    .await;
+    let edit = |more: Value| {
+        let mut request = json!({"canvas_id": "sh", "id": made["pin"]["id"]});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        request
+    };
+    let (_, body) = call(
+        &d,
+        "PATCH",
+        "/canvas/pins",
+        edit(json!({"text": "z", "meta": note})),
+    )
+    .await;
+    assert_eq!(body["error"], "invalid_meta");
+    let (_, body) = call(
+        &d,
+        "PATCH",
+        "/canvas/pins",
+        edit(json!({"text": "[z](meta:q)"})),
+    )
+    .await;
+    assert_eq!(body["error"], "missing_item");
+    let (status, body) = call(
+        &d,
+        "PATCH",
+        "/canvas/pins",
+        edit(json!({"text": "[z](meta:n)"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["pin"]["comments"][0]["meta"],
+        made["pin"]["comments"][0]["meta"]
+    );
+}
+
+#[tokio::test]
+async fn a_comment_pins_its_sources_and_checks_each_reader() {
+    let d = daemon(&["a", "b"]);
+    frame(&d).await;
+    let session = format!("s-{}", uuid::Uuid::new_v4().simple());
+    crate::items::bind_session(&d.store, &session, "a");
+    let made = artifact(&session);
+    let meta = json!([{"id": "r", "ref": format!("artifact:{session}/{made}"), "attach": true}]);
+    let (status, body) = call(&d, "POST", "/canvas/pins", comment("x", meta)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let root = &body["pin"]["comments"][0];
+    let pinned = root["meta"][0]["ref"].as_str().unwrap();
+    assert!(pinned.ends_with("@1"), "{pinned}");
+    let id = root["message_id"].as_str().unwrap();
+    assert!(crate::items::read(&d.store, ("agent", "a"), id, "r").is_some());
+    assert!(crate::items::read(&d.store, ("agent", "b"), id, "r").is_none());
+
+    let mut from_b = comment("x", json!([{"id": "r", "ref": pinned, "attach": true}]));
+    from_b["author"] = json!({"kind": "agent", "id": "b"});
+    let (status, body) = call(&d, "POST", "/canvas/pins", from_b).await;
+    assert!(status.is_client_error(), "{body}");
+}
+
+#[test]
+fn an_old_comment_line_reads_as_it_did() {
+    let line = r#"{"format_version":1,"ts":1,"author":{"kind":"user","id":"user"},"event":"reply","thread_id":"p","comment_id":"c","text":"[x](meta:n)"}"#;
+    let record: crate::canvas::CommentRecord = serde_json::from_str(line).unwrap();
+    let again: Value = serde_json::to_value(&record).unwrap();
+    assert_eq!(again, serde_json::from_str::<Value>(line).unwrap());
 }
 
 #[tokio::test]

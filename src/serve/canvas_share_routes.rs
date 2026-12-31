@@ -10,11 +10,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::canvas_routes::{
-    FrameLite, IdQuery, canvas_error_response, pins_json, png_response, resolve_body_canvas_id,
-    resolve_canvas_id, run_pin_op,
+    FrameLite, IdQuery, canvas_error_response, png_response, resolve_body_canvas_id,
+    resolve_canvas_id,
 };
 use super::{Shared, api_error};
+use crate::canvas::comments::public_pin;
 use crate::canvas::threads::guest_author;
+use crate::canvas::tools::pin_view;
 use crate::canvas::{
     Author, CanvasError, NewPin, PinStatus, RENDER_TIMEOUT, Share, ShareScope,
     links::is_safe_component,
@@ -171,6 +173,34 @@ async fn authorize(
     Ok(share)
 }
 
+/// Everything a link shows of a comment goes through here, so items never reach a guest.
+fn pins_json(canvas_id: &str, pins: Vec<crate::canvas::Pin>) -> Vec<serde_json::Value> {
+    pins.into_iter()
+        .map(|pin| pin_view(canvas_id, &public_pin(pin)))
+        .collect()
+}
+
+async fn run_pin_op<F>(d: &Shared, cid: String, status: StatusCode, f: F) -> Response
+where
+    F: FnOnce(&mut crate::canvas::CanvasStore) -> Result<crate::canvas::Pin, CanvasError>
+        + Send
+        + 'static,
+{
+    let canvas = d.canvas.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = canvas.store(&cid)?;
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let pin = f(&mut s)?;
+        Ok::<_, CanvasError>(pin_view(s.canvas_id(), &public_pin(pin)))
+    })
+    .await;
+    match res {
+        Ok(Ok(pin)) => (status, Json(json!({ "pin": pin }))).into_response(),
+        Ok(Err(e)) => canvas_error_response(e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct SharedCanvasQuery {
     lite: Option<String>,
@@ -206,7 +236,7 @@ async fn shared_canvas(
             "rev": s.rev(),
             "scope": share.scope,
             "frames": frames,
-            "pins": pins_json(s.canvas_id(), &s.pins(None, None)),
+            "pins": pins_json(s.canvas_id(), s.pins(None, None)),
         }))
     })
     .await;
@@ -297,7 +327,7 @@ async fn shared_pins(
         let s = store.lock().unwrap_or_else(|e| e.into_inner());
         Ok::<_, CanvasError>(json!({
             "canvas_id": s.canvas_id(),
-            "pins": pins_json(s.canvas_id(), &s.pins(q.frame_id.as_deref(), q.status)),
+            "pins": pins_json(s.canvas_id(), s.pins(q.frame_id.as_deref(), q.status)),
         }))
     })
     .await;
@@ -319,6 +349,8 @@ struct SharedPinReq {
     dy: f32,
     text: String,
     #[serde(default)]
+    meta: serde_json::Value,
+    #[serde(default)]
     name: Option<String>,
 }
 
@@ -331,6 +363,9 @@ async fn shared_create_pin(
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     let author = guest_author(req.name.as_deref());
     let new = NewPin {
         frame_id: req.frame_id,
@@ -350,6 +385,8 @@ async fn shared_create_pin(
 struct SharedReplyReq {
     text: String,
     #[serde(default)]
+    meta: serde_json::Value,
+    #[serde(default)]
     name: Option<String>,
 }
 
@@ -362,6 +399,9 @@ async fn shared_reply(
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     let author = guest_author(req.name.as_deref());
     run_pin_op(&d, canvas_id, StatusCode::CREATED, move |s| {
         if req.text.trim().is_empty() {

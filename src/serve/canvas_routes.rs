@@ -11,11 +11,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{Shared, api_error};
+use crate::canvas::comments::{self, CommentAction, CommentRefusal};
 use crate::canvas::tools::pin_view;
 use crate::canvas::{
-    Author, CanvasError, HIT_TEST_TIMEOUT, NewPin, Op, PinStatus, RENDER_TIMEOUT, RenderError,
-    THUMB_LINK_TTL_SECS, canvas_id_for_workspace, emit_canvas_rev_event, links::is_safe_component,
-    normalize_scale, parse_canvas_ref, signed_thumb_path, verify_signed_thumb,
+    Author, AuthorKind, CanvasError, HIT_TEST_TIMEOUT, NewPin, Op, PinStatus, RENDER_TIMEOUT,
+    RenderError, THUMB_LINK_TTL_SECS, canvas_id_for_workspace, emit_canvas_rev_event,
+    links::is_safe_component, normalize_scale, parse_canvas_ref, signed_thumb_path,
+    verify_signed_thumb,
 };
 
 pub fn router() -> Router<Shared> {
@@ -368,8 +370,11 @@ async fn post_revert(
     }
 }
 
-pub(super) fn pins_json(canvas_id: &str, pins: &[crate::canvas::Pin]) -> Vec<serde_json::Value> {
-    pins.iter().map(|p| pin_view(canvas_id, p)).collect()
+/// A thread as a signed-in reader sees it. Share links use `public_pin` instead.
+fn pin_json(d: &Shared, canvas_id: &str, pin: &crate::canvas::Pin) -> serde_json::Value {
+    let mut view = pin_view(canvas_id, pin);
+    crate::canvas::comments::with_items(&d.store, canvas_id, &mut view);
+    view
 }
 
 #[derive(Deserialize, Default)]
@@ -387,13 +392,15 @@ async fn list_pins(State(d): State<Shared>, Query(q): Query<PinsQuery>) -> Respo
         return canvas_error_response(CanvasError::InvalidId(fid.clone()));
     }
     let cid = resolve_canvas_id(&d, q.canvas_id.as_deref(), q.workspace.as_deref());
-    let canvas = d.canvas.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let store = canvas.store(&cid)?;
-        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = d.canvas.store(&cid)?;
+        let pins = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.pins(q.frame_id.as_deref(), q.status)
+        };
         Ok::<_, CanvasError>(json!({
-            "canvas_id": s.canvas_id(),
-            "pins": pins_json(s.canvas_id(), &s.pins(q.frame_id.as_deref(), q.status)),
+            "canvas_id": cid,
+            "pins": pins.iter().map(|pin| pin_json(&d, &cid, pin)).collect::<Vec<_>>(),
         }))
     })
     .await;
@@ -415,7 +422,9 @@ struct CreatePinReq {
     dy: f32,
     text: String,
     #[serde(default)]
-    meta: serde_json::Value,
+    meta: Vec<crate::items::Input>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
@@ -424,23 +433,28 @@ struct CreatePinReq {
     workspace: Option<String>,
 }
 
-pub(super) async fn run_pin_op<F>(d: &Shared, cid: String, status: StatusCode, f: F) -> Response
-where
-    F: FnOnce(&mut crate::canvas::CanvasStore) -> Result<crate::canvas::Pin, CanvasError>
-        + Send
-        + 'static,
-{
-    let canvas = d.canvas.clone();
+async fn send_comment(
+    d: Shared,
+    cid: String,
+    status: StatusCode,
+    action: CommentAction,
+    author: Option<Author>,
+    key: Option<String>,
+    meta: Vec<crate::items::Input>,
+) -> Response {
+    let author = author.unwrap_or_else(|| Author::user("user"));
+    let reader =
+        (author.kind == AuthorKind::Agent).then(|| ("agent".to_string(), author.id.clone()));
     let res = tokio::task::spawn_blocking(move || {
-        let store = canvas.store(&cid)?;
-        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        let pin = f(&mut s)?;
-        Ok::<_, CanvasError>(pin_view(s.canvas_id(), &pin))
+        comments::send(&d.store, &d.canvas, &cid, action, author, reader, key, meta)
+            .map(|pin| pin_json(&d, &cid, &pin))
     })
     .await;
     match res {
         Ok(Ok(pin)) => (status, Json(json!({ "pin": pin }))).into_response(),
-        Ok(Err(e)) => canvas_error_response(e),
+        Ok(Err(CommentRefusal::Canvas(e))) => canvas_error_response(e),
+        Ok(Err(CommentRefusal::Items(refusal))) => super::item_error(refusal),
+        Ok(Err(CommentRefusal::Conflict)) => super::idempotency_conflict(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -450,11 +464,7 @@ async fn create_pin(
     Query(iq): Query<IdQuery>,
     Json(req): Json<CreatePinReq>,
 ) -> Response {
-    if let Err(refused) = super::refuse_items(&req.meta) {
-        return refused;
-    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
-    let author = req.author.unwrap_or_else(|| Author::user("user"));
     let new = NewPin {
         frame_id: req.frame_id,
         el_id: req.el_id,
@@ -463,9 +473,15 @@ async fn create_pin(
         dy: req.dy,
         text: req.text,
     };
-    run_pin_op(&d, cid, StatusCode::CREATED, move |s| {
-        s.add_pin(new, author, None)
-    })
+    send_comment(
+        d,
+        cid,
+        StatusCode::CREATED,
+        CommentAction::Open(new),
+        req.author,
+        req.idempotency_key,
+        req.meta,
+    )
     .await
 }
 
@@ -480,7 +496,9 @@ struct PatchPinReq {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
-    meta: serde_json::Value,
+    meta: Vec<crate::items::Input>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
@@ -510,14 +528,29 @@ async fn patch_pin_by_id(
 }
 
 async fn patch_pin_inner(d: Shared, id: String, req: PatchPinReq, iq: IdQuery) -> Response {
-    if let Err(refused) = super::refuse_items(&req.meta) {
-        return refused;
-    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
-    let author = req.author.unwrap_or_else(|| Author::user("user"));
-    run_pin_op(&d, cid, StatusCode::OK, move |s| {
-        s.update_pin(&id, req.status, req.reply, req.text, author, None)
-    })
+    // Items belong to a new comment. An edit keeps the ones it has.
+    if !req.meta.is_empty() && req.reply.is_none() {
+        return super::item_error(crate::items::Refusal::new(
+            "invalid_meta",
+            "meta needs `reply`; items cannot be added to an edit or a status change",
+        ));
+    }
+    let action = CommentAction::Update {
+        pin_id: id,
+        status: req.status,
+        reply: req.reply,
+        text: req.text,
+    };
+    send_comment(
+        d,
+        cid,
+        StatusCode::OK,
+        action,
+        req.author,
+        req.idempotency_key,
+        req.meta,
+    )
     .await
 }
 
@@ -525,7 +558,9 @@ async fn patch_pin_inner(d: Shared, id: String, req: PatchPinReq, iq: IdQuery) -
 struct ReplyReq {
     text: String,
     #[serde(default)]
-    meta: serde_json::Value,
+    meta: Vec<crate::items::Input>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
@@ -540,19 +575,27 @@ async fn post_pin_reply(
     Query(iq): Query<IdQuery>,
     Json(req): Json<ReplyReq>,
 ) -> Response {
-    if let Err(refused) = super::refuse_items(&req.meta) {
-        return refused;
-    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
-    let author = req.author.unwrap_or_else(|| Author::user("user"));
-    run_pin_op(&d, cid, StatusCode::CREATED, move |s| {
-        if req.text.trim().is_empty() {
-            return Err(CanvasError::InvalidArgument(
-                "comment text cannot be empty".into(),
-            ));
-        }
-        s.reply_pin(&id, &req.text, author, None)
-    })
+    if req.text.trim().is_empty() && req.meta.is_empty() {
+        return canvas_error_response(CanvasError::InvalidArgument(
+            "comment text cannot be empty".into(),
+        ));
+    }
+    let action = CommentAction::Update {
+        pin_id: id,
+        status: None,
+        reply: Some(req.text),
+        text: None,
+    };
+    send_comment(
+        d,
+        cid,
+        StatusCode::CREATED,
+        action,
+        req.author,
+        req.idempotency_key,
+        req.meta,
+    )
     .await
 }
 

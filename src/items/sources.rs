@@ -219,7 +219,7 @@ pub(super) fn can_read_session(store: &Store, reader: (&str, &str), session: &st
 /// accepts any explicit canvas id and there is no ACL table to consult. The
 /// check is therefore limited to local coordination actors, and intentionally
 /// does not treat share links as grants.
-fn can_read_canvas(reader: (&str, &str)) -> bool {
+pub(super) fn can_read_canvas(reader: (&str, &str)) -> bool {
     match reader {
         ("human", id) => id == crate::coordination::LOCAL_HUMAN_ID,
         ("agent", _) | ("session", _) => true,
