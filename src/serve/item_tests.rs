@@ -438,6 +438,27 @@ async fn a_repeated_comment_is_saved_once_even_after_a_restart() {
 }
 
 #[tokio::test]
+async fn a_comment_cut_off_before_the_canvas_saved_it_lets_go_of_its_items() {
+    let d = daemon(&["a"]);
+    frame(&d).await;
+    let note = json!([{"id": "n", "md": "note", "attach": true}]);
+    let (_, sent) = call(&d, "POST", "/canvas/pins", comment("x", note)).await;
+    let shown = &sent["pin"]["comments"][0];
+    let place = format!("{}sh", crate::items::CANVAS_PLACE);
+    crate::items::replace_message(&d.store, "cm-cut", &place, &shown["meta"]).unwrap();
+    crate::items::replace_message(&d.store, "sm-other", "s1", &shown["meta"]).unwrap();
+    assert_eq!(kept(&d), 3);
+
+    let release = |before: &str| {
+        crate::canvas::comments::release_unsaved(&d.store, &d.canvas, before);
+        kept(&d)
+    };
+    assert_eq!(release("2000-01-01T00:00:00+00:00"), 3);
+    assert_eq!(release(&chrono::Utc::now().to_rfc3339()), 2);
+    assert_eq!(open_comment(&d, shown, "n").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_refused_comment_saves_nothing_and_an_edit_keeps_its_items() {
     let d = daemon(&["a"]);
     frame(&d).await;

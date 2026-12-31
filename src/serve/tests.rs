@@ -116,18 +116,38 @@ fn session_event_page_returns_bounded_backward_cursor() {
 }
 
 #[test]
-fn nonce_is_rejected_after_daemon_state_is_recreated() {
-    let mut first = test_daemon();
-    first.store = crate::store::Store::open_in_memory().unwrap();
-    let store = first.store.clone();
+fn a_restart_takes_over_only_a_message_the_session_never_saved() {
+    use crate::admission::{Admission, Receipt};
+    let store = crate::store::Store::open_in_memory().unwrap();
+    let start = || {
+        let mut daemon = test_daemon();
+        daemon.store = store.clone();
+        daemon
+    };
+    let admit = |d: &Daemon, nonce: &str, words: &str, recoverable| {
+        d.admit_request("session", Some(nonce), Some(words), recoverable, None)
+            .unwrap()
+    };
+    let first = start();
+    for nonce in ["saved", "lost"] {
+        assert_eq!(admit(&first, nonce, "a", true), Admission::New);
+        assert_eq!(admit(&first, nonce, "a", true), Admission::Replay);
+        assert_eq!(admit(&first, nonce, "b", true), Admission::Conflict);
+    }
+    assert_eq!(admit(&first, "approval", "", false), Admission::New);
+    let receipt = Receipt {
+        session: "session".into(),
+        nonce: "saved".into(),
+    };
+    store.settle_requests(&[receipt]).unwrap();
 
-    assert!(first.accept_nonce("session", "nonce-1", None));
-    assert!(!first.accept_nonce("session", "nonce-1", None));
-
-    let mut restarted = test_daemon();
-    restarted.store = store;
-    assert!(!restarted.accept_nonce("session", "nonce-1", None));
-    assert!(restarted.accept_nonce("session", "nonce-2", None));
+    let restarted = start();
+    assert_eq!(admit(&restarted, "saved", "a", true), Admission::Replay);
+    assert_eq!(admit(&restarted, "approval", "", false), Admission::Replay);
+    // A refused change must not use up the real retry.
+    assert_eq!(admit(&restarted, "lost", "b", true), Admission::Conflict);
+    assert_eq!(admit(&restarted, "lost", "a", true), Admission::New);
+    assert_eq!(admit(&restarted, "lost", "a", true), Admission::Replay);
 }
 
 // -- Coordination route handlers -----------------------------------------

@@ -305,46 +305,48 @@ impl Daemon {
             .is_some_and(|t| token_matches(t, &self.token))
     }
 
-    /// Claim a client request id, returning false when it is a replay.
-    ///
-    /// Two levels, both in-process or in the store: an in-memory map for the
-    /// current run, and `request_nonces` for anything that outlives it. There
-    /// used to be a third — a session's `.nonces.json` sidecar, read as a
-    /// compatibility fallback from when sessions lived in files. It is gone:
-    /// the files held nothing the store did not, the entries were provably
-    /// older than every stored one, and a missing file read returning `None`
-    /// meant the fallback could rot silently without failing a single test.
-    fn accept_nonce(&self, session_id: &str, nonce: &str, fingerprint: Option<&str>) -> bool {
-        let key = format!("{session_id}:{nonce}");
-        let mut map = self.seen_nonces.lock().unwrap();
-        if map.contains_key(&key) {
-            return false;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0);
-        let Ok(inserted) = self
-            .store
-            .claim_request_nonce(session_id, nonce, now, fingerprint)
-        else {
-            return false;
-        };
-        if !inserted {
-            map.insert(key, std::time::Instant::now());
-            return false;
-        }
-        map.insert(key, std::time::Instant::now());
-        true
+    /// Whether this process claimed the nonce. A claim it did not make, and that is
+    /// still pending, belongs to a message a crash lost.
+    fn claimed_here(&self, session: &str, nonce: Option<&str>) -> bool {
+        nonce.is_some_and(|nonce| {
+            let seen = self.seen_nonces.lock().unwrap();
+            seen.contains_key(&format!("{session}:{nonce}"))
+        })
     }
 
-    fn forget_nonce(&self, session_id: &str, nonce: &str) {
-        self.seen_nonces
-            .lock()
-            .unwrap()
-            .remove(&format!("{session_id}:{nonce}"));
-        if let Err(error) = self.store.release_request_nonce(session_id, nonce) {
-            eprintln!("[nonce] `{session_id}` cannot resend a refused input: {error}");
+    fn admit_request(
+        &self,
+        session: &str,
+        nonce: Option<&str>,
+        fingerprint: Option<&str>,
+        recoverable: bool,
+        items: Option<(&str, &serde_json::Value)>,
+    ) -> Result<crate::admission::Admission, crate::store::StoreError> {
+        let mut seen = self.seen_nonces.lock().unwrap();
+        let key = nonce.map(|nonce| format!("{session}:{nonce}"));
+        let request = crate::admission::Request {
+            session,
+            nonce,
+            fingerprint,
+            ours: key.as_ref().is_some_and(|key| seen.contains_key(key)),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let admission = self
+            .store
+            .admit_request(&request, recoverable, items, now)?;
+        if admission == crate::admission::Admission::New
+            && let Some(key) = key
+        {
+            seen.insert(key, std::time::Instant::now());
+        }
+        Ok(admission)
+    }
+
+    fn release_request(&self, session: &str, nonce: &str) {
+        let mut seen = self.seen_nonces.lock().unwrap();
+        seen.remove(&format!("{session}:{nonce}"));
+        if let Err(error) = self.store.release_request(session, nonce) {
+            eprintln!("[nonce] `{session}` cannot resend a refused input: {error}");
         }
     }
 
@@ -1239,6 +1241,8 @@ impl Daemon {
         }
         let (inner, source) = input.unwrap_source();
         let has_human_direction = source.as_ref().is_some_and(|s| s.human_direction.is_some());
+        // The first turn of a new loop drops the source, and the receipt with it.
+        let has_receipt = source.as_ref().is_some_and(|s| s.receipt.is_some());
         let inner = match inner {
             LoopInput::UserMessage(text) => {
                 LoopInput::UserMessage(self.with_transcripts(text).await)
@@ -1307,6 +1311,7 @@ impl Daemon {
         };
         let initial = if guard.is_some()
             || has_human_direction
+            || has_receipt
             || state.pending_question.is_some()
             || matches!(input.inner(), LoopInput::Answer(_))
         {

@@ -114,7 +114,9 @@ pub(super) fn queue_held(state: &mut HarnessState, item: QueuedInput) {
 
 pub(super) fn take_queued(state: &mut HarnessState, id: &str) -> Option<String> {
     let i = state.queued_inputs.iter().position(|item| item.id == id)?;
-    Some(state.queued_inputs.remove(i).text)
+    let text = state.queued_inputs.remove(i).text;
+    state.unsent.push(text.clone());
+    Some(text)
 }
 
 /// A timed wake shouldn't be turned into an answer or bypass a tool approval,

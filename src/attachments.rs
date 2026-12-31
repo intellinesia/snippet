@@ -211,6 +211,28 @@ pub fn parse(text: &str) -> Vec<Attachment> {
         .collect()
 }
 
+/// The words of a message and the files it names. A client may repeat a send with its
+/// `attachments` already written into the text as markers, and both forms read the same.
+pub(crate) fn words_and_paths(
+    text: &str,
+    attachments: &Value,
+) -> (String, std::collections::BTreeSet<String>) {
+    let mut words = String::new();
+    let mut from = 0;
+    for (start, end) in marker_spans(text) {
+        words.push_str(&text[from..start]);
+        from = end;
+    }
+    words.push_str(&text[from..]);
+    let named = attachments.as_array().into_iter().flatten();
+    let paths = named
+        .filter_map(|file| file["path"].as_str())
+        .map(|path| path.trim().to_string())
+        .chain(parse(text).into_iter().map(|file| file.path))
+        .collect();
+    (words.trim().to_string(), paths)
+}
+
 pub fn resolve(inputs: &[AttachmentInput]) -> Result<Vec<Attachment>, String> {
     if inputs.len() > MAX_PER_MESSAGE {
         return Err(format!("at most {MAX_PER_MESSAGE} attachments per message"));

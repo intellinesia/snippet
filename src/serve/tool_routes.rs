@@ -641,6 +641,7 @@ mod tests {
                 via: "self_review".into(),
                 human_direction: None,
                 request_id: None,
+                receipt: None,
             }),
         );
         let event = d

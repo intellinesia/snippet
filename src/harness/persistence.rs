@@ -160,6 +160,7 @@ impl CodingHarness {
             reflected_events: Some(0),
             why: None,
             transitions: Vec::new(),
+            unsent: Vec::new(),
         };
         if running {
             transition(&mut state, HarnessStatus::Running, None);
@@ -271,6 +272,25 @@ impl CodingHarness {
     pub(super) fn store(&self) -> Option<crate::store::Store> {
         let path = self.context.store_path()?;
         crate::store::Store::open(path).ok()
+    }
+
+    /// Note a client message that is in the state from here on.
+    pub(super) fn note_received(&self, source: Option<&DecisionSource>) {
+        if let Some(receipt) = source.and_then(|source| source.receipt.clone()) {
+            let mut received = self.received.lock().unwrap_or_else(|e| e.into_inner());
+            received.push(receipt);
+        }
+    }
+
+    fn settle_saved(&self, store: &crate::store::Store, id: &str, state: &mut HarnessState) {
+        let mut received = self.received.lock().unwrap_or_else(|e| e.into_inner());
+        if !received.is_empty() {
+            match store.settle_requests(&received) {
+                Ok(()) => received.clear(),
+                Err(error) => self.debug_log(&format!("client claims stay pending: {error}")),
+            }
+        }
+        crate::items::release_unsent(store, id, &std::mem::take(&mut state.unsent));
     }
 
     /// Save the session to the database: scalar state plus the transcript tail.
@@ -445,6 +465,7 @@ impl CodingHarness {
                     .store(state.events.len(), std::sync::atomic::Ordering::Release);
                 state.history_rewritten = false;
                 state.events_rewritten = false;
+                self.settle_saved(&store, &id, state);
                 // Park any work a dead session was doing. Done AFTER the write,
                 // so the parked state never contradicts what the store holds.
                 crate::session::park_failed_session_work(&id, &prev_status, state);

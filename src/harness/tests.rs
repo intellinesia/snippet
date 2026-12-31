@@ -1,5 +1,65 @@
 use super::*;
 
+/// A message counts as received once it is saved, whether it was used, queued or held.
+#[tokio::test]
+async fn a_client_message_is_settled_by_the_save_that_holds_it() {
+    use crate::admission::{Admission, Receipt, Request};
+    let dir = tempfile::tempdir().unwrap();
+    let harness = CodingHarness::new(
+        HarnessConfig {
+            state_path: Some(dir.path().join("state.json")),
+            memory_enabled: false,
+            ..HarnessConfig::default()
+        },
+        ToolRegistry::new(),
+        ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("store.db")),
+    );
+    let store = harness.store().unwrap();
+    let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+    let claim = |nonce: &str| {
+        let request = Request {
+            session: "s1",
+            nonce: Some(nonce),
+            fingerprint: None,
+            ours: false,
+        };
+        store.admit_request(&request, true, None, 1).unwrap()
+    };
+    let queued = |id: &str| {
+        LoopInput::Queue(QueuedInput {
+            id: id.into(),
+            text: id.into(),
+            source: None,
+        })
+    };
+    let receipt = |nonce: &str| Receipt {
+        session: "s1".into(),
+        nonce: nonce.into(),
+    };
+    for (nonce, input) in [
+        ("steer", LoopInput::UserMessage("words".into())),
+        ("queue", queued("q1")),
+    ] {
+        assert_eq!(claim(nonce), Admission::New);
+        let input = input.with_receipt(receipt(nonce));
+        assert_eq!(claim(nonce), Admission::New, "not saved yet");
+        harness.apply_input(&mut state, input);
+        harness.persist_state(&mut state).await.unwrap();
+        assert_eq!(claim(nonce), Admission::Replay);
+    }
+    assert!(state.queued_inputs[0].source.is_none());
+
+    assert_eq!(claim("held"), Admission::New);
+    let held = crate::drain::HeldInput::of(&queued("q2").with_receipt(receipt("held")));
+    assert!(held.source.is_none());
+    store
+        .enqueue_drain_start("s1", &held, "2026-12-31T00:00:00Z")
+        .unwrap();
+    assert_eq!(claim("held"), Admission::Replay);
+}
+
 #[tokio::test]
 async fn resume_disarms_the_old_approval_without_dequeueing_a_self_wake() {
     let dir = tempfile::tempdir().unwrap();
@@ -189,6 +249,7 @@ mod assistant_dedup_tests {
             status: HarnessStatus::Idle,
             why: None,
             transitions: Vec::new(),
+            unsent: Vec::new(),
             created_at: "t".into(),
             updated_at: "t".into(),
             workspace: "/tmp".into(),

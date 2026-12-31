@@ -859,6 +859,7 @@ impl CodingHarness {
     /// drain and the buffered-input drain.
     pub(super) fn apply_input(&self, state: &mut HarnessState, input: LoopInput) -> bool {
         let (input, source) = input.unwrap_source();
+        self.note_received(source.as_ref());
         match input {
             LoopInput::Notice(event) => {
                 self.record_notice(state, event);
@@ -926,7 +927,7 @@ impl CodingHarness {
                 false
             }
             LoopInput::DropQueued => {
-                state.queued_inputs.clear();
+                state.drop_queued();
                 false
             }
             LoopInput::SetTitle(title) => {
@@ -1821,6 +1822,7 @@ mod d1_decision_record_harness_tests {
                     via: "agent".into(),
                     human_direction: None,
                     request_id: None,
+                    receipt: None,
                 }),
             )
             .await;
@@ -1904,6 +1906,7 @@ mod d1_decision_record_harness_tests {
                 via: "app".into(),
                 human_direction: None,
                 request_id: id.map(str::to_string),
+                receipt: None,
             };
             harness.answers_pending_approval(state, Some(&source))
         };

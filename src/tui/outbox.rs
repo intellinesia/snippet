@@ -417,6 +417,7 @@ impl App {
             Some("too_many_items") => "a message can carry up to 8 files",
             Some("source_unavailable") => "a file is no longer stored. Attach it again",
             Some("missing_item") => "the text has a link starting with meta:. Take it out first",
+            Some(_) if message.files.is_empty() => "it could not be saved. Try again",
             Some(_) => "the files could not be saved. Try again",
             None => frame["error"].as_str().unwrap_or("the session refused it"),
         };

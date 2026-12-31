@@ -1927,6 +1927,7 @@ mod tests {
         let held = crate::drain::HeldInput {
             input: LoopInput::UserMessage("resume me once".into()),
             source: None,
+            receipt: None,
         };
         let now = chrono::Utc::now().to_rfc3339();
         let drain_id = daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();
@@ -2001,6 +2002,7 @@ mod tests {
         let held = crate::drain::HeldInput {
             input: LoopInput::UserMessage("do not replay corruptly".into()),
             source: None,
+            receipt: None,
         };
         let now = chrono::Utc::now().to_rfc3339();
         let first = daemon.store.enqueue_drain_start(&id, &held, &now).unwrap();

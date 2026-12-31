@@ -155,6 +155,10 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              accepted_at INTEGER NOT NULL,
              -- What a send with items held, so a changed retry is refused.
              fingerprint TEXT,
+             -- 1 until the session has saved the message, so a crash cannot make its
+             -- retry look like a repeat. `message_id` is its items until then.
+             pending INTEGER NOT NULL DEFAULT 0,
+             message_id TEXT,
              PRIMARY KEY (session_id, nonce)
          );
 
@@ -1549,23 +1553,6 @@ impl Store {
         })
     }
 
-    /// Atomically claim a client request id. `false` means it was already
-    /// accepted, so a reconnect must not deliver the same input again.
-    pub fn claim_request_nonce(
-        &self,
-        session_id: &str,
-        nonce: &str,
-        accepted_at: i64,
-        fingerprint: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let inserted = claim_nonce(&tx, session_id, nonce, accepted_at, fingerprint)?;
-            tx.commit()?;
-            Ok(inserted)
-        })
-    }
-
     /// The fingerprint an accepted request was stored with; the outer `None` is a new request.
     pub fn request_nonce(
         &self,
@@ -1579,17 +1566,6 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-        })
-    }
-
-    /// Give back a claimed nonce whose request was not accepted, so a resend works.
-    pub fn release_request_nonce(&self, session_id: &str, nonce: &str) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "DELETE FROM request_nonces WHERE session_id = ?1 AND nonce = ?2",
-                params![session_id, nonce],
-            )?;
-            Ok(())
         })
     }
 
@@ -1869,7 +1845,7 @@ pub(crate) fn stamp_millis(at: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
-fn claim_nonce(
+pub(crate) fn claim_nonce(
     conn: &rusqlite::Connection,
     session_id: &str,
     nonce: &str,
@@ -2020,13 +1996,19 @@ mod tests {
     #[test]
     fn request_nonces_are_idempotent_and_bounded() {
         let db = db();
-        assert!(db.claim_request_nonce("s1", "first", 1, None).unwrap());
-        assert!(!db.claim_request_nonce("s1", "first", 2, None).unwrap());
+        let claim = |nonce: &str, at| {
+            let request = crate::admission::Request {
+                session: "s1",
+                nonce: Some(nonce),
+                fingerprint: None,
+                ours: false,
+            };
+            db.admit_request(&request, false, None, at).unwrap() == crate::admission::Admission::New
+        };
+        assert!(claim("first", 1));
+        assert!(!claim("first", 2));
         for i in 0..513 {
-            assert!(
-                db.claim_request_nonce("s1", &format!("nonce-{i}"), i + 3, None)
-                    .unwrap()
-            );
+            assert!(claim(&format!("nonce-{i}"), i + 3));
         }
         let count: i64 = db
             .with_connection(|connection| {
@@ -2038,7 +2020,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 512);
-        assert!(db.claim_request_nonce("s1", "first", 600, None).unwrap());
+        assert!(claim("first", 600));
     }
 
     #[test]
