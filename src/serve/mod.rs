@@ -1905,6 +1905,8 @@ fn item_error(refusal: crate::items::Refusal) -> Response {
 
 const ITEMS_UNSUPPORTED: &str = "Notes, files and Snippet items can't be sent here yet. Nothing was sent.";
 
+const APP_OUTDATED: &str = "Update the Snippet app to send files. Nothing was sent.";
+
 /// Places that cannot keep items refuse them, since ignoring the field would lose a file silently.
 fn refuse_items(meta: &serde_json::Value) -> Result<(), Response> {
     if has_items(meta) {
@@ -1935,8 +1937,14 @@ fn idempotency_conflict() -> Response {
 fn check_items(
     body: &str,
     meta: &mut [crate::items::Input],
+    old_files: &serde_json::Value,
     reaction: bool,
 ) -> Result<(), Response> {
+    // Ignoring them would lose the files silently.
+    if has_items(old_files) {
+        // The app shows `error` as it stands, so it is words and not a code.
+        return Err(api_error(StatusCode::BAD_REQUEST, APP_OUTDATED));
+    }
     if !meta.is_empty() && reaction {
         return Err(item_error(crate::items::Refusal::new(
             "invalid_meta",

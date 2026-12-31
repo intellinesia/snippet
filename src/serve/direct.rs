@@ -3200,6 +3200,9 @@ pub(super) struct DirectSendReq {
     remove: bool,
     #[serde(default)]
     kind: Option<String>,
+    /// Files the way older apps send them. Only refused, never read.
+    #[serde(default, skip_serializing)]
+    attachments: serde_json::Value,
     #[serde(default)]
     meta: Vec<crate::items::Input>,
 }
@@ -3213,7 +3216,9 @@ pub(super) async fn direct_send_message(
     Json(mut req): Json<DirectSendReq>,
 ) -> Response {
     let reaction = req.reaction.is_some();
-    if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
+    if let Err(refused) =
+        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
+    {
         return refused;
     }
     let from = (req.from_kind.trim(), req.from_id.trim());
@@ -4132,6 +4137,7 @@ mod tests {
             super::direct_send_message(
                 State(daemon.clone()),
                 Json(super::DirectSendReq {
+                    attachments: Default::default(),
                     from_kind: "human".into(),
                     from_id: human.1.into(),
                     to_kind: "agent".into(),
@@ -4207,6 +4213,7 @@ mod tests {
         let bad_plain = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),
@@ -4227,6 +4234,7 @@ mod tests {
         let bad_react = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),
@@ -4247,6 +4255,7 @@ mod tests {
         let ok_react = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),

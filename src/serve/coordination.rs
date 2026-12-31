@@ -337,6 +337,9 @@ pub struct CoordinationMessageReq {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
+    /// Files the way older apps send them. Only refused, never read.
+    #[serde(default, skip_serializing)]
+    pub attachments: serde_json::Value,
     #[serde(default)]
     pub meta: Vec<crate::items::Input>,
 }
@@ -872,7 +875,7 @@ pub(super) async fn post_message(
     Path(thread_id): Path<String>,
     Json(mut req): Json<CoordinationMessageReq>,
 ) -> Response {
-    if let Err(refused) = super::check_items(&req.body, &mut req.meta, false) {
+    if let Err(refused) = super::check_items(&req.body, &mut req.meta, &req.attachments, false) {
         return refused;
     }
     let key = req

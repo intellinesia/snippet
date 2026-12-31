@@ -199,6 +199,41 @@ async fn attached_files_reach_every_chat_in_order_with_their_names_and_kinds() {
     }
 }
 
+#[tokio::test]
+async fn files_from_an_app_that_was_not_updated_are_refused_everywhere() {
+    let d = daemon(&["a"]);
+    let group = d
+        .store
+        .create_group("build", ("human", "human"), &["a".into()], None, NOW)
+        .unwrap()
+        .id;
+    let thread = crate::coordination::direct_thread_id(("human", "local"), ("agent", "a"));
+    let (_, path) = upload(&d, "old.txt", b"old").await;
+    let mut direct = dm("old", "look", json!([]));
+    direct["attachments"] = json!([{"path": path}]);
+    let post = json!({"body": "look", "attachments": [{"path": path}]});
+    for (uri, thread, request) in [
+        ("/coordination/direct/messages".into(), &thread, direct),
+        (format!("/groups/{group}/post"), &group, post.clone()),
+        (
+            "/coordination/threads/t/messages".into(),
+            &"t".to_string(),
+            post,
+        ),
+    ] {
+        let (status, refused) = call(&d, "POST", &uri, request.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(refused["error"], APP_OUTDATED);
+        assert!(d.store.events_for_thread(thread, 0, 10).unwrap().is_empty());
+
+        // Older apps send an empty list with plain words.
+        let mut words = request;
+        words["attachments"] = json!([]);
+        let (status, sent) = call(&d, "POST", &uri, words).await;
+        assert!(status.is_success(), "{uri}: {sent}");
+    }
+}
+
 // Chats with an agent transcribe audio, so a task thread stands in for them.
 #[tokio::test]
 async fn a_recorded_voice_note_is_told_apart_from_a_picked_recording() {

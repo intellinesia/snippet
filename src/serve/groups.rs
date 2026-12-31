@@ -73,6 +73,9 @@ struct GroupPostReq {
     remove: bool,
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// Files the way older apps send them. Only refused, never read.
+    #[serde(default)]
+    attachments: serde_json::Value,
     #[serde(default)]
     meta: Vec<crate::items::Input>,
 }
@@ -396,7 +399,9 @@ async fn post_group(
     Json(mut req): Json<GroupPostReq>,
 ) -> Response {
     let reaction = req.reaction.is_some();
-    if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
+    if let Err(refused) =
+        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
+    {
         return refused;
     }
     let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {

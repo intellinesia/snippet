@@ -735,6 +735,9 @@ async fn handle_ws(
                     };
                     let mut input = match &items {
                         Some((_, text)) => with_text(input, text),
+                        None if super::has_items(&field_of(&parsed_val, "attachments")) => {
+                            without_old_files(input)
+                        }
                         None => input,
                     };
                     // Attribution is the daemon's to give, never the client's to claim.
@@ -1443,6 +1446,10 @@ mod tests {
         let first = message("n1", "look at [it](meta:how)", &note);
         let mut unsupported = message("n3", "yes", &note);
         unsupported["kind"] = "answer".into();
+        let old_files = serde_json::json!({
+            "kind": "user_message", "value": "look", "nonce": "n4",
+            "attachments": [{"path": "/tmp/x"}],
+        });
         let mut lost = first.clone();
         lost.as_object_mut().unwrap().remove("meta");
         let frames = [
@@ -1451,6 +1458,7 @@ mod tests {
             message("n1", "other words", &note),
             lost,
             unsupported,
+            old_files,
             message("n5", "", &note),
             serde_json::json!({
                 "kind": "queue", "value": {"id": "q1", "text": "later"}, "nonce": "n2", "meta": note,
@@ -1496,6 +1504,11 @@ mod tests {
         let LoopInput::UserMessage(text) = sent.inner() else {
             panic!("not a message: {sent:?}");
         };
+        let old = next().await;
+        let LoopInput::UserMessage(old) = old.inner() else {
+            panic!("not a message: {old:?}");
+        };
+        assert_eq!(*old, format!("look\n\n{OLD_FILES_NOTICE}"));
         let queued = next().await;
         let LoopInput::Queue(item) = queued.inner() else {
             panic!("the retries reached the session: {queued:?}");
@@ -1793,6 +1806,25 @@ struct KeptItems {
     text: String,
     fingerprint: String,
 }
+
+fn field_of(frame: &Option<serde_json::Value>, key: &str) -> serde_json::Value {
+    frame.as_ref().map(|v| v[key].clone()).unwrap_or_default()
+}
+
+/// Files the way older apps send them. A session in those apps shows no
+/// refusal, so the words go through and say what is missing.
+fn without_old_files(mut input: LoopInput) -> LoopInput {
+    if let LoopInput::UserMessage(text)
+    | LoopInput::Queue(crate::harness::QueuedInput { text, .. }) = &mut input
+    {
+        *text = format!("{}\n\n{OLD_FILES_NOTICE}", text.trim())
+            .trim()
+            .to_string();
+    }
+    input
+}
+
+const OLD_FILES_NOTICE: &str = "[Files not delivered. Update the Snippet app and send them again.]";
 
 fn changed_retry() -> crate::items::Refusal {
     crate::items::Refusal::new(
