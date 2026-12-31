@@ -1898,6 +1898,23 @@ fn item_error(refusal: crate::items::Refusal) -> Response {
     (status, Json(refusal)).into_response()
 }
 
+const ITEMS_UNSUPPORTED: &str = "Notes, files and Snippet items can't be sent here yet. Nothing was sent.";
+
+/// Places that cannot keep items refuse them, since ignoring the field would lose a file silently.
+fn refuse_items(meta: &serde_json::Value) -> Result<(), Response> {
+    if has_items(meta) {
+        return Err(item_error(crate::items::Refusal::new(
+            "items_unsupported",
+            ITEMS_UNSUPPORTED,
+        )));
+    }
+    Ok(())
+}
+
+fn has_items(meta: &serde_json::Value) -> bool {
+    !meta.is_null() && meta.as_array().is_none_or(|items| !items.is_empty())
+}
+
 fn idempotency_conflict() -> Response {
     (
         StatusCode::CONFLICT,

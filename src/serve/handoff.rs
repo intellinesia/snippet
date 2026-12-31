@@ -66,6 +66,8 @@ pub(crate) struct HandoffReq {
     to_agent: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    meta: serde_json::Value,
 }
 
 /// POST /session/handoff {session, to_agent, note?} -> {session, from, to, pending}
@@ -73,6 +75,9 @@ pub(crate) async fn handoff_route(
     State(d): State<Shared>,
     Json(req): Json<HandoffReq>,
 ) -> Response {
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     match hand_off_session(&d, &req.session, &req.to_agent, &req.note, "human").await {
         Ok(out) => Json(out).into_response(),
         Err(err) => err.into_response(),

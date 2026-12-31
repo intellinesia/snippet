@@ -415,6 +415,8 @@ struct CreatePinReq {
     dy: f32,
     text: String,
     #[serde(default)]
+    meta: serde_json::Value,
+    #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
     canvas_id: Option<String>,
@@ -448,6 +450,9 @@ async fn create_pin(
     Query(iq): Query<IdQuery>,
     Json(req): Json<CreatePinReq>,
 ) -> Response {
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
     let author = req.author.unwrap_or_else(|| Author::user("user"));
     let new = NewPin {
@@ -474,6 +479,8 @@ struct PatchPinReq {
     reply: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    meta: serde_json::Value,
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
@@ -503,6 +510,9 @@ async fn patch_pin_by_id(
 }
 
 async fn patch_pin_inner(d: Shared, id: String, req: PatchPinReq, iq: IdQuery) -> Response {
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
     let author = req.author.unwrap_or_else(|| Author::user("user"));
     run_pin_op(&d, cid, StatusCode::OK, move |s| {
@@ -514,6 +524,8 @@ async fn patch_pin_inner(d: Shared, id: String, req: PatchPinReq, iq: IdQuery) -
 #[derive(Deserialize)]
 struct ReplyReq {
     text: String,
+    #[serde(default)]
+    meta: serde_json::Value,
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
@@ -528,6 +540,9 @@ async fn post_pin_reply(
     Query(iq): Query<IdQuery>,
     Json(req): Json<ReplyReq>,
 ) -> Response {
+    if let Err(refused) = super::refuse_items(&req.meta) {
+        return refused;
+    }
     let cid = resolve_body_canvas_id(&d, req.canvas_id.as_deref(), req.workspace.as_deref(), &iq);
     let author = req.author.unwrap_or_else(|| Author::user("user"));
     run_pin_op(&d, cid, StatusCode::CREATED, move |s| {

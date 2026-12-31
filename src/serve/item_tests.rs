@@ -267,6 +267,27 @@ async fn words_with_a_hidden_note_send_and_the_note_opens() {
 }
 
 #[tokio::test]
+async fn places_that_cannot_keep_items_refuse_them() {
+    let d = daemon(&["a"]);
+    let meta = json!([{"id": "n", "md": "note"}]);
+    let pin = json!({"frame_id": "f", "dx": 0.0, "dy": 0.0, "text": "x"});
+    for (method, uri, mut request) in [
+        ("POST", "/session/handoff", json!({"session": "s", "to_agent": "a"})),
+        ("POST", "/canvas/pins", pin),
+        ("PATCH", "/canvas/pins", json!({"id": "p", "reply": "x"})),
+        ("POST", "/canvas/pins/p/replies", json!({"text": "x"})),
+    ] {
+        request["meta"] = json!([]);
+        let (_, body) = call(&d, method, uri, request.clone()).await;
+        assert_ne!(body["error"], "items_unsupported", "{uri}");
+        request["meta"] = meta.clone();
+        let (status, body) = call(&d, method, uri, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"], "items_unsupported", "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn eight_attached_items_are_accepted_and_nine_are_refused() {
     let d = daemon(&["a"]);
     let (reference, _) = upload(&d, "same.txt", b"same").await;

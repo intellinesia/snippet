@@ -667,6 +667,15 @@ async fn handle_ws(
                         let _ = history_request_tx.send((before, limit));
                         continue;
                     }
+                    if super::has_items(&val["meta"]) {
+                        let _ = refused_tx.send(serde_json::json!({
+                            "wire": "refused",
+                            "input": val["kind"],
+                            "nonce": val["nonce"],
+                            "error": super::ITEMS_UNSUPPORTED,
+                        }));
+                        continue;
+                    }
                     if let Some(nonce) = val.get("nonce").and_then(|n| n.as_str())
                         && let Some(kind) = val.get("kind").and_then(|k| k.as_str())
                     {
@@ -1359,6 +1368,57 @@ mod tests {
         }
         server.abort();
         frames
+    }
+
+    #[tokio::test]
+    async fn a_session_message_with_items_is_refused_and_never_delivered() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let daemon = Arc::new(crate::serve::tests::test_daemon());
+        let dir = tempfile::tempdir().unwrap();
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.sessions.lock().await.insert(
+            "s1".into(),
+            LiveSession {
+                input_tx,
+                join: tokio::spawn(std::future::pending()),
+                state_path: dir.path().join("missing.json"),
+                profile: None,
+                stream: Default::default(),
+                parking: Default::default(),
+                terms: crate::term::SessionTerms::new(std::env::temp_dir()),
+            },
+        );
+        let app = Router::new()
+            .route("/attach", get(attach_ws))
+            .with_state(daemon);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/attach?session=s1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let frame = serde_json::json!({
+            "kind": "user_message", "value": "look", "nonce": "n1",
+            "meta": [{"id": "how", "md": "note"}],
+        });
+        ws.send(WsMessage::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let WsMessage::Text(text) = ws.next().await.unwrap().unwrap() {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["wire"] == "refused" {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(refused["nonce"], "n1");
+        assert_eq!(refused["error"], crate::serve::ITEMS_UNSUPPORTED);
+        assert!(input_rx.try_recv().is_err());
     }
 
     #[tokio::test]
