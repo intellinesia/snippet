@@ -19,6 +19,9 @@ static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PendingHandoff {
+    /// Names this request through replacement, timeout and switch.
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) to_agent: String,
     pub(crate) note: String,
     pub(crate) by: String,
@@ -31,6 +34,7 @@ pub(crate) struct PendingHandoff {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct HandoffOutcome {
+    pub(crate) id: String,
     pub(crate) session: String,
     pub(crate) from: String,
     pub(crate) to: String,
@@ -42,12 +46,24 @@ pub(crate) enum HandoffError {
     NotFound(String),
     BadRequest(String),
     Internal(String),
+    Items(crate::items::Refusal),
+    /// The request id already belongs to a different hand-off.
+    Conflict,
+}
+
+/// What a hand-off request carries beside its note.
+#[derive(Default)]
+pub(crate) struct HandoffExtras {
+    pub(crate) items: Vec<crate::items::Input>,
+    pub(crate) key: Option<String>,
 }
 
 impl HandoffError {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::NotFound(m) | Self::BadRequest(m) | Self::Internal(m) => m,
+            Self::Items(refusal) => &refusal.message,
+            Self::Conflict => "this idempotency key already belongs to a different hand-off",
         }
     }
 
@@ -56,6 +72,8 @@ impl HandoffError {
             Self::NotFound(m) => api_error(StatusCode::NOT_FOUND, m),
             Self::BadRequest(m) => api_error(StatusCode::BAD_REQUEST, m),
             Self::Internal(m) => api_error(StatusCode::INTERNAL_SERVER_ERROR, m),
+            Self::Items(refusal) => super::item_error(refusal),
+            Self::Conflict => super::idempotency_conflict(),
         }
     }
 }
@@ -67,21 +85,107 @@ pub(crate) struct HandoffReq {
     #[serde(default)]
     note: String,
     #[serde(default)]
-    meta: serde_json::Value,
+    meta: Vec<crate::items::Input>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
-/// POST /session/handoff {session, to_agent, note?} -> {session, from, to, pending}
+/// POST /session/handoff {session, to_agent, note?, meta?, idempotency_key?}
+/// -> {id, session, from, to, pending}
 pub(crate) async fn handoff_route(
     State(d): State<Shared>,
     Json(req): Json<HandoffReq>,
 ) -> Response {
-    if let Err(refused) = super::refuse_items(&req.meta) {
-        return refused;
-    }
-    match hand_off_session(&d, &req.session, &req.to_agent, &req.note, "human").await {
+    let extras = HandoffExtras {
+        items: req.meta,
+        key: req.idempotency_key,
+    };
+    match hand_off_session(&d, &req.session, &req.to_agent, &req.note, "human", extras).await {
         Ok(out) => Json(out).into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+fn durable_id(session: &str) -> String {
+    crate::session::state_path_for_id(session)
+        .map(|p| crate::session::session_id_for_state_path(&p))
+        .unwrap_or_else(|| crate::conversations::canonical_session_id(session))
+}
+
+/// The answer an accepted request already got, or `None` for a new one.
+fn earlier_request(
+    store: &Store,
+    session: &str,
+    to_agent: &str,
+    id: &str,
+    claim: &(String, String),
+) -> Result<Option<HandoffOutcome>, HandoffError> {
+    let internal = |e: crate::store::StoreError| HandoffError::Internal(e.to_string());
+    match store.request_nonce(session, &claim.0).map_err(internal)? {
+        None => return Ok(None),
+        Some(stored) if stored.as_deref() != Some(&claim.1) => return Err(HandoffError::Conflict),
+        Some(_) => {}
+    }
+    let row = store
+        .get_session_row(session)
+        .map_err(internal)?
+        .ok_or_else(|| HandoffError::NotFound(format!("unknown session `{session}`")))?;
+    let from = store
+        .load_conversation_events(session)
+        .map_err(internal)?
+        .into_iter()
+        .find_map(|event| match event {
+            HarnessEvent::SessionHandoff {
+                id: found, from, ..
+            } if found == id => Some(from),
+            _ => None,
+        })
+        .unwrap_or_else(|| crate::session::owner_agent_id_for(&row.id, row.agent_id.as_deref()));
+    let pending = row
+        .pending_handoff
+        .and_then(|raw| serde_json::from_str::<PendingHandoff>(&raw).ok())
+        .is_some_and(|pending| pending.id == id);
+    Ok(Some(HandoffOutcome {
+        id: id.to_string(),
+        session: row.id,
+        from,
+        to: to_agent.trim().to_string(),
+        pending,
+    }))
+}
+
+/// Pin the items for the session, checking that the new owner can open them too.
+fn pin_items(
+    store: &Store,
+    session: &str,
+    to: &str,
+    note: &str,
+    mut items: Vec<crate::items::Input>,
+) -> Result<Option<serde_json::Value>, HandoffError> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    crate::items::normalize(note, &mut items).map_err(HandoffError::Items)?;
+    if let Some(item) = items.iter().find(|item| item.voice_note) {
+        return Err(HandoffError::Items(
+            crate::items::Refusal::new(
+                "invalid_voice_note",
+                "a hand-off cannot carry a voice note; write the note instead",
+            )
+            .item(&item.id),
+        ));
+    }
+    let audience = [
+        (
+            "human".to_string(),
+            crate::coordination::LOCAL_HUMAN_ID.to_string(),
+        ),
+        ("session".to_string(), session.to_string()),
+    ];
+    let (_, meta) =
+        crate::items::prepare(store, &audience, note, &items).map_err(HandoffError::Items)?;
+    crate::items::check_new_owner(store, &meta, session, to).map_err(HandoffError::Items)?;
+    Ok(Some(meta))
 }
 
 pub(crate) fn validate_handoff_request(
@@ -91,9 +195,7 @@ pub(crate) fn validate_handoff_request(
     note: &str,
     agent_hint: Option<&str>,
 ) -> Result<(SessionRow, String, String), HandoffError> {
-    let id = crate::session::state_path_for_id(session)
-        .map(|p| crate::session::session_id_for_state_path(&p))
-        .unwrap_or_else(|| crate::conversations::canonical_session_id(session));
+    let id = durable_id(session);
     if crate::lead::is_session_id(&id)
         || is_agent_desk(&id)
         || crate::session::is_lane_session_id(&id)
@@ -170,10 +272,34 @@ pub(crate) fn queue_pending_handoff_in_store(
     by: &str,
     agent_hint: Option<&str>,
     needs_brief: bool,
+    extras: HandoffExtras,
 ) -> Result<HandoffOutcome, HandoffError> {
-    let (row, from, to) = validate_handoff_request(store, session, to_agent, note, agent_hint)?;
+    let note = note.trim();
+    let session = durable_id(session);
+    let claim = extras.key.map(|key| {
+        use sha2::Digest;
+        let content = serde_json::json!([to_agent.trim(), note, by, extras.items]).to_string();
+        let fingerprint = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
+        (format!("handoff:{key}"), fingerprint)
+    });
+    let id = match &claim {
+        Some((nonce, _)) => {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(format!("{session}\n{nonce}").as_bytes());
+            format!("ho-{}", &format!("{digest:x}")[..32])
+        }
+        None => format!("ho-{}", uuid::Uuid::new_v4().simple()),
+    };
+    if let Some(claim) = &claim
+        && let Some(earlier) = earlier_request(store, &session, to_agent, &id, claim)?
+    {
+        return Ok(earlier);
+    }
+    let (row, from, to) = validate_handoff_request(store, &session, to_agent, note, agent_hint)?;
+    let meta = pin_items(store, &row.id, &to, note, extras.items)?;
     let at = crate::session::now_unix_secs();
     let pending = PendingHandoff {
+        id: id.clone(),
         to_agent: to.clone(),
         note: note.to_string(),
         by: by.to_string(),
@@ -183,11 +309,8 @@ pub(crate) fn queue_pending_handoff_in_store(
     };
     let encoded =
         serde_json::to_string(&pending).map_err(|e| HandoffError::Internal(e.to_string()))?;
-    store
-        .set_pending_handoff(&row.id, Some(&encoded))
-        .map_err(|e| HandoffError::Internal(e.to_string()))?;
     let event = HarnessEvent::SessionHandoff {
-        id: String::new(),
+        id: id.clone(),
         from: from.clone(),
         to: to.clone(),
         note: note.to_string(),
@@ -195,12 +318,26 @@ pub(crate) fn queue_pending_handoff_in_store(
         at,
         pending: true,
     };
-    let now_rfc = chrono::Utc::now().to_rfc3339();
-    store
-        .append_conversation_events(&row.id, &[event], &now_rfc)
+    let queued = store
+        .queue_handoff(
+            &row.id,
+            &encoded,
+            &event,
+            claim
+                .as_ref()
+                .map(|(key, print)| (key.as_str(), print.as_str())),
+            meta.as_ref().map(|meta| (id.as_str(), meta)),
+        )
         .map_err(|e| HandoffError::Internal(e.to_string()))?;
+    if !queued
+        && let Some(claim) = &claim
+        && let Some(earlier) = earlier_request(store, &row.id, to_agent, &id, claim)?
+    {
+        return Ok(earlier);
+    }
     emit_handoff_device_event(&row.id, &row.status, &from, &to, true);
     Ok(HandoffOutcome {
+        id,
         session: row.id,
         from,
         to,
@@ -214,9 +351,12 @@ pub(crate) fn queue_pending_handoff_from_tool(
     agent_hint: Option<&str>,
     to_agent: &str,
     note: &str,
+    extras: HandoffExtras,
 ) -> Result<HandoffOutcome, HandoffError> {
     let (row, from, _) = validate_handoff_request(store, session, to_agent, note, agent_hint)?;
-    queue_pending_handoff_in_store(store, &row.id, to_agent, note, &from, agent_hint, false)
+    queue_pending_handoff_in_store(
+        store, &row.id, to_agent, note, &from, agent_hint, false, extras,
+    )
 }
 
 fn session_busy(row: &SessionRow) -> bool {
@@ -238,12 +378,28 @@ pub(crate) async fn hand_off_session(
     to_agent: &str,
     note: &str,
     by: &str,
+    extras: HandoffExtras,
 ) -> Result<HandoffOutcome, HandoffError> {
-    let out = queue_pending_handoff_in_store(&d.store, session, to_agent, note, by, None, true)?;
+    let (store, target, to, note, sender) = (
+        d.store.clone(),
+        session.to_string(),
+        to_agent.to_string(),
+        note.to_string(),
+        by.to_string(),
+    );
+    // Uploads reach 1 GB, so copying and hashing stays off the async workers.
+    let out = tokio::task::spawn_blocking(move || {
+        queue_pending_handoff_in_store(&store, &target, &to, &note, &sender, None, true, extras)
+    })
+    .await
+    .map_err(|e| HandoffError::Internal(e.to_string()))??;
     apply_pending_handoff(d, &out.session, None).await;
     let row = d.store.get_session_row(&out.session).ok().flatten();
     Ok(HandoffOutcome {
-        pending: row.is_some_and(|r| r.pending_handoff.is_some()),
+        pending: row
+            .and_then(|r| r.pending_handoff)
+            .and_then(|raw| serde_json::from_str::<PendingHandoff>(&raw).ok())
+            .is_some_and(|pending| pending.id == out.id),
         ..out
     })
 }
@@ -270,6 +426,7 @@ pub(crate) fn handoff_envelope(
     by: &str,
     brief: &Brief<'_>,
     request_note: &str,
+    items: Option<&str>,
 ) -> String {
     let instructions = match brief {
         Brief::Written(_) => format!(
@@ -289,16 +446,29 @@ pub(crate) fn handoff_envelope(
         .attr("by", by_label(by))
         .child_opt("handoff_brief", brief_text)
         .child("request_note", request_note.trim())
+        .child_opt("items", items)
         .child("note", instructions)
         .render()
 }
 
-fn brief_request_envelope(to: &str, by: &str, request_note: &str) -> String {
+pub(crate) fn listed_items(
+    store: &Store,
+    session: &str,
+    id: &str,
+    by: &str,
+    note: &str,
+) -> Option<String> {
+    let meta = crate::items::meta_in(store, session, id)?;
+    crate::items::list(id, by == "human", note, &meta)
+}
+
+fn brief_request_envelope(to: &str, by: &str, request_note: &str, items: Option<&str>) -> String {
     let who = by_label(by);
     crate::envelope::Envelope::new("handoff_brief_request")
         .attr("to", to)
         .attr("by", who)
         .child("request_note", request_note.trim())
+        .child_opt("items", items)
         .child(
             "note",
             format!(
@@ -362,16 +532,17 @@ async fn request_brief(d: &Shared, session: &str, to: &str, mut pending: Pending
     {
         return;
     }
-    let text = brief_request_envelope(to, &pending.by, &pending.note);
+    let items = listed_items(&d.store, session, &pending.id, &pending.by, &pending.note);
+    let text = brief_request_envelope(to, &pending.by, &pending.note, items.as_deref());
     // On failure the timeout below still switches the session, without a brief.
     d.deliver_or_log(session, crate::harness::LoopInput::UserMessage(text))
         .await;
     let d = d.clone();
     let session = session.to_string();
-    let at = pending.at;
+    let id = pending.id;
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(BRIEF_TIMEOUT_SECS)).await;
-        apply_pending_handoff(&d, &session, Some(at)).await;
+        apply_pending_handoff(&d, &session, Some(id)).await;
     });
 }
 
@@ -382,8 +553,9 @@ pub(crate) async fn apply_handoff_now(
     to_agent: &str,
     brief: &Brief<'_>,
     request_note: &str,
-    by: &str,
+    pending: &PendingHandoff,
 ) -> Result<HandoffOutcome, HandoffError> {
+    let by = pending.by.as_str();
     let _ = d.store.set_pending_handoff(session, None);
     let note = match brief {
         Brief::Written(text) if !request_note.trim().is_empty() => {
@@ -413,7 +585,7 @@ pub(crate) async fn apply_handoff_now(
     let profile = d.resume_profile(session, &sp);
     let at = crate::session::now_unix_secs();
     let event = HarnessEvent::SessionHandoff {
-        id: String::new(),
+        id: pending.id.clone(),
         from: from.to_string(),
         to: to_agent.to_string(),
         note: note.to_string(),
@@ -421,7 +593,8 @@ pub(crate) async fn apply_handoff_now(
         at,
         pending: false,
     };
-    let envelope = handoff_envelope(from, by, brief, request_note);
+    let items = listed_items(&d.store, session, &pending.id, by, &pending.note);
+    let envelope = handoff_envelope(from, by, brief, request_note, items.as_deref());
     d.restart_session_with_profile(
         session,
         profile.as_deref(),
@@ -440,6 +613,7 @@ pub(crate) async fn apply_handoff_now(
         .unwrap_or_else(|| "idle".to_string());
     emit_handoff_device_event(session, &status, from, to_agent, false);
     Ok(HandoffOutcome {
+        id: pending.id.clone(),
         session: session.to_string(),
         from: from.to_string(),
         to: to_agent.to_string(),
@@ -450,12 +624,12 @@ pub(crate) async fn apply_handoff_now(
 pub(crate) fn apply_pending_handoff<'a>(
     d: &'a Shared,
     session: &'a str,
-    force_at: Option<i64>,
+    force: Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(apply_pending_handoff_inner(d, session, force_at))
+    Box::pin(apply_pending_handoff_inner(d, session, force))
 }
 
-async fn apply_pending_handoff_inner(d: &Shared, session: &str, force_at: Option<i64>) {
+async fn apply_pending_handoff_inner(d: &Shared, session: &str, force: Option<String>) {
     let _guard = APPLY_LOCK.lock().await;
     // The pending row is the queue; `sweep_pending` finds it again.
     let Some(_pass) = d.queue_pass().await else {
@@ -493,7 +667,7 @@ async fn apply_pending_handoff_inner(d: &Shared, session: &str, force_at: Option
             }
             Some(start) => {
                 let (asked, text) = read_brief(&d.store, &row.id, start);
-                if !asked && force_at != Some(pending.at) {
+                if !asked && force.as_ref() != Some(&pending.id) {
                     return;
                 }
                 written = text;
@@ -505,7 +679,7 @@ async fn apply_pending_handoff_inner(d: &Shared, session: &str, force_at: Option
         }
     };
     if let Err(err) =
-        apply_handoff_now(d, &row.id, &from, &to, &brief, request_note, &pending.by).await
+        apply_handoff_now(d, &row.id, &from, &to, &brief, request_note, &pending).await
     {
         eprintln!(
             "[handoff] could not apply pending hand-off on `{}`: {}",
@@ -523,11 +697,11 @@ pub(super) async fn sweep_pending(d: &Shared) {
     };
     let overdue = crate::session::now_unix_secs() - BRIEF_TIMEOUT_SECS as i64;
     for (session, raw) in rows {
-        let force_at = serde_json::from_str::<PendingHandoff>(&raw)
+        let force = serde_json::from_str::<PendingHandoff>(&raw)
             .ok()
-            .map(|pending| pending.at)
-            .filter(|at| *at < overdue);
-        apply_pending_handoff(d, &session, force_at).await;
+            .filter(|pending| pending.at < overdue)
+            .map(|pending| pending.id);
+        apply_pending_handoff(d, &session, force).await;
     }
 }
 

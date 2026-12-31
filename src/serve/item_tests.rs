@@ -272,7 +272,6 @@ async fn places_that_cannot_keep_items_refuse_them() {
     let meta = json!([{"id": "n", "md": "note"}]);
     let pin = json!({"frame_id": "f", "dx": 0.0, "dy": 0.0, "text": "x"});
     for (method, uri, mut request) in [
-        ("POST", "/session/handoff", json!({"session": "s", "to_agent": "a"})),
         ("POST", "/canvas/pins", pin),
         ("PATCH", "/canvas/pins", json!({"id": "p", "reply": "x"})),
         ("POST", "/canvas/pins/p/replies", json!({"text": "x"})),

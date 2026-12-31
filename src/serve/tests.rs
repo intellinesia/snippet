@@ -2430,9 +2430,11 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     let body: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16384).await.unwrap())
             .unwrap();
+    assert!(body["id"].as_str().unwrap().starts_with("ho-"));
     assert_eq!(
         body,
         serde_json::json!({
+            "id": body["id"],
             "session": "s-hand",
             "from": "snippet",
             "to": "rook",
@@ -2478,7 +2480,7 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     d.store
         .set_session_profile("s-hand", Some("p_pin"))
         .unwrap();
-    let out = handoff::hand_off_session(&d, "s-hand", "sage", "review", "human")
+    let out = handoff::hand_off_session(&d, "s-hand", "sage", "review", "human", Default::default())
         .await
         .unwrap();
     assert!(!out.pending);
@@ -2497,7 +2499,7 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     );
 
     // Handing back to "snippet" writes agent_id = None.
-    handoff::hand_off_session(&d, "s-hand", "snippet", "", "human")
+    handoff::hand_off_session(&d, "s-hand", "snippet", "", "human", Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -2552,7 +2554,7 @@ async fn handoff_refuses_invalid_targets_and_oversized_notes() {
     // Refuses MC, desk, coordination session.
     for target in [crate::lead::SESSION_ID, "inbox-rook", "coord-1"] {
         assert!(
-            handoff::hand_off_session(&d, target, "sage", "hi", "human")
+            handoff::hand_off_session(&d, target, "sage", "hi", "human", Default::default())
                 .await
                 .is_err(),
             "{target} must be refused"
@@ -2560,28 +2562,28 @@ async fn handoff_refuses_invalid_targets_and_oversized_notes() {
     }
     // Refuses unknown, inactive, non-worker, same-owner, and >4000-char notes.
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "ghost", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "ghost", "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "paused", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "paused", "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", crate::lead::SESSION_ID, "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", crate::lead::SESSION_ID, "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "snippet", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "snippet", "hi", "human", Default::default())
             .await
             .is_err()
     );
     let long_note = "a".repeat(4001);
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "rook", &long_note, "human")
+        handoff::hand_off_session(&d, "s-ref", "rook", &long_note, "human", Default::default())
             .await
             .is_err()
     );
@@ -2601,11 +2603,11 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
         None,
     );
 
-    let first = handoff::hand_off_session(&d, "s-pend", "rook", "first", "human")
+    let first = handoff::hand_off_session(&d, "s-pend", "rook", "first", "human", Default::default())
         .await
         .unwrap();
     assert!(first.pending);
-    let second = handoff::hand_off_session(&d, "s-pend", "sage", "newer", "human")
+    let second = handoff::hand_off_session(&d, "s-pend", "sage", "newer", "human", Default::default())
         .await
         .unwrap();
     assert!(second.pending);
@@ -2895,4 +2897,94 @@ async fn task_detail_api_tracks_the_assigned_sessions_checklist() {
     );
     assert_eq!(updated["checklist"]["items"][1]["status"], "pending");
     assert_eq!(updated["status"], "in_progress");
+}
+
+#[tokio::test]
+async fn a_handoff_keeps_its_items_through_retry_replacement_and_switch() {
+    use crate::harness::HarnessEvent;
+    let (d, ws) = handoff_test_daemon();
+    insert_test_session(
+        &d,
+        "s-items",
+        ws.path(),
+        "running",
+        "standard",
+        "conversation",
+        None,
+    );
+    let extras = |key: &str, items: serde_json::Value| handoff::HandoffExtras {
+        items: serde_json::from_value(items).unwrap(),
+        key: Some(key.into()),
+    };
+    let hand = async |to: &str, note: &str, extras| {
+        handoff::hand_off_session(&d, "s-items", to, note, "human", extras).await
+    };
+    let how = |words: &str| serde_json::json!([{"id": "how", "md": words}]);
+    let first = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    let again = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    assert!(matches!(
+        hand("rook", "see [it](meta:how)", extras("k1", how("changed"))).await,
+        Err(handoff::HandoffError::Conflict)
+    ));
+    assert!(matches!(
+        hand("rook", "", extras("k2", how("hidden alone"))).await,
+        Err(handoff::HandoffError::Items(_))
+    ));
+
+    let second = hand("sage", "newer", extras("k3", how("two"))).await.unwrap();
+    assert_ne!(second.id, first.id);
+    let late = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    assert!(!late.pending, "a late retry cannot undo the replacement");
+    let md = |reader, id: &str| {
+        crate::items::read(&d.store, reader, id, "how").map(|item| item["md"].clone())
+    };
+    let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+    assert_eq!(md(human, &first.id), Some("one".into()));
+    assert_eq!(md(("agent", "sage"), &second.id), None);
+
+    let idle = crate::harness::HarnessState::blank(ws.path().display().to_string(), None);
+    d.store
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE sessions SET status = 'idle', state_json = ?1 WHERE id = 's-items'",
+                [crate::harness::scalar_json(&idle).unwrap()],
+            )
+        })
+        .unwrap();
+    handoff::apply_pending_handoff(&d, "s-items", None).await;
+    assert_eq!(md(("agent", "sage"), &second.id), Some("two".into()));
+    let after = hand("sage", "newer", extras("k3", how("two"))).await.unwrap();
+    assert!(!after.pending);
+
+    let events = d.store.load_conversation_events("s-items").unwrap();
+    let ids: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::SessionHandoff { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [&first.id, &second.id, &second.id]);
+    let mut page = session_routes::wire_events(&events);
+    crate::items::show_items(&d.store, "s-items", page.as_array_mut().unwrap());
+    let shown: Vec<_> = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "session_handoff")
+        .map(|entry| entry["message_id"].clone())
+        .collect();
+    assert_eq!(shown, ids);
+    let told = handoff::listed_items(&d.store, "s-items", &second.id, "human", "newer").unwrap();
+    assert!(told.starts_with(&format!("read.item event_id={}", second.id)));
+    if let Some(live) = d.sessions.lock().await.remove("s-items") {
+        live.join.abort();
+    }
 }

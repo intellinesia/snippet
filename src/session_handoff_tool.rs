@@ -49,13 +49,21 @@ impl Tool for HandOffSession {
         let store = ctx
             .store()
             .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
-        let outcome = crate::serve::handoff::queue_pending_handoff_from_tool(
-            &store,
-            session,
-            ctx.agent_id(),
-            &args.to_agent,
-            &args.note,
-        )
+        let (note, items) = crate::items::parse_tags(&args.note)
+            .map_err(|refusal| ToolError::msg(format!("{refusal}. Nothing was handed off.")))?;
+        let (target, agent) = (session.to_string(), ctx.agent_id().map(str::to_string));
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::serve::handoff::queue_pending_handoff_from_tool(
+                &store,
+                &target,
+                agent.as_deref(),
+                &args.to_agent,
+                &note,
+                crate::serve::handoff::HandoffExtras { items, key: None },
+            )
+        })
+        .await
+        .map_err(|e| ToolError::msg(e.to_string()))?
         .map_err(|e| ToolError::msg(e.message()))?;
         Ok(ToolResult::success(json!({
             "session": outcome.session,

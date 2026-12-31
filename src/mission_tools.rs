@@ -880,6 +880,8 @@ impl Tool for SteerSession {
                 "give profile, tool_mode, allow_next_shell, to_agent or a mix",
             ));
         }
+        let (note, items) = crate::items::parse_tags(&args.note)
+            .map_err(|refusal| ToolError::msg(format!("{refusal}. Nothing was changed.")))?;
         let mut out = json!({"session": session});
         if let Some(mode) = tool_mode.as_deref() {
             set_work_session_tool_mode(&session, mode)?;
@@ -910,8 +912,9 @@ impl Tool for SteerSession {
             out["profile"] = json!(profile);
         }
         if let Some(to) = to_agent {
+            let extras = crate::serve::handoff::HandoffExtras { items, key: None };
             let handed =
-                crate::serve::handoff::hand_off_session(daemon, &session, to, &args.note, &desk)
+                crate::serve::handoff::hand_off_session(daemon, &session, to, &note, &desk, extras)
                     .await
                     .map_err(|e| ToolError::msg(e.message()))?;
             out["handed_to"] = json!(handed.to);

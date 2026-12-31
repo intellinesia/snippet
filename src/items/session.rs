@@ -15,7 +15,10 @@ static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn unsaved(error: impl std::fmt::Display) -> Refusal {
-    Refusal::new("item_not_saved", format!("items could not be saved: {error}"))
+    Refusal::new(
+        "item_not_saved",
+        format!("items could not be saved: {error}"),
+    )
 }
 
 pub(crate) fn record_message(
@@ -74,11 +77,33 @@ pub(crate) fn save_message(
     Ok((id, text))
 }
 
+/// A hand-off gives the session itself away, so only other sources need checking.
+pub(crate) fn check_new_owner(
+    store: &Store,
+    meta: &Value,
+    session: &str,
+    agent: &str,
+) -> Result<(), Refusal> {
+    let audience = [("agent".to_string(), agent.to_string())];
+    for item in meta.as_array().into_iter().flatten() {
+        let reference = item["ref"].as_str().unwrap_or_default();
+        // Session ids nest, so compare the whole id rather than a prefix.
+        let own = reference
+            .strip_prefix("artifact:")
+            .and_then(|rest| rest.rsplit_once('/'))
+            .is_some_and(|(source, _)| source == session);
+        if !reference.starts_with("sha256:") && !own {
+            sources::pin(store, &audience, reference)
+                .map_err(|refusal| refusal.item(item["id"].as_str().unwrap_or_default()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Take back a message that was never delivered.
 pub(crate) fn forget_message(store: &Store, id: &str) {
-    let gone = store.with_connection(|conn| {
-        conn.execute("DELETE FROM item_messages WHERE id = ?1", [id])
-    });
+    let gone =
+        store.with_connection(|conn| conn.execute("DELETE FROM item_messages WHERE id = ?1", [id]));
     if let Err(error) = gone {
         eprintln!("[items] `{id}` was not removed: {error}");
     }
@@ -124,7 +149,9 @@ pub(crate) fn show_items<'a>(
             .as_str()
             .filter(|_| matches!(entry["kind"].as_str(), None | Some("user_input" | "steer")))
         else {
-            if let Some(id) = entry["id"].as_str().filter(|_| entry["kind"] == "session_handoff")
+            if let Some(id) = entry["id"]
+                .as_str()
+                .filter(|_| entry["kind"] == "session_handoff")
                 && let Some(meta) = meta_in(store, session, id)
             {
                 entry["message_id"] = json!(id);
@@ -189,9 +216,11 @@ pub(super) fn readable(store: &Store, reader: (&str, &str), id: &str) -> Option<
     let (meta, places): (String, Vec<String>) = store
         .with_connection(|conn| {
             let Some(meta) = conn
-                .query_row("SELECT meta FROM item_messages WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT meta FROM item_messages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
                 .optional()?
             else {
                 return Ok(None);
@@ -279,7 +308,8 @@ mod tests {
         let (third, _) = note(&store, "conversations/one", "third");
         assert!(third != second && third != first);
         let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
-        let md = |id: &str| crate::items::read(&store, human, id, "n").map(|item| item["md"].clone());
+        let md =
+            |id: &str| crate::items::read(&store, human, id, "n").map(|item| item["md"].clone());
         assert_eq!(md(&second), Some(json!("second")));
 
         assert!(meta_in(&store, &fork.id, &first).is_some());
