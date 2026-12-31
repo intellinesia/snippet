@@ -189,6 +189,17 @@ pub(crate) fn is_upload_name(name: &str) -> bool {
         && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+pub const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(crate) fn upload_ext<'a>(name: Option<&'a str>, fallback: &'a str) -> &'a str {
+    name.and_then(|name| Path::new(name).extension())
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| {
+            (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or(fallback)
+}
+
 /// The name clients use for a stored upload, so a send never carries a path.
 pub fn upload_ref(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;

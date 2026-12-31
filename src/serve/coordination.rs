@@ -908,17 +908,7 @@ pub(super) async fn post_message(
         }
     }
     let has_items = !req.meta.is_empty();
-    let mut audience = vec![("human".to_string(), "human".to_string())];
-    if has_items && let Ok(Some(task)) = d.store.get_task_by_thread(&thread_id) {
-        audience.extend(
-            d.store
-                .list_task_agents(&task.id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|seat| seat.removed_at.is_none())
-                .map(|seat| ("agent".to_string(), seat.agent_id)),
-        );
-    }
+    let audience = crate::items::room_audience(&d.store, &thread_id);
     let meta = std::mem::take(&mut req.meta);
     let (body, meta) =
         match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {

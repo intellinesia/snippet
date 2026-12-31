@@ -4,7 +4,7 @@
 mod input;
 mod sources;
 
-pub use input::{Input, Refusal, normalize, visible_words};
+pub use input::{Input, Refusal, normalize, parse_tags, visible_words};
 #[cfg(test)]
 pub(crate) use sources::tests::bind_session;
 
@@ -183,6 +183,22 @@ pub(crate) fn prepare(
         }));
     }
     Ok((body, Value::Array(meta)))
+}
+
+/// Everyone who reads a task room or the shared board.
+pub(crate) fn room_audience(store: &Store, thread: &str) -> Vec<(String, String)> {
+    let mut audience = vec![("human".to_string(), LOCAL_HUMAN_ID.to_string())];
+    if let Ok(Some(task)) = store.get_task_by_thread(thread) {
+        audience.extend(
+            store
+                .list_task_agents(&task.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|seat| seat.removed_at.is_none())
+                .map(|seat| ("agent".to_string(), seat.agent_id)),
+        );
+    }
+    audience
 }
 
 fn stored_files(meta: &Value) -> impl Iterator<Item = (&str, &str)> {
@@ -365,6 +381,36 @@ pub(crate) fn forwarded(
         kept.push(item.clone());
     }
     Ok(Value::Array(kept))
+}
+
+/// One list for a message that both forwards items and carries its own.
+pub(crate) fn join(own: Option<Value>, forwarded: Value) -> Result<Value, Refusal> {
+    let list = |meta: Value| match meta {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    let mut items = own.map(list).unwrap_or_default();
+    for item in list(forwarded) {
+        if items.iter().any(|kept| kept["id"] == item["id"]) {
+            return Err(Refusal::new(
+                "duplicate_id",
+                "the forwarded message already uses this id; rename yours",
+            )
+            .item(item["id"].as_str().unwrap_or_default()));
+        }
+        items.push(item);
+    }
+    if items.len() > attachments::MAX_PER_MESSAGE {
+        return Err(Refusal::new(
+            "too_many_items",
+            format!(
+                "{} items with the forwarded ones; at most {} are allowed",
+                items.len(),
+                attachments::MAX_PER_MESSAGE
+            ),
+        ));
+    }
+    Ok(Value::Array(items))
 }
 
 /// The list an agent gets with a message: enough to choose what to open.

@@ -151,6 +151,11 @@ const PRESENT: Surface = Surface {
             "share_artifact",
             "share a file, artifact or canvas in its intended chat; title labels the card.",
         ),
+        act(
+            "upload",
+            "upload_file",
+            "store a file -> ref for a message item.",
+        ),
     ],
 };
 

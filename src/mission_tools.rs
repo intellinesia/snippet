@@ -1746,8 +1746,14 @@ impl Tool for PingUser {
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let kind = args.kind.as_deref().unwrap_or("update");
         let body = format!("{}\n{}", args.title.trim(), args.message.trim());
-        if let Some(told) =
-            crate::coordination_tools::tell_desk_instead(&open_reach_store(ctx)?, ctx, kind, &body)?
+        if let Some(told) = crate::coordination_tools::tell_desk_instead(
+            &open_reach_store(ctx)?,
+            ctx,
+            kind,
+            &body,
+            &[],
+        )
+        .await?
         {
             return Ok(told);
         }

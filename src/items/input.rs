@@ -106,7 +106,6 @@ pub fn links(text: &str) -> Vec<String> {
 }
 
 // Off until the installed apps can open items; the send tools then call it.
-#[allow(dead_code)]
 pub fn parse_tags(body: &str) -> Result<(String, Vec<Input>), Refusal> {
     let (body, mut items, lines) = extract_tags(body)?;
     normalize_impl(&body, &mut items, Some(&lines))?;
