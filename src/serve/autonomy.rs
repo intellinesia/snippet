@@ -122,14 +122,13 @@ pub async fn autonomy_loop(daemon: Shared) {
             continue;
         }
         let now = chrono::Utc::now().timestamp();
-        // Only Lead-created (or human-created) tasks drive Lead's automated
-        // wakes; desk-started tasks belong to their owning desk.
+        // Filing a task is not an invitation to Lead.
         let tasks: Vec<_> = daemon
             .store
             .list_tasks(None, None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| t.created_by_kind != "agent" || t.created_by_id == crate::lead::SESSION_ID)
+            .filter(|t| t.created_by_kind == "agent" && t.created_by_id == SESSION_ID)
             .collect();
         let digest = board_digest(&tasks);
         let due = mission_autonomy::take_due_followups(now);
@@ -280,6 +279,7 @@ fn board_digest(tasks: &[crate::coordination::Task]) -> String {
     let mut hasher = DefaultHasher::new();
     let mut rows: Vec<(&str, String, &str)> = tasks
         .iter()
+        .filter(|t| t.created_by_kind == "agent" && t.created_by_id == SESSION_ID)
         .map(|t| (t.id.as_str(), t.status.to_string(), t.updated_at.as_str()))
         .collect();
     rows.sort();

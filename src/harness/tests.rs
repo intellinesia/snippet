@@ -189,6 +189,7 @@ mod assistant_dedup_tests {
             status: HarnessStatus::Idle,
             why: None,
             transitions: Vec::new(),
+            unsaved_updates: Vec::new(),
             created_at: "t".into(),
             updated_at: "t".into(),
             workspace: "/tmp".into(),
@@ -1263,6 +1264,140 @@ mod steer_and_interrupt_tests {
             "second model call received stop message as next input: {:?}",
             calls[1]
         );
+    }
+
+    #[tokio::test]
+    async fn held_updates_reach_lead_once_in_its_next_turn_across_steers_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = crate::store::Store::open(&db).unwrap();
+        let lead = crate::lead::SESSION_ID;
+        let tell = |key: &str| {
+            let extra = serde_json::Map::from_iter([("kind".to_string(), json!("status"))]);
+            store
+                .send_direct_message_typed(
+                    ("agent", "a"),
+                    ("agent", lead),
+                    key,
+                    key,
+                    "2026-01-01T00:00:00Z",
+                    None,
+                    None,
+                    None,
+                    extra,
+                )
+                .unwrap()
+        };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let run = |outputs: Vec<ModelOutput>, request: Option<&str>| {
+            let mut tools = ToolRegistry::new();
+            tools.insert(GateTool {
+                name: "bash",
+                started: started.clone(),
+                release: Some(release.clone()),
+            });
+            let harness = CodingHarness::new(
+                HarnessConfig {
+                    state_path: Some(dir.path().join("state.json")),
+                    memory_enabled: false,
+                    resume: true,
+                    ..HarnessConfig::default()
+                },
+                tools,
+                ToolContext::new(dir.path())
+                    .unwrap()
+                    .with_store_path(&db)
+                    .with_durable_session_id(lead),
+            );
+            let mut model = ScriptedModel {
+                outputs: Mutex::new(outputs.into()),
+                seen_messages: seen.clone(),
+            };
+            let request = request.map(str::to_string);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let join = tokio::spawn(async move {
+                harness
+                    .run_interactive(&mut model, request, rx, None, None)
+                    .await
+                    .unwrap()
+            });
+            (tx, join)
+        };
+        let times = |call: usize, body: &str| -> usize {
+            seen.lock().unwrap()[call]
+                .iter()
+                .map(|m| match m {
+                    HarnessMessage::User { content, .. } => {
+                        content.matches(&format!(">{body}<")).count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+
+        let first = tell("built one");
+        tell("built two");
+        let (tx, join) = run(
+            vec![
+                tool_call_output("bash", "c1"),
+                text_output("ok"),
+                text_output("ok"),
+            ],
+            Some("hello"),
+        );
+        started.notified().await;
+        assert_eq!(times(0, "built one") + times(0, "built two"), 2);
+        assert_eq!(seen.lock().unwrap()[0].iter().filter(|m| matches!(m, HarnessMessage::User { content, .. } if content.contains("<status_digest"))).count(), 1);
+        assert!(store.held_lead_updates(50).unwrap().is_empty());
+        let marks = store.direct_deliveries(&[first.event_id.clone()]).unwrap();
+        assert!(marks[&first.event_id].0.is_some() && marks[&first.event_id].1.is_some());
+
+        tell("built mid turn");
+        tx.send(LoopInput::UserMessage("also this".into())).unwrap();
+        release.notify_one();
+        wait_for_idle_final(&store, lead).await;
+        assert_eq!(times(1, "built mid turn"), 0);
+        assert_eq!(store.held_lead_updates(50).unwrap().len(), 1);
+        tx.send(LoopInput::UserMessage("next".into())).unwrap();
+        while seen.lock().unwrap().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(times(2, "built mid turn"), 1);
+        assert_eq!(times(2, "built one"), 1);
+        wait_for_idle_final(&store, lead).await;
+        drop(tx);
+        let state = join.await.unwrap();
+        assert!(state.events.iter().all(
+            |e| !matches!(e, HarnessEvent::UserInput { text } if text.contains("status_digest"))
+        ));
+
+        tell("built while down");
+        let (tx, join) = run(vec![text_output("ok")], None);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "a held update starts no turn"
+        );
+        drop(tx);
+        join.await.unwrap();
+        let (tx, join) = run(vec![text_output("ok")], Some("after restart"));
+        while seen.lock().unwrap().len() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for body in [
+            "built one",
+            "built two",
+            "built mid turn",
+            "built while down",
+        ] {
+            assert_eq!(times(3, body), 1, "{body}");
+        }
+        assert!(store.held_lead_updates(50).unwrap().is_empty());
+        drop(tx);
+        join.await.unwrap();
     }
 }
 

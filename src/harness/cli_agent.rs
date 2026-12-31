@@ -312,6 +312,8 @@ fn transcript_mark(messages: &[HarnessMessage], upto: usize) -> String {
 }
 
 const HANDOFF_BUDGET: usize = 40_000;
+/// Room for a whole Lead digest, whose updates are capped at 24 KB.
+const DIGEST_CHARS: usize = 25_000;
 
 fn clip_chars(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -393,14 +395,38 @@ struct Handoff {
 
 const DURABLE_SAVE: &str = "Memory (global, project or agent) takes what holds beyond this conversation: user preferences and rules, decisions and why, root causes, project facts and conventions. The conversation's own working state belongs in the summary, not in memory. An agent curates its own agent memory here and nowhere else. ";
 
+#[test]
+fn cli_catch_up_keeps_a_saved_digest_after_a_long_request() {
+    let digest = format!("<status_digest count=\"1\">{}</status_digest>", "x".repeat(23_900));
+    let messages = [HarnessMessage::user(format!("{}\n\n{digest}", "y".repeat(4_000)))];
+    for fresh in [true, false] {
+        assert!(handoff(&messages, fresh).unwrap().text.contains(&digest));
+    }
+}
+
 fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
     let mut entries: Vec<String> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
     let mut summary: Option<String> = None;
-    for m in messages {
+    let last_user = messages
+        .iter()
+        .rposition(|m| matches!(m, HarnessMessage::User { .. }));
+    for (at, m) in messages.iter().enumerate() {
         match m {
             HarnessMessage::User { content, .. } if !content.trim().is_empty() => {
-                entries.push(format!("user: {}", clip_chars(content, 2_000)));
+                // A saved digest is already receipted. If the CLI died before reading
+                // it, this catch-up is its only showing, so don't clip it away.
+                let digest = (!fresh || Some(at) == last_user)
+                    .then(|| content.rfind("\n\n<status_digest "))
+                    .flatten()
+                    .unwrap_or(content.len());
+                let (request, digest) = content.split_at(digest);
+                let mut entry = format!("user: {}", clip_chars(request, 2_000));
+                if !digest.is_empty() {
+                    entry.push_str("\n\n");
+                    entry.push_str(&clip_chars(digest, DIGEST_CHARS));
+                }
+                entries.push(entry);
             }
             HarnessMessage::Assistant {
                 content,
@@ -4634,7 +4660,11 @@ impl CodingHarness {
                             } else {
                                 self.note_turn_start();
                                 self.accept_user_message_with_source(&mut state, &mut vars, text.clone(), source).await;
-                                outbox.push(text);
+                                let message = match state.messages.last() {
+                                    Some(HarnessMessage::User { content, .. }) => content.clone(),
+                                    _ => text,
+                                };
+                                outbox.push(message);
                             }
                             if state.pending_question.is_none() {
                                 for (held, source) in held_envelopes.drain(..) {

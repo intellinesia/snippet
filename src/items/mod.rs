@@ -266,11 +266,15 @@ fn in_task(store: &Store, reader: (&str, &str), thread: &str) -> Option<bool> {
     }
     let task = store.get_task_by_thread(thread).ok()??;
     Some(match reader.0 {
-        "agent" => store
-            .list_task_agents(&task.id)
-            .ok()?
-            .iter()
-            .any(|seat| seat.agent_id == reader.1 && seat.removed_at.is_none()),
+        // The owning desk is told of blockers here, often without a seat.
+        "agent" => {
+            store.task_desk(&task).ok()?.as_deref() == Some(reader.1)
+                || store
+                    .list_task_agents(&task.id)
+                    .ok()?
+                    .iter()
+                    .any(|seat| seat.agent_id == reader.1 && seat.removed_at.is_none())
+        }
         "session" => task.session_id == reader.1,
         _ => false,
     })

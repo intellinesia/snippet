@@ -70,7 +70,8 @@ impl CodingHarness {
             transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
-            state.messages.push(HarnessMessage::user(request.clone()));
+            let content = self.with_lead_digest(&mut state.unsaved_updates, &request);
+            state.messages.push(HarnessMessage::user(content));
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
             self.persist_state(&mut state).await?;
@@ -111,9 +112,12 @@ impl CodingHarness {
             content: seeded_system,
         }];
         let mut events = Vec::new();
+        let mut unsaved_updates = Vec::new();
         let (running, title) = match request.as_ref() {
             Some(text) => {
-                messages.push(HarnessMessage::user(text.clone()));
+                messages.push(HarnessMessage::user(
+                    self.with_lead_digest(&mut unsaved_updates, text),
+                ));
                 events.push(HarnessEvent::UserInput { text: text.clone() });
                 (true, Some(text.clone()))
             }
@@ -160,6 +164,7 @@ impl CodingHarness {
             reflected_events: Some(0),
             why: None,
             transitions: Vec::new(),
+            unsaved_updates,
         };
         if running {
             transition(&mut state, HarnessStatus::Running, None);
@@ -169,6 +174,28 @@ impl CodingHarness {
             self.bump_activity();
         }
         Ok(state)
+    }
+
+    /// `text` as it starts a turn. For Lead, the updates held since its last turn
+    /// follow it, and `unsaved` records them until the message is saved.
+    pub(super) fn with_lead_digest(&self, unsaved: &mut Vec<String>, text: &str) -> String {
+        if self.config.state_path.is_none()
+            || self.context.lane_origin().is_some()
+            || self.session_id().as_deref() != Some(crate::lead::SESSION_ID)
+        {
+            return text.to_string();
+        }
+        match self.store().map(|store| store.lead_digest(unsaved)) {
+            Some(Ok(Some(digest))) => {
+                unsaved.extend(digest.shown);
+                format!("{text}\n\n{}", digest.text)
+            }
+            Some(Err(error)) => {
+                eprintln!("[coordination] held updates stay for Lead's next turn: {error}");
+                text.to_string()
+            }
+            _ => text.to_string(),
+        }
     }
 
     pub(super) async fn persist(
@@ -363,7 +390,15 @@ impl CodingHarness {
             let mut active = false;
             let mut turn_text: Option<String> = None;
             if messages_rewritten {
-                on_busy(|| store.replace_conversation_messages(&id, &state.messages, &now)).await?;
+                on_busy(|| {
+                    store.replace_messages_showing(
+                        &id,
+                        &state.messages,
+                        &state.unsaved_updates,
+                        &now,
+                    )
+                })
+                .await?;
             } else {
                 let from = self
                     .written_messages
@@ -382,7 +417,12 @@ impl CodingHarness {
                         )
                     });
                     on_busy(|| {
-                        store.append_conversation_messages(&id, &state.messages[from..], &now)
+                        store.append_messages_showing(
+                            &id,
+                            &state.messages[from..],
+                            &state.unsaved_updates,
+                            &now,
+                        )
                     })
                     .await?;
                 }
@@ -439,6 +479,8 @@ impl CodingHarness {
         match result {
             Ok(()) => {
                 state.transitions.clear();
+                crate::coordination::lead_digest::announce_shown(&state.unsaved_updates);
+                state.unsaved_updates.clear();
                 self.written_messages
                     .store(state.messages.len(), std::sync::atomic::Ordering::Release);
                 self.written_events

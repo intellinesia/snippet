@@ -86,6 +86,55 @@ pub(crate) fn append_event_tx(
 }
 
 impl Store {
+    // Record intent and notify together before admitting a change, not as a claim of success.
+    pub(crate) fn record_task_takeover(
+        &self,
+        task: &super::Task,
+        owner: &str,
+        action: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let at = super::desk_inbox::normalize_ts(now)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let body = format!("Lead requested tasks.{action} on {}: {reason}", task.id);
+        let event = CoordinationEvent {
+            event_id: id.clone(),
+            thread_id: task.thread_id.clone(),
+            partition_key: format!("thread:{}", task.thread_id),
+            sequence: 0,
+            event_type: "task.takeover".into(),
+            actor_kind: "agent".into(),
+            actor_id: crate::lead::SESSION_ID.into(),
+            payload_version: 1,
+            payload: serde_json::json!({
+                "task_id": task.id, "owner": owner, "action": action,
+                "takeover_reason": reason, "body": body,
+            }),
+            causation_id: None,
+            correlation_id: Some(task.id.clone()),
+            idempotency_key: id.clone(),
+            created_at: at.clone(),
+        };
+        self.with_connection(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            append_event_tx(&tx, &event)?;
+            if !owner.is_empty() {
+                let notice = super::desk_inbox::NewDeskEvent {
+                    agent_id: owner.into(),
+                    kind: "task_takeover".into(),
+                    source_ref: Some(id),
+                    summary: body,
+                    payload: Some(event.payload),
+                    wake: true,
+                    ..Default::default()
+                };
+                super::desk_inbox::insert_row(&tx, &notice, &at)?;
+            }
+            tx.commit()
+        })
+    }
+
     /// A wake may finish long after it was configured. Recheck its task room
     /// inside the append transaction so removal or reassignment takes effect.
     pub(crate) fn append_wake_task_report(

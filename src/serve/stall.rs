@@ -61,10 +61,11 @@ fn active_declared_wait(why: &Option<crate::harness::StatusWhy>, now: DateTime<U
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
 }
 
 fn active_process_watch(session_id: &str, session: &SessionProbe) -> bool {
@@ -554,7 +555,7 @@ pub(super) fn invisible_ask_sweep(store: &Store, now: DateTime<Utc>) -> Vec<Stri
     flagged
 }
 
-const OWED_AFTER_MINUTES: i64 = 20;
+pub(super) const OWED_AFTER_MINUTES: i64 = 20;
 
 /// Notices for questions and blockers that have waited past the threshold with no
 /// reply on their thread: (recipient session, text). Each is marked as sent, so a
@@ -1738,12 +1739,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         running_task(&store, "watch", 25, None);
-        let log = recorded_process(
-            dir.path(),
-            "build001",
-            Some("s-watch"),
-            std::process::id(),
-        );
+        let log = recorded_process(dir.path(), "build001", Some("s-watch"), std::process::id());
         assert!(
             sweep(&store, Utc::now(), probe_watching(dir.path(), &log)).is_empty(),
             "a live owned process behind the watch is aliveness"
@@ -1758,12 +1754,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         running_task(&store, "lane-watch", 25, None);
-        let log = recorded_process(
-            dir.path(),
-            "lane0001",
-            Some("lane-1"),
-            std::process::id(),
-        );
+        let log = recorded_process(dir.path(), "lane0001", Some("lane-1"), std::process::id());
         let workspace = dir.path().display().to_string();
         let watch = file_watch(&log);
         let probe = move |_session: &str| {

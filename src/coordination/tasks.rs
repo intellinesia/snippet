@@ -498,6 +498,9 @@ pub struct NotificationMarker {
     /// result card posts exactly once per marker.
     #[serde(default)]
     pub origin_reported: bool,
+    /// Set on a worker's blocker, so its notices share one identity and timer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<super::blockers::BlockerRef>,
 }
 
 /// Why an open task is where it is, derived for the board so a reader does not
@@ -677,6 +680,7 @@ impl Task {
             message: message.into(),
             delivered: false,
             origin_reported: false,
+            blocker: None,
         });
     }
 
@@ -1833,13 +1837,7 @@ impl Store {
             |task| {
                 task.status = TaskStatus::Blocked;
                 task.blocked_reason = Some(BlockedReason::WorkerReport);
-                task.notifications.push(NotificationMarker {
-                    target: task.notification_target(),
-                    kind: "blocked".into(),
-                    message: summary,
-                    delivered: false,
-                    origin_reported: false,
-                });
+                task.push_blocked_report(session, summary, now);
             },
         )
         .map(|(task, _)| task)
@@ -1906,6 +1904,7 @@ impl Store {
                 message: result.summary.clone(),
                 delivered: false,
                 origin_reported: false,
+                blocker: None,
             });
         })?;
         if !moved {
@@ -2113,6 +2112,7 @@ impl Store {
                     message: summary,
                     delivered: false,
                     origin_reported: false,
+                    blocker: None,
                 });
                 tx.execute(
                     "UPDATE tasks SET work_plan_json = ?2, notifications_json = ?3, last_progress_at = ?4 WHERE id = ?1",
@@ -2182,6 +2182,16 @@ impl Store {
             (task.created_by_kind == "agent" && !task.created_by_id.trim().is_empty())
                 .then(|| task.created_by_id.clone())
         }))
+    }
+
+    /// The desk that answers for a task and gets its notices: its creator, or for
+    /// one the user filed, the desk seated on it. `None`: only the user can answer.
+    pub fn task_desk(&self, task: &Task) -> Result<Option<String>, StoreError> {
+        if task.created_by_kind == "human" {
+            self.blocked_task_owner(task)
+        } else {
+            Ok(Some(task.notification_target()))
+        }
     }
 
     /// Other in-progress tasks that already own any of `candidate_paths`.
@@ -2990,6 +3000,7 @@ impl Store {
                         message: message.clone(),
                         delivered: false,
                         origin_reported: false,
+                        blocker: None,
                     });
                 })
                 .is_ok()
@@ -3407,51 +3418,93 @@ mod tests {
         for id in ["a", "b"] {
             agent(&db, id);
         }
-        db.add_task_agent_full("first", "a", "implementer", Some(&first.session_id), "", "active", now).unwrap();
-        db.add_task_agent_full("first", "b", "collaborator", Some("seat-b"), "", "waiting", now).unwrap();
-        db.open_turn("first", "a", &first.session_id, "", now).unwrap();
+        db.add_task_agent_full(
+            "first",
+            "a",
+            "implementer",
+            Some(&first.session_id),
+            "",
+            "active",
+            now,
+        )
+        .unwrap();
+        db.add_task_agent_full(
+            "first",
+            "b",
+            "collaborator",
+            Some("seat-b"),
+            "",
+            "waiting",
+            now,
+        )
+        .unwrap();
+        db.open_turn("first", "a", &first.session_id, "", now)
+            .unwrap();
 
         let mut next = task("next");
         next.session_id = first.session_id.clone();
         next.status = TaskStatus::Blocked;
         next.blocked_reason = Some(BlockedReason::Dependency);
-        db.create_deferred_task_follow_up(&next, &[], &Default::default(), "first").unwrap();
-        let pass = |from: &str, to: &str| crate::members::pass_turn(
-            &db,
-            &db.get_task("first").unwrap().unwrap(),
-            to,
-            &super::super::handoffs::Handover {
-                id: format!("handoff-{from}"),
-                task_id: "first".into(),
-                from_agent: from.into(),
-                to_agent: to.into(),
-                done: "checks".into(),
-                next: "continue".into(),
-                risks: String::new(),
-                files: vec![],
-                created_at: now.into(),
-                acked_at: None,
-            },
-            now,
-        );
+        db.create_deferred_task_follow_up(&next, &[], &Default::default(), "first")
+            .unwrap();
+        let pass = |from: &str, to: &str| {
+            crate::members::pass_turn(
+                &db,
+                &db.get_task("first").unwrap().unwrap(),
+                to,
+                &super::super::handoffs::Handover {
+                    id: format!("handoff-{from}"),
+                    task_id: "first".into(),
+                    from_agent: from.into(),
+                    to_agent: to.into(),
+                    done: "checks".into(),
+                    next: "continue".into(),
+                    risks: String::new(),
+                    files: vec![],
+                    created_at: now.into(),
+                    acked_at: None,
+                },
+                now,
+            )
+        };
 
         assert_eq!(pass("a", "b").unwrap().session, "seat-b");
-        assert_eq!(db.claim_task_for_dispatch("next", now).unwrap().status, TaskStatus::Blocked);
+        assert_eq!(
+            db.claim_task_for_dispatch("next", now).unwrap().status,
+            TaskStatus::Blocked
+        );
         let mut unrelated = task("unrelated");
         unrelated.session_id = first.session_id.clone();
-        assert!(matches!(db.create_task(&unrelated), Err(StoreError::SessionAssigned { .. })));
+        assert!(matches!(
+            db.create_task(&unrelated),
+            Err(StoreError::SessionAssigned { .. })
+        ));
         assert_eq!(pass("b", "a").unwrap().session, first.session_id);
-        assert_eq!(db.get_task("first").unwrap().unwrap().reporting_session.as_deref(),
-                   Some(first.session_id.as_str()));
+        assert_eq!(
+            db.get_task("first")
+                .unwrap()
+                .unwrap()
+                .reporting_session
+                .as_deref(),
+            Some(first.session_id.as_str())
+        );
         assert_eq!(db.current_lease("first").unwrap().unwrap().agent_id, "a");
-        assert_eq!(db.open_turn_of("first").unwrap().unwrap().session_id, first.session_id);
+        assert_eq!(
+            db.open_turn_of("first").unwrap().unwrap().session_id,
+            first.session_id
+        );
 
-        db.complete_task("first", TaskStatus::Done, TaskResult::default(), now).unwrap();
+        db.complete_task("first", TaskStatus::Done, TaskResult::default(), now)
+            .unwrap();
         assert_eq!(db.unblock_ready_tasks(now).unwrap(), vec!["next"]);
         assert!(matches!(db.create_task(&unrelated),
                     Err(StoreError::SessionAssigned { ref task_id, .. }) if task_id == "next"));
-        assert_eq!(db.claim_task_for_dispatch("next", now).unwrap().reporting_session,
-                   Some(first.session_id));
+        assert_eq!(
+            db.claim_task_for_dispatch("next", now)
+                .unwrap()
+                .reporting_session,
+            Some(first.session_id)
+        );
     }
 
     #[test]

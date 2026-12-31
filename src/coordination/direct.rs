@@ -170,12 +170,9 @@ impl AskedQuestion<'_> {
         if let Some(id) = self.task {
             details["linked_task"] = json!({"id": id, "status": task_status});
         }
-        Ok(ActionableError {
-            message,
-            ..error
-        }
-        .allowed_next_actions(next)
-        .details(details))
+        Ok(ActionableError { message, ..error }
+            .allowed_next_actions(next)
+            .details(details))
     }
 
     fn explain_message(
@@ -465,6 +462,31 @@ fn parse_envelope(body: &str) -> (Option<String>, Option<String>, Option<String>
         crate::envelope::attr(body, "title"),
         text,
     )
+}
+
+/// Undelivered direct messages by recipient `p`. ?2 is the attempt limit, ?3 now.
+pub(super) const PENDING_DIRECT: &str = "FROM board_events e
+     JOIN board_threads t ON t.id = e.thread_id AND t.scope = 'direct'
+     JOIN board_participants p
+       ON p.thread_id = e.thread_id
+      AND (p.actor_id <> e.actor_id
+           OR (json_extract(e.payload_json, '$.origin_session') IS NOT NULL
+               AND json_extract(e.payload_json, '$.origin_session') <> ('inbox-' || p.actor_id)))
+     LEFT JOIN message_deliveries d
+       ON d.event_id = e.event_id
+      AND d.recipient_kind = p.actor_kind
+      AND d.recipient_id = p.actor_id
+     WHERE (d.event_id IS NULL
+            OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
+                AND d.attempts < ?2
+                AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
+       AND NOT EXISTS (
+            SELECT 1 FROM agents a
+            WHERE p.actor_kind = 'agent' AND a.id = p.actor_id
+              AND a.status IN ('paused', 'disabled'))";
+
+pub(super) fn direct_columns() -> String {
+    format!("{EVENT_COLUMNS_QUALIFIED}, p.actor_kind, p.actor_id")
 }
 
 /// One message awaiting delivery to one recipient.
@@ -1256,7 +1278,7 @@ impl Store {
     /// self-healing rather than a silently dropped message.
     /// Messages due for delivery: never delivered, not given up on, past their
     /// retry time, and not addressed to a paused or disabled agent, whose mail
-    /// waits without holding up anyone else's.
+    /// waits without holding up anyone else's. Updates held for Lead are not due.
     pub fn list_pending_direct_deliveries(
         &self,
         limit: u32,
@@ -1264,28 +1286,11 @@ impl Store {
     ) -> Result<Vec<PendingDirectMessage>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {EVENT_COLUMNS_QUALIFIED}, p.actor_kind, p.actor_id
-                 FROM board_events e
-                 JOIN board_threads t ON t.id = e.thread_id AND t.scope = 'direct'
-                 JOIN board_participants p
-                   ON p.thread_id = e.thread_id
-                  AND (p.actor_id <> e.actor_id
-                       OR (json_extract(e.payload_json, '$.origin_session') IS NOT NULL
-                           AND json_extract(e.payload_json, '$.origin_session') <> ('inbox-' || p.actor_id)))
-                 LEFT JOIN message_deliveries d
-                   ON d.event_id = e.event_id
-                  AND d.recipient_kind = p.actor_kind
-                  AND d.recipient_id = p.actor_id
-                 WHERE (d.event_id IS NULL
-                        OR (d.delivered_at IS NULL AND d.skipped_at IS NULL
-                            AND d.attempts < ?2
-                            AND (d.retry_at IS NULL OR d.retry_at <= ?3)))
-                   AND NOT EXISTS (
-                        SELECT 1 FROM agents a
-                        WHERE p.actor_kind = 'agent' AND a.id = p.actor_id
-                          AND a.status IN ('paused', 'disabled'))
+                "SELECT {} {PENDING_DIRECT} AND NOT {}
                  ORDER BY e.created_at, e.sequence
-                 LIMIT ?1"
+                 LIMIT ?1",
+                direct_columns(),
+                *super::lead_digest::HELD_FOR_LEAD
             ))?;
             let rows = stmt.query_map(params![limit, MAX_DELIVERY_ATTEMPTS, now], |row| {
                 Ok(PendingDirectMessage {
@@ -1454,7 +1459,12 @@ impl Store {
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| StoreError::InvalidInput("invalid read sequence".into()))?;
-        self.mark_direct_read_inner((reader_kind, reader_id), thread_id, Some((sequence, event_id)), at)
+        self.mark_direct_read_inner(
+            (reader_kind, reader_id),
+            thread_id,
+            Some((sequence, event_id)),
+            at,
+        )
     }
 
     fn mark_direct_read_inner(
@@ -1485,6 +1495,9 @@ impl Store {
                                         AND sequence <= ?5)",
                     params![at, reader.0, reader.1, thread_id, sequence],
                 )?;
+                if reader == ("agent", crate::lead::SESSION_ID) {
+                    super::lead_digest::settle_read(&tx)?;
+                }
                 tx.commit()?;
             } else {
                 conn.execute(
@@ -1493,13 +1506,18 @@ impl Store {
                        AND event_id IN (SELECT event_id FROM board_events WHERE thread_id = ?4)",
                     params![at, reader.0, reader.1, thread_id],
                 )?;
+                if reader == ("agent", crate::lead::SESSION_ID) {
+                    super::lead_digest::settle_read(conn)?;
+                }
             }
             Ok(true)
         })?;
         if valid {
             Ok(())
         } else {
-            Err(StoreError::InvalidInput("read boundary is not an event in this thread".into()))
+            Err(StoreError::InvalidInput(
+                "read boundary is not an event in this thread".into(),
+            ))
         }
     }
 
@@ -1961,15 +1979,8 @@ mod tests {
         assert_eq!(details["linked_task"]["id"], "linked");
         assert_ne!(details["linked_task"]["status"], "done");
         assert_eq!(
-            db.withdraw_desk_question(
-                "scout",
-                &q,
-                &words,
-                "Later words",
-                "r",
-                at
-            )
-            .unwrap(),
+            db.withdraw_desk_question("scout", &q, &words, "Later words", "r", at)
+                .unwrap(),
             "withdrawn"
         );
     }
@@ -2300,23 +2311,68 @@ mod tests {
         db.create_agent(&worker("a")).unwrap();
         db.create_agent(&worker("b")).unwrap();
         db.create_agent(&worker("c")).unwrap();
-        let send = |from, to, key| db.send_direct_message(("agent", from), ("agent", to), key, key, "t").unwrap();
+        let send = |from, to, key| {
+            db.send_direct_message(("agent", from), ("agent", to), key, key, "t")
+                .unwrap()
+        };
         let first = send("a", "b", "first");
         let own_outgoing = send("b", "a", "outgoing");
         let latest = send("a", "b", "latest");
         let other = send("c", "b", "other-thread");
 
-        db.mark_direct_read_through("agent","b",&first.thread_id,own_outgoing.sequence,&own_outgoing.event_id,"t1").unwrap();
-        db.mark_direct_read_through("agent","b",&first.thread_id,first.sequence,&first.event_id,"t2").unwrap();
-        assert!(db.mark_direct_read_through("agent","b",&first.thread_id,other.sequence,&other.event_id,"t3").is_err());
-        assert!(db.mark_direct_read_through("agent","b",&first.thread_id,latest.sequence+1,&latest.event_id,"t3").is_err());
-        let ids = [first.event_id.clone(),latest.event_id.clone(),own_outgoing.event_id.clone(),other.event_id.clone()];
+        db.mark_direct_read_through(
+            "agent",
+            "b",
+            &first.thread_id,
+            own_outgoing.sequence,
+            &own_outgoing.event_id,
+            "t1",
+        )
+        .unwrap();
+        db.mark_direct_read_through(
+            "agent",
+            "b",
+            &first.thread_id,
+            first.sequence,
+            &first.event_id,
+            "t2",
+        )
+        .unwrap();
+        assert!(
+            db.mark_direct_read_through(
+                "agent",
+                "b",
+                &first.thread_id,
+                other.sequence,
+                &other.event_id,
+                "t3"
+            )
+            .is_err()
+        );
+        assert!(
+            db.mark_direct_read_through(
+                "agent",
+                "b",
+                &first.thread_id,
+                latest.sequence + 1,
+                &latest.event_id,
+                "t3"
+            )
+            .is_err()
+        );
+        let ids = [
+            first.event_id.clone(),
+            latest.event_id.clone(),
+            own_outgoing.event_id.clone(),
+            other.event_id.clone(),
+        ];
         let receipts = db.direct_deliveries(&ids).unwrap();
         assert_eq!(receipts[&first.event_id].1.as_deref(), Some("t1"));
         for id in &ids[1..] {
             assert_eq!(receipts[id].1, None, "{id}");
         }
-        db.mark_direct_read("agent","b",&first.thread_id,"t4").unwrap();
+        db.mark_direct_read("agent", "b", &first.thread_id, "t4")
+            .unwrap();
         let receipts = db.direct_deliveries(&ids).unwrap();
         assert_eq!(receipts[&first.event_id].1.as_deref(), Some("t1"));
         assert_eq!(receipts[&latest.event_id].1.as_deref(), Some("t4"));
