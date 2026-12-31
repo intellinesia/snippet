@@ -126,6 +126,7 @@ async fn a_failed_save_keeps_leads_updates_held_until_one_succeeds() {
     for failure in [
         "INSERT ON session_messages",
         "INSERT ON session_events",
+        "INSERT ON message_deliveries",
         "UPDATE OF pending ON request_nonces",
     ] {
         let dir = tempfile::tempdir().unwrap();
