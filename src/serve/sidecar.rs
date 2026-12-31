@@ -662,6 +662,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_complete_paste_acknowledges_a_terminal_send_on_snapshot_or_delta() {
+        use crate::tui::{App, Draft, Form, Outgoing, TuiOptions};
+        let words = "Quoted words.\n\n<items message=\"sm-12345678-1234-1234-1234-123456789abc\">note</items>";
+        for delta in [false, true] {
+            let mut app = App::new(TuiOptions {
+                config_path: "/nonexistent/config.toml".into(),
+                config: crate::config::SnippetConfig::default(),
+                resume: None,
+            });
+            app.outbox.push(Outgoing {
+                form: Form::Message,
+                words: words.into(),
+                files: vec![],
+                nonce: "paste".into(),
+                draft: Draft::default(),
+                sent: true,
+                seen: 0,
+            });
+            app.pending_steers.push(words.into());
+            let (state_tx, _rx) = watch::channel(None);
+            let stream = Arc::new(Mutex::new(StreamBuffer::default()));
+            let mut accumulated = None;
+            for (complete, text) in [(false, "Quoted words."), (true, words)] {
+                let mut frame = serde_json::to_value(HarnessState::blank("/tmp", None)).unwrap();
+                let (wire, key, kind) = if delta && complete {
+                    ("delta", "new_events", "steer")
+                } else {
+                    ("snapshot", "events", "user_input")
+                };
+                frame["wire"] = wire.into();
+                frame[key] = serde_json::json!([{"kind":kind, "text":text}]);
+                apply_wire_frame(&frame.to_string(), &mut accumulated, &state_tx, &stream);
+                app.state = Some(accumulated.as_ref().unwrap().1.clone());
+                app.confirm_sent();
+                app.prune_pending_steers();
+                assert_eq!(app.outbox.is_empty(), complete);
+                assert_eq!(app.pending_steers.is_empty(), complete);
+                app.sent_turn_pending = false;
+                app.resend_outbox();
+                assert_eq!(app.sent_turn_pending, !complete);
+            }
+        }
+    }
+
+    #[test]
     fn wire_delta_appends_events_without_messages_field() {
         let (state_tx, state_rx) = watch::channel::<Option<(usize, HarnessState)>>(None);
         let stream: StreamHandle = Arc::new(Mutex::new(StreamBuffer::default()));

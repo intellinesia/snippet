@@ -54,6 +54,11 @@ fn typed(text: &str) -> String {
         .to_string()
 }
 
+// Drafts have not passed through the session's literal-block quoting yet.
+fn draft_words(text: &str) -> String {
+    typed(&crate::items::quote_item_blocks(text))
+}
+
 /// A short paste goes inline; a longer one between markers the transcript folds into a card.
 fn inline_paste(content: &str) -> String {
     let body = content.trim_end();
@@ -342,7 +347,7 @@ impl App {
             if !message.sent {
                 continue;
             }
-            let words = typed(&message.words);
+            let words = draft_words(&message.words);
             let found = state.events[message.seen.saturating_sub(start)..]
                 .iter()
                 .position(|event| {
@@ -434,7 +439,7 @@ impl App {
             return;
         };
         self.pending_steers.retain(|pending| {
-            let pending = typed(pending);
+            let pending = draft_words(pending);
             !state.events.iter().rev().any(|event| {
                 matches!(event, HarnessEvent::Steer { text } | HarnessEvent::UserInput { text }
                     if typed(text) == pending)
