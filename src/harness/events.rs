@@ -552,14 +552,15 @@ impl CodingHarness {
         let workspace = self.context.workspace_root().to_path_buf();
         let work = crate::checkpoint::spawn(self.session_id(), move || {
             let end = crate::checkpoint::tree_snapshot(&workspace).ok()?;
-            crate::checkpoint::numstat(&workspace, &start, &end)
+            let files = crate::checkpoint::turn_files(&workspace, &start, &end)?;
+            Some((files, start, end))
         });
-        let Ok(Ok(Some(entries))) =
+        let Ok(Ok(Some((files, start, end)))) =
             tokio::time::timeout(std::time::Duration::from_secs(15), work).await
         else {
             return;
         };
-        let Some(event) = turn_changes_event(entries) else {
+        let Some(event) = turn_files_event(files, Some(start), Some(end)) else {
             return;
         };
         if let (
@@ -1163,17 +1164,66 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
 }
 
 /// The `turn_changes` event for a turn's per-file numstat, or `None` when nothing changed.
+#[cfg(test)]
 pub(super) fn turn_changes_event(entries: Vec<(String, u64, u64)>) -> Option<HarnessEvent> {
+    let files = entries
+        .into_iter()
+        .map(|(path, add, del)| crate::checkpoint::TurnFile {
+            path,
+            add,
+            del,
+            status: 'M',
+            from: None,
+        })
+        .collect();
+    turn_files_event(files, None, None)
+}
+
+/// The `turn_changes` event: the biggest few files in `files`, which every app
+/// shows, and the rest in `more` (to a limit), so a newer app can list them all.
+pub(super) fn turn_files_event(
+    mut entries: Vec<crate::checkpoint::TurnFile>,
+    from: Option<String>,
+    to: Option<String>,
+) -> Option<HarnessEvent> {
     const MAX_FILES: usize = 12;
-    let (files, total_files, add, del) = crate::checkpoint::summarize_numstat(entries, MAX_FILES)?;
+    const MAX_LISTED: usize = 2000;
+    if entries.is_empty() {
+        return None;
+    }
+    let total_files = entries.len();
+    let add = entries.iter().map(|e| e.add).sum();
+    let del = entries.iter().map(|e| e.del).sum();
+    entries.sort_by(|a, b| {
+        (b.add + b.del)
+            .cmp(&(a.add + a.del))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries.truncate(MAX_LISTED);
+    let mut all: Vec<FileChange> = entries
+        .into_iter()
+        .map(|e| FileChange {
+            status: match e.status {
+                'A' => Some("added".to_string()),
+                'D' => Some("deleted".to_string()),
+                'R' => Some("renamed".to_string()),
+                _ => None,
+            },
+            from: e.from,
+            path: e.path,
+            add: e.add,
+            del: e.del,
+        })
+        .collect();
+    let more = all.split_off(all.len().min(MAX_FILES));
     Some(HarnessEvent::TurnChanges {
-        files: files
-            .into_iter()
-            .map(|(path, add, del)| FileChange { path, add, del })
-            .collect(),
+        files: all,
         total_files,
         add,
         del,
+        more,
+        from,
+        to,
     })
 }
 
@@ -1293,17 +1343,22 @@ mod turn_changes_tests {
             total_files,
             add,
             del,
+            more,
+            ..
         }) = turn_changes_event(entries)
         else {
             panic!("expected an event");
         };
         assert_eq!(files.len(), 12);
+        assert_eq!(more.len(), 4, "the rest are listed apart");
         assert_eq!(
             files[0],
             FileChange {
                 path: "big.rs".into(),
                 add: 100,
-                del: 40
+                del: 40,
+                status: None,
+                from: None,
             }
         );
         assert_eq!(total_files, 16);

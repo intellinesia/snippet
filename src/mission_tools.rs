@@ -5908,10 +5908,15 @@ mod tests {
                 path: "a.rs".into(),
                 add: 1,
                 del: 0,
+                status: None,
+                from: None,
             }],
             total_files: 1,
             add: 1,
             del: 0,
+            more: Vec::new(),
+            from: None,
+            to: None,
         };
         assert!(inspect_event_row(&event).is_none());
     }

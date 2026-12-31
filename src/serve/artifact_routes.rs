@@ -18,6 +18,7 @@ pub fn router() -> Router<Shared> {
         .route("/artifacts/zip", post(zip_artifact))
         .route("/zip", post(zip_files))
         .route("/a/{exp}/{sig}/{*rest}", get(serve))
+        .route("/a-still/{exp}/{sig}/{*rest}", get(serve_still))
 }
 
 #[derive(Deserialize)]
@@ -46,6 +47,8 @@ async fn list(State(d): State<Shared>, session: String) -> Response {
                         "entry": v.entry,
                         "source": v.source,
                         "url": crate::artifacts::signed_path(&d.token, &session, &a.id, v, LINK_TTL_SECS),
+                        // A picture of a web page's top, once it has been taken.
+                        "still_url": crate::artifacts::still_link(&d.token, &session, &a, v, LINK_TTL_SECS),
                     })
                 })
                 .collect();
@@ -59,6 +62,28 @@ async fn list(State(d): State<Shared>, session: String) -> Response {
         })
         .collect();
     Json(json!({ "artifacts": artifacts })).into_response()
+}
+
+/// A web page's still: a JPEG, behind a signed link like the page itself.
+async fn serve_still(
+    State(d): State<Shared>,
+    AxPath((exp, sig, rest)): AxPath<(i64, String, String)>,
+) -> Response {
+    let Some(path) = crate::artifacts::resolve_still(&d.token, exp, &sig, &rest) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "private, max-age=86400"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn serve(

@@ -65,6 +65,7 @@ mod canvas_routes;
 mod canvas_share_routes;
 mod fs;
 mod git;
+mod github_batch;
 mod github_routes;
 mod lifecycle;
 mod link_preview;
@@ -1618,6 +1619,7 @@ fn daemon_router(daemon: &Shared) -> Router {
         .route("/git/stash", post(git_stash))
         .route("/git/discard", post(git_discard))
         .route("/session/checkpoint-stats", post(checkpoint_stats))
+        .route("/session/turn-diff", get(session_routes::turn_diff))
         .route("/session/lane", get(session_routes::lane_detail))
         .route("/session/lane/cancel", post(session_routes::cancel_lane))
         .route("/session/lane/retry", post(session_routes::retry_lane))
@@ -2046,14 +2048,15 @@ struct TokenQuery {
 }
 
 /// Every route needs the daemon token except `/health`, the MCP bridge (its token
-/// is in the path) and signed artifact links (`/a/{exp}/{sig}`, checked by their handler).
+/// is in the path) and signed artifact links (`/a/{exp}/{sig}` and the stills at
+/// `/a-still/{exp}/{sig}`, checked by their handlers).
 async fn require_token(
     State(d): State<Shared>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    let open = path == "/health" || path.starts_with("/a/");
+    let open = path == "/health" || path.starts_with("/a/") || path.starts_with("/a-still/");
     let token = Query::<TokenQuery>::try_from_uri(request.uri())
         .ok()
         .and_then(|q| q.0.token);
