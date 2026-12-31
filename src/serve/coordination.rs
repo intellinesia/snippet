@@ -1714,7 +1714,27 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
     let incoming = (saved.event_type == "task.lease_transferred")
         .then(|| saved.payload.get("to_agent_id").and_then(|v| v.as_str()))
         .flatten();
+    // Marked before the send so the fallback sweep cannot repeat it meanwhile.
+    let told_blocker = task
+        .as_ref()
+        .filter(|_| {
+            blocker_owner.is_some()
+                && targets.iter().any(|t| t.session == crate::lead::SESSION_ID)
+        })
+        .map(|t| (t.id.clone(), saved.event_id.clone()));
+    let mark_told = |store: &crate::store::Store, (task, event): &(String, String), told| {
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(error) = store.set_blocker_lead_told(task, event, told, &now) {
+            eprintln!("[coordination] blocker {event} delivery to Lead not recorded: {error}");
+        }
+    };
+    if let Some(blocker) = &told_blocker {
+        mark_told(&d.store, blocker, true);
+    }
     for target in targets {
+        let told_blocker = told_blocker
+            .clone()
+            .filter(|_| target.session == crate::lead::SESSION_ID);
         let daemon = d.clone();
         let payload = saved.payload.clone();
         let urgent = crate::coordination::typed::urgency_of(&payload)
@@ -1752,6 +1772,9 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
                     "[coordination] room wake undeliverable to `{}`: {error}",
                     target.session
                 );
+                if let Some(blocker) = &told_blocker {
+                    mark_told(&daemon.store, blocker, false);
+                }
             }
         });
     }

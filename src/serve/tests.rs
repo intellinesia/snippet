@@ -1837,43 +1837,75 @@ async fn naming_lead_reaches_the_owner_until_the_user_brings_lead_in() {
 }
 
 #[tokio::test]
-async fn an_invited_task_keeps_fallback_blockers_with_the_owner() {
+async fn a_stuck_blocker_is_relayed_unless_its_own_post_went_to_lead() {
     use crate::coordination::types::AgentStatus;
     for invited in [false, true] {
-        for (status, shown, minutes) in [
-            (AgentStatus::Paused, false, 0),
-            (AgentStatus::Active, true, 25),
-        ] {
-            let d = owner_daemon(status.clone());
-            let post = blocker_post(&d, "rook", "stuck");
-            if invited {
-                room_post(
-                    &d,
-                    ("human", "human"),
-                    serde_json::json!({"body": "help", "to": ["lead"]}),
-                    -1,
-                );
+        for named in [false, true] {
+            for (status, shown, minutes) in [
+                (AgentStatus::Paused, false, 0),
+                (AgentStatus::Active, true, 25),
+            ] {
+                let d = owner_daemon(status.clone());
+                let mut lead_rx = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+                let setup = blocker_post(&d, "rook", "setup");
+                if invited {
+                    room_post(
+                        &d,
+                        ("human", "human"),
+                        serde_json::json!({"body": "help", "to": ["lead"]}),
+                        -1,
+                    );
+                }
+                let mut post = setup.clone();
+                post.event_id = uuid::Uuid::new_v4().to_string();
+                post.idempotency_key = post.event_id.clone();
+                post.sequence = 0;
+                post.payload["body"] = "stuck".into();
+                if named {
+                    post.payload["to"] = serde_json::json!(["lead"]);
+                }
+                let post = d.store.append_event(&post).unwrap();
+                route(&d, &post).await;
+                coordination::wake_coordination_thread_participants(&d, &post).await;
+                let case = format!("invited {invited}, named {named}, owner {status:?}");
+                let direct = invited && named;
+                if direct {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), lead_rx.recv())
+                        .await
+                        .expect(&case);
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    assert!(lead_rx.try_recv().is_err(), "{case}");
+                }
+                if shown {
+                    assert!(relays(&d, 0).await.is_empty(), "owner still has it: {case}");
+                    show_rows(&d, "rook", chrono::Utc::now());
+                }
+                let expected: &[String] = if direct { &[] } else { &[post.event_id.clone()] };
+                assert_eq!(relays(&d, minutes).await, expected, "{case}");
+                assert!(relays(&d, 60).await.is_empty(), "once only: {case}");
+                let rows = d.store.list_open_desk_events("rook", 9).unwrap();
+                assert_eq!(rows.len(), 1, "{case}");
+                assert_eq!(rows[0].payload["blocker"], serde_json::json!(post.event_id), "{case}");
             }
-            route(&d, &post).await;
-            if shown {
-                show_rows(&d, "rook", chrono::Utc::now());
-            }
-            let case = format!("invited {invited}, owner {status:?}");
-            let relayed = relays(&d, minutes).await;
-            if invited {
-                assert!(relayed.is_empty(), "{case}");
-            } else {
-                assert_eq!(relayed, [post.event_id.clone()], "{case}");
-            }
-            let rows = d.store.list_open_desk_events("rook", 9).unwrap();
-            assert_eq!(rows.len(), 1, "{case}");
-            assert_eq!(
-                rows[0].payload["blocker"],
-                serde_json::json!(post.event_id),
-                "{case}"
-            );
         }
     }
+}
+
+#[tokio::test]
+async fn a_named_blocker_lead_could_not_be_sent_is_still_relayed() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Paused);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    let told = |told| {
+        d.store
+            .set_blocker_lead_told("t1", &post.event_id, told, &post.created_at)
+            .unwrap()
+    };
+    told(true);
+    assert!(relays(&d, 0).await.is_empty());
+    told(false);
+    assert_eq!(relays(&d, 0).await, [post.event_id.clone()]);
 }
 
 #[tokio::test]

@@ -41,6 +41,9 @@ pub struct BlockerRef {
     /// The worker also reported the task blocked on it.
     #[serde(default)]
     pub reported: bool,
+    /// The room post itself went to Lead, so a relay would repeat it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead_told: bool,
 }
 
 impl BlockerRef {
@@ -145,6 +148,7 @@ impl Task {
                 session,
                 at: event.created_at.clone(),
                 reported: false,
+                lead_told: false,
             }),
         });
         true
@@ -183,6 +187,7 @@ impl Task {
                 session,
                 at: now.into(),
                 reported: true,
+                lead_told: false,
             }),
         });
     }
@@ -287,17 +292,6 @@ pub(crate) fn receipt_tx(
     write_markers(conn, &task_id, &markers, now)
 }
 
-fn lead_invited(conn: &Connection, task: &Task) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM board_events e
-         WHERE e.thread_id = ?1 AND e.event_type IN ('message.posted', 'task.message')
-           AND e.actor_kind = 'human' AND json_type(e.payload_json, '$.to') = 'array'
-           AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.to') WHERE value = ?2))",
-        params![task.thread_id, LEAD],
-        |r| r.get(0),
-    )
-}
-
 impl Store {
     /// Queue a room blocker for the task's owner. Keyed by the post, so a replay
     /// queues nothing. Returns whether the owner has something new to hear.
@@ -340,7 +334,34 @@ impl Store {
 
     /// Only a human invitation grants a role. Lead's own posts cannot do that.
     pub(crate) fn lead_invited(&self, task: &Task) -> Result<bool, StoreError> {
-        self.with_connection(|conn| lead_invited(conn, task))
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM board_events e
+                 WHERE e.thread_id = ?1 AND e.event_type IN ('message.posted', 'task.message')
+                   AND e.actor_kind = 'human' AND json_type(e.payload_json, '$.to') = 'array'
+                   AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.to') WHERE value = ?2))",
+                params![task.thread_id, LEAD],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Record whether a blocker's own room post went to Lead.
+    pub(crate) fn set_blocker_lead_told(
+        &self,
+        task_id: &str,
+        event_id: &str,
+        told: bool,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        self.update_task_in(task_id, now, |task| {
+            for blocker in task.notifications.iter_mut().filter_map(|n| n.blocker.as_mut()) {
+                if blocker.covers(event_id) {
+                    blocker.lead_told = told;
+                }
+            }
+        })
+        .map(drop)
     }
 
     pub(crate) fn open_blockers(&self, now: &str) -> Result<Vec<OpenBlocker>, StoreError> {
@@ -429,7 +450,9 @@ impl Store {
             if task.status.is_terminal()
                 || task.status == TaskStatus::InReview
                 || (raised.reported && task.status != TaskStatus::Blocked)
-                || lead_invited(&tx, &task)?
+                || task.notifications.iter().filter(about).any(|n| {
+                    n.blocker.as_ref().is_some_and(|b| b.lead_told)
+                })
                 || acted_since(&tx, &task, &open.owner, &raised)?
             {
                 return Ok(false);
