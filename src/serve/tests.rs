@@ -226,6 +226,7 @@ async fn message_route_requires_a_body() {
         State(d),
         axum::extract::Path("t1".to_string()),
         Json(coordination::CoordinationMessageReq {
+            meta: Vec::new(),
             to: Vec::new(),
             body: "   ".into(),
             idempotency_key: None,
@@ -759,6 +760,7 @@ async fn message_route_publishes_to_the_live_event_feed() {
         State(d.clone()),
         axum::extract::Path("live".to_string()),
         Json(coordination::CoordinationMessageReq {
+            meta: Vec::new(),
             to: Vec::new(),
             body: "hello live".into(),
             idempotency_key: None,
@@ -789,6 +791,7 @@ async fn message_route_round_trips_multiple_attachments() {
         State(d.clone()),
         axum::extract::Path("attach".to_string()),
         Json(coordination::CoordinationMessageReq {
+            meta: Vec::new(),
             to: Vec::new(),
             body: String::new(),
             idempotency_key: None,
@@ -854,6 +857,7 @@ async fn message_route_rejects_invalid_attachments_without_posting() {
         State(d.clone()),
         axum::extract::Path("attach-invalid".to_string()),
         Json(coordination::CoordinationMessageReq {
+            meta: Vec::new(),
             to: Vec::new(),
             body: "look".into(),
             idempotency_key: None,
@@ -872,6 +876,7 @@ async fn message_route_rejects_invalid_attachments_without_posting() {
         State(d.clone()),
         axum::extract::Path("attach-invalid".to_string()),
         Json(coordination::CoordinationMessageReq {
+            meta: Vec::new(),
             to: Vec::new(),
             body: "look".into(),
             idempotency_key: None,
@@ -945,6 +950,7 @@ async fn message_route_posts_and_replays_by_cursor() {
             State(d.clone()),
             axum::extract::Path("t1".to_string()),
             Json(coordination::CoordinationMessageReq {
+                meta: Vec::new(),
                 to: Vec::new(),
                 body: body.into(),
                 idempotency_key: None,

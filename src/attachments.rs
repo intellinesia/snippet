@@ -8,7 +8,7 @@ const CLIP_MAX_MARKERS: usize = 8;
 pub const MAX_PER_MESSAGE: usize = CLIP_MAX_MARKERS;
 const MARKER_MAX_BYTES: usize = 1_024;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachmentInput {
     pub path: String,
     #[serde(default)]

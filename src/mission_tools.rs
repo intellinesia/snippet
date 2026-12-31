@@ -48,7 +48,233 @@ fn task_view(task: &Task) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+struct ReadItemArgs {
+    event_id: String,
+    id: String,
+}
+
+/// Open one item carried by a message. The reader is the authenticated agent
+/// running this tool; it is never taken from the model's arguments.
+pub struct ReadItem;
+#[async_trait]
+impl Tool for ReadItem {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "read_item".into(),
+            description: "Open one item that came with a message, by the message event_id and item id. Reading an item wakes nobody.".into(),
+            input_schema: schema(
+                json!({
+                    "event_id": {"type": "string"},
+                    "id": {"type": "string"}
+                }),
+                &["event_id", "id"],
+            ),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
+        let args: ReadItemArgs =
+            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
+        let event_id = args.event_id.trim();
+        let id = args.id.trim();
+        if event_id.is_empty() {
+            return Err(ToolError::msg("event_id must not be empty"));
+        }
+        if id.is_empty() {
+            return Err(ToolError::msg("id must not be empty"));
+        }
+        let Some(("agent", reader_id)) = crate::coordination_tools::speaks_as(ctx) else {
+            return Err(ToolError::msg(
+                "read.item needs an agent identity; this session has none",
+            ));
+        };
+        let store = db(ctx)?;
+        // A message to a work session names the session, not its agent.
+        let session = ctx.durable_session_id().map(|id| ("session", id));
+        let Some(item) = [Some(("agent", reader_id.as_str())), session]
+            .into_iter()
+            .flatten()
+            .find_map(|reader| crate::items::read(&store, reader, event_id, id))
+        else {
+            return Err(ToolError::actionable(ActionableError::new(
+                "item_unavailable",
+                "item not found or not available",
+            )));
+        };
+        Ok(ToolResult::success(item))
+    }
+}
+
+fn add_read_item_tool(registry: &mut ToolRegistry) {
+    registry.insert(ReadItem);
+}
+
+#[cfg(test)]
+mod read_item_tests {
+    use super::*;
+
+    fn item_context(root: &std::path::Path, session: &str, agent: Option<&str>) -> ToolContext {
+        let ctx = ToolContext::new(root)
+            .unwrap()
+            .with_durable_session_id(session)
+            .with_store_path(root.join("snippet.db"));
+        match agent {
+            Some(agent) => ctx.with_agent_id(agent),
+            None => ctx,
+        }
+    }
+
+    #[test]
+    fn read_item_schema_has_no_reader_argument() {
+        let definition = ReadItem.definition();
+        assert_eq!(definition.name, "read_item");
+        assert_eq!(
+            definition.input_schema["required"],
+            json!(["event_id", "id"])
+        );
+        assert_eq!(definition.input_schema["additionalProperties"], false);
+        let properties = definition.input_schema["properties"].as_object().unwrap();
+        assert_eq!(properties["event_id"]["type"], "string");
+        assert_eq!(properties["id"]["type"], "string");
+        assert!(!properties.contains_key("reader"));
+    }
+
+    #[test]
+    fn read_item_is_registered_for_work_lead_and_desk() {
+        let builders: [fn(&mut ToolRegistry); 3] = [
+            add_lead_tools,
+            add_worker_report_tool,
+            add_coordination_session_tools,
+        ];
+        for build in builders {
+            let mut registry = ToolRegistry::new();
+            build(&mut registry);
+            assert!(registry.contains("read_item"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_item_requires_an_authenticated_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = item_context(dir.path(), "plain-session", None);
+        let error = ReadItem
+            .execute(&ctx, json!({"event_id": "event-1", "id": "rows"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("agent identity"));
+    }
+
+    fn note_item_event(root: &std::path::Path) -> CoordinationEvent {
+        let store = Store::open(root.join("snippet.db")).unwrap();
+        store
+            .send_direct_message(
+                ("agent", "reader-agent"),
+                ("human", crate::coordination::LOCAL_HUMAN_ID),
+                "thread setup",
+                "k-thread-setup",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        let input = crate::items::Input {
+            id: "rows".into(),
+            md: Some("the note text".into()),
+            ..Default::default()
+        };
+        let (body, meta) = crate::items::prepare(
+            &store,
+            &[],
+            "See [the rows](meta:rows).",
+            std::slice::from_ref(&input),
+        )
+        .unwrap();
+        let thread_id = crate::coordination::direct_thread_id(
+            ("agent", "reader-agent"),
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+        );
+        store
+            .append_event(&CoordinationEvent {
+                event_id: "event-with-item".into(),
+                thread_id: thread_id.clone(),
+                partition_key: format!("thread:{thread_id}"),
+                sequence: 0,
+                event_type: "direct_message.sent".into(),
+                actor_kind: "agent".into(),
+                actor_id: "reader-agent".into(),
+                payload_version: 1,
+                payload: json!({
+                    "body": body,
+                    "meta": meta,
+                    "recipient": "human:local"
+                }),
+                causation_id: None,
+                correlation_id: None,
+                idempotency_key: "k-event-with-item".into(),
+                created_at: "2026-01-01T00:00:01Z".into(),
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_item_opens_a_note_for_the_authenticated_thread_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = note_item_event(dir.path());
+        let ctx = item_context(dir.path(), "worker-session", Some("reader-agent"));
+
+        let result = ReadItem
+            .execute(&ctx, json!({"event_id": event.event_id, "id": "rows"}))
+            .await
+            .unwrap();
+
+        assert_eq!(result.value["data"]["md"], "the note text");
+        assert_eq!(result.value["data"]["item"]["id"], "rows");
+        assert_eq!(result.value["data"]["item"]["kind"], "note");
+    }
+
+    #[tokio::test]
+    async fn read_item_denies_an_outside_agent_with_the_same_plain_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = note_item_event(dir.path());
+        let ctx = item_context(dir.path(), "outsider-session", Some("outsider-agent"));
+        let error = ReadItem
+            .execute(&ctx, json!({"event_id": event.event_id, "id": "rows"}))
+            .await
+            .unwrap_err();
+        let error = match error {
+            ToolError::Actionable(error) => error,
+            other => panic!("expected actionable item_unavailable, got {other}"),
+        };
+        assert_eq!(error.code, "item_unavailable");
+        assert_eq!(error.message, "item not found or not available");
+    }
+
+    #[tokio::test]
+    async fn read_item_missing_is_plainly_unavailable_and_reader_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = item_context(dir.path(), "worker-session", Some("reader-agent"));
+        let error = ReadItem
+            .execute(
+                &ctx,
+                json!({
+                    "event_id": "missing-event",
+                    "id": "rows",
+                    "reader": "agent:someone-else"
+                }),
+            )
+            .await
+            .unwrap_err();
+        let error = match error {
+            ToolError::Actionable(error) => error,
+            other => panic!("expected actionable item_unavailable, got {other}"),
+        };
+        assert_eq!(error.code, "item_unavailable");
+        assert_eq!(error.message, "item not found or not available");
+        assert!(!error.retryable);
+    }
+}
+
 pub fn add_lead_tools(registry: &mut ToolRegistry) {
+    add_read_item_tool(registry);
     registry.insert(ListSessions);
     registry.insert(InspectSession);
     registry.insert(ListMissionTasks);
@@ -1653,6 +1879,7 @@ impl Tool for ReachPolicyTool {
 }
 
 pub fn add_worker_report_tool(registry: &mut ToolRegistry) {
+    add_read_item_tool(registry);
     registry.insert(crate::task_checklist_tool::TaskChecklistTool);
     registry.insert(ReportMissionTask);
     registry.insert(crate::task_state_tools::UpdateTaskState);
@@ -1669,6 +1896,7 @@ pub fn add_worker_report_tool(registry: &mut ToolRegistry) {
 /// what a given one is doing and who is on which task so it can dispatch into
 /// the right place, but changing the task board stays Lead's.
 pub fn add_coordination_session_tools(registry: &mut ToolRegistry) {
+    add_read_item_tool(registry);
     registry.insert(ListSessions);
     registry.insert(InspectSession);
     registry.insert(ViewTaskBoard);

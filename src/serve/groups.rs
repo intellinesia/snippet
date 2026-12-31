@@ -75,6 +75,8 @@ struct GroupPostReq {
     idempotency_key: Option<String>,
     #[serde(default)]
     attachments: Vec<crate::attachments::AttachmentInput>,
+    #[serde(default)]
+    meta: Vec<crate::items::Input>,
 }
 
 fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response {
@@ -393,8 +395,16 @@ async fn group_events(
 async fn post_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Json(req): Json<GroupPostReq>,
+    Json(mut req): Json<GroupPostReq>,
 ) -> Response {
+    if let Err(refused) = super::check_items(
+        &req.body,
+        &mut req.meta,
+        &req.attachments,
+        req.reaction.is_some(),
+    ) {
+        return refused;
+    }
     let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
         if key.is_empty()
             || key.len() > 128
@@ -407,7 +417,7 @@ async fn post_group(
         // Compare the original request, not the derived body (attachments
         // might disappear or be transcribed differently between attempts).
         use sha2::{Digest, Sha256};
-        let signature = serde_json::json!([
+        let mut signature = serde_json::json!([
             req.body,
             req.mentions,
             req.in_reply_to,
@@ -417,6 +427,12 @@ async fn post_group(
                 .map(|file| (&file.path, &file.name, file.voice_note))
                 .collect::<Vec<_>>(),
         ]);
+        // Only a send with items adds a part, so fingerprints already stored still match.
+        if !req.meta.is_empty()
+            && let Some(parts) = signature.as_array_mut()
+        {
+            parts.push(serde_json::json!(req.meta));
+        }
         let fingerprint = format!("{:x}", Sha256::digest(signature.to_string()));
         // Keep HTTP request keys distinct from internal group event keys.
         let key = format!("group-post:{key}");
@@ -428,10 +444,27 @@ async fn post_group(
     } else {
         (uuid::Uuid::new_v4().to_string(), None)
     };
-    let body = match crate::attachments::resolve(&req.attachments) {
-        Ok(found) => crate::attachments::with_markers(&req.body, &found),
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
-    };
+    let mut extra = serde_json::Map::new();
+    if let Some(hash) = &fingerprint {
+        extra.insert("request_fingerprint".into(), serde_json::json!(hash));
+    }
+    let has_items = !req.meta.is_empty();
+    let mut audience = Vec::new();
+    if has_items {
+        let Ok(Some(group)) = d.store.get_group(&id) else {
+            return api_error(StatusCode::NOT_FOUND, "group unavailable");
+        };
+        audience.extend(group.members.into_iter().map(|m| (m.kind, m.id)));
+    }
+    let meta = std::mem::take(&mut req.meta);
+    let (body, meta) =
+        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
+            Ok(prepared) => prepared,
+            Err(refused) => return refused,
+        };
+    if let Some(meta) = meta {
+        extra.insert("meta".into(), meta);
+    }
     let body = body.as_str();
     let now = chrono::Utc::now().to_rfc3339();
     let in_reply_to = req
@@ -459,7 +492,7 @@ async fn post_group(
             fingerprint.as_deref(),
         )
     } else {
-        if body.is_empty() {
+        if body.is_empty() && !has_items {
             return api_error(StatusCode::BAD_REQUEST, "body is required");
         }
         let mentions: Vec<String> = req
@@ -480,9 +513,7 @@ async fn post_group(
             in_reply_to,
             &key,
             &now,
-            fingerprint
-                .as_ref()
-                .map(|hash| serde_json::json!({"request_fingerprint": hash})),
+            Some(serde_json::Value::Object(extra)),
         )
     };
     match posted {
@@ -505,12 +536,11 @@ fn group_post_response(
     fingerprint: Option<&str>,
 ) -> Response {
     if let Some(fingerprint) = fingerprint
-        && saved.payload["request_fingerprint"].as_str() != Some(fingerprint)
+        && saved.payload["request_fingerprint"]
+            .as_str()
+            .is_some_and(|original| original != fingerprint)
     {
-        return api_error(
-            StatusCode::CONFLICT,
-            "this idempotency key already belongs to a different group send",
-        );
+        return super::idempotency_conflict();
     }
     Json(saved).into_response()
 }
@@ -609,6 +639,7 @@ fn group_message_envelope(
         envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
     }
     envelope = super::direct::with_history(envelope, history)
+        .child_opt("items", crate::items::summary(event))
         .child("body", crate::attachments::model_audio(body));
     let mut answered = String::new();
     for reply in replies {
@@ -790,7 +821,7 @@ fn prior_group_post(
     {
         return None;
     }
-    let body = prior.payload.get("body")?.as_str()?.trim();
+    let body = crate::items::visible_words(prior.payload.get("body")?.as_str()?.trim());
     if body.is_empty() {
         return None;
     }
@@ -1004,8 +1035,9 @@ async fn deliver_group(
             )
         } else {
             format!(
-                "[{title}] {sender} [msg:{}]{lead_tag}: {body}",
-                event.event_id
+                "[{title}] {sender} [msg:{}]{}{lead_tag}: {body}",
+                event.event_id,
+                crate::items::desk_tag(&event.payload)
             )
         };
         let mut payload = serde_json::json!({
@@ -1515,6 +1547,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 idempotency_key: None,
+                meta: vec![],
                 attachments: vec![
                     crate::attachments::AttachmentInput {
                         path: report_path.clone(),
@@ -1555,6 +1588,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 idempotency_key: None,
+                meta: vec![],
                 attachments: vec![crate::attachments::AttachmentInput {
                     path: dir
                         .path()
@@ -1579,6 +1613,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 idempotency_key: None,
+                meta: vec![],
                 attachments: Vec::new(),
             }),
         )

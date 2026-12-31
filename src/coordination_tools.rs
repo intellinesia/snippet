@@ -1286,6 +1286,9 @@ fn flatten_event(event: &CoordinationEvent) -> Value {
     if let Some(forwarded) = event.payload.get("forwarded_from") {
         out["forwarded_from"] = forwarded.clone();
     }
+    if let Some(items) = crate::items::summary(event) {
+        out["items"] = json!(items);
+    }
     out
 }
 
@@ -1816,7 +1819,20 @@ impl Tool for SendAgentMessage {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                forwarded_text = crate::attachments::clip(orig_body, FORWARD_MAX_CHARS, "");
+                forwarded_text = crate::attachments::clip(
+                    &crate::items::visible_words(orig_body),
+                    FORWARD_MAX_CHARS,
+                    "",
+                );
+                let audience = [
+                    (sender_kind.to_string(), sender_id.clone()),
+                    (to_kind.to_string(), to_id.to_string()),
+                ];
+                let items = crate::items::forwarded(&db, &audience, &orig)
+                    .map_err(|refusal| ToolError::msg(refusal.to_string()))?;
+                if items.as_array().is_some_and(|items| !items.is_empty()) {
+                    extra.insert("meta".into(), items);
+                }
             }
             extra.insert(
                 "forwarded_from".into(),

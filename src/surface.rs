@@ -271,6 +271,11 @@ const READ: Surface = Surface {
             "Chat by thread_id; read.agent takes a peer.",
         ),
         act(
+            "item",
+            "read_item",
+            "open one item that came with a message.",
+        ),
+        act(
             "agent",
             "read_agent_thread",
             "DM with an agent or human.",
@@ -1326,6 +1331,12 @@ mod tests {
 
         assert_eq!(resolve("web", &json!({"action": "read"})), "web_read");
         assert_eq!(resolve("bash", &json!({})), "bash");
+
+        let (tool, args) = lower_dotted("read.item", &json!({"event_id": "event-1", "id": "rows"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tool, "read_item");
+        assert_eq!(args, json!({"event_id": "event-1", "id": "rows"}));
     }
 
     #[test]
@@ -1450,6 +1461,43 @@ mod tests {
                     && branch["items"]["type"] == json!("string")
             ),
             "production message schema lost array item details: {production_to}"
+        );
+    }
+
+    #[test]
+    fn read_item_is_advertised_with_its_schema() {
+        let production = advertise(
+            SeatRole::Work,
+            crate::session::work_tool_registry(None, None).definitions(),
+        );
+        let read = production
+            .iter()
+            .find(|definition| definition.name == "read")
+            .expect("read surface");
+        let actions: Vec<&str> = read.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(actions.contains(&"item"), "read actions: {actions:?}");
+        let properties = &read.input_schema["properties"];
+        assert_eq!(properties["event_id"]["type"], "string");
+        assert!(properties["id"].is_object());
+        assert!(read.description.contains("item: open one item"));
+
+        let desk_cli =
+            desk_cli_definitions(&crate::session::coordination_tool_registry(None).definitions());
+        let dotted = desk_cli
+            .iter()
+            .find(|definition| definition.name == "read.item")
+            .expect("desk read.item schema");
+        assert_eq!(dotted.input_schema["required"], json!(["event_id", "id"]));
+        assert!(
+            !dotted.input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("reader")
         );
     }
 

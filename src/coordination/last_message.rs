@@ -27,7 +27,8 @@ pub struct LastMessage {
 
 /// Plain-text preview: fence lines dropped, whitespace collapsed, capped.
 pub fn snippet_text(raw: &str) -> String {
-    let kept: Vec<&str> = raw
+    let visible = crate::items::visible_words(raw);
+    let kept: Vec<&str> = visible
         .lines()
         .filter(|line| !line.trim_start().starts_with("```"))
         .collect();
@@ -239,6 +240,25 @@ mod tests {
         let cut = snippet_text(&long);
         assert!(cut.chars().count() <= MAX_CHARS);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn snippet_shows_link_words_without_item_metadata() {
+        let raw = "12 rows failed. See [the 12 rows](meta:rows).";
+        assert_eq!(snippet_text(raw), "12 rows failed. See the 12 rows.");
+
+        let db = Store::open_in_memory().unwrap();
+        db.note_agent_last_message(
+            "a",
+            "Done. See [the 12 rows](meta:rows).",
+            "2026-01-01T00:00:00Z",
+            "agent",
+        )
+        .unwrap();
+        assert_eq!(
+            db.agent_last_messages().unwrap()["a"].text,
+            "Done. See the 12 rows."
+        );
     }
 
     #[test]

@@ -73,6 +73,7 @@ pub(crate) fn append_event_tx(
             event.created_at,
         ],
     )?;
+    crate::items::record(tx, &event)?;
     if event.actor_kind == "agent" {
         tx.execute(
             "UPDATE tasks SET last_progress_at = ?2 WHERE thread_id = ?1 AND status = 'in_progress'",

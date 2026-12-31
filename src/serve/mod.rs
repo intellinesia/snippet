@@ -1479,6 +1479,10 @@ fn daemon_router(daemon: &Shared) -> Router {
             post(direct::direct_mark_read_through),
         )
         .route(
+            "/coordination/messages/{event_id}/items/{id}",
+            get(read_item),
+        )
+        .route(
             "/coordination/messages/{event_id}/unsend",
             post(direct::unsend_message),
         )
@@ -1885,6 +1889,76 @@ fn unauthorized() -> Response {
 }
 
 /// The one error shape every route returns: `{"error": "..."}` with a real status.
+fn item_error(refusal: crate::items::Refusal) -> Response {
+    let status = if refusal.code == "item_not_saved" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(refusal)).into_response()
+}
+
+fn idempotency_conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "idempotency_conflict",
+            "message": "this idempotency key already belongs to a different send",
+        })),
+    )
+        .into_response()
+}
+
+/// Validate a send's items before anything else is looked up.
+fn check_items(
+    body: &str,
+    meta: &mut [crate::items::Input],
+    attachments: &[crate::attachments::AttachmentInput],
+    reaction: bool,
+) -> Result<(), Response> {
+    if !meta.is_empty() && (!attachments.is_empty() || reaction) {
+        return Err(item_error(crate::items::Refusal::new(
+            "invalid_meta",
+            "meta cannot accompany attachments or a reaction",
+        )));
+    }
+    crate::items::normalize(body, meta).map_err(item_error)
+}
+
+/// The body to save and, when the send carries items, their pinned list.
+async fn prepare_body(
+    d: &Shared,
+    audience: Vec<(String, String)>,
+    body: &str,
+    attachments: &[crate::attachments::AttachmentInput],
+    meta: Vec<crate::items::Input>,
+) -> Result<(String, Option<serde_json::Value>), Response> {
+    if meta.is_empty() {
+        return crate::attachments::resolve(attachments)
+            .map(|found| (crate::attachments::with_markers(body, &found), None))
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error));
+    }
+    let (store, body) = (d.store.clone(), body.to_string());
+    // Uploads reach 1 GB, so copying and hashing stays off the async workers.
+    tokio::task::spawn_blocking(move || crate::items::prepare(&store, &audience, &body, &meta))
+        .await
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map(|(body, meta)| (body, Some(meta)))
+        .map_err(item_error)
+}
+
+/// GET /coordination/messages/{event_id}/items/{id}: open one item of a message.
+async fn read_item(
+    axum::extract::State(d): axum::extract::State<Shared>,
+    axum::extract::Path((event, id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let reader = ("human", crate::coordination::LOCAL_HUMAN_ID);
+    match crate::items::read(&d.store, reader, &event, &id) {
+        Some(item) => Json(item).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "item_unavailable"),
+    }
+}
+
 pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
@@ -2410,6 +2484,9 @@ fn resume_lean(id: &str, attended: bool) -> bool {
     let slept = store.slept_since_turn(&row.id).unwrap_or(false);
     crate::settle::resume_action(&row.resume_mode, lapsed, attended, slept)
 }
+
+#[cfg(test)]
+mod item_tests;
 
 #[cfg(test)]
 mod tests;

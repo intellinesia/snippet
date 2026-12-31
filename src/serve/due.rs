@@ -25,7 +25,11 @@ pub(crate) async fn due_loop(d: Shared) {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
         if sweeps % 600 == 0 {
-            tokio::task::spawn_blocking(crate::scratch::sweep_all);
+            let store = d.store.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::scratch::sweep_all();
+                crate::items::sweep(&store);
+            });
         }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);

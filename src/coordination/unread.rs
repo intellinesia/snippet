@@ -251,6 +251,7 @@ fn unread_posts(
 }
 
 fn holds_body(part: &str, tail: &str, body: &str) -> bool {
+    let tail = crate::items::without_desk_tag(tail);
     // A cut part spends the whole prose budget and gains an ellipsis; markers alone can exceed it uncut.
     if part.contains('…') && part.chars().count() > super::desk_inbox::SUMMARY_PART_CHARS {
         return false;

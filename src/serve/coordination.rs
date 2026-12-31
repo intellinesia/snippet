@@ -330,7 +330,7 @@ pub struct CoordinationEventsQuery {
     pub limit: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct CoordinationMessageReq {
     pub body: String,
     #[serde(default)]
@@ -339,6 +339,8 @@ pub struct CoordinationMessageReq {
     pub to: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<crate::attachments::AttachmentInput>,
+    #[serde(default)]
+    pub meta: Vec<crate::items::Input>,
 }
 
 async fn list_tasks(State(d): State<Shared>, Query(q): Query<CoordinationTasksQuery>) -> Response {
@@ -870,20 +872,71 @@ async fn thread_events(
 pub(super) async fn post_message(
     State(d): State<Shared>,
     Path(thread_id): Path<String>,
-    Json(req): Json<CoordinationMessageReq>,
+    Json(mut req): Json<CoordinationMessageReq>,
 ) -> Response {
-    let body = match crate::attachments::resolve(&req.attachments) {
-        Ok(found) => crate::attachments::with_markers(&req.body, &found),
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    if let Err(refused) = super::check_items(&req.body, &mut req.meta, &req.attachments, false) {
+        return refused;
+    }
+    let key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
+    use sha2::{Digest, Sha256};
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&req).expect("a note request serializes"))
+    );
+    let replay = |saved: CoordinationEvent| {
+        let changed = saved.payload["request_fingerprint"]
+            .as_str()
+            .is_some_and(|original| original != fingerprint);
+        if saved.actor_kind != "human" || saved.event_type != "message.posted" || changed {
+            return super::idempotency_conflict();
+        }
+        Json(saved).into_response()
     };
-    if body.is_empty() {
+    match d.store.message_for_key(&thread_id, "human", &key) {
+        Ok(Some(saved)) => return replay(saved),
+        Ok(None) => {}
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("look up note: {error}"),
+            );
+        }
+    }
+    let has_items = !req.meta.is_empty();
+    let mut audience = vec![("human".to_string(), "human".to_string())];
+    if has_items && let Ok(Some(task)) = d.store.get_task_by_thread(&thread_id) {
+        audience.extend(
+            d.store
+                .list_task_agents(&task.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|seat| seat.removed_at.is_none())
+                .map(|seat| ("agent".to_string(), seat.agent_id)),
+        );
+    }
+    let meta = std::mem::take(&mut req.meta);
+    let (body, meta) =
+        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
+            Ok(prepared) => prepared,
+            Err(refused) => return refused,
+        };
+    if body.is_empty() && !has_items {
         return api_error(StatusCode::BAD_REQUEST, "body is required");
     }
     let now = chrono::Utc::now().to_rfc3339();
     let mut payload = serde_json::json!({
         "body": body,
         "thread_id": thread_id,
+        "request_fingerprint": fingerprint,
     });
+    if let Some(meta) = meta {
+        payload["meta"] = meta;
+    }
     let to: Vec<&str> = req
         .to
         .iter()
@@ -931,14 +984,11 @@ pub(super) async fn post_message(
         payload,
         causation_id: None,
         correlation_id: None,
-        idempotency_key: req
-            .idempotency_key
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        idempotency_key: key,
         created_at: now,
     };
     match d.store.append_event(&event) {
+        Ok(saved) if saved.event_id != event.event_id => replay(saved),
         Ok(saved) => {
             let _ = d.coordination_events.send(saved.clone());
             crate::session::emit_device_event(serde_json::json!({
@@ -1028,7 +1078,10 @@ pub fn board_message_envelope_with_task(
             lines,
         );
     }
-    let rendered = envelope.child("body", body).render();
+    let rendered = envelope
+        .child_opt("items", crate::items::summary(event))
+        .child("body", body)
+        .render();
     match ledger_xml {
         Some(xml) => crate::envelope::insert_before_child(&rendered, "note", xml.trim()),
         None => rendered,

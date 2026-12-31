@@ -225,6 +225,7 @@ fn direct_message_envelope(
         }
     }
     with_history_quoted(envelope, history, quoted_audio)
+        .child_opt("items", crate::items::summary(event))
         .child("body", crate::attachments::model_audio(body))
         .render()
 }
@@ -457,7 +458,10 @@ fn dm_quote_text(body: &str) -> Option<(String, bool)> {
         }
         Some((excerpt, true))
     } else {
-        Some((crate::attachments::clip(body, 160, ""), false))
+        Some((
+            crate::attachments::clip(&crate::items::visible_words(body), 160, ""),
+            false,
+        ))
     }
 }
 
@@ -2838,7 +2842,11 @@ fn enqueue_direct_for_desk(
         (
             "dm",
             prio,
-            format!("{sender} [msg:{}]: {text}", event.event_id),
+            format!(
+                "{sender} [msg:{}]{}: {text}",
+                event.event_id,
+                crate::items::desk_tag(&event.payload)
+            ),
         )
     };
     let mut payload = serde_json::json!({
@@ -3166,7 +3174,7 @@ pub(super) async fn direct_dispatch_loop(d: Shared) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(super) struct DirectSendReq {
     /// `human` or `agent`. A session may only send as itself, so an agent sender
     /// is validated against the directory and the human sender id is fixed.
@@ -3194,6 +3202,8 @@ pub(super) struct DirectSendReq {
     kind: Option<String>,
     #[serde(default)]
     attachments: Vec<crate::attachments::AttachmentInput>,
+    #[serde(default)]
+    meta: Vec<crate::items::Input>,
 }
 
 /// POST /coordination/direct/messages — send one direct message.
@@ -3202,8 +3212,52 @@ pub(super) struct DirectSendReq {
 /// recipient is woken by the delivery loop, not by this request.
 pub(super) async fn direct_send_message(
     State(d): State<Shared>,
-    Json(req): Json<DirectSendReq>,
+    Json(mut req): Json<DirectSendReq>,
 ) -> Response {
+    if let Err(refused) = super::check_items(
+        &req.body,
+        &mut req.meta,
+        &req.attachments,
+        req.reaction.is_some(),
+    ) {
+        return refused;
+    }
+    let from = (req.from_kind.trim(), req.from_id.trim());
+    let to = (req.to_kind.trim(), req.to_id.trim());
+    if from.1.is_empty() || to.1.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "from_id and to_id are required");
+    }
+    let key = if req.idempotency_key.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        req.idempotency_key.trim().to_string()
+    };
+    use sha2::{Digest, Sha256};
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&req).expect("a send request serializes"))
+    );
+    let replay = |saved: crate::coordination::types::CoordinationEvent| {
+        // A message saved before fingerprints has nothing to compare, so its retry returns it.
+        let changed = saved.payload["request_fingerprint"]
+            .as_str()
+            .is_some_and(|original| original != fingerprint);
+        if saved.actor_kind != from.0 || saved.event_type != "direct_message.sent" || changed {
+            return super::idempotency_conflict();
+        }
+        (StatusCode::ACCEPTED, Json(saved)).into_response()
+    };
+    let thread = crate::coordination::direct::direct_thread_id(from, to);
+    match d.store.message_for_key(&thread, from.1, &key) {
+        Ok(Some(saved)) => return replay(saved),
+        Ok(None) => {}
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("look up send: {error}"),
+            );
+        }
+    }
     let (reply_to, reaction) = match crate::coordination::typed::parse_reply_and_reaction(
         req.reply_to.as_deref(),
         req.reaction.as_deref(),
@@ -3211,11 +3265,6 @@ pub(super) async fn direct_send_message(
         Ok(parsed) => parsed,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    let attachments = match crate::attachments::resolve(&req.attachments) {
-        Ok(found) => found,
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
-    };
-    let body = crate::attachments::with_markers(&req.body, &attachments);
     let mut extra = serde_json::Map::new();
     if let Some(reaction_name) = reaction.as_ref() {
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty())
@@ -3235,9 +3284,6 @@ pub(super) async fn direct_send_message(
         if req.remove {
             return api_error(StatusCode::BAD_REQUEST, "remove needs a reaction");
         }
-        if body.is_empty() {
-            return api_error(StatusCode::BAD_REQUEST, "body is required");
-        }
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
             let (parsed_kind, _) = match crate::coordination::typed::parse(Some(k), None) {
                 Ok(parsed) => parsed,
@@ -3248,11 +3294,6 @@ pub(super) async fn direct_send_message(
             }
         }
         crate::coordination::typed::apply_reply_and_reaction(&mut extra, reply_to.as_deref(), None);
-    }
-    let from = (req.from_kind.trim(), req.from_id.trim());
-    let to = (req.to_kind.trim(), req.to_id.trim());
-    if from.1.is_empty() || to.1.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "from_id and to_id are required");
     }
     // A caller may not send as just any identity. The local human is the only
     // human; an agent sender must be a real directory entry. This is what stops
@@ -3316,12 +3357,24 @@ pub(super) async fn direct_send_message(
         },
     }
 
+    let has_items = !req.meta.is_empty();
+    let audience = vec![
+        (from.0.to_owned(), from.1.to_owned()),
+        (to.0.to_owned(), to.1.to_owned()),
+    ];
+    let meta = std::mem::take(&mut req.meta);
+    let (body, meta) =
+        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
+            Ok(prepared) => prepared,
+            Err(refused) => return refused,
+        };
+    if let Some(meta) = meta {
+        extra.insert("meta".into(), meta);
+    }
+    if body.is_empty() && reaction.is_none() && !has_items {
+        return api_error(StatusCode::BAD_REQUEST, "body is required");
+    }
     let now = chrono::Utc::now().to_rfc3339();
-    let key = if req.idempotency_key.trim().is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        req.idempotency_key.trim().to_string()
-    };
     // The session a message was ASKED FROM, when the caller names one. Recorded
     // so the exchange is traceable and a reply knows where to go.
     let origin = req
@@ -3348,7 +3401,8 @@ pub(super) async fn direct_send_message(
             );
         }
     }
-    match d.store.send_direct_message_typed(
+    extra.insert("request_fingerprint".into(), json!(fingerprint));
+    match d.store.send_direct_with_payload(
         from,
         to,
         &prepared_body,
@@ -3359,7 +3413,8 @@ pub(super) async fn direct_send_message(
         None,
         extra,
     ) {
-        Ok(saved) => {
+        Ok((saved, false)) => replay(saved),
+        Ok((saved, true)) => {
             let _ = d.coordination_events.send(saved.clone());
             crate::session::emit_device_event(serde_json::json!({
                 "kind": "coordination_event",
@@ -4094,6 +4149,7 @@ mod tests {
                     reaction: None,
                     remove: false,
                     kind: kind.map(str::to_string),
+                    meta: vec![],
                     attachments: Vec::new(),
                 }),
             )
@@ -4169,6 +4225,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 kind: None,
+                meta: vec![],
                 attachments: Vec::new(),
             }),
         )
@@ -4189,6 +4246,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
+                meta: vec![],
                 attachments: Vec::new(),
             }),
         )
@@ -4209,6 +4267,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
+                meta: vec![],
                 attachments: Vec::new(),
             }),
         )
@@ -4355,6 +4414,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 kind: None,
+                meta: vec![],
                 attachments: vec![
                     crate::attachments::AttachmentInput {
                         path: report_path.clone(),
@@ -4401,6 +4461,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 kind: None,
+                meta: vec![],
                 attachments: vec![crate::attachments::AttachmentInput {
                     path: dir
                         .path()

@@ -713,8 +713,11 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
             }
         }
     };
-    Json(serde_json::json!({"path": path.display().to_string(), "size": bytes.len()}))
-        .into_response()
+    let mut out = serde_json::json!({"path": path.display().to_string(), "size": bytes.len()});
+    if let Some(reference) = crate::scratch::upload_ref(&path) {
+        out["ref"] = reference.into();
+    }
+    Json(out).into_response()
 }
 
 #[cfg(test)]
