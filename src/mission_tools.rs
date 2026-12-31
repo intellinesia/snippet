@@ -1755,6 +1755,7 @@ impl Tool for PingUser {
             kind,
             &body,
             &[],
+            None,
         )
         .await?
         {

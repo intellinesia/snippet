@@ -1155,6 +1155,7 @@ pub(crate) async fn tell_desk_instead(
     kind: &str,
     body: &str,
     items: &[crate::items::Input],
+    request: Option<&(String, String)>,
 ) -> Result<Option<ToolResult>, ToolError> {
     let Some(session) = ctx
         .durable_session_id()
@@ -1170,18 +1171,39 @@ pub(crate) async fn tell_desk_instead(
     if let Some(meta) = meta {
         extra.insert("meta".into(), meta);
     }
-    crate::coordination::origin::tell_managing_desk(
-        db,
-        session,
-        &Uuid::new_v4().to_string(),
-        &body,
-        extra,
-    )
-    .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
-    Ok(Some(ToolResult::success(json!({
+    let key = match request {
+        Some((key, print)) => {
+            extra.insert("request_fingerprint".into(), json!(print));
+            key.clone()
+        }
+        None => Uuid::new_v4().to_string(),
+    };
+    let saved = crate::coordination::origin::tell_managing_desk(db, session, &key, &body, extra)
+        .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
+    same_request(&saved, request)?;
+    Ok(Some(told_desk()))
+}
+
+fn told_desk() -> ToolResult {
+    ToolResult::success(json!({
         "to": "desk",
         "note": "your desk decides what reaches the user",
-    }))))
+    }))
+}
+
+/// Refuse a key that already sent something else. `request` is the stored key and fingerprint.
+fn same_request(
+    saved: &CoordinationEvent,
+    request: Option<&(String, String)>,
+) -> Result<(), ToolError> {
+    match request {
+        Some((_, print)) if saved.payload["request_fingerprint"] != json!(print) => {
+            Err(ToolError::msg(
+                "idempotency_conflict: this key already sent a different message. Nothing was sent.",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn identity_summary(identity: &str) -> String {
@@ -1616,6 +1638,62 @@ impl Tool for SendAgentMessage {
             },
         };
         let db = db(ctx)?;
+        let request = args
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                use sha2::{Digest, Sha256};
+                let address = if recipient == "local" {
+                    "human"
+                } else {
+                    recipient
+                };
+                let sent = json!([
+                    body.trim(),
+                    items,
+                    args.kind,
+                    args.urgency,
+                    reply_to,
+                    reaction,
+                    forward_id,
+                    args.question_task,
+                    args.choices,
+                ]);
+                (
+                    // Kept apart from the keys of internal messages.
+                    format!("direct-send:{address}:{key}"),
+                    format!("{:x}", Sha256::digest(sent.to_string())),
+                )
+            });
+        let receipt = |saved: &CoordinationEvent| {
+            let mut out = json!({
+                "event_id": saved.event_id,
+                "thread_id": saved.thread_id,
+                "sequence": saved.sequence,
+                "to": saved.payload["recipient"],
+                "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
+            });
+            note_closed_request(&db, saved, &mut out);
+            out
+        };
+        // Looked up before routing or opening a source: either can change between tries.
+        if let Some((key, _)) = &request {
+            for (kind, id) in item_sender(ctx) {
+                if let Some(saved) = db
+                    .sent_direct_for_key((&kind, &id), key)
+                    .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
+                {
+                    same_request(&saved, request.as_ref())?;
+                    return Ok(if saved.payload["for_user"] == json!(true) {
+                        told_desk()
+                    } else {
+                        ToolResult::success(receipt(&saved))
+                    });
+                }
+            }
+        }
         let task_session;
         let mut about_task: Option<String> = None;
         let mut about_task_title: Option<String> = None;
@@ -1658,6 +1736,7 @@ impl Tool for SendAgentMessage {
                 args.kind.as_deref().unwrap_or("note"),
                 &body,
                 &items,
+                request.as_ref(),
             )
             .await?
         {
@@ -1759,43 +1838,6 @@ impl Tool for SendAgentMessage {
                 )));
             }
         }
-        let key = args
-            .idempotency_key
-            .filter(|k| !k.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        // Compared before any source is opened, so a retry survives a source that has gone.
-        let fingerprint = (!items.is_empty()).then(|| {
-            use sha2::{Digest, Sha256};
-            let sent = json!([body, items, args.kind, reply_to, forward_id]);
-            format!("{:x}", Sha256::digest(sent.to_string()))
-        });
-        let thread =
-            crate::coordination::direct_thread_id((sender_kind, &sender_id), (to_kind, to_id));
-        let receipt = |saved: &CoordinationEvent| {
-            let mut out = json!({
-                "event_id": saved.event_id,
-                "thread_id": saved.thread_id,
-                "sequence": saved.sequence,
-                "to": format!("{to_kind}:{to_id}"),
-                "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
-            });
-            note_closed_request(&db, saved, &mut out);
-            out
-        };
-        if let Some(saved) = db
-            .message_for_key(&thread, &sender_id, &key)
-            .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
-            .filter(|saved| {
-                fingerprint.is_some() || saved.payload["request_fingerprint"].is_string()
-            })
-        {
-            if saved.payload["request_fingerprint"].as_str() != fingerprint.as_deref() {
-                return Err(ToolError::msg(
-                    "idempotency_conflict: this key already sent a different message. Nothing was sent.",
-                ));
-            }
-            return Ok(ToolResult::success(receipt(&saved)));
-        }
         let (body, meta) = pin_items(&db, ctx, body, items).await?;
         if to_kind == "session"
             && reaction.is_none()
@@ -1861,8 +1903,8 @@ impl Tool for SendAgentMessage {
         if let Some(meta) = meta {
             extra.insert("meta".into(), meta);
         }
-        if let Some(fingerprint) = fingerprint {
-            extra.insert("request_fingerprint".into(), json!(fingerprint));
+        if let Some((_, print)) = &request {
+            extra.insert("request_fingerprint".into(), json!(print));
         }
         let desk_to_user = to_kind == "human" && sender_is_desk;
         if has_unmatched_session_quote {
@@ -1962,8 +2004,11 @@ impl Tool for SendAgentMessage {
             .durable_session_id()
             .or(ctx.lane_origin().map(|(session, _)| session))
             .map(str::to_string);
-        let saved = db
-            .send_direct_message_typed(
+        let key = request
+            .as_ref()
+            .map_or_else(|| Uuid::new_v4().to_string(), |(key, _)| key.clone());
+        let (saved, created) = db
+            .send_direct_with_payload(
                 (sender_kind, &sender_id),
                 (to_kind, to_id),
                 &body,
@@ -1978,6 +2023,10 @@ impl Tool for SendAgentMessage {
                 StoreError::Refused(refusal) => ToolError::Actionable(refusal),
                 other => ToolError::msg(format!("send message: {other}")),
             })?;
+        if !created {
+            same_request(&saved, request.as_ref())?;
+            return Ok(ToolResult::success(receipt(&saved)));
+        }
         crate::session::emit_device_event(json!({
             "kind": "coordination_event",
             "event": saved,
@@ -2530,20 +2579,12 @@ impl Tool for PostTaskCoordination {
                     format!("{:x}", Sha256::digest(sent.to_string())),
                 )
             });
-        let same = |event: &CoordinationEvent| match &request {
-            Some((_, print)) if event.payload["request_fingerprint"] != json!(print) => {
-                Err(ToolError::msg(
-                    "idempotency_conflict: this key already sent a different message. Nothing was sent.",
-                ))
-            }
-            _ => Ok(()),
-        };
         if let Some((key, _)) = &request
             && let Some(saved) = db
                 .message_for_key(&task.thread_id, &actor_id, key)
                 .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
         {
-            same(&saved)?;
+            same_request(&saved, request.as_ref())?;
             return Ok(ToolResult::success(json!({"event": saved})));
         }
         let (body, meta) = pin_items(&db, ctx, body, items).await?;
@@ -2612,7 +2653,7 @@ impl Tool for PostTaskCoordination {
             .append_event(&event)
             .map_err(|e| ToolError::msg(format!("post message: {e}")))?;
         if saved.event_id != event.event_id {
-            same(&saved)?;
+            same_request(&saved, request.as_ref())?;
             return Ok(ToolResult::success(json!({"event": saved})));
         }
         crate::session::emit_device_event(json!({
@@ -3605,20 +3646,12 @@ impl Tool for GroupThread {
                     note_closed_request(&db, event, &mut out);
                     ToolResult::success(out)
                 };
-                let same = |event: &CoordinationEvent| match &request {
-                    Some((_, print)) if event.payload["request_fingerprint"] != json!(print) => {
-                        Err(ToolError::msg(
-                            "idempotency_conflict: this key already sent a different message. Nothing was sent.",
-                        ))
-                    }
-                    _ => Ok(()),
-                };
                 if let Some((key, _)) = &request
                     && let Some(saved) = db
                         .message_for_key(thread_id, &agent_id, key)
                         .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
                 {
-                    same(&saved)?;
+                    same_request(&saved, request.as_ref())?;
                     return Ok(posted(&saved));
                 }
                 let (body, items) = split_items(body)?;
@@ -3681,7 +3714,7 @@ impl Tool for GroupThread {
                         "event": event.clone(),
                     }));
                 } else {
-                    same(&event)?;
+                    same_request(&event, request.as_ref())?;
                 }
                 Ok(posted(&event))
             }
@@ -9534,6 +9567,156 @@ mod tests {
         let two = agent_send(&ctx, &GroupThread, plain).await.unwrap();
         assert_eq!(one["event_id"], two["event_id"]);
         assert_eq!(db.events_for_thread(&group, 0, 9).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_direct_send_is_saved_once_even_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["maker", "peer", "other"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let ctx = context(dir.path(), "retry-direct").with_agent_id("maker");
+        let send = json!({"to": "peer", "body": "The count is 12.", "idempotency_key": "k"});
+        let first = agent_send(&ctx, &SendAgentMessage, send.clone())
+            .await
+            .unwrap();
+        let id = first["event_id"].as_str().unwrap();
+        drop(db);
+        let db = migrate(dir.path());
+        let again = agent_send(&ctx, &SendAgentMessage, send.clone())
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        for (field, value) in [
+            ("body", json!("The count is 13.")),
+            (
+                "body",
+                json!("The count is 12.\n<meta id=a attach>one</meta>"),
+            ),
+            ("kind", json!("question")),
+            ("urgency", json!("urgent")),
+            ("reply_to", json!(id)),
+            ("forward", json!(id)),
+            ("choices", json!(["Yes"])),
+            ("question_task", json!("t1")),
+        ] {
+            let mut changed = send.clone();
+            changed[field] = value;
+            let refused = agent_send(&ctx, &SendAgentMessage, changed)
+                .await
+                .unwrap_err();
+            assert!(
+                refused.contains("idempotency_conflict"),
+                "{field}: {refused}"
+            );
+        }
+        let rows = |table: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            db.with_connection(|c| c.query_row(&sql, [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(rows("board_events"), 1);
+        assert_eq!(rows("message_deliveries WHERE recipient = 'agent:peer'"), 1);
+
+        let mut elsewhere = send.clone();
+        elsewhere["to"] = json!("other");
+        let elsewhere = agent_send(&ctx, &SendAgentMessage, elsewhere)
+            .await
+            .unwrap();
+        assert_ne!(elsewhere["event_id"], first["event_id"]);
+        for _ in 0..2 {
+            agent_send(
+                &ctx,
+                &SendAgentMessage,
+                json!({"to": "peer", "body": "Hi."}),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rows("board_events"), 4, "without a key every send is new");
+    }
+
+    #[tokio::test]
+    async fn a_direct_retry_returns_the_first_send_when_its_route_has_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        db.create_agent(&chat_agent("maker")).unwrap();
+        for id in ["asked-here", "work", "managed"] {
+            db.import_session(
+                id,
+                "wk",
+                &crate::harness::HarnessState::blank("/tmp", None),
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        let mut task = crate::coordination::Task::filed_by_human(
+            "t1".into(),
+            "Rows".into(),
+            "count".into(),
+            "work".into(),
+            0,
+            CHAT_T0.into(),
+        );
+        task.status = TaskStatus::InProgress;
+        db.create_task(&task).unwrap();
+        let ctx = context(dir.path(), "inbox-maker").with_agent_id("maker");
+        let send = |to: &str| json!({"to": to, "body": "All 12 pass.", "idempotency_key": "k"});
+        let to_user = agent_send(&ctx, &SendAgentMessage, send("human"))
+            .await
+            .unwrap();
+        let to_task = agent_send(&ctx, &SendAgentMessage, send("task:t1"))
+            .await
+            .unwrap();
+
+        db.send_direct_message_typed(
+            ("human", crate::coordination::LOCAL_HUMAN_ID),
+            ("agent", "maker"),
+            "And now?",
+            "ask",
+            &now_rfc3339(),
+            Some("asked-here"),
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        db.with_connection(|c| c.execute("UPDATE tasks SET status = 'done'", []))
+            .unwrap();
+        let mut fresh = send("human");
+        fresh["idempotency_key"] = json!("k2");
+        let rerouted = agent_send(&ctx, &SendAgentMessage, fresh).await.unwrap();
+        assert_eq!(rerouted["to"], "session:asked-here", "the route did change");
+        for (to, first) in [
+            ("human", &to_user),
+            ("local", &to_user),
+            ("task:t1", &to_task),
+        ] {
+            let again = agent_send(&ctx, &SendAgentMessage, send(to)).await.unwrap();
+            assert_eq!(&again, first, "{to}");
+        }
+
+        // A session its desk manages tells the desk instead of the user.
+        db.set_session_role("managed", "standard", Some("maker"))
+            .unwrap();
+        db.set_session_managed_by("managed", "agent").unwrap();
+        let worker = context(dir.path(), "managed");
+        for _ in 0..2 {
+            let told = agent_send(&worker, &SendAgentMessage, send("human"))
+                .await
+                .unwrap();
+            assert_eq!(told["to"], "desk");
+        }
+        let mut changed = send("human");
+        changed["body"] = json!("Only 11 pass.");
+        let refused = agent_send(&worker, &SendAgentMessage, changed)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("idempotency_conflict"), "{refused}");
+        let desk =
+            crate::coordination::direct_thread_id(("session", "managed"), ("agent", "maker"));
+        assert_eq!(db.recent_direct_thread_events(&desk, 9).unwrap().len(), 1);
     }
 
     #[tokio::test]

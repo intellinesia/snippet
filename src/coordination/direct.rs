@@ -743,6 +743,28 @@ impl Store {
         })
     }
 
+    /// A send this actor already made with `key`, in whichever direct thread it was routed to.
+    pub(crate) fn sent_direct_for_key(
+        &self,
+        sender: (&str, &str),
+        key: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_participants p
+                     JOIN board_events e ON e.thread_id = p.thread_id
+                      AND e.actor_id = p.actor_id AND e.idempotency_key = ?3
+                     WHERE p.actor_kind = ?1 AND p.actor_id = ?2 AND e.actor_kind = ?1
+                       AND e.event_type = 'direct_message.sent' LIMIT 1"
+                ),
+                params![sender.0, sender.1, key],
+                event_from_row,
+            )
+            .optional()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_direct_with_payload(
         &self,
