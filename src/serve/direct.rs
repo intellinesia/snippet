@@ -3578,7 +3578,9 @@ pub(super) async fn unsend_message(
                     StatusCode::BAD_REQUEST
                 }
                 UnsendError::NotAllowed => StatusCode::FORBIDDEN,
-                UnsendError::AlreadyUnsent(_) | UnsendError::Expired(_) => StatusCode::CONFLICT,
+                UnsendError::AlreadyUnsent(_)
+                | UnsendError::Expired(_)
+                | UnsendError::SettledRequest(_) => StatusCode::CONFLICT,
                 UnsendError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (
