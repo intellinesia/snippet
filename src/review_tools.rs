@@ -473,6 +473,7 @@ fn reopened_holder(store: &Store, task_id: &str) -> Option<String> {
 
 #[derive(Deserialize)]
 struct SubmitReviewArgs {
+    takeover_reason: Option<String>,
     #[serde(default)]
     checklist_revision: Option<u64>,
     #[serde(default)]
@@ -593,6 +594,20 @@ impl Tool for SubmitReview {
                 .and_then(|s| s.strip_prefix("inbox-"))
                 .is_some_and(|desk| desk == task.notification_target());
         let holds_lead_review = (is_mc || desk_holds) && mode == VerifyMode::Lead;
+        // A review escalated to "Lead" is the owner's; Lead holds only its own.
+        if holds_lead_review
+            && !desk_holds
+            && (approve || task.status == TaskStatus::InReview)
+            && task.notification_target() != crate::lead::SESSION_ID
+        {
+            crate::mission_tools::guard_task_change(
+                ctx,
+                &store,
+                &task.id,
+                "review",
+                args.takeover_reason.as_deref(),
+            )?;
+        }
         if task.status != TaskStatus::InReview {
             if holds_lead_review && approve {
                 let now = chrono::Utc::now().to_rfc3339();
@@ -1191,7 +1206,7 @@ How: re-ran everything"
         let report = crate::mission_tools::ReportMissionTask
             .execute(
                 &ctx,
-                json!({"task_id":"rv1","status":"done","summary":"Ready to inspect"}),
+                json!({"task_id":"rv1","status":"done","summary":"Ready to inspect","takeover_reason":"user: report it for me"}),
             )
             .await
             .unwrap();
@@ -1343,6 +1358,71 @@ How: re-ran everything"
             store.get_task("rv1").unwrap().unwrap().status,
             TaskStatus::Done
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_owning_desk_gives_an_owner_verdict_unless_lead_records_a_takeover() {
+        for escalated in [false, true] {
+            for verdict in ["approve", "changes"] {
+                for (caller, reason, allowed) in [
+                    ("lead", None, false),
+                    ("lead", Some("relay: owner has not acted"), false),
+                    ("lead", Some("user: settle this review"), true),
+                    ("inbox-rook", None, true),
+                    ("inbox-other", None, false),
+                ] {
+                    let case = format!("{escalated} {verdict} {caller} {reason:?}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let (store, _) = seed(dir.path(), "s1");
+                    store
+                        .with_connection(|c| {
+                            c.execute(
+                                "UPDATE tasks SET created_by_kind = 'agent', created_by_id = 'rook'",
+                                [],
+                            )
+                        })
+                        .unwrap();
+                    let task = store.get_task("rv1").unwrap().unwrap();
+                    let ctx = ToolContext::new(dir.path())
+                        .unwrap()
+                        .with_durable_session_id(caller)
+                        .with_agent_id(caller.trim_start_matches("inbox-"))
+                        .with_store_path(dir.path().join("snippet.db"));
+                    let mode = if escalated { VerifyMode::Reviewer } else { VerifyMode::Lead };
+                    store
+                        .modify_task_state("rv1", "t", |s| s.verify_mode = Some(mode))
+                        .unwrap();
+                    submit_for_review(&ctx, &store, &task, mode, "Ready", &[], "t", None).unwrap();
+                    if escalated {
+                        escalate(&store, "rv1", "Reviewer unavailable", "t");
+                    }
+                    let mut args =
+                        json!({"task_id":"rv1","verdict":verdict,"findings":["Check result"]});
+                    if let Some(reason) = reason {
+                        args["takeover_reason"] = reason.into();
+                    }
+                    let given = SubmitReview.execute(&ctx, args).await;
+                    assert_eq!(given.is_ok(), allowed, "{case}");
+                    if caller == "lead" && !allowed {
+                        assert!(given.unwrap_err().to_string().contains("rook"), "{case}");
+                    }
+                    let status = store.get_task("rv1").unwrap().unwrap().status;
+                    let expected = match (allowed, verdict) {
+                        (false, _) => TaskStatus::InReview,
+                        (true, "approve") => TaskStatus::Done,
+                        (true, _) => TaskStatus::InProgress,
+                    };
+                    assert_eq!(status, expected, "{case}");
+                    let told = store
+                        .list_open_desk_events("rook", 10)
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e.kind == "task_takeover" && e.payload["action"] == "review")
+                        .count();
+                    assert_eq!(told, usize::from(caller == "lead" && allowed), "{case}");
+                }
+            }
+        }
     }
 
     #[test]

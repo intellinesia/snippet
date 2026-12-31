@@ -3919,7 +3919,7 @@ fn mutation_schema(mut properties: Value, required: &[&str]) -> Value {
     schema(properties, required)
 }
 
-fn guard_task_change(
+pub(crate) fn guard_task_change(
     ctx: &ToolContext,
     store: &Store,
     id: &str,
@@ -3927,7 +3927,10 @@ fn guard_task_change(
     reason: Option<&str>,
 ) -> Result<(), ToolError> {
     // Desk retry and cancel already check the caller in SettleBlockedTask.
-    if !ctx.is_lead() && ctx.agent_id() != Some(lead::SESSION_ID) {
+    let lead_session = ctx
+        .durable_session_id()
+        .is_some_and(|s| crate::conversations::canonical_session_id(s) == lead::SESSION_ID);
+    if !ctx.is_lead() && !lead_session && ctx.agent_id() != Some(lead::SESSION_ID) {
         return Ok(());
     }
     let task = store
@@ -5497,6 +5500,8 @@ pub(crate) fn announce_report(
 
 #[derive(Deserialize)]
 struct ReportArgs {
+    // Lead's `tasks` schema already lists this; worker seats have no use for it.
+    takeover_reason: Option<String>,
     task_id: String,
     #[serde(default)]
     checklist_revision: Option<u64>,
@@ -5607,6 +5612,7 @@ impl Tool for ReportMissionTask {
         }
         let now = now_rfc3339();
         let summary = report_text(&args, &status, is_mc)?;
+        guard_task_change(ctx, &store, &args.task_id, "report", args.takeover_reason.as_deref())?;
         if status == TaskStatus::Done {
             let current = store
                 .get_task(&args.task_id)
@@ -5760,6 +5766,21 @@ mod tests {
         )
     }
 
+    #[test]
+    fn only_lead_is_offered_takeover_reason() {
+        use crate::surface::{SeatRole, advertise};
+        let shared = || vec![ReportMissionTask.definition(), crate::review_tools::SubmitReview.definition()];
+        let mut lead = shared();
+        lead.push(UpdateMissionTask.definition());
+        let offers = |role, defs, name: &str| {
+            advertise(role, defs).iter().any(|d| {
+                d.name == name && !d.input_schema["properties"]["takeover_reason"].is_null()
+            })
+        };
+        assert!(offers(SeatRole::Lead, lead, "tasks"));
+        assert!(!offers(SeatRole::Work, shared(), "task"));
+    }
+
     fn seed_desk_task(db: &Store) {
         db.create_agent(&worker("desk-agent")).unwrap();
         db.create_agent(&worker("snippet")).unwrap();
@@ -5816,10 +5837,51 @@ mod tests {
                 "{}: {err}", tool.definition().name
             );
         }
+        for status in ["done", "blocked", "failed"] {
+            let err = ReportMissionTask
+                .execute(&ctx.clone().with_durable_session_id("lead"),
+                    json!({"task_id":"t-desk","status":status,"summary":"Lead says so"}))
+                .await
+                .expect_err("desk-owned task refuses Lead's report");
+            assert!(err.to_string().contains("desk-agent"), "{status}: {err}");
+        }
         let task = db.get_task("t-desk").unwrap().unwrap();
         assert_eq!((task.title.as_str(), task.status), ("task t-desk", TaskStatus::Todo));
         assert!(db.list_task_agents("t-desk").unwrap().is_empty());
         assert!(db.list_open_desk_events("desk-agent", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lead_reports_its_own_task_and_another_desks_only_with_a_reason() {
+        let (dir, db, _) = ownership_fixture();
+        seed_desk_task(&db);
+        db.create_task(&mission_task("t-lead", lead::SESSION_ID, "")).unwrap();
+        db.create_task(&mission_task("t-worked", "desk-agent", "work-1")).unwrap();
+        let as_session = |id: &str| {
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_durable_session_id(id)
+                .with_store_path(dir.path().join("snippet.db"))
+        };
+        let lead = as_session(lead::SESSION_ID);
+        let failed = |id: &str| json!({"task_id":id,"status":"failed","summary":"No device"});
+        run(&ReportMissionTask, &lead, failed("t-lead")).await;
+        assert!(ReportMissionTask.execute(&lead, failed("t-desk")).await.is_err());
+        let mut override_args = failed("t-desk");
+        override_args["takeover_reason"] = "handoff: desk-agent asked Lead to close it".into();
+        run(&ReportMissionTask, &lead, override_args).await;
+        run(&ReportMissionTask, &as_session("work-1"), failed("t-worked")).await;
+        for id in ["t-lead", "t-desk", "t-worked"] {
+            assert_eq!(db.get_task(id).unwrap().unwrap().status, TaskStatus::Failed, "{id}");
+        }
+        let actions: Vec<_> = db
+            .list_open_desk_events("desk-agent", 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "task_takeover")
+            .map(|e| e.payload["action"].clone())
+            .collect();
+        assert_eq!(actions, [json!("report")]);
     }
 
     #[tokio::test]
