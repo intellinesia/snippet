@@ -1952,14 +1952,15 @@ struct TokenQuery {
 }
 
 /// Every route needs the daemon token except `/health`, the MCP bridge (its token
-/// is in the path) and signed artifact links (`/a/{exp}/{sig}`, checked by their handler).
+/// is in the path) and signed artifact links (`/a/{exp}/{sig}` and the stills at
+/// `/a-still/{exp}/{sig}`, checked by their handlers).
 async fn require_token(
     State(d): State<Shared>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    let open = path == "/health" || path.starts_with("/a/");
+    let open = path == "/health" || path.starts_with("/a/") || path.starts_with("/a-still/");
     let token = Query::<TokenQuery>::try_from_uri(request.uri())
         .ok()
         .and_then(|q| q.0.token);
