@@ -1,12 +1,12 @@
 //! Pinned artifact and canvas sources for message items.
 //!
-//! A message item never widens access to its source. The checks here use the
-//! service's existing ownership rules instead of creating grants: artifacts are
-//! readable by the local human, by their owning session, and by an agent that
-//! owns or is seated in that session. Canvases have no per-canvas ACL today —
-//! the canvas tools already read any well-formed canvas id — so any local
-//! coordination participant passes the source check. Share-link secrets and
-//! signed URLs deliberately play no part in either check.
+//! Sending is the permission. The sender must be able to read the source, and
+//! then whoever can open the message can open that one pinned version: not the
+//! session, another version or another artifact. Unsending the message ends it.
+//! The local human reads every artifact; so do the owning session and an agent
+//! that owns, manages or is seated in it. Canvases have no per-canvas ACL: the
+//! canvas tools read any well-formed canvas id, so any local participant passes.
+//! Share-link secrets and signed URLs play no part in either check.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -227,33 +227,32 @@ pub(super) fn can_read_canvas(reader: (&str, &str)) -> bool {
     }
 }
 
-fn ensure_audience(
-    audience: &[(String, String)],
+/// The names a sender goes by, such as its agent and its session. One that can read is enough.
+fn ensure_sender(
+    sender: &[(String, String)],
     source: &str,
     mut allowed: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), Refusal> {
-    if audience.is_empty() {
-        return Err(unavailable(format!("{source} source has no audience")));
+    let Some((kind, id)) = sender.first() else {
+        return Err(unavailable(format!("{source} source has no sender")));
+    };
+    if sender.iter().any(|(kind, id)| allowed(kind, id)) {
+        return Ok(());
     }
-    for (kind, id) in audience {
-        if !allowed(kind, id) {
-            return Err(Refusal::new(
-                "source_not_shared",
-                format!("{source} source is not readable by {kind}:{id}"),
-            ));
-        }
-    }
-    Ok(())
+    Err(Refusal::new(
+        "source_not_shared",
+        format!("the sender {kind}:{id} cannot read this {source}"),
+    ))
 }
 
 fn pin_artifact(
     store: &Store,
-    audience: &[(String, String)],
+    sender: &[(String, String)],
     raw: &str,
 ) -> Result<(String, String, u64), Refusal> {
     let reference = parse_artifact_ref(raw).map_err(malformed)?;
     // Access first, so a refusal never tells an outsider which versions exist.
-    ensure_audience(audience, "artifact", |kind, id| {
+    ensure_sender(sender, "artifact", |kind, id| {
         can_read_session(store, (kind, id), &reference.session)
     })?;
     let (artifact, version) = artifact_version(&reference).map_err(unavailable)?;
@@ -308,9 +307,9 @@ fn pinned_canvas_frame(
     Ok((store, frame))
 }
 
-fn pin_canvas(audience: &[(String, String)], raw: &str) -> Result<(String, String, u64), Refusal> {
+fn pin_canvas(sender: &[(String, String)], raw: &str) -> Result<(String, String, u64), Refusal> {
     let mut link = crate::canvas::parse_canvas_ref(raw).map_err(|e| malformed(e.to_string()))?;
-    ensure_audience(audience, "canvas", |kind, id| can_read_canvas((kind, id)))?;
+    ensure_sender(sender, "canvas", |kind, id| can_read_canvas((kind, id)))?;
     let probe = open_canvas_store(&link.canvas_id).map_err(unavailable)?;
     let rev = link.rev.unwrap_or_else(|| probe.rev());
     let (_, frame) = pinned_canvas_frame(&link, rev).map_err(unavailable)?;
@@ -320,20 +319,19 @@ fn pin_canvas(audience: &[(String, String)], raw: &str) -> Result<(String, Strin
 
 /// Pin an artifact or canvas reference to the exact stored version/revision.
 ///
-/// `audience` is the message's full participant list, sender included, as
-/// `(kind, id)` tuples. Every member must already be allowed to read the
-/// source; pinning creates no grant. The returned triple is the canonical
-/// pinned reference, the source title, and the immutable source size in bytes.
+/// `sender` holds the `(kind, id)` names of whoever sends the message. The
+/// returned triple is the canonical pinned reference, the source title, and the
+/// immutable source size in bytes.
 pub fn pin(
     store: &Store,
-    audience: &[(String, String)],
+    sender: &[(String, String)],
     reference: &str,
 ) -> Result<(String, String, u64), Refusal> {
     let reference = reference.trim();
     if reference.starts_with("artifact:") {
-        pin_artifact(store, audience, reference)
+        pin_artifact(store, sender, reference)
     } else if reference.starts_with("canvas:") {
-        pin_canvas(audience, reference)
+        pin_canvas(sender, reference)
     } else {
         Err(malformed(
             "reference must start with artifact: or canvas:".into(),
@@ -341,12 +339,9 @@ pub fn pin(
     }
 }
 
-fn open_artifact(store: &Store, reader: (&str, &str), pinned: &str) -> Option<Value> {
+fn open_artifact(pinned: &str) -> Option<Value> {
     let parsed = parse_artifact_ref(pinned).ok()?;
     let requested = parsed.version?;
-    if !can_read_session(store, reader, &parsed.session) {
-        return None;
-    }
     let (artifact, version) = artifact_version(&parsed).ok()?;
     if version.n != requested {
         return None;
@@ -398,16 +393,19 @@ fn open_canvas(reader: (&str, &str), pinned: &str) -> Option<Value> {
     }))
 }
 
-/// Open the exact pinned artifact version or canvas revision for `reader`.
+/// Open the exact pinned artifact version or canvas revision of a message item.
+///
+/// The caller must first check that `reader` can open the message: for an
+/// artifact that is the whole permission.
 ///
 /// `None` means unavailable or not allowed, deliberately without distinguishing
 /// those cases. An unpinned reference is not accepted here: reopening must
 /// never silently move to a newer version. Artifact responses carry the stored
 /// entry's local `path`; canvas responses carry the exact frame `html`.
-pub fn open(store: &Store, reader: (&str, &str), pinned: &str) -> Option<Value> {
+pub(super) fn open(reader: (&str, &str), pinned: &str) -> Option<Value> {
     let pinned = pinned.trim();
     if pinned.starts_with("artifact:") {
-        open_artifact(store, reader, pinned)
+        open_artifact(pinned)
     } else if pinned.starts_with("canvas:") {
         open_canvas(reader, pinned)
     } else {
@@ -519,12 +517,8 @@ pub(super) mod tests {
         assert_eq!(title, "Report");
         assert_eq!(size, "second version".len() as u64);
 
-        let opened = open(
-            &store,
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            &pinned,
-        )
-        .expect("human opens pinned artifact");
+        let opened = open(("human", crate::coordination::LOCAL_HUMAN_ID), &pinned)
+            .expect("human opens pinned artifact");
         assert_eq!(opened["kind"], json!("artifact"));
         assert_eq!(opened["ref"], json!(pinned.as_str()));
         assert_eq!(opened["session"], json!(session.as_str()));
@@ -541,12 +535,8 @@ pub(super) mod tests {
         let (canonical, _, first_size) = pin(&store, &audience, &first).unwrap();
         assert_eq!(canonical, first);
         assert_eq!(first_size, "first".len() as u64);
-        let opened = open(
-            &store,
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            &canonical,
-        )
-        .expect("human opens first artifact version");
+        let opened = open(("human", crate::coordination::LOCAL_HUMAN_ID), &canonical)
+            .expect("human opens first artifact version");
         assert_eq!(opened["version"], json!(1));
         assert_eq!(
             fs::read_to_string(opened["path"].as_str().unwrap()).unwrap(),
@@ -555,27 +545,26 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn artifact_access_is_owner_session_or_human_and_never_widened() {
+    fn only_a_sender_who_can_read_an_artifact_can_send_it() {
         let store = Store::open_in_memory().unwrap();
         let (_tmp, session) = artifact_fixture();
         bind_session(&store, &session, "maker");
-        let reference = format!("artifact:{session}/report");
-
-        pin(&store, &[actor("agent", "maker"), human()], &reference)
-            .expect("owner and human may receive the artifact");
-        pin(&store, &[actor("session", &session), human()], &reference)
-            .expect("owning session and human may receive the artifact");
         seat_agent(&store, &session, "seated");
-        pin(&store, &[actor("agent", "seated"), human()], &reference)
-            .expect("an agent seated in the source session may receive the artifact");
-        let err = pin(&store, &[actor("agent", "intruder"), human()], &reference).unwrap_err();
-        assert!(err.message.contains("agent:intruder"), "{err}");
-
-        let pinned = format!("artifact:{session}/report@2");
-        assert!(open(&store, ("agent", "maker"), &pinned).is_some());
-        assert!(open(&store, ("session", &session), &pinned).is_some());
-        assert!(open(&store, ("agent", "seated"), &pinned).is_some());
-        assert!(open(&store, ("agent", "intruder"), &pinned).is_none());
+        let reference = format!("artifact:{session}/report");
+        for sender in [
+            vec![human()],
+            vec![actor("agent", "maker")],
+            vec![actor("agent", "seated")],
+            vec![actor("session", &session)],
+            vec![actor("agent", "borrowed"), actor("session", &session)],
+        ] {
+            pin(&store, &sender, &reference).expect("the sender can read the artifact");
+        }
+        for reference in [reference.clone(), format!("{reference}@99")] {
+            let err = pin(&store, &[actor("agent", "intruder")], &reference).unwrap_err();
+            assert_eq!(err.code, "source_not_shared", "{err}");
+            assert!(err.message.contains("agent:intruder"), "{err}");
+        }
     }
 
     #[test]
@@ -583,32 +572,19 @@ pub(super) mod tests {
         let store = Store::open_in_memory().unwrap();
         let (_tmp, session) = artifact_fixture();
         let pinned = format!("artifact:{session}/report@2");
-        let opened = open(
-            &store,
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            &pinned,
-        )
-        .expect("artifact opens before tampering");
+        let opened = open(("human", crate::coordination::LOCAL_HUMAN_ID), &pinned)
+            .expect("artifact opens before tampering");
         fs::write(opened["path"].as_str().unwrap(), "tampered").unwrap();
 
-        assert!(
-            open(
-                &store,
-                ("human", crate::coordination::LOCAL_HUMAN_ID),
-                &pinned
-            )
-            .is_none()
-        );
+        assert!(open(("human", crate::coordination::LOCAL_HUMAN_ID), &pinned).is_none());
         assert!(pin(&store, &[human()], &pinned).is_err());
     }
 
     #[test]
     fn artifact_open_requires_the_pinned_version() {
-        let store = Store::open_in_memory().unwrap();
         let (_tmp, session) = artifact_fixture();
         assert!(
             open(
-                &store,
                 ("human", crate::coordination::LOCAL_HUMAN_ID),
                 &format!("artifact:{session}/report"),
             )
@@ -617,7 +593,6 @@ pub(super) mod tests {
         );
         assert!(
             open(
-                &store,
                 ("human", crate::coordination::LOCAL_HUMAN_ID),
                 &format!("artifact:{session}/report@99"),
             )
@@ -668,12 +643,8 @@ pub(super) mod tests {
         let (pinned, title, size) = pin(&store, &[human()], &reference).unwrap();
         assert_eq!(pinned, format!("canvas:{canvas_id}/frame@2"));
         assert_eq!(title, "Frame");
-        let opened = open(
-            &store,
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            &pinned,
-        )
-        .expect("human opens pinned canvas frame");
+        let opened = open(("human", crate::coordination::LOCAL_HUMAN_ID), &pinned)
+            .expect("human opens pinned canvas frame");
         assert_eq!(opened["kind"], json!("canvas"));
         assert_eq!(opened["ref"], json!(pinned.as_str()));
         assert_eq!(opened["canvas_id"], json!(canvas_id.as_str()));
@@ -688,7 +659,7 @@ pub(super) mod tests {
         assert_eq!(size, html.len() as u64);
 
         let first = format!("canvas:{canvas_id}/frame@1");
-        let opened = open(&store, ("agent", "any-local-agent"), &first)
+        let opened = open(("agent", "any-local-agent"), &first)
             .expect("local agent opens exact historical canvas frame");
         assert!(opened["html"].as_str().unwrap().contains("first"));
         assert_eq!(opened["rev"], json!(1));
@@ -701,7 +672,6 @@ pub(super) mod tests {
         let (canvas_id, _) = canvas_fixture();
         assert!(
             open(
-                &store,
                 ("human", crate::coordination::LOCAL_HUMAN_ID),
                 &format!("canvas:{canvas_id}/frame"),
             )
@@ -710,7 +680,6 @@ pub(super) mod tests {
         );
         assert!(
             open(
-                &store,
                 ("room", "somewhere"),
                 &format!("canvas:{canvas_id}/frame@2"),
             )

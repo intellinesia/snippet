@@ -1948,7 +1948,7 @@ fn check_items(
 /// The body to save and, when the send carries items, their pinned list.
 async fn prepare_body(
     d: &Shared,
-    audience: Vec<(String, String)>,
+    sender: (&str, &str),
     body: &str,
     attachments: &[crate::attachments::AttachmentInput],
     meta: Vec<crate::items::Input>,
@@ -1959,8 +1959,9 @@ async fn prepare_body(
             .map_err(|error| api_error(StatusCode::BAD_REQUEST, error));
     }
     let (store, body) = (d.store.clone(), body.to_string());
+    let sender = [(sender.0.to_string(), sender.1.to_string())];
     // Uploads reach 1 GB, so copying and hashing stays off the async workers.
-    tokio::task::spawn_blocking(move || crate::items::prepare(&store, &audience, &body, &meta))
+    tokio::task::spawn_blocking(move || crate::items::prepare(&store, &sender, &body, &meta))
         .await
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .map(|(body, meta)| (body, Some(meta)))

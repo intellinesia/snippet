@@ -90,15 +90,15 @@ fn root_comment(store: &super::store::CanvasStore, pin_id: &str) -> Option<Comme
     store.pin(pin_id)?.comments.into_iter().next()
 }
 
-/// Save one comment, reply, edit or status change. `reader` is the sender, who
-/// must be able to open what they send, as the user must.
+/// Save one comment, reply, edit or status change. `sender` is the agent or
+/// session that sends it, or `None` for the user.
 pub fn send(
     db: &Store,
     canvas: &CanvasService,
     canvas_id: &str,
     mut action: CommentAction,
     author: Author,
-    reader: Option<(String, String)>,
+    sender: Option<(String, String)>,
     key: Option<String>,
     mut items: Vec<Input>,
 ) -> Result<Pin, CommentRefusal> {
@@ -158,14 +158,15 @@ pub fn send(
         {
             super::secrets::check_text("item", text, &scrub)?;
         }
-        let mut audience = vec![(
-            "human".to_string(),
-            crate::coordination::LOCAL_HUMAN_ID.to_string(),
-        )];
-        audience.extend(reader);
+        let sender = sender.unwrap_or_else(|| {
+            (
+                "human".to_string(),
+                crate::coordination::LOCAL_HUMAN_ID.to_string(),
+            )
+        });
         // The marker in the returned body names a local path, which a share link would show.
         let (_, meta) =
-            crate::items::prepare(db, &audience, &words, &items).map_err(CommentRefusal::Items)?;
+            crate::items::prepare(db, &[sender], &words, &items).map_err(CommentRefusal::Items)?;
         Some(meta)
     };
     match &mut action {

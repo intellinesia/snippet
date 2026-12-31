@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     #[error(
         "Task {0} requires a human verdict. Show the report to its requester; use the task’s review controls to approve, request changes, or waive review."
     )]
@@ -60,6 +60,19 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("{}", .0.message)]
     Refused(Box<crate::tools::ActionableError>),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    /// A refusal raised inside a SQLite closure comes out as itself.
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::ToSqlConversionFailure(inner) => match inner.downcast() {
+                Ok(refusal) => Self::Refused(refusal),
+                Err(inner) => Self::Sqlite(rusqlite::Error::ToSqlConversionFailure(inner)),
+            },
+            other => Self::Sqlite(other),
+        }
+    }
 }
 
 /// Canonical location of the snippet database.

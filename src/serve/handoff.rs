@@ -154,11 +154,11 @@ fn earlier_request(
     }))
 }
 
-/// Pin the items for the session, checking that the new owner can open them too.
+/// Pin the items for everyone who can read the session, which the new owner can.
 fn pin_items(
     store: &Store,
     session: &str,
-    to: &str,
+    by: &str,
     note: &str,
     mut items: Vec<crate::items::Input>,
 ) -> Result<Option<serde_json::Value>, HandoffError> {
@@ -175,16 +175,13 @@ fn pin_items(
             .item(&item.id),
         ));
     }
-    let audience = [
-        (
-            "human".to_string(),
-            crate::coordination::LOCAL_HUMAN_ID.to_string(),
-        ),
-        ("session".to_string(), session.to_string()),
-    ];
+    let name = |kind: &str, id: &str| (kind.to_string(), id.to_string());
+    let sender = match by {
+        "human" => vec![name("human", crate::coordination::LOCAL_HUMAN_ID)],
+        agent => vec![name("agent", agent), name("session", session)],
+    };
     let (_, meta) =
-        crate::items::prepare(store, &audience, note, &items).map_err(HandoffError::Items)?;
-    crate::items::check_new_owner(store, &meta, session, to).map_err(HandoffError::Items)?;
+        crate::items::prepare(store, &sender, note, &items).map_err(HandoffError::Items)?;
     Ok(Some(meta))
 }
 
@@ -296,7 +293,7 @@ pub(crate) fn queue_pending_handoff_in_store(
         return Ok(earlier);
     }
     let (row, from, to) = validate_handoff_request(store, &session, to_agent, note, agent_hint)?;
-    let meta = pin_items(store, &row.id, &to, note, extras.items)?;
+    let meta = pin_items(store, &row.id, by, note, extras.items)?;
     let at = crate::session::now_unix_secs();
     let pending = PendingHandoff {
         id: id.clone(),

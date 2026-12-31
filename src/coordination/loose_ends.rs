@@ -719,34 +719,102 @@ pub(super) fn settle_shown_file_tx(
         ))?
         .query_map(params![event.actor_id, event.thread_id], row)?
         .collect::<Result<_, _>>()?;
-    let mut matching = Vec::new();
+    let mut owed = Vec::new();
     for item in open {
-        let here = artifact_destination_tx(tx, &item)?
-            .is_some_and(|(_, event_type, _)| event_type == event.event_type);
-        if here
-            && item
-                .selected_artifact
-                .as_ref()
-                .is_some_and(|chosen| shown.contains(chosen))
+        if artifact_destination_tx(tx, &item)?
+            .is_some_and(|(_, event_type, _)| event_type == event.event_type)
         {
-            matching.push(item);
+            owed.push(item);
         }
     }
     let reply = ["in_reply_to", "reply_to"]
         .iter()
         .find_map(|field| event.payload[*field].as_str());
-    // One file can be owed twice. Only a reply says which request this one answers.
-    let request = match matching
+    let answers = |item: &&OpenThread| reply.is_some() && item.origin_message.as_deref() == reply;
+    let matching: Vec<&OpenThread> = owed
         .iter()
-        .find(|item| reply.is_some() && item.origin_message.as_deref() == reply)
-    {
+        .filter(|item| {
+            item.selected_artifact
+                .as_ref()
+                .is_some_and(|chosen| shown.contains(chosen))
+        })
+        .collect();
+    // One file can be owed twice. Only a reply says which request this one answers.
+    let request = match matching.iter().copied().find(answers) {
         Some(answered) => answered,
-        None if matching.len() == 1 => &matching[0],
-        None => return Ok(()),
+        None if matching.len() == 1 => matching[0],
+        None => {
+            let Some(waiting) = owed.iter().find(answers).or(owed.first()) else {
+                return Ok(());
+            };
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                request_open(waiting, matching.len() > 1, &shown),
+            )));
+        }
     };
     let now = norm(&event.created_at)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     settle_delivery_tx(tx, request, &event.event_type, &event.event_id, &now)
+}
+
+/// A file sent where one is owed must close the request, or the owner would think it had.
+fn request_open(
+    item: &OpenThread,
+    owed_twice: bool,
+    shown: &[serde_json::Value],
+) -> ActionableError {
+    let origin = item.origin_message.as_deref().unwrap_or_default();
+    let (reason, next) = if owed_twice {
+        (
+            "more than one request waits for this file".to_string(),
+            simple_action(
+                "reply_to_the_request",
+                "send it as a reply to the message that asked, so it closes that request",
+            ),
+        )
+    } else {
+        let reason = match &item.selected_artifact {
+            None => "no version is chosen for it yet".to_string(),
+            Some(chosen) => format!(
+                "it waits for `{}` version {}, which this message does not attach",
+                chosen["id"].as_str().unwrap_or_default(),
+                chosen["version"]
+            ),
+        };
+        let choose = serde_json::json!({
+            "id": item.id, "version": item.version,
+            "select_artifact": shown[0]["id"], "artifact_version": shown[0]["version"],
+            "artifact_session": shown[0]["session"],
+        });
+        (
+            reason,
+            next_action(
+                "loose.update",
+                choose,
+                "choose this version if it is the file they asked for, then send again",
+            ),
+        )
+    };
+    ActionableError::new(
+        "request_open",
+        format!(
+            "request_open: file request `{}` in this chat would stay open: {reason}. Nothing was sent.",
+            item.id
+        ),
+    )
+    .field("meta")
+    .retryable(false)
+    .allowed_next_actions(vec![
+        next,
+        simple_action(
+            "link_it_instead",
+            "for a different file, link to the item in the words instead of attaching it",
+        ),
+    ])
+    .details(serde_json::json!({
+        "request_id": item.id, "request_version": item.version, "asked_in": origin,
+        "chosen": item.selected_artifact, "attached": shown,
+    }))
 }
 
 /// Close a file request with the message that shows its file.

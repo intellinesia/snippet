@@ -509,7 +509,7 @@ async fn a_refused_comment_saves_nothing_and_an_edit_keeps_its_items() {
 }
 
 #[tokio::test]
-async fn a_comment_pins_its_sources_and_checks_each_reader() {
+async fn a_comment_pins_its_sources_for_everyone_on_the_canvas() {
     let d = daemon(&["a", "b"]);
     frame(&d).await;
     let session = format!("s-{}", uuid::Uuid::new_v4().simple());
@@ -523,12 +523,14 @@ async fn a_comment_pins_its_sources_and_checks_each_reader() {
     assert!(pinned.ends_with("@1"), "{pinned}");
     let id = root["message_id"].as_str().unwrap();
     assert!(crate::items::read(&d.store, ("agent", "a"), id, "r").is_some());
-    assert!(crate::items::read(&d.store, ("agent", "b"), id, "r").is_none());
+    assert!(crate::items::read(&d.store, ("agent", "b"), id, "r").is_some());
 
+    // Opening it in a comment does not let b send it on by its ref.
     let mut from_b = comment("x", json!([{"id": "r", "ref": pinned, "attach": true}]));
     from_b["author"] = json!({"kind": "agent", "id": "b"});
     let (status, body) = call(&d, "POST", "/canvas/pins", from_b).await;
     assert!(status.is_client_error(), "{body}");
+    assert_eq!(body["error"], "source_not_shared");
 }
 
 #[test]
@@ -613,8 +615,8 @@ async fn only_the_thread_can_open_an_item_and_unsend_closes_it() {
 }
 
 #[tokio::test]
-async fn a_group_shares_an_artifact_only_with_readers_who_can_open_it() {
-    let d = daemon(&["maker", "other"]);
+async fn a_group_post_shares_one_artifact_version_until_it_is_unsent() {
+    let d = daemon(&["maker", "other", "outsider"]);
     let session = format!("s{}/worker", uuid::Uuid::new_v4().simple());
     let id = artifact(&session);
     crate::items::bind_session(&d.store, &session, "maker");
@@ -647,11 +649,28 @@ async fn a_group_shares_an_artifact_only_with_readers_who_can_open_it() {
     );
 
     let uri = format!("/groups/{}/post", group(&["maker", "other"]));
-    let (status, body) = call(&d, "POST", &uri, post).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "source_not_shared");
-    assert_eq!(body["item"], "src");
-    assert!(body["message"].as_str().unwrap().contains("agent:other"));
+    let (status, sent) = call(&d, "POST", &uri, post).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.txt");
+    std::fs::write(&file, "second").unwrap();
+    crate::artifacts::present(&session, &file, None, Some(&id), None).unwrap();
+    let event = sent["event_id"].as_str().unwrap();
+    let opens = |agent| crate::items::read(&d.store, ("agent", agent), event, "src");
+    for agent in ["maker", "other"] {
+        assert_eq!(opens(agent).unwrap()["source"]["ref"], json!(pinned));
+    }
+    assert!(opens("outsider").is_none());
+    d.store
+        .unsend_message(
+            event,
+            None,
+            ("human", "human"),
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    assert!(opens("other").is_none());
+    assert_eq!(open(&d, &sent, "src").await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -707,11 +726,8 @@ async fn a_forward_carries_words_and_attached_items_that_outlive_the_original() 
     ]);
     let (_, sent) = send(&d, dm("f", "See [the file](meta:tile).", meta)).await;
     let original: CoordinationEvent = serde_json::from_value(sent.clone()).unwrap();
-    let audience = [
-        ("agent".to_string(), "a".to_string()),
-        ("agent".into(), "b".into()),
-    ];
-    let items = crate::items::forwarded(&d.store, &audience, &original).unwrap();
+    let sender = [("agent".to_string(), "a".to_string())];
+    let items = crate::items::forwarded(&d.store, &sender, &original).unwrap();
     assert_eq!(items.as_array().unwrap().len(), 1);
     let mut extra = serde_json::Map::new();
     extra.insert("meta".into(), items);

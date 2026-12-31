@@ -84,7 +84,7 @@ struct Pinned {
     size: u64,
 }
 
-fn pin(store: &Store, audience: &[(String, String)], item: &Input) -> Result<Pinned, Refusal> {
+fn pin(store: &Store, sender: &[(String, String)], item: &Input) -> Result<Pinned, Refusal> {
     let unsaved = |error: io::Error| {
         Refusal::new(
             "item_not_saved",
@@ -123,7 +123,7 @@ fn pin(store: &Store, audience: &[(String, String)], item: &Input) -> Result<Pin
             size,
         });
     }
-    let (reference, source_title, size) = sources::pin(store, audience, source)?;
+    let (reference, source_title, size) = sources::pin(store, sender, source)?;
     Ok(Pinned {
         kind: if reference.starts_with("artifact:") {
             "artifact"
@@ -139,14 +139,15 @@ fn pin(store: &Store, audience: &[(String, String)], item: &Input) -> Result<Pin
 /// Pin every source and copy its bytes. Returns the body to save, with today's
 /// marker for each attached file, and the item list. Nothing refers to the
 /// copies until the message commits, so a crash here leaves only unused files.
+/// `sender` is every name the sender goes by; one must be able to read each source.
 pub(crate) fn prepare(
     store: &Store,
-    audience: &[(String, String)],
+    sender: &[(String, String)],
     body: &str,
     items: &[Input],
 ) -> Result<(String, Value), Refusal> {
-    // A group lists the user as human:human, a direct chat as human:local.
-    let audience: Vec<(String, String)> = audience
+    // A group knows the user as human:human, a direct chat as human:local.
+    let sender: Vec<(String, String)> = sender
         .iter()
         .map(|(kind, id)| match kind.as_str() {
             "human" => (kind.clone(), LOCAL_HUMAN_ID.to_string()),
@@ -156,7 +157,7 @@ pub(crate) fn prepare(
     let mut body = body.trim().to_string();
     let mut meta = Vec::with_capacity(items.len());
     for item in items {
-        let pinned = pin(store, &audience, item).map_err(|refusal| refusal.item(&item.id))?;
+        let pinned = pin(store, &sender, item).map_err(|refusal| refusal.item(&item.id))?;
         if item.voice_note && pinned.kind != "file" {
             return Err(
                 Refusal::new("invalid_voice_note", "a voice note must be an upload").item(&item.id),
@@ -185,22 +186,6 @@ pub(crate) fn prepare(
         }));
     }
     Ok((body, Value::Array(meta)))
-}
-
-/// Everyone who reads a task room or the shared board.
-pub(crate) fn room_audience(store: &Store, thread: &str) -> Vec<(String, String)> {
-    let mut audience = vec![("human".to_string(), LOCAL_HUMAN_ID.to_string())];
-    if let Ok(Some(task)) = store.get_task_by_thread(thread) {
-        audience.extend(
-            store
-                .list_task_agents(&task.id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|seat| seat.removed_at.is_none())
-                .map(|seat| ("agent".to_string(), seat.agent_id)),
-        );
-    }
-    audience
 }
 
 fn stored_files(meta: &Value) -> impl Iterator<Item = (&str, &str)> {
@@ -339,7 +324,7 @@ pub fn read(store: &Store, reader: (&str, &str), event_id: &str, id: &str) -> Op
     let pinned = item["ref"].as_str()?;
     let mut out = json!({ "item": item });
     let Some(name) = pinned.strip_prefix("sha256:") else {
-        out["source"] = sources::open(store, reader, pinned)?;
+        out["source"] = sources::open(reader, pinned)?;
         return Some(out);
     };
     let path = stored_path(name)?;
@@ -377,13 +362,18 @@ pub(crate) fn without_desk_tag(tail: &str) -> &str {
         .map_or(tail, |(_, rest)| rest)
 }
 
-/// What a forward carries on: the attached items only, pinned again for the new
-/// readers. Linked and hidden items stay behind and their links become words.
+/// What a forward carries on: the attached items only. Linked and hidden items
+/// stay behind and their links become words. Whoever can open the original can
+/// pass on what it shows.
 pub(crate) fn forwarded(
     store: &Store,
-    audience: &[(String, String)],
+    sender: &[(String, String)],
     original: &CoordinationEvent,
 ) -> Result<Value, Refusal> {
+    let opener = sender
+        .iter()
+        .map(|(kind, id)| (kind.as_str(), id.as_str()))
+        .find(|reader| can_open(store, *reader, original));
     let mut kept = Vec::new();
     for item in original.payload["meta"].as_array().into_iter().flatten() {
         if item["attach"] != true {
@@ -391,8 +381,15 @@ pub(crate) fn forwarded(
         }
         let reference = item["ref"].as_str().unwrap_or_default();
         if !reference.starts_with("sha256:") {
-            sources::pin(store, audience, reference)
-                .map_err(|refusal| refusal.item(item["id"].as_str().unwrap_or_default()))?;
+            match opener {
+                Some(reader) if sources::open(reader, reference).is_some() => Ok(()),
+                Some(_) => Err(Refusal::new(
+                    "source_unavailable",
+                    "the forwarded item is no longer stored",
+                )),
+                None => sources::pin(store, sender, reference).map(|_| ()),
+            }
+            .map_err(|refusal| refusal.item(item["id"].as_str().unwrap_or_default()))?;
         }
         kept.push(item.clone());
     }

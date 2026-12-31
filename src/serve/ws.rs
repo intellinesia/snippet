@@ -1950,11 +1950,8 @@ async fn keep_items(
     );
     // Uploads reach 1 GB, so copying and hashing stays off the async workers.
     tokio::task::spawn_blocking(move || {
-        let audience = [
-            ("human".to_string(), crate::coordination::LOCAL_HUMAN_ID.to_string()),
-            ("session".to_string(), session.clone()),
-        ];
-        let (body, meta) = crate::items::prepare(&store, &audience, &words, &meta)?;
+        let sender = [("human".to_string(), crate::coordination::LOCAL_HUMAN_ID.to_string())];
+        let (body, meta) = crate::items::prepare(&store, &sender, &words, &meta)?;
         let (id, text) = crate::items::save_message(&store, &session, &body, &meta)?;
         Ok(Some(KeptItems {
             id,

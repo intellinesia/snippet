@@ -2936,7 +2936,28 @@ async fn a_handoff_keeps_its_items_through_retry_replacement_and_switch() {
         Err(handoff::HandoffError::Items(_))
     ));
 
-    let second = hand("sage", "newer", extras("k3", how("two"))).await.unwrap();
+    let source = format!("s{}", uuid::Uuid::new_v4().simple());
+    let file = ws.path().join("report.txt");
+    std::fs::write(&file, "first").unwrap();
+    crate::artifacts::present(&source, &file, None, None, None).unwrap();
+    let two = serde_json::json!([
+        {"id": "how", "md": "two"},
+        {"id": "src", "ref": format!("artifact:{source}/report"), "attach": true},
+    ]);
+    let refused = handoff::hand_off_session(
+        &d,
+        "s-items",
+        "sage",
+        "newer",
+        "rook",
+        extras("k4", two.clone()),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(handoff::HandoffError::Items(r)) if r.code == "source_not_shared"),
+        "{refused:?}"
+    );
+    let second = hand("sage", "newer", extras("k3", two.clone())).await.unwrap();
     assert_ne!(second.id, first.id);
     let late = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
         .await
@@ -2960,7 +2981,10 @@ async fn a_handoff_keeps_its_items_through_retry_replacement_and_switch() {
         .unwrap();
     handoff::apply_pending_handoff(&d, "s-items", None).await;
     assert_eq!(md(("agent", "sage"), &second.id), Some("two".into()));
-    let after = hand("sage", "newer", extras("k3", how("two"))).await.unwrap();
+    let opens = |agent| crate::items::read(&d.store, ("agent", agent), &second.id, "src").is_some();
+    assert!(opens("sage"), "the new owner opens an artifact from elsewhere");
+    assert!(!opens("rook"));
+    let after = hand("sage", "newer", extras("k3", two)).await.unwrap();
     assert!(!after.pending);
 
     let events = d.store.load_conversation_events("s-items").unwrap();

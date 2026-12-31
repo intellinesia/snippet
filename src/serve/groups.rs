@@ -449,19 +449,22 @@ async fn post_group(
         extra.insert("request_fingerprint".into(), serde_json::json!(hash));
     }
     let has_items = !req.meta.is_empty();
-    let mut audience = Vec::new();
-    if has_items {
-        let Ok(Some(group)) = d.store.get_group(&id) else {
-            return api_error(StatusCode::NOT_FOUND, "group unavailable");
-        };
-        audience.extend(group.members.into_iter().map(|m| (m.kind, m.id)));
+    if has_items && !matches!(d.store.get_group(&id), Ok(Some(_))) {
+        return api_error(StatusCode::NOT_FOUND, "group unavailable");
     }
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) =
-        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
-            Ok(prepared) => prepared,
-            Err(refused) => return refused,
-        };
+    let (body, meta) = match super::prepare_body(
+        &d,
+        ("human", "human"),
+        &req.body,
+        &req.attachments,
+        meta,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
+    };
     if let Some(meta) = meta {
         extra.insert("meta".into(), meta);
     }

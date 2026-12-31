@@ -3358,16 +3358,12 @@ pub(super) async fn direct_send_message(
     }
 
     let has_items = !req.meta.is_empty();
-    let audience = vec![
-        (from.0.to_owned(), from.1.to_owned()),
-        (to.0.to_owned(), to.1.to_owned()),
-    ];
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) =
-        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
-            Ok(prepared) => prepared,
-            Err(refused) => return refused,
-        };
+    let (body, meta) = match super::prepare_body(&d, from, &req.body, &req.attachments, meta).await
+    {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
+    };
     if let Some(meta) = meta {
         extra.insert("meta".into(), meta);
     }
@@ -3430,6 +3426,11 @@ pub(super) async fn direct_send_message(
             }
             (StatusCode::ACCEPTED, Json(saved)).into_response()
         }
+        Err(crate::store::StoreError::Refused(refusal)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": refusal.code, "message": refusal.message})),
+        )
+            .into_response(),
         Err(error) => api_error(
             StatusCode::CONFLICT,
             format!("send direct message: {error}"),

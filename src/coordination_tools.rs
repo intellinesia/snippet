@@ -1118,18 +1118,31 @@ fn refused_items(refusal: crate::items::Refusal) -> ToolError {
     ToolError::msg(format!("{refusal}. Nothing was sent."))
 }
 
-/// Pin an agent's items for everyone who will read the message.
+/// The names a caller sends items as. A session can hold what its agent cannot read elsewhere.
+fn item_sender(ctx: &ToolContext) -> Vec<(String, String)> {
+    let named = |kind: &str, id: String| (kind.to_string(), id);
+    let session = ctx
+        .durable_session_id()
+        .or(ctx.lane_origin().map(|(session, _)| session));
+    speaks_as(ctx)
+        .map(|(kind, id)| named(kind, id))
+        .into_iter()
+        .chain(session.map(|id| named("session", id.to_string())))
+        .collect()
+}
+
+/// Pin an agent's items, checking that it can read each source itself.
 async fn pin_items(
     db: &Store,
-    audience: Vec<(String, String)>,
+    ctx: &ToolContext,
     body: String,
     items: Vec<crate::items::Input>,
 ) -> Result<(String, Option<Value>), ToolError> {
     if items.is_empty() {
         return Ok((body, None));
     }
-    let db = db.clone();
-    tokio::task::spawn_blocking(move || crate::items::prepare(&db, &audience, &body, &items))
+    let (db, sender) = (db.clone(), item_sender(ctx));
+    tokio::task::spawn_blocking(move || crate::items::prepare(&db, &sender, &body, &items))
         .await
         .map_err(|e| ToolError::msg(format!("save items: {e}")))?
         .map(|(body, meta)| (body, Some(meta)))
@@ -1143,18 +1156,14 @@ pub(crate) async fn tell_desk_instead(
     body: &str,
     items: &[crate::items::Input],
 ) -> Result<Option<ToolResult>, ToolError> {
-    let Some((session, desk)) = ctx
+    let Some(session) = ctx
         .durable_session_id()
         .or(ctx.lane_origin().map(|(session, _)| session))
-        .and_then(|id| Some((id, crate::coordination::origin::managing_desk(db, id)?)))
+        .filter(|id| crate::coordination::origin::managing_desk(db, id).is_some())
     else {
         return Ok(None);
     };
-    let audience = vec![
-        ("session".to_string(), session.to_string()),
-        ("agent".to_string(), desk),
-    ];
-    let (body, meta) = pin_items(db, audience, body.to_string(), items.to_vec()).await?;
+    let (body, meta) = pin_items(db, ctx, body.to_string(), items.to_vec()).await?;
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), json!(kind));
     extra.insert("for_user".into(), json!(true));
@@ -1225,8 +1234,7 @@ impl Tool for PostCoordinationMessage {
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &args.thread_id)?;
-        let audience = crate::items::room_audience(&db, &args.thread_id);
-        let (body, meta) = pin_items(&db, audience, body, items).await?;
+        let (body, meta) = pin_items(&db, ctx, body, items).await?;
         let mut payload = json!({"body": body});
         if let Some(meta) = meta {
             payload["meta"] = meta;
@@ -1788,11 +1796,7 @@ impl Tool for SendAgentMessage {
             }
             return Ok(ToolResult::success(receipt(&saved)));
         }
-        let audience = vec![
-            (sender_kind.to_string(), sender_id.clone()),
-            (to_kind.to_string(), to_id.to_string()),
-        ];
-        let (body, meta) = pin_items(&db, audience.clone(), body, items).await?;
+        let (body, meta) = pin_items(&db, ctx, body, items).await?;
         if to_kind == "session"
             && reaction.is_none()
             && ctx.agent_id() == Some(crate::lead::SESSION_ID)
@@ -1916,7 +1920,7 @@ impl Tool for SendAgentMessage {
                     FORWARD_MAX_CHARS,
                     "",
                 );
-                let items = crate::items::forwarded(&db, &audience, &orig)
+                let items = crate::items::forwarded(&db, &item_sender(ctx), &orig)
                     .and_then(|items| crate::items::join(extra.remove("meta"), items))
                     .map_err(refused_items)?;
                 if items.as_array().is_some_and(|items| !items.is_empty()) {
@@ -1970,7 +1974,10 @@ impl Tool for SendAgentMessage {
                 about_task.as_deref(),
                 extra,
             )
-            .map_err(|e| ToolError::msg(format!("send message: {e}")))?;
+            .map_err(|e| match e {
+                StoreError::Refused(refusal) => ToolError::Actionable(refusal),
+                other => ToolError::msg(format!("send message: {other}")),
+            })?;
         crate::session::emit_device_event(json!({
             "kind": "coordination_event",
             "event": saved,
@@ -2499,8 +2506,7 @@ impl Tool for PostTaskCoordination {
         let (kind, urgency) =
             crate::coordination::typed::parse(args.kind.as_deref(), args.urgency.as_deref())
                 .map_err(ToolError::msg)?;
-        let audience = crate::items::room_audience(&db, &task.thread_id);
-        let (body, meta) = pin_items(&db, audience, body, items).await?;
+        let (body, meta) = pin_items(&db, ctx, body, items).await?;
         let mut payload = json!({"body": body, "task_id": task_id});
         if let Some(meta) = meta {
             payload["meta"] = meta;
@@ -3359,6 +3365,7 @@ impl Tool for GroupThread {
                     "reply_stage": {"type":"string", "enum":["status","clarification","answer"], "description":"Only answer settles the ask. Omit for reactions."},
                     "choices": {"type": "array", "items": {"type": "string"}},
                     "reaction": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
                     "after_sequence": {"type": "integer"},
                     "limit": {"type": "integer"},
                     "detail": {"type": "string"}
@@ -3529,6 +3536,48 @@ impl Tool for GroupThread {
                     .map(str::trim)
                     .filter(|b| !b.is_empty())
                     .ok_or_else(|| ToolError::msg("`body` is required"))?;
+                // Compared before any source is opened, so a retry survives a source that has gone.
+                let request = arguments
+                    .get("idempotency_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(|key| {
+                        use sha2::{Digest, Sha256};
+                        let sent = json!([
+                            body,
+                            in_reply_to,
+                            arguments["mentions"],
+                            arguments["reply_stage"],
+                            arguments["choices"],
+                        ]);
+                        (
+                            // Kept apart from the keys of internal group events.
+                            format!("group-post:{key}"),
+                            format!("{:x}", Sha256::digest(sent.to_string())),
+                        )
+                    });
+                let posted = |event: &CoordinationEvent| {
+                    let mut out = json!(event);
+                    note_closed_request(&db, event, &mut out);
+                    ToolResult::success(out)
+                };
+                let same = |event: &CoordinationEvent| match &request {
+                    Some((_, print)) if event.payload["request_fingerprint"] != json!(print) => {
+                        Err(ToolError::msg(
+                            "idempotency_conflict: this key already sent a different message. Nothing was sent.",
+                        ))
+                    }
+                    _ => Ok(()),
+                };
+                if let Some((key, _)) = &request
+                    && let Some(saved) = db
+                        .message_for_key(thread_id, &agent_id, key)
+                        .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
+                {
+                    same(&saved)?;
+                    return Ok(posted(&saved));
+                }
                 let (body, items) = split_items(body)?;
                 if items.is_empty() || !body.is_empty() {
                     check_group_post_chatter(&body).map_err(ToolError::msg)?;
@@ -3560,35 +3609,38 @@ impl Tool for GroupThread {
                 if let Some(c) = choices {
                     extra.insert("choices".into(), json!(c));
                 }
-                let audience = group
-                    .members
-                    .iter()
-                    .map(|m| (m.kind.clone(), m.id.clone()))
-                    .collect();
-                let (body, meta) = pin_items(&db, audience, body, items).await?;
+                let (body, meta) = pin_items(&db, ctx, body, items).await?;
                 if let Some(meta) = meta {
                     extra.insert("meta".into(), meta);
                 }
+                if let Some((_, print)) = &request {
+                    extra.insert("request_fingerprint".into(), json!(print));
+                }
                 let extra = (!extra.is_empty()).then_some(Value::Object(extra));
-                let event = db
-                    .post_group_message_ex(
+                let key = request
+                    .as_ref()
+                    .map_or_else(|| Uuid::new_v4().to_string(), |(key, _)| key.clone());
+                let (event, created) = db
+                    .post_group_message_with_outcome(
                         thread_id,
                         ("agent", agent_id.as_str()),
                         &body,
                         &mentions,
                         in_reply_to,
-                        &uuid::Uuid::new_v4().to_string(),
+                        &key,
                         &now_rfc3339(),
                         extra,
                     )
                     .map_err(|e| crate::actionable::store_tool_error(e, "post to group", None))?;
-                crate::session::emit_device_event(json!({
-                    "kind": "coordination_event",
-                    "event": event.clone(),
-                }));
-                let mut out = json!(event);
-                note_closed_request(&db, &event, &mut out);
-                Ok(ToolResult::success(out))
+                if created {
+                    crate::session::emit_device_event(json!({
+                        "kind": "coordination_event",
+                        "event": event.clone(),
+                    }));
+                } else {
+                    same(&event)?;
+                }
+                Ok(posted(&event))
             }
             "set_lead" => {
                 let thread_id = arguments
@@ -4076,6 +4128,37 @@ fn artifact_delivery_error(
 #[derive(Deserialize)]
 struct UploadFileArgs {
     path: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artifact_id: Option<String>,
+}
+
+/// Keep a file or folder as an artifact version of this session. Nothing is sent or shown.
+async fn upload_artifact(
+    session: &str,
+    path: std::path::PathBuf,
+    title: Option<String>,
+    id: Option<String>,
+) -> Result<ToolResult, ToolError> {
+    let (owner, raw) = (session.to_string(), path.display().to_string());
+    let stored = tokio::task::spawn_blocking(move || {
+        crate::artifacts::present(&owner, &path, title.as_deref(), id.as_deref(), None)
+    })
+    .await
+    .map_err(|e| ToolError::msg(format!("upload: {e}")))?
+    .map_err(|e| ToolError::msg(format!("cannot upload `{raw}`: {e}")))?;
+    let mut out = json!({
+        "ref": format!("artifact:{session}/{}@{}", stored.artifact.id, stored.version),
+        "artifact_id": stored.artifact.id,
+        "version": stored.version,
+        "title": stored.artifact.title,
+        "unchanged": stored.unchanged,
+    });
+    if !stored.broken.is_empty() {
+        out["broken_references"] = json!(stored.broken);
+    }
+    Ok(ToolResult::success(out))
 }
 
 pub struct UploadFileTool;
@@ -4086,7 +4169,14 @@ impl Tool for UploadFileTool {
         NativeToolDefinition {
             name: "upload_file".into(),
             description: "Store a file and return its ref for a message item.".into(),
-            input_schema: schema(json!({"path": {"type": "string"}}), &["path"]),
+            input_schema: schema(
+                json!({
+                    "path": {"type": "string"},
+                    "title": {"type": "string"},
+                    "artifact_id": {"type": "string"}
+                }),
+                &["path"],
+            ),
         }
     }
 
@@ -4098,7 +4188,18 @@ impl Tool for UploadFileTool {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (reference, size) = tokio::task::spawn_blocking(move || {
+        let given = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+        let (title, artifact_id) = (given(args.title), given(args.artifact_id));
+        let folder = path.is_dir();
+        if folder && std::fs::read_dir(&path).is_ok_and(|mut files| files.next().is_none()) {
+            return Err(ToolError::msg(format!(
+                "cannot upload `{}`: the folder is empty",
+                args.path.trim()
+            )));
+        }
+        let as_artifact = folder || title.is_some() || artifact_id.is_some();
+        let source = path.clone();
+        let check = move || {
             let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
             if !meta.is_file() || meta.len() == 0 {
                 return Err("not a file with content".to_string());
@@ -4106,15 +4207,30 @@ impl Tool for UploadFileTool {
             if meta.len() > crate::scratch::MAX_UPLOAD_FILE_BYTES as u64 {
                 return Err("over the 1 GB upload limit".to_string());
             }
+            if as_artifact {
+                return Ok(None);
+            }
             let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
             let ext = crate::scratch::upload_ext(path.to_str(), "bin");
             let stored = crate::scratch::store_upload(&bytes, ext).map_err(|e| e.message)?;
             let reference = crate::scratch::upload_ref(&stored).ok_or("upload was not stored")?;
-            Ok((reference, bytes.len()))
-        })
-        .await
-        .map_err(|e| ToolError::msg(format!("upload: {e}")))?
-        .map_err(|e| ToolError::msg(format!("cannot upload `{}`: {e}", args.path.trim())))?;
+            Ok(Some((reference, bytes.len())))
+        };
+        let uploaded = if folder {
+            None
+        } else {
+            tokio::task::spawn_blocking(check)
+                .await
+                .map_err(|e| ToolError::msg(format!("upload: {e}")))?
+                .map_err(|e| ToolError::msg(format!("cannot upload `{}`: {e}", args.path.trim())))?
+        };
+        let Some((reference, size)) = uploaded else {
+            let session = ctx
+                .durable_session_id()
+                .filter(|session| !session.trim().is_empty())
+                .ok_or_else(|| ToolError::msg("an artifact needs a durable session"))?;
+            return upload_artifact(session, source, title, artifact_id).await;
+        };
         Ok(ToolResult::success(
             json!({"ref": reference, "name": name, "size": size}),
         ))
@@ -7960,11 +8076,12 @@ mod tests {
             let session = format!("inbox-{}", Uuid::new_v4());
             let owner = session.trim_start_matches("inbox-").to_string();
             db.create_agent(&chat_agent(&owner)).unwrap();
+            db.create_agent(&chat_agent("colleague")).unwrap();
             let group = db
                 .create_group(
                     "Release",
                     ("human", "human"),
-                    &[owner.clone()],
+                    &[owner.clone(), "colleague".into()],
                     None,
                     CHAT_T0,
                 )
@@ -8100,9 +8217,19 @@ mod tests {
             )
             .unwrap()
             .id;
+        let refused = async |body: String| {
+            let before = (owed.posts(), json!(owed.item()));
+            let args = json!({"action": "post", "thread_id": owed.group, "body": body});
+            let error = GroupThread.execute(&owed.ctx(), args).await.unwrap_err();
+            let error = error.error_value()["error"].clone();
+            assert_eq!(error["code"], "request_open", "{error}");
+            assert_eq!(error["details"]["request_id"], owed.request);
+            assert_eq!((owed.posts(), json!(owed.item())), before);
+            error["message"].as_str().unwrap().to_string()
+        };
         let attached = format!("The report.\n{}", exact(1, " attach"));
-        group(&owed.group, attached.clone()).await;
-        assert_eq!(owed.item().state, "open", "no file was chosen yet");
+        let unbound = refused(attached.clone()).await;
+        assert!(unbound.contains("no version is chosen"), "{unbound}");
 
         let selected = OpenThreadUpdate
             .execute(
@@ -8119,13 +8246,14 @@ mod tests {
                 &owed.group,
                 format!("The [report](meta:f).\n{}", exact(1, "")),
             ),
-            (&owed.group, format!("The report.\n{}", exact(2, " attach"))),
             (&elsewhere, attached.clone()),
         ] {
             let sent = group(thread, body.clone()).await;
             assert!(sent.get("request_closed").is_none(), "{body}");
             assert_eq!(owed.item().state, "open", "{body}");
         }
+        let wrong = refused(format!("The report.\n{}", exact(2, " attach"))).await;
+        assert!(wrong.contains("version 1"), "{wrong}");
 
         owed.db
             .with_connection(|c| {
@@ -8153,6 +8281,8 @@ mod tests {
         let item = owed.item();
         assert_eq!(item.state, "done");
         assert_eq!(item.settled_link.as_deref(), sent["event_id"].as_str());
+        let id = sent["event_id"].as_str().unwrap();
+        assert!(crate::items::read(&owed.db, ("agent", "colleague"), id, "f").is_some());
 
         let posts = owed.posts();
         let shared = owed.share(json!({"request_version": null})).await.unwrap();
@@ -8220,14 +8350,17 @@ mod tests {
             for (key, value) in extra.as_object().unwrap() {
                 args[key.as_str()] = value.clone();
             }
-            GroupThread.execute(&owed.ctx(), args).await.unwrap().value["data"].clone()
+            agent_send(&owed.ctx(), &GroupThread, args).await
         };
-        assert!(post(json!({})).await.get("request_closed").is_none());
-        let reply = post(json!({"in_reply_to": origin, "reply_stage": "answer"})).await;
+        let unclear = post(json!({})).await.unwrap_err();
+        assert!(unclear.contains("more than one request"), "{unclear}");
+        let reply = post(json!({"in_reply_to": origin, "reply_stage": "answer"}))
+            .await
+            .unwrap();
         assert_eq!(reply["request_closed"], second);
         assert_eq!(owed.item().state, "open");
         assert_eq!(
-            post(json!({})).await["request_closed"],
+            post(json!({})).await.unwrap()["request_closed"],
             owed.request,
             "only one is left, so nothing is ambiguous"
         );
@@ -9194,6 +9327,170 @@ mod tests {
         let id = sent["event_id"].as_str().unwrap();
         let note = crate::items::read(&db, ("agent", "peer"), id, "all").unwrap();
         assert_eq!(note["md"], json!(long));
+    }
+
+    #[tokio::test]
+    async fn sending_an_artifact_shares_that_version_with_whoever_reads_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["maker", "peer", "third", "outsider"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let session = format!("inbox-{}", Uuid::new_v4());
+        let maker = context(dir.path(), &session).with_agent_id("maker");
+        let peer = context(dir.path(), "peer-session").with_agent_id("peer");
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, "first").unwrap();
+        let args = json!({"path": "report.txt", "title": "Report"});
+        let made = agent_send(&maker, &UploadFileTool, args).await.unwrap();
+        let first = made["ref"].as_str().unwrap().to_string();
+        std::fs::write(&file, "second").unwrap();
+        let args = json!({"path": "report.txt", "artifact_id": made["artifact_id"]});
+        agent_send(&maker, &UploadFileTool, args).await.unwrap();
+
+        let tag = |reference: &str| format!("The report.\n<meta id=r ref={reference} attach>");
+        let opens = |agent: &str, id: &str| {
+            crate::items::read(&db, ("agent", agent), id, "r").map(|i| i["source"]["ref"].clone())
+        };
+        let group = db
+            .create_group(
+                "Two agents",
+                ("human", "human"),
+                &["maker".into(), "peer".into()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let args = json!({"action": "post", "thread_id": group, "body": tag(&first)});
+        let posted = agent_send(&maker, &GroupThread, args).await.unwrap();
+        let posted = posted["event_id"].as_str().unwrap();
+        let args = json!({"to": "peer", "body": tag(&first)});
+        let sent = agent_send(&maker, &SendAgentMessage, args).await.unwrap();
+        let sent = sent["event_id"].as_str().unwrap();
+        for id in [posted, sent] {
+            assert_eq!(opens("peer", id), Some(json!(first)));
+            assert_eq!(opens("outsider", id), None);
+        }
+
+        // Reading one version gives no right to send that artifact by name.
+        for reference in [first.clone(), first.replace("@1", "@2")] {
+            let args = json!({"to": "third", "body": tag(&reference)});
+            let refused = agent_send(&peer, &SendAgentMessage, args)
+                .await
+                .unwrap_err();
+            assert!(refused.contains("source_not_shared"), "{refused}");
+        }
+        let args = json!({"to": "third", "body": "", "forward": sent});
+        let copy = agent_send(&peer, &SendAgentMessage, args).await.unwrap();
+        let copy = copy["event_id"].as_str().unwrap();
+        assert_eq!(opens("third", copy), Some(json!(first)));
+        assert_eq!(opens("third", sent), None);
+
+        db.unsend_message(sent, None, ("agent", "maker"), &now_rfc3339())
+            .unwrap();
+        assert_eq!(opens("peer", sent), None);
+        assert_eq!(opens("peer", posted), Some(json!(first)));
+        assert_eq!(opens("third", copy), Some(json!(first)));
+        crate::artifacts::delete_session(&session);
+        assert_eq!(opens("peer", posted), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_makes_an_artifact_version_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let session = format!("inbox-{}", Uuid::new_v4());
+        let ctx = context(dir.path(), &session).with_agent_id("maker");
+        let upload = async |args: Value| agent_send(&ctx, &UploadFileTool, args).await;
+        std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+        std::fs::create_dir_all(dir.path().join("site/css")).unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+
+        let plain = upload(json!({"path": "a.txt", "title": " "}))
+            .await
+            .unwrap();
+        assert!(plain["ref"].as_str().unwrap().starts_with("upload:"));
+        assert!(crate::artifacts::list(&session).is_empty());
+
+        let made = upload(json!({"path": "a.txt", "title": "Notes"}))
+            .await
+            .unwrap();
+        assert_eq!(made["ref"], format!("artifact:{session}/notes@1"));
+        let version = json!({"path": "a.txt", "artifact_id": "notes"});
+        let same = upload(version.clone()).await.unwrap();
+        assert_eq!(
+            (&same["version"], &same["unchanged"]),
+            (&json!(1), &json!(true))
+        );
+        std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+        let next = upload(version).await.unwrap();
+        assert_eq!(next["ref"], format!("artifact:{session}/notes@2"));
+
+        std::fs::write(dir.path().join("site/index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(dir.path().join("site/css/a.css"), "p{}").unwrap();
+        let site = upload(json!({"path": "site"})).await.unwrap();
+        assert_eq!(site["ref"], format!("artifact:{session}/site@1"));
+        let human = [("human".to_string(), "local".to_string())];
+        let item = serde_json::from_value(json!({"id": "s", "ref": site["ref"]})).unwrap();
+        let (_, meta) = crate::items::prepare(&db, &human, "see", &[item]).unwrap();
+        assert_eq!(meta[0]["size"], 12, "both files are kept");
+
+        for args in [
+            json!({"path": "empty"}),
+            json!({"path": "gone", "title": "Gone"}),
+            json!({"path": "a.txt", "artifact_id": "unknown"}),
+        ] {
+            assert!(upload(args.clone()).await.is_err(), "{args}");
+        }
+        let events: i64 = db
+            .with_connection(|c| c.query_row("SELECT COUNT(*) FROM board_events", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(events, 0, "nothing was sent");
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_group_post_is_sent_once_even_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["maker", "peer"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let members = ["maker".to_string(), "peer".to_string()];
+        let group = db
+            .create_group("Retry", ("human", "human"), &members, None, CHAT_T0)
+            .unwrap()
+            .id;
+        let ctx = context(dir.path(), "retry-session").with_agent_id("maker");
+        let stored = crate::scratch::store_upload(b"id\n1\n", "csv").unwrap();
+        let reference = crate::scratch::upload_ref(&stored).unwrap();
+        let post = |words: &str| {
+            json!({"action": "post", "thread_id": group, "idempotency_key": "k",
+                "body": format!("{words}\n<meta id=f ref={reference} attach>")})
+        };
+        let first = agent_send(&ctx, &GroupThread, post("The rows."))
+            .await
+            .unwrap();
+        std::fs::remove_file(stored).unwrap();
+        drop(db);
+        let db = migrate(dir.path());
+        let again = agent_send(&ctx, &GroupThread, post("The rows."))
+            .await
+            .unwrap();
+        assert_eq!(again["event_id"], first["event_id"]);
+        let changed = agent_send(&ctx, &GroupThread, post("Other rows."))
+            .await
+            .unwrap_err();
+        assert!(changed.contains("idempotency_conflict"), "{changed}");
+        let mut plain = post("");
+        plain["body"] = json!("Only words here.");
+        assert!(agent_send(&ctx, &GroupThread, plain.clone()).await.is_err());
+        plain["idempotency_key"] = json!("k2");
+        let one = agent_send(&ctx, &GroupThread, plain.clone()).await.unwrap();
+        let two = agent_send(&ctx, &GroupThread, plain).await.unwrap();
+        assert_eq!(one["event_id"], two["event_id"]);
+        assert_eq!(db.events_for_thread(&group, 0, 9).unwrap().len(), 2);
     }
 
     #[tokio::test]

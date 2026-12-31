@@ -908,13 +908,19 @@ pub(super) async fn post_message(
         }
     }
     let has_items = !req.meta.is_empty();
-    let audience = crate::items::room_audience(&d.store, &thread_id);
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) =
-        match super::prepare_body(&d, audience, &req.body, &req.attachments, meta).await {
-            Ok(prepared) => prepared,
-            Err(refused) => return refused,
-        };
+    let (body, meta) = match super::prepare_body(
+        &d,
+        ("human", "human"),
+        &req.body,
+        &req.attachments,
+        meta,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
+    };
     if body.is_empty() && !has_items {
         return api_error(StatusCode::BAD_REQUEST, "body is required");
     }

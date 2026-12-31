@@ -116,29 +116,6 @@ pub(crate) fn check_links(words: &str, meta: &Value) -> Result<(), Refusal> {
     }
 }
 
-/// A hand-off gives the session itself away, so only other sources need checking.
-pub(crate) fn check_new_owner(
-    store: &Store,
-    meta: &Value,
-    session: &str,
-    agent: &str,
-) -> Result<(), Refusal> {
-    let audience = [("agent".to_string(), agent.to_string())];
-    for item in meta.as_array().into_iter().flatten() {
-        let reference = item["ref"].as_str().unwrap_or_default();
-        // Session ids nest, so compare the whole id rather than a prefix.
-        let own = reference
-            .strip_prefix("artifact:")
-            .and_then(|rest| rest.rsplit_once('/'))
-            .is_some_and(|(source, _)| source == session);
-        if !reference.starts_with("sha256:") && !own {
-            sources::pin(store, &audience, reference)
-                .map_err(|refusal| refusal.item(item["id"].as_str().unwrap_or_default()))?;
-        }
-    }
-    Ok(())
-}
-
 /// Take back a message that was never delivered.
 pub(crate) fn forget_message(store: &Store, id: &str) {
     let gone =
@@ -292,8 +269,8 @@ mod tests {
     fn note(store: &Store, session: &str, words: &str) -> (String, String) {
         let mut items = vec![serde_json::from_value(json!({"id": "n", "md": words})).unwrap()];
         crate::items::normalize("see", &mut items).unwrap();
-        let audience = [("session".to_string(), session.to_string())];
-        let (body, meta) = crate::items::prepare(store, &audience, "see", &items).unwrap();
+        let sender = [("session".to_string(), session.to_string())];
+        let (body, meta) = crate::items::prepare(store, &sender, "see", &items).unwrap();
         save_message(store, session, &body, &meta).unwrap()
     }
 
@@ -319,6 +296,21 @@ mod tests {
         assert!(read(("agent", "maker")));
         assert!(!read(("agent", "other")));
         assert!(!read(("session", "s2")));
+
+        // The session was sent an artifact of another one, so its readers open that version only.
+        let source = format!("s{}", uuid::Uuid::new_v4().simple());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, "first").unwrap();
+        crate::artifacts::present(&source, &file, None, None, None).unwrap();
+        let item = json!({"id": "r", "ref": format!("artifact:{source}/report"), "attach": true});
+        let items = [serde_json::from_value(item).unwrap()];
+        let human = [("human".to_string(), "local".to_string())];
+        let (body, meta) = crate::items::prepare(&store, &human, "see", &items).unwrap();
+        let (sent, _) = save_message(&store, "s1", &body, &meta).unwrap();
+        let opens = |reader| crate::items::read(&store, reader, &sent, "r").is_some();
+        assert!(opens(("agent", "maker")) && opens(("session", "s1")));
+        assert!(!opens(("agent", "other")) && !opens(("session", "s2")));
 
         let mut elsewhere = json!([{"kind": "user_input", "text": text}]);
         let before = elsewhere.clone();
