@@ -8,15 +8,6 @@ const CLIP_MAX_MARKERS: usize = 8;
 pub const MAX_PER_MESSAGE: usize = CLIP_MAX_MARKERS;
 const MARKER_MAX_BYTES: usize = 1_024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttachmentInput {
-    pub path: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub voice_note: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: String,
@@ -211,42 +202,17 @@ pub fn parse(text: &str) -> Vec<Attachment> {
         .collect()
 }
 
-pub fn resolve(inputs: &[AttachmentInput]) -> Result<Vec<Attachment>, String> {
-    if inputs.len() > MAX_PER_MESSAGE {
-        return Err(format!("at most {MAX_PER_MESSAGE} attachments per message"));
+/// A file already stored at `path`, shown as `name`.
+pub fn stored(path: &str, name: &str, voice_note: bool) -> Result<Attachment, String> {
+    if !Path::new(path).is_file() {
+        return Err(format!("attachment not found: {path}"));
     }
-    inputs
-        .iter()
-        .map(|input| {
-            let path = input.path.trim();
-            if !Path::new(path).is_absolute() {
-                return Err(format!("attachment path must be absolute: {path}"));
-            }
-            if !Path::new(path).is_file() {
-                return Err(format!("attachment not found: {path}"));
-            }
-            let mut file = describe(path, input.name.as_deref(), false);
-            if input.voice_note && file.kind != "audio" {
-                return Err("a recorded voice note must be an audio attachment".into());
-            }
-            file.voice_note = input.voice_note;
-            Ok(file)
-        })
-        .collect()
-}
-
-pub fn with_markers(body: &str, attachments: &[Attachment]) -> String {
-    let mut out = body.trim().to_string();
-    for attachment in attachments {
-        if parse(&out).iter().any(|a| a.path == attachment.path) {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&marker(attachment));
+    let mut file = describe(path, Some(name), false);
+    if voice_note && file.kind != "audio" {
+        return Err("a recorded voice note must be an audio attachment".into());
     }
-    out
+    file.voice_note = voice_note;
+    Ok(file)
 }
 
 // A recording and its matching transcript describe a single attachment.
@@ -480,169 +446,40 @@ mod tests {
     }
 
     #[test]
-    fn send_and_read_round_trip() {
-        let dir = std::env::temp_dir().join(format!("attach-rt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let image = dir.join("0a1b.png");
-        std::fs::write(&image, b"png").unwrap();
-        let input = AttachmentInput {
-            path: image.to_string_lossy().into_owned(),
-            name: Some("Screen: shot [1].png".into()),
-            voice_note: false,
-        };
-        let resolved = resolve(&[input.clone()]).unwrap();
-        let body = with_markers("look", &resolved);
-        assert!(body.starts_with("look\n\n[attached image — Screen shot 1 .png; call view_image"));
-        assert_eq!(with_markers(&body, &resolved), body);
-        let read = parse(&body);
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].path, input.path);
-        assert_eq!(read[0].name, "Screen shot 1 .png");
-        assert_eq!((read[0].kind.as_str(), read[0].size), ("image", Some(3)));
-
-        let audio = dir.join("note.m4a");
-        std::fs::write(&audio, b"aud").unwrap();
-        let legacy = format!(
-            "[attached file — read it at this exact path: {}]",
-            audio.display()
-        );
-        let mut payload = serde_json::json!({ "body": legacy });
-        stamp(&mut payload);
-        assert_eq!(payload["attachments"][0]["kind"], "audio");
-        assert_eq!(payload["attachments"][0]["name"], "note.m4a");
-
-        let recorded: AttachmentInput = serde_json::from_value(serde_json::json!({
-            "path": audio, "name":"take.m4a", "voice_note":true
-        }))
-        .unwrap();
-        let row = with_markers("", &resolve(&[recorded]).unwrap());
-        assert!(row.contains("recorded voice note"), "{row}");
-        let mut sent = serde_json::json!({"body": row});
-        stamp(&mut sent);
-        assert_eq!(sent["attachments"][0]["voice_note"], true);
-        assert!(payload["attachments"][0].get("voice_note").is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn multiple_files_resolve_and_round_trip_in_order() {
+    fn stored_files_read_back_from_their_markers() {
         let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.pdf");
-        let image = dir.path().join("screen.png");
-        let note = dir.path().join("note.m4a");
-        std::fs::write(&report, b"%PDF").unwrap();
-        std::fs::write(&image, b"png").unwrap();
-        std::fs::write(&note, b"aud").unwrap();
-        let inputs = vec![
-            AttachmentInput {
-                path: report.to_string_lossy().into_owned(),
-                name: Some("Q3 report.pdf".into()),
-                voice_note: false,
-            },
-            AttachmentInput {
-                path: image.to_string_lossy().into_owned(),
-                name: None,
-                voice_note: false,
-            },
-            AttachmentInput {
-                path: note.to_string_lossy().into_owned(),
-                name: Some("Take".into()),
-                voice_note: true,
-            },
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (report, image) = (file("0a.pdf", b"%PDF"), file("0b.png", b"png"));
+        let audio = file("0c.m4a", b"aud");
+        let files = [
+            stored(&report, "Q3 report.pdf", false).unwrap(),
+            stored(&image, "0b.png", false).unwrap(),
+            stored(&audio, "Take", true).unwrap(),
         ];
-
-        let resolved = resolve(&inputs).unwrap();
-        assert_eq!(resolved.len(), 3);
-        assert_eq!(resolved[0].kind, "file");
-        assert_eq!(resolved[0].size, Some(4));
-        assert_eq!(resolved[1].kind, "image");
-        assert_eq!(resolved[1].name, "screen.png");
-        assert_eq!(resolved[2].kind, "audio");
-        assert!(resolved[2].voice_note);
-
-        let body = with_markers("look", &resolved);
-        let report_at = body.find(&resolved[0].path).unwrap();
-        let image_at = body.find(&resolved[1].path).unwrap();
-        let note_at = body.find(&resolved[2].path).unwrap();
-        assert!(report_at < image_at && image_at < note_at, "{body}");
+        let kinds = files.each_ref().map(|f| (f.kind.as_str(), f.size));
+        assert_eq!(
+            kinds,
+            [("file", Some(4)), ("image", Some(3)), ("audio", Some(3))]
+        );
+        let body = files.each_ref().map(marker).join("\n\n");
         assert!(body.contains("Take; recorded voice note"), "{body}");
-        assert_eq!(parse(&body), resolved);
-        assert_eq!(with_markers(&body, &resolved), body);
+        assert_eq!(parse(&body), files);
+        let long = format!("{}\n\n{body}", "x".repeat(1600));
+        assert_eq!(parse(&clip(&long, 1500, "")), files);
 
-        let mut payload = serde_json::json!({"body": body});
+        let mut payload = serde_json::json!({ "body": body });
         stamp(&mut payload);
-        assert_eq!(payload["attachments"].as_array().unwrap().len(), 3);
-        assert_eq!(payload["attachments"][0]["name"], "Q3 report.pdf");
-        assert_eq!(payload["attachments"][1]["mime"], "image/png");
-        assert_eq!(payload["attachments"][2]["voice_note"], true);
-    }
+        assert_eq!(payload["attachments"], serde_json::json!(files));
+        assert!(payload["attachments"][0].get("voice_note").is_none());
 
-    #[test]
-    fn per_file_validation_and_the_operational_count_cap_still_apply() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("one.pdf");
-        std::fs::write(&file, b"%PDF").unwrap();
-        let input = || AttachmentInput {
-            path: file.to_string_lossy().into_owned(),
-            name: None,
-            voice_note: false,
-        };
-
-        let at_cap: Vec<_> = (0..MAX_PER_MESSAGE)
-            .map(|i| {
-                let path = dir.path().join(format!("{i}.pdf"));
-                std::fs::write(&path, b"%PDF").unwrap();
-                AttachmentInput {
-                    path: path.to_string_lossy().into_owned(),
-                    ..input()
-                }
-            })
-            .collect();
-        let resolved = resolve(&at_cap).unwrap();
-        assert_eq!(resolved.len(), MAX_PER_MESSAGE);
-        let body = with_markers(&"x".repeat(1600), &resolved);
-        assert_eq!(parse(&clip(&body, 1500, "")), resolved);
-        let too_many = vec![input(); MAX_PER_MESSAGE + 1];
-        assert_eq!(
-            resolve(&too_many).unwrap_err(),
-            format!("at most {MAX_PER_MESSAGE} attachments per message")
-        );
-        assert!(
-            resolve(&[AttachmentInput {
-                path: "relative.pdf".into(),
-                name: None,
-                voice_note: false,
-            }])
-            .unwrap_err()
-            .contains("attachment path must be absolute")
-        );
-        assert!(
-            resolve(&[
-                input(),
-                AttachmentInput {
-                    path: dir
-                        .path()
-                        .join("missing.pdf")
-                        .to_string_lossy()
-                        .into_owned(),
-                    name: None,
-                    voice_note: false,
-                }
-            ])
-            .unwrap_err()
-            .contains("attachment not found")
-        );
-        assert_eq!(
-            resolve(&[AttachmentInput {
-                voice_note: true,
-                ..input()
-            }])
-            .unwrap_err(),
-            "a recorded voice note must be an audio attachment"
-        );
-
-        let duplicate = resolve(&[input(), input()]).unwrap();
-        let body = with_markers("", &duplicate);
-        assert_eq!(body.matches("[attached file").count(), 1, "{body}");
+        let odd = stored(&image, "Screen: shot [1].png", false).unwrap();
+        assert_eq!(parse(&marker(&odd))[0].name, "Screen shot 1 .png");
+        assert!(stored(&report, "a", true).unwrap_err().contains("audio"));
+        let gone = dir.path().join("gone.pdf");
+        assert!(stored(&gone.to_string_lossy(), "a", false).is_err());
     }
 }

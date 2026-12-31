@@ -166,21 +166,61 @@ async fn a_direct_send_keeps_its_items_and_replays_after_the_upload_is_gone() {
 }
 
 #[tokio::test]
-async fn attachments_replay_after_deletion_and_old_messages_have_nothing_to_compare() {
+async fn attached_files_reach_every_chat_in_order_with_their_names_and_kinds() {
     let d = daemon(&["a"]);
-    let (_, path) = upload(&d, "old.txt", b"old").await;
-    let mut request = dm("legacy", "look", json!([]));
-    request["attachments"] = json!([{"path": path}]);
-    let (status, sent) = send(&d, request.clone()).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
-    assert_eq!(
-        sent["payload"]["attachments"][0]["name"],
-        path.file_name().unwrap().to_str().unwrap()
-    );
-    assert!(sent["payload"].get("meta").is_none());
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(send(&d, request).await.1["event_id"], sent["event_id"]);
+    let group = d
+        .store
+        .create_group("build", ("human", "human"), &["a".into()], None, NOW)
+        .unwrap()
+        .id;
+    let (report, _) = upload(&d, "report.pdf", b"%PDF").await;
+    let (image, _) = upload(&d, "screen.png", b"png").await;
+    let meta = json!([
+        {"id": "a", "ref": report, "title": "Q3 report.pdf", "attach": true},
+        {"id": "b", "ref": image, "title": "screen.png", "attach": true},
+    ]);
+    let post = json!({"body": "", "meta": meta});
+    for (uri, request) in [
+        (
+            "/coordination/direct/messages".into(),
+            dm("files", "", meta),
+        ),
+        (format!("/groups/{group}/post"), post.clone()),
+        ("/coordination/threads/t/messages".into(), post),
+    ] {
+        let (status, sent) = call(&d, "POST", &uri, request).await;
+        assert!(status.is_success(), "{uri}: {sent}");
+        let files = &sent["payload"]["attachments"];
+        assert_eq!(files[0]["name"], "Q3 report.pdf", "{uri}");
+        assert_eq!(files[0]["mime"], "application/pdf");
+        assert_eq!(files[1]["kind"], "image");
+        let body = sent["payload"]["body"].as_str().unwrap();
+        assert!(body.contains("screen.png; call view_image"), "{body}");
+    }
+}
 
+// Chats with an agent transcribe audio, so a task thread stands in for them.
+#[tokio::test]
+async fn a_recorded_voice_note_is_told_apart_from_a_picked_recording() {
+    let d = daemon(&[]);
+    let (take, _) = upload(&d, "take.m4a", b"aud").await;
+    let post = json!({"body": "", "meta": [
+        {"id": "a", "ref": take, "title": "Take", "attach": true, "voice_note": true},
+        {"id": "b", "ref": take, "title": "Song.m4a", "attach": true},
+    ]});
+    let (status, sent) = call(&d, "POST", "/coordination/threads/t/messages", post).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let files = &sent["payload"]["attachments"];
+    assert_eq!(files[0]["voice_note"], true);
+    assert!(files[1].get("voice_note").is_none());
+    let body = sent["payload"]["body"].as_str().unwrap();
+    assert!(body.contains("Take; recorded voice note: "), "{body}");
+    assert!(body.contains("Song.m4a; read it at this exact path: "));
+}
+
+#[tokio::test]
+async fn a_message_saved_before_fingerprints_replays() {
+    let d = daemon(&["a"]);
     let saved = d
         .store
         .send_direct_message(("human", "local"), ("agent", "a"), "before", "old-key", NOW)

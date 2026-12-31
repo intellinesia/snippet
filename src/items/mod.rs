@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::attachments::{self, AttachmentInput};
+use crate::attachments;
 use crate::coordination::{LOCAL_HUMAN_ID, Store, types::CoordinationEvent};
 
 const UNUSED_GRACE_SECS: u64 = 24 * 3600;
@@ -68,13 +68,7 @@ fn attachment(
     voice_note: bool,
 ) -> Result<attachments::Attachment, String> {
     let path = stored_path(name).ok_or("file is unavailable")?;
-    attachments::resolve(&[AttachmentInput {
-        path: path.to_string_lossy().into_owned(),
-        name: Some(title.to_string()),
-        voice_note,
-    }])?
-    .pop()
-    .ok_or_else(|| "file is unavailable".into())
+    attachments::stored(&path.to_string_lossy(), title, voice_note)
 }
 
 struct Pinned {

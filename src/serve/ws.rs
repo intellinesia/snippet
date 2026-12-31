@@ -735,7 +735,7 @@ async fn handle_ws(
                     };
                     let mut input = match &items {
                         Some((_, text)) => with_text(input, text),
-                        None => with_attachments(input, parsed_val.as_ref()),
+                        None => input,
                     };
                     // Attribution is the daemon's to give, never the client's to claim.
                     if let LoopInput::Queue(item) = &mut input {
@@ -1443,8 +1443,6 @@ mod tests {
         let first = message("n1", "look at [it](meta:how)", &note);
         let mut unsupported = message("n3", "yes", &note);
         unsupported["kind"] = "answer".into();
-        let mut both = message("n4", "x", &note);
-        both["attachments"] = serde_json::json!([{"path": "/tmp/x"}]);
         let mut lost = first.clone();
         lost.as_object_mut().unwrap().remove("meta");
         let frames = [
@@ -1453,7 +1451,6 @@ mod tests {
             message("n1", "other words", &note),
             lost,
             unsupported,
-            both,
             message("n5", "", &note),
             serde_json::json!({
                 "kind": "queue", "value": {"id": "q1", "text": "later"}, "nonce": "n2", "meta": note,
@@ -1466,7 +1463,7 @@ mod tests {
         }
         let mut refused = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while refused.len() < 5 {
+            while refused.len() < 4 {
                 if let WsMessage::Text(text) = ws.next().await.unwrap().unwrap() {
                     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                     if frame["wire"] == "refused" {
@@ -1484,7 +1481,6 @@ mod tests {
             ("n1", "idempotency_conflict"),
             ("n1", "idempotency_conflict"),
             ("n3", "items_unsupported"),
-            ("n4", "invalid_meta"),
             ("n5", "nothing_visible"),
         ]
         .map(|(nonce, code)| (nonce.to_string(), code.to_string()));
@@ -1709,88 +1705,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn websocket_user_and_queue_inputs_expand_multiple_attachments() {
-        let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.pdf");
-        let image = dir.path().join("screen.png");
-        std::fs::write(&report, b"%PDF").unwrap();
-        std::fs::write(&image, b"png").unwrap();
-        let report_path = report.to_string_lossy().into_owned();
-        let image_path = image.to_string_lossy().into_owned();
-        let mut raw = serde_json::json!({
-            "kind": "user_message",
-            "value": "look",
-            "attachments": [
-                {"path": report_path, "name": "Q3 report.pdf"},
-                {"path": image_path}
-            ]
-        });
-
-        let parsed: LoopInput = serde_json::from_value(raw.clone()).unwrap();
-        let input = with_attachments(parsed, Some(&raw));
-        let LoopInput::UserMessage(text) = input else {
-            panic!("user message input changed kind");
-        };
-        assert!(
-            text.starts_with("look\n\n[attached file — Q3 report.pdf;"),
-            "{text}"
-        );
-        assert!(text.contains("[attached image — call view_image"), "{text}");
-        let paths: Vec<String> = crate::attachments::parse(&text)
-            .into_iter()
-            .map(|a| a.path)
-            .collect();
-        assert_eq!(paths, vec![report_path, image_path]);
-
-        raw["kind"] = serde_json::json!("queue");
-        raw["value"] = serde_json::json!({"id": "q", "text": "queued"});
-        let parsed: LoopInput = serde_json::from_value(raw.clone()).unwrap();
-        let queued = with_attachments(parsed, Some(&raw));
-        let LoopInput::Queue(item) = queued else {
-            panic!("queue input changed kind");
-        };
-        assert_eq!(crate::attachments::parse(&item.text).len(), 2);
-    }
-
-    #[test]
-    fn websocket_attachment_validation_failure_stays_an_inline_notice() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("valid.pdf");
-        std::fs::write(&file, b"%PDF").unwrap();
-        let valid = file.to_string_lossy().into_owned();
-        let missing = dir
-            .path()
-            .join("missing.pdf")
-            .to_string_lossy()
-            .into_owned();
-        let raw = serde_json::json!({"attachments": [{"path": missing}]});
-        let input = with_attachments(LoopInput::UserMessage("look".into()), Some(&raw));
-        let LoopInput::UserMessage(text) = input else {
-            panic!("user message input changed kind");
-        };
-        assert!(
-            text.starts_with("look\n\n[attachment not delivered: attachment not found:"),
-            "{text}"
-        );
-
-        let too_many = serde_json::json!({
-            "attachments": (0..=crate::attachments::MAX_PER_MESSAGE)
-                .map(|_| serde_json::json!({"path": valid}))
-                .collect::<Vec<_>>()
-        });
-        let input = with_attachments(LoopInput::UserMessage("look".into()), Some(&too_many));
-        let LoopInput::UserMessage(text) = input else {
-            panic!("user message input changed kind");
-        };
-        assert!(
-            text.contains(&format!(
-                "at most {} attachments per message",
-                crate::attachments::MAX_PER_MESSAGE
-            )),
-            "{text}"
-        );
-    }
 }
 
 fn stream_frame(
@@ -1920,12 +1834,6 @@ async fn keep_items(
             "this view cannot send; nothing was sent",
         ));
     }
-    if super::has_items(&val["attachments"]) {
-        return Err(Refusal::new(
-            "invalid_meta",
-            "meta cannot accompany attachments",
-        ));
-    }
     let mut meta: Vec<crate::items::Input> = serde_json::from_value(val["meta"].clone())
         .map_err(|error| Refusal::new("invalid_meta", error.to_string()))?;
     // A retry can move from the queue to a plain message, so only the content counts.
@@ -1961,27 +1869,4 @@ async fn keep_items(
     })
     .await
     .map_err(|error| Refusal::new("item_not_saved", error.to_string()))?
-}
-
-fn with_attachments(input: LoopInput, raw: Option<&serde_json::Value>) -> LoopInput {
-    let Some(list) = raw.and_then(|v| v.get("attachments")) else {
-        return input;
-    };
-    let attach = |text: String| -> String {
-        match serde_json::from_value::<Vec<crate::attachments::AttachmentInput>>(list.clone())
-            .map_err(|e| e.to_string())
-            .and_then(|inputs| crate::attachments::resolve(&inputs))
-        {
-            Ok(found) => crate::attachments::with_markers(&text, &found),
-            Err(error) => format!("{}\n\n[attachment not delivered: {error}]", text.trim()),
-        }
-    };
-    match input {
-        LoopInput::UserMessage(text) => LoopInput::UserMessage(attach(text)),
-        LoopInput::Queue(mut item) => {
-            item.text = attach(item.text);
-            LoopInput::Queue(item)
-        }
-        other => other,
-    }
 }

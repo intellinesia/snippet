@@ -230,7 +230,6 @@ async fn message_route_requires_a_body() {
             to: Vec::new(),
             body: "   ".into(),
             idempotency_key: None,
-            attachments: Vec::new(),
         }),
     )
     .await;
@@ -764,7 +763,6 @@ async fn message_route_publishes_to_the_live_event_feed() {
             to: Vec::new(),
             body: "hello live".into(),
             idempotency_key: None,
-            attachments: Vec::new(),
         }),
     )
     .await;
@@ -775,171 +773,6 @@ async fn message_route_publishes_to_the_live_event_feed() {
         .expect("channel open");
     assert_eq!(event.thread_id, "live");
     assert_eq!(event.payload["body"], "hello live");
-}
-
-#[tokio::test]
-async fn message_route_round_trips_multiple_attachments() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let report = dir.path().join("report.pdf");
-    let image = dir.path().join("screen.png");
-    std::fs::write(&report, b"%PDF").unwrap();
-    std::fs::write(&image, b"png").unwrap();
-    let report_path = report.to_string_lossy().into_owned();
-    let image_path = image.to_string_lossy().into_owned();
-    let posted = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            meta: Vec::new(),
-            to: Vec::new(),
-            body: String::new(),
-            idempotency_key: None,
-            attachments: vec![
-                crate::attachments::AttachmentInput {
-                    voice_note: false,
-                    path: report_path.clone(),
-                    name: Some("Q3 report.pdf".into()),
-                },
-                crate::attachments::AttachmentInput {
-                    voice_note: false,
-                    path: image_path.clone(),
-                    name: None,
-                },
-            ],
-        }),
-    )
-    .await;
-    assert!(posted.status().is_success());
-    let events = d.store.events_for_thread("attach", 0, 10).unwrap();
-    let payload = &events[0].payload;
-    let body = payload["body"].as_str().unwrap();
-    assert!(
-        body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
-        "{body}"
-    );
-    assert!(body.contains("[attached file — Q3 report.pdf;"), "{body}");
-    assert!(body.contains("[attached image — call view_image"), "{body}");
-    assert_eq!(
-        payload["attachments"],
-        serde_json::json!([
-            {
-                "path": report_path,
-                "name": "Q3 report.pdf",
-                "kind": "file",
-                "mime": "application/pdf",
-                "size": 4
-            },
-            {
-                "path": image_path,
-                "name": "screen.png",
-                "kind": "image",
-                "mime": "image/png",
-                "size": 3
-            }
-        ])
-    );
-}
-
-#[tokio::test]
-async fn message_route_rejects_invalid_attachments_without_posting() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("valid.pdf");
-    std::fs::write(&file, b"%PDF").unwrap();
-    let input = |path: String| crate::attachments::AttachmentInput {
-        voice_note: false,
-        path,
-        name: None,
-    };
-
-    let missing = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach-invalid".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            meta: Vec::new(),
-            to: Vec::new(),
-            body: "look".into(),
-            idempotency_key: None,
-            attachments: vec![input(
-                dir.path()
-                    .join("missing.pdf")
-                    .to_string_lossy()
-                    .into_owned(),
-            )],
-        }),
-    )
-    .await;
-    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
-
-    let too_many = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach-invalid".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            meta: Vec::new(),
-            to: Vec::new(),
-            body: "look".into(),
-            idempotency_key: None,
-            attachments: vec![
-                input(file.to_string_lossy().into_owned());
-                crate::attachments::MAX_PER_MESSAGE + 1
-            ],
-        }),
-    )
-    .await;
-    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        d.store
-            .events_for_thread("attach-invalid", 0, 10)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn message_route_preserves_recorded_identity_without_relabeling_uploads() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let audio = dir.path().join("same.m4a");
-    std::fs::write(&audio, b"synthetic fixture, no audio decoding").unwrap();
-    for voice_note in [true, false] {
-        let attachments = if voice_note {
-            serde_json::json!([{"path":audio,"name":"Take","voice_note":true}])
-        } else {
-            serde_json::json!([{"path":audio,"name":"Take"}])
-        };
-        let req = serde_json::from_value(
-            serde_json::json!({"body":"","to":[],"attachments":attachments}),
-        )
-        .unwrap();
-        let posted = coordination::post_message(
-            State(d.clone()),
-            axum::extract::Path("recorded-attach".to_string()),
-            Json(req),
-        )
-        .await;
-        assert!(posted.status().is_success());
-    }
-    let events = d.store.events_for_thread("recorded-attach", 0, 10).unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].payload["attachments"][0]["voice_note"], true);
-    assert!(
-        events[0].payload["body"]
-            .as_str()
-            .unwrap()
-            .contains("Take; recorded voice note: ")
-    );
-    assert!(
-        events[1].payload["attachments"][0]
-            .get("voice_note")
-            .is_none()
-    );
-    assert!(
-        events[1].payload["body"]
-            .as_str()
-            .unwrap()
-            .contains("Take; read it at this exact path: ")
-    );
 }
 
 #[tokio::test]
@@ -954,7 +787,6 @@ async fn message_route_posts_and_replays_by_cursor() {
                 to: Vec::new(),
                 body: body.into(),
                 idempotency_key: None,
-                attachments: Vec::new(),
             }),
         )
         .await;

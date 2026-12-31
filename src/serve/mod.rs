@@ -1935,13 +1935,12 @@ fn idempotency_conflict() -> Response {
 fn check_items(
     body: &str,
     meta: &mut [crate::items::Input],
-    attachments: &[crate::attachments::AttachmentInput],
     reaction: bool,
 ) -> Result<(), Response> {
-    if !meta.is_empty() && (!attachments.is_empty() || reaction) {
+    if !meta.is_empty() && reaction {
         return Err(item_error(crate::items::Refusal::new(
             "invalid_meta",
-            "meta cannot accompany attachments or a reaction",
+            "meta cannot accompany a reaction",
         )));
     }
     crate::items::normalize(body, meta).map_err(item_error)
@@ -1952,13 +1951,10 @@ async fn prepare_body(
     d: &Shared,
     sender: (&str, &str),
     body: &str,
-    attachments: &[crate::attachments::AttachmentInput],
     meta: Vec<crate::items::Input>,
 ) -> Result<(String, Option<serde_json::Value>), Response> {
     if meta.is_empty() {
-        return crate::attachments::resolve(attachments)
-            .map(|found| (crate::attachments::with_markers(body, &found), None))
-            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error));
+        return Ok((body.trim().to_string(), None));
     }
     let (store, body) = (d.store.clone(), body.to_string());
     let sender = [(sender.0.to_string(), sender.1.to_string())];
