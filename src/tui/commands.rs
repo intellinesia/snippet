@@ -808,6 +808,7 @@ impl App {
         if let Some(handle) = self.agent.take() {
             handle.abort();
         }
+        let lost = !self.agent_alive() && !self.outbox.is_empty();
         // Drop the WS attachment so the next spawn_loop opens a fresh /attach
         // for the new conversation (daemon keeps owning the old session).
         self.sidecar_attach = None;
@@ -828,7 +829,10 @@ impl App {
         self.pending_steers.clear();
         self.was_busy = false;
         self.sent_turn_pending = false;
-        self.error = None;
+        self.outbox.clear();
+        self.error = lost.then(|| {
+            "A message to the last session may not have arrived. Press Up to get it back.".into()
+        });
         // Re-seed the compaction counter so the new conversation's EXISTING
         // compaction history doesn't fire the "new compaction" animation on its
         // first tick (same as startup). Also drop any leftover animation hold.
@@ -840,8 +844,8 @@ impl App {
         // the next tick binds WS /attach without waiting for the first keystroke.
         if self.sidecar.is_some() {
             self.pending_sidecar_attach = Some(PendingSidecarAttach {
-                initial: None,
                 resume: true,
+                start: true,
             });
         }
     }
@@ -935,7 +939,7 @@ impl App {
                 }
 
                 if self.session_known() {
-                    self.spawn_loop(None, true);
+                    self.spawn_loop(true);
                 } else {
                     self.status =
                         "No saved session to resume. Start a new one with /new or type a task."

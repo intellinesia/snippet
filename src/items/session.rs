@@ -14,7 +14,7 @@ use crate::coordination::Store;
 pub(crate) const CANVAS_PLACE: &str = "canvas:";
 
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)\s*<items message="(sm-[0-9a-f-]{36})">.*?</items>"#).expect("valid regex")
+    Regex::new(r#"\s*<items message="(sm-[0-9a-f-]{36})">[^<]*</items>"#).expect("valid regex")
 });
 
 fn unsaved(error: impl std::fmt::Display) -> Refusal {
@@ -125,13 +125,6 @@ pub(crate) fn forget_message(store: &Store, id: &str) {
     }
 }
 
-/// The ids of every message with items that `text` holds.
-fn ids(text: &str) -> impl Iterator<Item = &str> {
-    BLOCK
-        .captures_iter(text)
-        .filter_map(|found| found.get(1).map(|id| id.as_str()))
-}
-
 /// A session text as people read it, without the block or item links.
 pub(crate) fn session_words(text: &str) -> String {
     visible_words(&BLOCK.replace_all(text, ""))
@@ -175,11 +168,15 @@ pub(crate) fn show_items<'a>(
             }
             continue;
         };
-        let Some(id) = ids(text).next().map(str::to_string) else {
-            continue;
-        };
-        if let Some(meta) = meta_in(store, session, &id) {
-            entry["text"] = json!(BLOCK.replace_all(text, ""));
+        // The service adds its block after the typed words, so an earlier one is a pasted copy.
+        let blocks: Vec<_> = BLOCK.captures_iter(text).collect();
+        let own = blocks.iter().rev().find_map(|block| {
+            let id = block[1].to_string();
+            Some((block.get(0)?.range(), meta_in(store, session, &id)?, id))
+        });
+        if let Some((block, meta, id)) = own {
+            let words = [&text[..block.start], &text[block.end..]].concat();
+            entry["text"] = json!(words);
             entry["message_id"] = json!(id);
             entry["meta"] = meta;
         }
@@ -316,6 +313,31 @@ mod tests {
         let before = elsewhere.clone();
         show_items(&store, "s2", elsewhere.as_array_mut().unwrap());
         assert_eq!(elsewhere, before, "a copied block opens nothing elsewhere");
+    }
+
+    #[test]
+    fn each_queued_message_and_a_pasted_block_keep_their_own_items() {
+        let store = Store::open_in_memory().unwrap();
+        let (first, one) = note(&store, "s1", "one");
+        let (second, two) = note(&store, "s1", "two");
+        let mut queued = json!([{"id": "q1", "text": one}, {"id": "q2", "text": two}]);
+        show_items(&store, "s1", queued.as_array_mut().unwrap());
+        for (entry, id) in [(&queued[0], &first), (&queued[1], &second)] {
+            assert_eq!(entry["text"], "see");
+            assert_eq!(entry["message_id"], json!(id));
+            assert_eq!(entry["meta"], meta_in(&store, "s1", id).unwrap());
+        }
+        assert_ne!(queued[0]["meta"], queued[1]["meta"]);
+
+        // Words can hold a copied block. The service adds its own last, and only that one is hidden.
+        let (_, foreign) = note(&store, "s2", "theirs");
+        for pasted in [&foreign, &one, &foreign.replace("</items>", "")] {
+            let (own, text) = save_message(&store, "s1", pasted, &queued[0]["meta"]).unwrap();
+            let mut entry = json!([{"kind": "user_input", "text": text}]);
+            show_items(&store, "s1", entry.as_array_mut().unwrap());
+            assert_eq!(entry[0]["message_id"], json!(own));
+            assert_eq!(entry[0]["text"], json!(pasted.trim_end()));
+        }
     }
 
     #[test]

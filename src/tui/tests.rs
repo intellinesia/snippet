@@ -295,6 +295,25 @@ fn usage_and_vault_panels_render_without_exposing_secrets() {
 }
 
 #[test]
+fn sent_files_show_their_names_and_old_messages_still_read() {
+    let rows = |text: &str| attachment_rows(text);
+    let row = |kind: &str, name: &str| (kind.to_string(), name.to_string());
+    let sent = "see [the rows](meta:rows)\n\n[attached file — pasted text (90 lines); read it at this exact path: /m/ab.txt]\n\n[attached image — Q3.png; call view_image on this exact path to see it: /m/cd.png]";
+    assert_eq!(
+        rows(sent),
+        [row("pasted", "90 lines"), row("image", "Q3.png")]
+    );
+    let old = "look\n[attached image — call view_image on this exact path to view it: /w/a.png]\n[attached file — read it at this exact path: /w/b.pdf]";
+    assert_eq!(rows(old), [row("image", "a.png"), row("file", "b.pdf")]);
+    for (text, words) in [(sent, "see the rows"), (old, "look")] {
+        let shown = user_lines(text, 80);
+        let shown: Vec<String> = shown.iter().map(|line| line.to_string()).collect();
+        assert_eq!(shown[0].trim(), words);
+        assert!(shown.iter().all(|line| !line.contains("exact path")));
+    }
+}
+
+#[test]
 fn ctrl_f_opens_sessions_and_ctrl_g_still_steers() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = tui_app();

@@ -116,18 +116,14 @@ pub struct Store {
 impl Store {
     pub fn open_cached(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
-        let cache = cached_stores();
-        if let Some(store) = cache
+        // Held while opening, so two first callers never migrate the same file at once.
+        let mut cache = cached_stores()
             .lock()
-            .map_err(|_| StoreError::LockPoisoned)?
-            .get(&path)
-            .cloned()
-        {
-            return Ok(store);
+            .map_err(|_| StoreError::LockPoisoned)?;
+        if let Some(store) = cache.get(&path) {
+            return Ok(store.clone());
         }
-
         let opened = Self::open(&path)?;
-        let mut cache = cache.lock().map_err(|_| StoreError::LockPoisoned)?;
         Ok(cache.entry(path).or_insert(opened).clone())
     }
 

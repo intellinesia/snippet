@@ -1405,6 +1405,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_terminal_app_sends_files_as_items_and_repeats_after_a_drop() {
+        use crate::tui::{App, Draft, store_file};
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = crate::session::store_for_sessions().unwrap();
+        let sessions = daemon.store.clone();
+        let daemon = Arc::new(daemon);
+        let saved = format!("tui-{}", uuid::Uuid::new_v4());
+        let state_path = crate::config::workspaces_root().join(&saved);
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.sessions.lock().await.insert(
+            "s1".into(),
+            LiveSession {
+                input_tx,
+                join: tokio::spawn(std::future::pending()),
+                state_path,
+                profile: None,
+                stream: Default::default(),
+                parking: Default::default(),
+                terms: crate::term::SessionTerms::new(std::env::temp_dir()),
+            },
+        );
+        let router = Router::new()
+            .route("/attach", get(attach_ws))
+            .with_state(daemon.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = crate::serve::sidecar::DaemonInfo {
+            url: String::new(),
+            token: "t".into(),
+            pid: 0,
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let connect = || crate::serve::sidecar::attach(&info, std::path::Path::new("s1"));
+        let mut next = async || {
+            let input = tokio::time::timeout(Duration::from_secs(10), input_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match input.inner() {
+                LoopInput::UserMessage(text) => text.clone(),
+                other => panic!("not a message: {other:?}"),
+            }
+        };
+        let mut app = App::new(crate::tui::TuiOptions {
+            config_path: "/nonexistent/config.toml".into(),
+            config: crate::config::SnippetConfig::default(),
+            resume: None,
+        });
+
+        // The same words are already in the history, and this send happens while offline.
+        let typed = Draft {
+            text: "see [Pasted #1]".into(),
+            pasted: vec![("[Pasted #1]".into(), "row\n".repeat(9_000))],
+            files: vec![store_file(true, "Q3; [new].png", b"png").unwrap()],
+        };
+        let words = "see pasted text (9000 lines)";
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.events = vec![HarnessEvent::UserInput { text: words.into() }; 250];
+        app.state = Some(state.clone());
+        app.set_draft(typed.clone());
+        app.submit();
+        assert!(app.draft().is_empty());
+        app.confirm_sent();
+        assert_eq!(app.outbox.len(), 1);
+
+        app.attached(connect().await.unwrap());
+        let text = next().await;
+        assert!(text.starts_with(&format!(
+            "{words}\n\n[attached file — pasted text (9000 lines); "
+        )));
+        assert!(text.contains("[attached image — Q3 new .png; call view_image"));
+        app.confirm_sent();
+        assert_eq!(
+            app.outbox.len(),
+            1,
+            "the older message with these words is not it"
+        );
+
+        // The connection drops before the session shows it. The repeat is not delivered again.
+        app.attached(connect().await.unwrap());
+        let plain = |text: &str| Draft {
+            text: text.into(),
+            ..Default::default()
+        };
+        app.send_draft(plain("next"));
+        assert_eq!(next().await, "next");
+
+        state.events.push(HarnessEvent::UserInput { text });
+        sessions
+            .import_session(&saved, "w", &state, &Default::default())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while app.outbox.len() > 1 {
+                app.refresh_state().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.outbox[0].words, "next");
+        assert!(
+            app.events_start > 0,
+            "the server sends only the newest events"
+        );
+        assert!(matches!(
+            app.state.as_ref().unwrap().events.last(),
+            Some(HarnessEvent::UserInput { text }) if !text.contains("<items")
+        ));
+
+        // A refusal gives back everything that was typed and attached.
+        let mut many = typed;
+        many.files = vec![many.files[0].clone(); 8];
+        app.set_draft(many.clone());
+        app.steer_now();
+        assert_eq!(app.pending_steers.len(), 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.error.is_none() {
+                app.take_refusals();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            app.error.as_ref().unwrap().contains("up to 8 files"),
+            "{:?}",
+            app.error
+        );
+        assert!(app.draft() == many && app.pending_steers.is_empty());
+        assert_eq!(app.outbox.len(), 1);
+        app.input_clear();
+        assert!(app.recall_history_prev() && app.draft() == many);
+        sessions.delete_conversation(&saved).unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_session_message_keeps_its_items_and_only_an_exact_retry_is_dropped() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;

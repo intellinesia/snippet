@@ -25,10 +25,8 @@ fn root(ctx: &ToolContext) -> Result<PathBuf, ToolError> {
 /// The task store. Tasks live in SQLite alongside the rest of coordination —
 /// the JSON store they used to live in is gone.
 fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
-    let path = ctx
-        .store_path()
-        .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
+    ctx.store()
+        .map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 fn now_rfc3339() -> String {
@@ -1749,15 +1747,9 @@ impl Tool for PingUser {
             serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
         let kind = args.kind.as_deref().unwrap_or("update");
         let body = format!("{}\n{}", args.title.trim(), args.message.trim());
-        if let Some(told) = crate::coordination_tools::tell_desk_instead(
-            &open_reach_store(ctx)?,
-            ctx,
-            kind,
-            &body,
-            &[],
-            None,
-        )
-        .await?
+        if let Some(told) =
+            crate::coordination_tools::tell_desk_instead(&db(ctx)?, ctx, kind, &body, &[], None)
+                .await?
         {
             return Ok(told);
         }
@@ -1771,7 +1763,7 @@ impl Tool for PingUser {
                 "note": if outcome == "held" { "Held until quiet hours or their call end." } else { "Sent to the user's phone." },
             })));
         }
-        let store = open_reach_store(ctx)?;
+        let store = db(ctx)?;
         let origin = ctx
             .durable_session_id()
             .or(ctx.lane_origin().map(|(session, _)| session));
@@ -1816,14 +1808,6 @@ impl Tool for PingUser {
     }
 }
 
-fn open_reach_store(ctx: &ToolContext) -> Result<crate::store::Store, ToolError> {
-    let path = ctx
-        .store_path()
-        .unwrap_or_else(crate::store::default_db_path);
-    crate::store::Store::open(path)
-        .map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
-}
-
 fn resolve_reach_agent(ctx: &ToolContext) -> String {
     if ctx.is_lead() {
         return crate::lead::SESSION_ID.to_string();
@@ -1865,7 +1849,7 @@ impl Tool for ReachPolicyTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::msg("missing `action`"))?;
-        let store = open_reach_store(ctx)?;
+        let store = db(ctx)?;
         let agent_id = resolve_reach_agent(ctx);
         match action {
             "get" => Ok(ToolResult::success(crate::coordination::reach::view(
@@ -5935,6 +5919,32 @@ mod tests {
             .with_store_path(dir.join("snippet.db"))
             .with_agent_id(agent)
             .with_lead_root(dir.join("mc"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn task_calls_at_the_same_moment_share_one_store() {
+        for round in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = std::sync::Arc::new(desk_ctx(dir.path(), "desk"));
+            let gate = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+            let mut calls = tokio::task::JoinSet::new();
+            for n in 0..16 {
+                let (ctx, gate) = (ctx.clone(), gate.clone());
+                calls.spawn(async move {
+                    gate.wait().await;
+                    let agent = json!({"id": format!("a{n}"), "display_name": "A",
+                        "identity": "Tests. ".repeat(40), "nickname": format!("N{n}")});
+                    RegisterAgent.execute(&ctx, agent).await?;
+                    ListMissionTasks.execute(&ctx, json!({})).await
+                });
+            }
+            for reply in calls.join_all().await {
+                assert!(reply.is_ok(), "round {round}: {}", reply.unwrap_err());
+            }
+            let agents = ctx.store().unwrap().list_agents().unwrap();
+            let named = agents.iter().filter(|agent| agent.id.starts_with('a'));
+            assert_eq!(named.count(), 16);
+        }
     }
 
     /// `start_task` files AND claims in one call: the roster seat is `active`

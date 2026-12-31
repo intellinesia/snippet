@@ -169,7 +169,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
                 return;
             }
             KeyCode::Char('r') => {
-                app.spawn_loop(None, true);
+                app.spawn_loop(true);
                 return;
             }
             // Paste a screenshot from the clipboard (macOS) as an attached image.
@@ -210,7 +210,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
             // Cancel messages queued for after the current run.
             KeyCode::Char('x') => {
                 if !app.held_queue().is_empty() {
-                    let _ = app.send_loop_input(LoopInput::DropQueued);
+                    app.drop_queue();
                 }
                 return;
             }

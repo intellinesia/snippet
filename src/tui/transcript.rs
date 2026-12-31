@@ -933,10 +933,8 @@ fn strip_pasted_blocks(text: &str) -> String {
 }
 
 /// One row per attachment (its kind and file name) and one per pasted block
-/// (its size and first line), in the content column under the message.
-fn attachment_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let label = Style::default().fg(muted());
-    let name = Style::default().fg(self::text());
+/// (its size and first line).
+pub(super) fn attachment_rows(text: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
     for caps in ATTACHED_RE.captures_iter(text) {
         let path = caps[3].trim();
@@ -946,6 +944,17 @@ fn attachment_lines(text: &str, width: usize) -> Vec<Line<'static>> {
             .unwrap_or(path)
             .to_string();
         let lower = file.to_lowercase();
+        // A sent item is stored under its hash, so its marker carries the name people know.
+        let file = match caps[2].split_once(';') {
+            Some((name, _)) => {
+                let name = name.trim();
+                name.strip_prefix("pasted text (")
+                    .and_then(|size| size.strip_suffix(')'))
+                    .unwrap_or(name)
+                    .to_string()
+            }
+            None => file,
+        };
         let kind = if &caps[1] == "image" {
             "image"
         } else if caps[2].contains("pasted text") {
@@ -978,8 +987,16 @@ fn attachment_lines(text: &str, width: usize) -> Vec<Line<'static>> {
             ),
         ));
     }
+    rows
+}
+
+/// The attachment rows in the content column under the message.
+fn attachment_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let label = Style::default().fg(muted());
+    let name = Style::default().fg(self::text());
     let room = width.saturating_sub(SPINE + 8).max(8);
-    rows.into_iter()
+    attachment_rows(text)
+        .into_iter()
         .map(|(kind, text)| {
             let shown: String = if text.chars().count() > room {
                 text.chars()

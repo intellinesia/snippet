@@ -457,7 +457,7 @@ impl App {
                 self.active_state_path = crate::config::workspaces_root().join(&id);
                 self.shell.focus = Focus::Composer;
                 self.screen = Screen::Main;
-                self.spawn_loop(None, true);
+                self.spawn_loop(true);
                 self.status = "Lead".into();
             }
             Err(e) => self.status = format!("Lead: {e}"),

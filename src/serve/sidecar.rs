@@ -144,13 +144,13 @@ pub fn state_path_to_session_id(state_path: &Path) -> String {
 
 /// One TUI↔daemon session attachment.
 pub struct SidecarAttach {
-    /// Latest full `HarnessState` from snapshot/delta frames.
-    pub state_rx: watch::Receiver<Option<HarnessState>>,
-    /// Send `LoopInput` to the daemon (same shape mobile uses).
-    pub input_tx: mpsc::UnboundedSender<LoopInput>,
-    /// Raw JSON frames for the session PTY (`wire: term`).
-    pub term_tx: mpsc::UnboundedSender<String>,
+    /// Latest state from snapshot/delta frames, and how many older events it leaves out.
+    pub state_rx: watch::Receiver<Option<(usize, HarnessState)>>,
+    /// Every frame to the daemon, in the order it was sent.
+    frame_tx: mpsc::UnboundedSender<String>,
     pub term_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    /// Messages the daemon refused, named by their nonce.
+    pub refused_rx: mpsc::UnboundedReceiver<serde_json::Value>,
     /// Live token stream — written by stream frames, read by the TUI renderer.
     pub stream: StreamHandle,
     /// True while the WS tasks are still running.
@@ -164,13 +164,28 @@ impl SidecarAttach {
     }
 
     pub fn send(&self, input: LoopInput) -> Result<(), String> {
-        self.input_tx
-            .send(input)
-            .map_err(|_| "sidecar session disconnected".to_string())
+        let (input, source) = input.unwrap_source();
+        let mut frame = serde_json::to_value(&input).map_err(|e| e.to_string())?;
+        if matches!(
+            input,
+            LoopInput::Approve
+                | LoopInput::ApproveAll
+                | LoopInput::ApproveRule
+                | LoopInput::Deny
+                | LoopInput::Answer(_)
+                | LoopInput::UserMessage(_)
+                | LoopInput::Interrupt
+        ) {
+            frame["via"] = source.map_or("tui".to_string(), |s| s.via).into();
+        }
+        self.send_frame(&frame)
     }
 
-    pub fn send_term(&self, frame: serde_json::Value) -> Result<(), String> {
-        self.term_tx
+    pub fn send_frame(&self, frame: &serde_json::Value) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("sidecar session disconnected".to_string());
+        }
+        self.frame_tx
             .send(frame.to_string())
             .map_err(|_| "sidecar session disconnected".to_string())
     }
@@ -189,9 +204,9 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
         })?;
     let (mut sink, mut source) = ws.split();
 
-    let (state_tx, state_rx) = watch::channel::<Option<HarnessState>>(None);
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<LoopInput>();
-    let (term_out_tx, mut term_out_rx) = mpsc::unbounded_channel::<String>();
+    let (state_tx, state_rx) = watch::channel::<Option<(usize, HarnessState)>>(None);
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<String>();
+    let (refused_tx, refused_rx) = mpsc::unbounded_channel::<serde_json::Value>();
     let (term_in_tx, term_in_rx) = mpsc::unbounded_channel::<serde_json::Value>();
     let stream: StreamHandle = Arc::new(Mutex::new(StreamBuffer::default()));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -199,36 +214,9 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
 
     let connected_out = connected.clone();
     tasks.push(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                input = input_rx.recv() => {
-                    let Some(input) = input else { break; };
-                    let (input, source) = input.unwrap_source();
-                    let via = source.as_ref().map(|s| s.via.as_str()).unwrap_or("tui");
-                    let Ok(mut val) = serde_json::to_value(&input) else { continue; };
-                    if matches!(
-                        input,
-                        LoopInput::Approve
-                            | LoopInput::ApproveAll
-                            | LoopInput::ApproveRule
-                            | LoopInput::Deny
-                            | LoopInput::Answer(_)
-                            | LoopInput::UserMessage(_)
-                            | LoopInput::Interrupt
-                    ) && let Some(obj) = val.as_object_mut()
-                    {
-                        obj.insert("via".to_string(), serde_json::json!(via));
-                    }
-                    if sink.send(WsMessage::Text(val.to_string().into())).await.is_err() {
-                        break;
-                    }
-                }
-                frame = term_out_rx.recv() => {
-                    let Some(json) = frame else { break; };
-                    if sink.send(WsMessage::Text(json.into())).await.is_err() {
-                        break;
-                    }
-                }
+        while let Some(frame) = frame_rx.recv().await {
+            if sink.send(WsMessage::Text(frame.into())).await.is_err() {
+                break;
             }
         }
         connected_out.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -237,7 +225,7 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
     let stream_in = stream.clone();
     let connected_in = connected.clone();
     tasks.push(tokio::spawn(async move {
-        let mut accumulated: Option<HarnessState> = None;
+        let mut accumulated: Option<(usize, HarnessState)> = None;
         while let Some(Ok(msg)) = source.next().await {
             let WsMessage::Text(text) = msg else {
                 if matches!(msg, WsMessage::Close(_)) {
@@ -246,9 +234,13 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
                 continue;
             };
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-                && v.get("wire").and_then(|w| w.as_str()) == Some("term")
+                && let Some(tx) = match v["wire"].as_str() {
+                    Some("term") => Some(&term_in_tx),
+                    Some("refused") => Some(&refused_tx),
+                    _ => None,
+                }
             {
-                let _ = term_in_tx.send(v);
+                let _ = tx.send(v);
                 continue;
             }
             apply_wire_frame(&text, &mut accumulated, &state_tx, &stream_in);
@@ -258,9 +250,9 @@ pub async fn attach(info: &DaemonInfo, state_path: &Path) -> Result<SidecarAttac
 
     Ok(SidecarAttach {
         state_rx,
-        input_tx,
-        term_tx: term_out_tx,
+        frame_tx,
         term_rx: term_in_rx,
+        refused_rx,
         stream,
         connected,
         _tasks: tasks,
@@ -516,8 +508,8 @@ fn ws_attach_url(info: &DaemonInfo, session_id: &str) -> Result<String, String> 
 
 fn apply_wire_frame(
     text: &str,
-    accumulated: &mut Option<HarnessState>,
-    state_tx: &watch::Sender<Option<HarnessState>>,
+    accumulated: &mut Option<(usize, HarnessState)>,
+    state_tx: &watch::Sender<Option<(usize, HarnessState)>>,
     stream: &StreamHandle,
 ) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -550,9 +542,10 @@ fn apply_wire_frame(
         "snapshot" => {
             // Full state; clear live stream (committed into events).
             StreamBuffer::clear(stream);
+            let offset = v["event_offset"].as_u64().unwrap_or(0) as usize;
             if let Ok(state) = serde_json::from_value::<HarnessState>(v) {
-                *accumulated = Some(state.clone());
-                let _ = state_tx.send(Some(state));
+                *accumulated = Some((offset, state));
+                let _ = state_tx.send(accumulated.clone());
             }
         }
         "delta" => {
@@ -563,7 +556,7 @@ fn apply_wire_frame(
                 .and_then(|e| serde_json::from_value(e).ok())
                 .unwrap_or_default();
             // Merge scalars from the delta envelope onto the accumulated state.
-            if let Some(acc) = accumulated.as_mut() {
+            if let Some((offset, acc)) = accumulated.as_mut() {
                 if let Ok(partial) = serde_json::from_value::<HarnessState>(v.clone()) {
                     // Keep event log; splice tail; take latest scalars from partial
                     // by re-serializing through a value merge is messy — copy fields
@@ -599,14 +592,14 @@ fn apply_wire_frame(
                     }
                 }
                 acc.events.extend(new_events);
-                let _ = state_tx.send(Some(acc.clone()));
+                let _ = state_tx.send(Some((*offset, acc.clone())));
             } else if let Ok(mut state) = serde_json::from_value::<HarnessState>(v) {
                 // First frame was a delta (rare) — treat events as the full log.
                 if state.events.is_empty() {
                     state.events = new_events;
                 }
-                *accumulated = Some(state.clone());
-                let _ = state_tx.send(Some(state));
+                *accumulated = Some((0, state));
+                let _ = state_tx.send(accumulated.clone());
             }
         }
         _ => {}
@@ -622,7 +615,7 @@ mod tests {
     fn wire_snapshot_without_messages_updates_state() {
         // Daemon strips `messages` from attach frames (clients render events).
         // Deserializing must still succeed so the TUI/mobile get live updates.
-        let (state_tx, state_rx) = watch::channel::<Option<HarnessState>>(None);
+        let (state_tx, state_rx) = watch::channel::<Option<(usize, HarnessState)>>(None);
         let stream: StreamHandle = Arc::new(Mutex::new(StreamBuffer::default()));
         let mut accumulated = None;
         let frame = serde_json::json!({
@@ -637,7 +630,7 @@ mod tests {
             "iterations": 1
         });
         apply_wire_frame(&frame.to_string(), &mut accumulated, &state_tx, &stream);
-        let state = state_rx
+        let (_, state) = state_rx
             .borrow()
             .clone()
             .expect("snapshot should publish state");
@@ -652,7 +645,7 @@ mod tests {
 
     #[test]
     fn wire_delta_appends_events_without_messages_field() {
-        let (state_tx, state_rx) = watch::channel::<Option<HarnessState>>(None);
+        let (state_tx, state_rx) = watch::channel::<Option<(usize, HarnessState)>>(None);
         let stream: StreamHandle = Arc::new(Mutex::new(StreamBuffer::default()));
         let mut accumulated = None;
         let snap = serde_json::json!({
@@ -679,7 +672,7 @@ mod tests {
             "iterations": 1
         });
         apply_wire_frame(&delta.to_string(), &mut accumulated, &state_tx, &stream);
-        let state = state_rx
+        let (_, state) = state_rx
             .borrow()
             .clone()
             .expect("delta should publish state");
