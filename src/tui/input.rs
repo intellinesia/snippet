@@ -500,6 +500,7 @@ impl App {
                 let item = crate::harness::QueuedInput {
                     id: uuid::Uuid::new_v4().to_string(),
                     text: text.clone(),
+                    source: None,
                 };
                 st.queued_inputs.push(item.clone());
                 if let Err(error) = self.send_loop_input(LoopInput::Queue(item)) {

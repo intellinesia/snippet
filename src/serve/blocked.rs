@@ -140,7 +140,7 @@ pub(super) fn blocked_sweep(
             source_ref: Some(source),
             priority: 10,
             summary: format!(
-                "Blocked with nothing to wait on:\n{}\nFor each, `task.settle task_id=<id> action=retry` runs it again, `action=cancel reason=...` closes it; or ask whoever can unblock it.",
+                "Blocked with nothing to wait on:\n{}\nFor each, `task.retry task_id=<id>` runs it again, `task.cancel task_id=<id> reason=...` closes it; or ask whoever can unblock it.",
                 lines.join("\n")
             ),
             payload: Some(json!({"task_ids": rows.iter().map(|(t, _)| &t.id).collect::<Vec<_>>()})),
@@ -339,6 +339,7 @@ mod tests {
                 why: None,
                 question: Some("which?".into()),
                 last_said: None,
+                ..Default::default()
             })
         };
         assert!(blocked_sweep(&store, at(13), asking).is_empty());

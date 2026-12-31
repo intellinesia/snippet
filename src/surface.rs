@@ -17,6 +17,7 @@ pub struct Act {
     pub tool: &'static str,
     pub fixed: Option<&'static str>,
     pub op: bool,
+    pub compat: bool,
     pub about: &'static str,
 }
 
@@ -32,6 +33,18 @@ const fn act(action: &'static str, tool: &'static str, about: &'static str) -> A
         tool,
         fixed: None,
         op: false,
+        compat: false,
+        about,
+    }
+}
+
+const fn compat(action: &'static str, tool: &'static str, about: &'static str) -> Act {
+    Act {
+        action,
+        tool,
+        fixed: None,
+        op: false,
+        compat: true,
         about,
     }
 }
@@ -47,6 +60,7 @@ const fn fixed(
         tool,
         fixed: Some(value),
         op: false,
+        compat: false,
         about,
     }
 }
@@ -57,6 +71,7 @@ const fn op(action: &'static str, tool: &'static str, about: &'static str) -> Ac
         tool,
         fixed: None,
         op: true,
+        compat: false,
         about,
     }
 }
@@ -276,8 +291,9 @@ const READ: Surface = Surface {
             "group",
             "group_thread",
             "read",
-            "group by thread_id.",
+            "newest group posts.",
         ),
+        act("mark", "mark_channel_read", "bookmark a group."),
         act(
             "session",
             "inspect_session",
@@ -363,16 +379,22 @@ const TASK: Surface = Surface {
             "decline an offered task with a reason.",
         ),
         act("start", "start_task", "start scoped work with a ticket brief, not a chat reply; keep the returned task and session ids."),
-        act(
-            "settle",
-            "settle_blocked_task",
-            "retry blocked work or cancel an open task you own.",
-        ),
         fixed(
             "cancel",
             "settle_blocked_task",
             "cancel",
             "cancel an open task you own (task_id, reason).",
+        ),
+        fixed(
+            "retry",
+            "settle_blocked_task",
+            "retry",
+            "requeue blocked work you own.",
+        ),
+        compat(
+            "settle",
+            "settle_blocked_task",
+            "compat alias for retry/cancel.",
         ),
     ],
 };
@@ -668,20 +690,29 @@ fn keep_for(role: SeatRole) -> &'static [&'static str] {
             "bash",
             "change_files",
             "view_image",
+            "read_output",
             "ask_user",
             "custom_tool",
         ],
-        SeatRole::Desk => &["bash", "view_image"],
+        SeatRole::Desk => &["bash", "view_image", "read_output"],
         SeatRole::Lane => &[
             "bash",
             "change_files",
             "view_image",
+            "read_output",
             "message_parent",
             "terminate_loop",
             "submit_review",
             "custom_tool",
         ],
-        SeatRole::Lead => &["bash", "view_image", "ask_user", "speak", "update_brief"],
+        SeatRole::Lead => &[
+            "bash",
+            "view_image",
+            "read_output",
+            "ask_user",
+            "speak",
+            "update_brief",
+        ],
     }
 }
 
@@ -896,17 +927,39 @@ pub fn desk_cli_definitions(internal: &[NativeToolDefinition]) -> Vec<NativeTool
     let mut seen_internal: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for surface in DESK_CLI_SURFACES {
         for act in surface.acts {
+            if act.compat {
+                seen_internal.insert(act.tool);
+                continue;
+            }
             let Some(def) = by_name.get(act.tool) else {
                 continue;
             };
             seen_internal.insert(act.tool);
             let mut d = (*def).clone();
             d.name = format!("{}.{}", surface.name, act.action);
+            if act.fixed.is_some()
+                && let Some(object) = d.input_schema.as_object_mut()
+            {
+                if let Some(required) = object.get_mut("required").and_then(Value::as_array_mut) {
+                    required.retain(|field| field.as_str() != Some("action"));
+                }
+                if let Some(properties) =
+                    object.get_mut("properties").and_then(Value::as_object_mut)
+                    && let Some(action) = properties.get_mut("action")
+                {
+                    action["description"] = json!(
+                        "optional compatibility input; the dotted action already fixes this value"
+                    );
+                }
+            }
             out.push(d);
         }
     }
     for def in internal {
-        if matches!(def.name.as_str(), "bash" | "change_files" | "view_image")
+        if matches!(
+            def.name.as_str(),
+            "bash" | "change_files" | "view_image" | "read_output"
+        )
             || seen_internal.contains(def.name.as_str())
         {
             continue;
@@ -929,6 +982,16 @@ pub fn advertise(
             reply_to["description"] = json!(crate::coordination_tools::REACTION_TARGET);
         }
     }
+    // Only a desk has unread channels.
+    if role != SeatRole::Desk
+        && let Some(read) = internal.iter_mut().find(|d| d.name == "read_chat")
+        && let Some(props) = read
+            .input_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+    {
+        props.remove("unread");
+    }
     let by_name: HashMap<&str, &NativeToolDefinition> =
         internal.iter().map(|d| (d.name.as_str(), d)).collect();
     let mut out = Vec::new();
@@ -941,6 +1004,7 @@ pub fn advertise(
         let active: Vec<(&Act, &NativeToolDefinition)> = surface
             .acts
             .iter()
+            .filter(|act| !act.compat)
             .filter_map(|act| by_name.get(act.tool).map(|def| (act, *def)))
             .collect();
         if active.is_empty() {
@@ -1453,13 +1517,44 @@ mod tests {
             lead_names
         );
 
-        assert_eq!(desk_names.len(), 2);
-        let desk_cli: Vec<String> = desk_cli_definitions(
+        assert_eq!(desk_names.len(), 3);
+        let desk_cli_defs = desk_cli_definitions(
             &crate::session::coordination_tool_registry(key.clone()).definitions(),
-        )
-        .into_iter()
-        .map(|d| d.name)
-        .collect();
+        );
+        for dotted in ["task.cancel", "task.retry"] {
+            let def = desk_cli_defs
+                .iter()
+                .find(|def| def.name == dotted)
+                .unwrap_or_else(|| panic!("{dotted} missing"));
+            let required = def.input_schema["required"].as_array().unwrap();
+            assert!(
+                !required.iter().any(|field| field == "action"),
+                "{dotted} still requires action: {required:?}"
+            );
+        }
+        let settle_only = vec![NativeToolDefinition {
+            name: "settle_blocked_task".into(),
+            description: "settle".into(),
+            input_schema: json!({"type":"object","properties":{"task_id":{"type":"string"},"action":{"type":"string"},"reason":{"type":"string"}},"required":["task_id","action"]}),
+        }];
+        let task_surfaces = advertise(SeatRole::Work, settle_only);
+        let task_surface = task_surfaces
+            .iter()
+            .find(|def| def.name == "task")
+            .expect("task surface");
+        let task_actions: Vec<&str> = task_surface.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(task_actions.contains(&"cancel"));
+        assert!(task_actions.contains(&"retry"));
+        assert!(!task_actions.contains(&"settle"));
+
+        let desk_cli: Vec<String> = desk_cli_defs.into_iter().map(|d| d.name).collect();
+        assert!(!desk_cli.iter().any(|name| name == "task.settle"));
+        assert!(!desk_cli.iter().any(|name| name == "settle_blocked_task"));
         for name in [
             "desk.parallelism",
             "desk.guide",
@@ -1497,9 +1592,26 @@ mod tests {
             settle_args,
             json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
         );
+        let (cancel_internal, cancel_args) = lower_dotted(
+            "task.cancel",
+            &json!({"task_id": "t1", "action": "retry", "reason": "obsolete"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cancel_internal, "settle_blocked_task");
+        assert_eq!(
+            cancel_args,
+            json!({"task_id": "t1", "action": "cancel", "reason": "obsolete"})
+        );
+        let (retry_internal, retry_args) =
+            lower_dotted("task.retry", &json!({"task_id": "t1", "action": "cancel"}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(retry_internal, "settle_blocked_task");
+        assert_eq!(retry_args, json!({"task_id": "t1", "action": "retry"}));
         // Duplex input never exposes generated playback; historical recordings
         // still have their archive surface.
-        assert_eq!(lead_names.len(), 14);
+        assert_eq!(lead_names.len(), 15);
         assert!(lead_names.iter().any(|n| n == "ambient"));
         assert!(!lead_names.iter().any(|n| n == "speak"));
         assert!(cli_names.iter().any(|n| n == "custom_tool"));

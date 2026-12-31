@@ -142,19 +142,6 @@ pub(crate) async fn profile_of(d: &Daemon, id: &str) -> String {
     profile_choice(d, id).await.name
 }
 
-async fn send_input(d: &Daemon, id: &str, text: String) {
-    let tx = d
-        .sessions
-        .lock()
-        .await
-        .get(id)
-        .filter(|s| !s.join.is_finished())
-        .map(|s| s.input_tx.clone());
-    if let Some(tx) = tx {
-        let _ = tx.send(LoopInput::UserMessage(text));
-    }
-}
-
 async fn continue_on(
     d: &Shared,
     id: &str,
@@ -173,15 +160,14 @@ async fn continue_on(
         },
     )
     .await;
-    send_input(
-        d,
+    d.deliver_or_log(
         id,
-        crate::envelope::Envelope::new("routing")
+        LoopInput::UserMessage(crate::envelope::Envelope::new("routing")
             .attr("kind", "switched")
             .attr("from", &from)
             .attr("to", &to)
             .child("note", format!("{from} hit its usage limit, so this session now runs on {to}. The last turn stopped unfinished."))
-            .render(),
+            .render()),
     )
     .await;
     if crate::session::is_inbox_session_id(id)
@@ -271,6 +257,9 @@ pub(crate) async fn routing_loop(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LimitHit>,
 ) {
     while let Some(hit) = rx.recv().await {
+        // Handled even while sealed: the switch is then refused and the hit
+        // falls through to the durable limit-resume rows.
+        let _pass = d.queue_pass().await;
         handle_limit_hit(&d, &hit).await;
     }
 }
@@ -313,6 +302,7 @@ pub(crate) async fn resolve_limit(State(d): State<Shared>, Json(req): Json<Limit
             tokio::spawn(async move {
                 let wait = (until - chrono::Utc::now().timestamp()).max(0) as u64;
                 tokio::time::sleep(std::time::Duration::from_secs(wait + 5)).await;
+                let _pass = d2.next_queue_pass().await;
                 if super::limit_resume::has_pending(&d2.store, &session)
                     || super::limit_resume::session_running(&d2.store, &session)
                     || profile_of(&d2, &session).await != current
@@ -347,12 +337,13 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
-            lead_root: tempfile::tempdir().expect("tempdir").keep(),
+            drain: crate::serve::DrainControl::default(),
+            lead_root: crate::test_dirs::fixture_dir(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
-            recurring_root: tempfile::tempdir().expect("tempdir").keep(),
+            recurring_root: crate::test_dirs::fixture_dir(),
             canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().expect("tempdir").keep(),
+                crate::test_dirs::fixture_dir(),
             )),
         })
     }

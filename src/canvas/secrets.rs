@@ -169,9 +169,10 @@ pub fn check_batch(
 }
 
 /// Scrubber backed by the live vault and Snippet's own credentials.
-pub fn vault_scrubber() -> impl Fn(&str) -> String {
-    let vault = crate::vault::Vault::load();
-    move |s: &str| vault.scrub_str(s)
+pub fn vault_scrubber() -> Result<impl Fn(&str) -> String, CanvasError> {
+    let vault = crate::vault::Vault::load_strict()
+        .map_err(|e| CanvasError::SecretRejected(format!("text cannot be checked because {e}")))?;
+    Ok(move |s: &str| vault.scrub_str(s))
 }
 
 #[cfg(test)]

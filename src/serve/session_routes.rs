@@ -168,6 +168,20 @@ pub(crate) struct RewindReq {
     checkpoint: String,
 }
 
+// The blocking restore can outlive cancellation of the HTTP request.
+struct RestoreGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl RestoreGuard {
+    fn new(d: &Daemon) -> Self {
+        d.drain.restores.fetch_add(1, Ordering::AcqRel);
+        Self(d.drain.restores.clone())
+    }
+}
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 // POST /session/rewind {session, checkpoint} — restore workspace files AND
 // truncate conversation history to that checkpoint. Always updates the state
 // file so clients (mobile/TUI) see the truncated transcript immediately; also
@@ -176,10 +190,17 @@ pub(crate) async fn rewind_session(
     State(d): State<Shared>,
     Json(req): Json<RewindReq>,
 ) -> Response {
+    let sessions = d.sessions.lock().await;
+    if d.daemon_draining() {
+        return api_error(StatusCode::CONFLICT, "rewind unavailable during drain");
+    }
     let (sp, workspace) = match load_session_workspace(&req.session) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(error) = crate::checkpoint::validate_workspace(&workspace) {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
     let checkpoint_id = req.checkpoint.clone();
 
     // Load current state (store or file — authoritative for history indices).
@@ -205,20 +226,25 @@ pub(crate) async fn rewind_session(
         );
     }
     // Keep a live loop in sync (it may overwrite disk on its next persist otherwise).
+    if let Some(s) = sessions.get(&req.session)
+        && !s.join.is_finished()
     {
-        let sessions = d.sessions.lock().await;
-        if let Some(s) = sessions.get(&req.session)
-            && !s.join.is_finished()
-        {
-            let _ = s.input_tx.send(LoopInput::Rewind {
+        if let Err(error) = s.parking.send(
+            &s.input_tx,
+            LoopInput::Rewind {
                 checkpoint: checkpoint_id.clone(),
-            });
+            },
+        ) {
+            return api_error(StatusCode::CONFLICT, error);
         }
     }
+    let restore = RestoreGuard::new(&d);
+    drop(sessions);
 
     // Restore workspace files to the shadow commit.
     let checkpoint_for_restore = checkpoint_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::checkpoint::spawn(Some(req.session.clone()), move || {
+        let _restore = restore;
         crate::checkpoint::restore(&workspace, &checkpoint_for_restore)
     })
     .await;
@@ -251,6 +277,7 @@ pub(crate) async fn exec_in_session(Json(req): Json<ExecReq>) -> Response {
     if req.command.trim().is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "empty command");
     }
+    let _build = crate::build_cache::enter_shell(&[&dir]).await;
     let fut = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(&req.command)
@@ -326,20 +353,31 @@ pub(crate) async fn bg_log(Query(req): Query<BgReq>) -> Response {
     if !crate::bg::valid_id(id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid id");
     }
+    let vault = match crate::vault::Vault::load_strict() {
+        Ok(vault) => vault,
+        Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, e),
+    };
     const MAX_LOG_WINDOW: u64 = 256 * 1024;
     let mut sought = false;
     let text = match std::fs::File::open(crate::bg::log_path(&dir, id)) {
         Ok(mut f) => {
             use std::io::{Read, Seek, SeekFrom};
+            let mut lead = 0;
             if let Ok(meta) = f.metadata()
                 && meta.len() > MAX_LOG_WINDOW
-                && f.seek(SeekFrom::End(-(MAX_LOG_WINDOW as i64))).is_ok()
             {
-                sought = true;
+                let start = meta.len() - MAX_LOG_WINDOW;
+                let context = start.min(vault.context_len() as u64);
+                if f.seek(SeekFrom::Start(start - context)).is_ok() {
+                    sought = true;
+                    lead = context;
+                }
             }
             let mut buf = Vec::new();
-            let _ = f.take(MAX_LOG_WINDOW + 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+            let _ = f.take(lead + MAX_LOG_WINDOW + 1024).read_to_end(&mut buf);
+            let start = (lead as usize).min(buf.len());
+            let (redacted, _) = vault.redact_range(&buf, start..buf.len());
+            String::from_utf8_lossy(&redacted).into_owned()
         }
         Err(_) => String::new(),
     };
@@ -595,10 +633,12 @@ pub(crate) async fn interrupt_existing_session(
     if !live || !working {
         return serde_json::json!({"stopped": false, "status": status, "note": "the session isn't running"});
     }
-    d.deliver(session, LoopInput::Interrupt).await;
+    if let Err(error) = d.deliver(session, LoopInput::Interrupt).await {
+        return serde_json::json!({"stopped": false, "status": status, "note": error});
+    }
     if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         let (step, reasoning) = stop_decision(actor_kind, actor_id, reason);
-        d.deliver(
+        d.deliver_or_log(
             session,
             LoopInput::Notice(crate::harness::HarnessEvent::SystemDecision { step, reasoning }),
         )
@@ -643,12 +683,17 @@ pub(crate) async fn rename_session(
         return api_error(StatusCode::NOT_FOUND, "no such session");
     };
     {
-        let sessions = d.sessions.lock().await;
+        let sessions = d.unsealed_sessions().await;
         if let Some(s) = sessions.get(&req.session)
             && !s.join.is_finished()
         {
-            let _ = s.input_tx.send(LoopInput::SetTitle(req.title.clone()));
-            return Json(serde_json::json!({"renamed": true})).into_response();
+            return match s
+                .parking
+                .send(&s.input_tx, LoopInput::SetTitle(req.title.clone()))
+            {
+                Ok(()) => Json(serde_json::json!({"renamed": true})).into_response(),
+                Err(error) => api_error(StatusCode::CONFLICT, error),
+            };
         }
     }
     match crate::session::set_session_title(&sp, &req.title) {
@@ -671,7 +716,9 @@ pub(crate) async fn compact_session(
     if state_path_for_id(&req.session).is_none() {
         return api_error(StatusCode::NOT_FOUND, "no such session");
     }
-    d.deliver(&req.session, LoopInput::Compact).await;
+    if let Err(error) = d.deliver(&req.session, LoopInput::Compact).await {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, error);
+    }
     Json(serde_json::json!({"compact": "queued"})).into_response()
 }
 
@@ -698,14 +745,13 @@ pub(crate) async fn wait_session(State(d): State<Shared>, Json(req): Json<WaitRe
     if chrono::DateTime::parse_from_rfc3339(&req.until).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "until must be RFC3339");
     }
-    d.deliver(
-        &req.session,
-        LoopInput::Wait {
-            on: req.on.trim().to_string(),
-            until: req.until,
-        },
-    )
-    .await;
+    let wait = LoopInput::Wait {
+        on: req.on.trim().to_string(),
+        until: req.until,
+    };
+    if let Err(error) = d.deliver(&req.session, wait).await {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, error);
+    }
     Json(serde_json::json!({"waiting": true})).into_response()
 }
 
@@ -805,6 +851,36 @@ pub(crate) struct AttachQuery {
     pub(crate) from: Option<usize>,
     #[serde(default)]
     pub(crate) at: Option<i64>,
+    #[serde(default)]
+    pub(crate) term_inventory: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TurnDiffQuery {
+    session: String,
+    from: String,
+    to: String,
+    path: String,
+    /// A renamed file's old path.
+    old: Option<String>,
+}
+
+/// GET /session/turn-diff: one file's changes over a turn, between the snapshots
+/// its `turn_changes` event names. Gone once those snapshots are cleaned away.
+pub(crate) async fn turn_diff(Query(q): Query<TurnDiffQuery>) -> Response {
+    let dir = match resolve_session_dir(&q.session) {
+        Ok(dir) => dir,
+        Err(r) => return r,
+    };
+    let session = q.session.clone();
+    let diff = crate::checkpoint::spawn(Some(session), move || {
+        crate::checkpoint::file_diff(&dir, &q.from, &q.to, &q.path, q.old.as_deref())
+    })
+    .await;
+    match diff {
+        Ok(Ok(diff)) => Json(serde_json::json!({ "diff": diff })).into_response(),
+        _ => api_error(StatusCode::NOT_FOUND, "These changes are no longer kept"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -819,7 +895,7 @@ pub(crate) async fn checkpoint_stats(Json(req): Json<CheckpointStatsReq>) -> Res
         Err(r) => return r,
     };
     let ids = req.ids;
-    let stats = tokio::task::spawn_blocking(move || {
+    let stats = crate::checkpoint::spawn(Some(req.session.clone()), move || {
         let mut out = serde_json::Map::new();
         for (i, id) in ids.iter().enumerate() {
             let next = ids.get(i + 1).map(String::as_str);
@@ -885,15 +961,28 @@ fn lane_control_error(msg: String) -> Response {
 }
 
 async fn run_live_lane_control(
+    d: &Daemon,
+    session: &str,
     tx: UnboundedSender<LoopInput>,
     request_id: String,
     input: LoopInput,
 ) -> Result<String, Response> {
+    let sessions = d.sessions.lock().await;
+    if d.daemon_draining() && matches!(input, LoopInput::RetryLane { .. }) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "lane retry unavailable during drain",
+        ));
+    }
     let rx = crate::lanes::register_control(&request_id);
-    if tx.send(input).is_err() {
+    if !sessions
+        .get(session)
+        .is_some_and(|s| s.input_tx.same_channel(&tx) && s.parking.send(&tx, input).is_ok())
+    {
         crate::lanes::complete_control(&request_id, Err("session closed".into()));
         return Err(api_error(StatusCode::GONE, "session closed"));
     }
+    drop(sessions);
     match tokio::time::timeout(LANE_CONTROL_TIMEOUT, rx).await {
         Ok(Ok(Ok(val))) => Ok(val),
         Ok(Ok(Err(msg))) => Err(lane_control_error(msg)),
@@ -926,6 +1015,8 @@ pub(crate) async fn cancel_lane(
     if let Some(tx) = live_tx {
         let request_id = format!("lc-{}", uuid::Uuid::new_v4().simple());
         return match run_live_lane_control(
+            &d,
+            &req.session,
             tx,
             request_id.clone(),
             LoopInput::CancelLane {
@@ -995,6 +1086,8 @@ pub(crate) async fn retry_lane(
     };
     let request_id = format!("lr-{}", uuid::Uuid::new_v4().simple());
     match run_live_lane_control(
+        &d,
+        &req.session,
         tx,
         request_id.clone(),
         LoopInput::RetryLane {
@@ -1037,6 +1130,27 @@ mod wire_surface_tests {
     use super::*;
     use crate::harness::HarnessEvent;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn drain_blocks_rewind_before_lookup_and_tracks_detached_restore() {
+        let d = Arc::new(crate::serve::tests::test_daemon());
+        let advance = || d.advance_drain(Some("test".into()), "test", "deploy", 60);
+        let restore = RestoreGuard::new(&d);
+        advance().await.unwrap();
+        assert!(!d.daemon_draining());
+        drop(restore);
+        advance().await.unwrap();
+        assert_eq!(drain_status_json(&d).await["safe_to_restart"], true);
+        let resp = rewind_session(
+            State(d.clone()),
+            Json(RewindReq {
+                session: "missing".into(),
+                checkpoint: "missing".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
 
     #[test]
     fn persisted_running_lanes_cancel_with_a_scope_revalidation_report() {
@@ -1155,5 +1269,244 @@ mod wire_surface_tests {
             stop_decision(None, None, "done"),
             ("stopped".to_string(), "Stopped: done".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::tools::Tool;
+
+    const SECRET: &str = "synthetic-secret-for-this-test";
+
+    // Runs in a child process with its own HOME, away from any real vault.
+    #[test]
+    fn command_output_is_redacted_or_withheld() {
+        if std::env::var_os("SNIPPET_REDACTION_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::session_routes::redaction_tests::command_output_is_redacted_or_withheld",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("SNIPPET_REDACTION_FIXTURE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check());
+    }
+
+    async fn log(ws: &Path, tail: Option<usize>) -> (StatusCode, serde_json::Value) {
+        let response = bg_log(Query(BgReq {
+            session: ws.display().to_string(),
+            id: Some("proc1".into()),
+            tail,
+        }))
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn check() {
+        use base64::Engine;
+        let vault_file = crate::vault::vault_path();
+        let ws = tempfile::tempdir().unwrap();
+        let ws = ws.path();
+        std::fs::create_dir_all(crate::bg::bg_dir(ws)).unwrap();
+        let log_file = crate::bg::log_path(ws, "proc1");
+        std::fs::write(&log_file, format!("one\nkey={SECRET}\nthree\n")).unwrap();
+        let saved = crate::output_handles::store_bytes_output(
+            ws,
+            vec!["session:main".into()],
+            "shell",
+            "payload",
+            &[b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let ctx = crate::tools::ToolContext::new(ws).unwrap();
+        let read = |encoding: &str| {
+            crate::builtins::output::ReadOutputTool.execute(
+                &ctx,
+                serde_json::json!({"handle": saved.meta.id, "encoding": encoding}),
+            )
+        };
+        let decode = |value: &serde_json::Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value["data"]["bytes_base64"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // No vault file: nothing is secret, output is untouched.
+        assert!(!vault_file.exists());
+        let (status, body) = log(ws, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["log"], format!("one\nkey={SECRET}\nthree"));
+        assert_eq!(body["truncated"], false);
+        let raw = read("base64").await.unwrap().value;
+        assert_eq!(
+            decode(&raw),
+            [b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat()
+        );
+        assert!(raw["data"].get("redacted").is_none());
+
+        let mut vault = crate::vault::Vault::load();
+        vault.set("KEY", SECRET).unwrap();
+        let (_, body) = log(ws, Some(2)).await;
+        assert_eq!(body["log"], "key=[vault:KEY]\nthree");
+        assert_eq!(body["truncated"], true);
+        let clean = read("base64").await.unwrap().value;
+        assert_eq!(decode(&clean), b"\xff\x00[vault:KEY]\xfe");
+        assert_eq!(clean["data"]["redacted"], true);
+        assert_eq!(clean["data"]["returned_bytes"], SECRET.len() + 3);
+
+        // The window opens four bytes before the end of a multi-line value.
+        let multiline = "synthetic-first-line\nabc";
+        vault.set("PEM", multiline).unwrap();
+        let mut big = format!("early {multiline}").into_bytes();
+        big.push(b'\n');
+        big.resize(big.len() + 256 * 1024 - 5, b'.');
+        std::fs::write(&log_file, &big).unwrap();
+        let (_, body) = log(ws, None).await;
+        assert_eq!(body["truncated"], true);
+        assert!(!body["log"].as_str().unwrap().contains("abc"));
+
+        // A vault that exists but cannot be used withholds output and is not overwritten.
+        std::fs::write(&log_file, SECRET).unwrap();
+        for unreadable in [false, true] {
+            std::fs::remove_file(&vault_file).unwrap();
+            if unreadable {
+                std::fs::create_dir(&vault_file).unwrap();
+            } else {
+                std::fs::write(&vault_file, format!("{{\"KEY\": \"{SECRET}")).unwrap();
+            }
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!body.to_string().contains(SECRET));
+            for encoding in ["text", "base64"] {
+                let error = read(encoding).await.unwrap_err().to_string();
+                assert!(error.contains("redaction is unavailable"), "{error}");
+            }
+            assert!(vault.set("OTHER", "another-synthetic").is_err());
+        }
+
+        // Snippet's own credential files: valid ones redact, broken ones withhold.
+        std::fs::remove_dir(&vault_file).unwrap();
+        let toml = format!("[profiles.a]\napi_key = \"{SECRET}\"\n");
+        let json = format!("{{\"access_token\": \"{SECRET}\"}}");
+        for (name, valid) in [
+            ("config.toml", &toml),
+            ("serve.json", &json),
+            ("serve.json.bak", &json),
+            ("xai_auth.json", &json),
+            ("chatgpt_auth.json", &json),
+        ] {
+            let file = vault_file.with_file_name(name);
+            std::fs::write(&file, valid).unwrap();
+            let (status, body) = log(ws, None).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            let text = body["log"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("[secret:{name} ")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains(SECRET), "{name}");
+
+            let truncated = valid.trim_end_matches(['"', '}', '\n']).as_bytes().to_vec();
+            let not_utf8 = [valid.as_bytes(), b"#\xff"].concat();
+            for broken in [Some(truncated), Some(not_utf8), None] {
+                std::fs::remove_file(&file).unwrap();
+                match &broken {
+                    Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+                    None => std::fs::create_dir(&file).unwrap(),
+                }
+                // Twice: the second answer comes from the parse cache.
+                for _ in 0..2 {
+                    let (status, body) = log(ws, None).await;
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                    assert!(body.to_string().contains(name), "{body}");
+                    assert!(!body.to_string().contains(SECRET), "{name}");
+                }
+                for encoding in ["text", "base64"] {
+                    let error = read(encoding).await.unwrap_err().to_string();
+                    assert!(error.contains("redaction is unavailable"), "{error}");
+                }
+                vault
+                    .set("OTHER", "unrelated-value")
+                    .expect("the vault itself is fine");
+            }
+            std::fs::remove_dir(&file).unwrap();
+            let (_, body) = log(ws, None).await;
+            assert_eq!(body["log"], SECRET, "nothing is configured");
+        }
+
+        // Files that parse but hide a credential from a plain key lookup.
+        let mut leaks = Vec::new();
+        for (name, hidden) in [
+            ("serve.json", r#"{"token": {"value": "S"}}"#),
+            ("serve.json", r#"{"a": [{"token": [{"value": "S"}]}]}"#),
+            ("serve.json", r#"{"token": ["S"]}"#),
+            ("serve.json", r#"{"token": 12345678901234567890123}"#),
+            ("serve.json", r#"{"token": "S", "token": "other-value"}"#),
+            (
+                "serve.json",
+                r#"{"a": [{"token": "S", "tok\u0065n": null}]}"#,
+            ),
+            ("serve.json", r#"{"a": {"token": "S"}, "a": {}}"#),
+            ("config.toml", "[model.api_key]\nvalue = \"S\""),
+            ("config.toml", "[[setups.a.api_key]]\nvalue = \"S\""),
+            // A profile or setup name gets no exception.
+            ("config.toml", "[setups.work_token]\nvalue = \"S\""),
+            ("config.toml", "[profiles.work_token.a.b]\nvalue = \"S\""),
+            ("config.toml", "[profiles.token]\nvalue = [[\"S\"]]"),
+            ("config.toml", "[[setups.api_key]]\nvalue = \"S\""),
+            ("config.toml", "[setups]\npassword = [\"S\"]"),
+            ("config.toml", "[setups]\npassword = 1234567890"),
+            ("serve.json", r#"{"setups": {"token": {"value": "S"}}}"#),
+            ("serve.json", r#"{"profiles": {"a_token": {"b": ["S"]}}}"#),
+            ("serve.json", r#"{"profiles": {"secret": [{"b": "S"}]}}"#),
+            ("serve.json", r#"{"setups": {"api_key": 1234567890}}"#),
+        ] {
+            let file = vault_file.with_file_name(name);
+            std::fs::write(&file, hidden.replace('S', SECRET)).unwrap();
+            let (status, body) = log(ws, None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE || !body.to_string().contains(name) {
+                leaks.push(hidden);
+            }
+            std::fs::remove_file(&file).unwrap();
+        }
+        // The vault itself: the first value would be lost, then saved over.
+        for repeated in [
+            r#"{"KEY": "S", "KEY": "other-value"}"#,
+            r#"{"KEY": "S", "K\u0045Y": "other-value"}"#,
+        ] {
+            let text = repeated.replace('S', SECRET);
+            std::fs::write(&vault_file, &text).unwrap();
+            let (status, _) = log(ws, None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || vault.set("OTHER", "unrelated-value").is_ok()
+                || std::fs::read_to_string(&vault_file).unwrap() != text
+            {
+                leaks.push(repeated);
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }

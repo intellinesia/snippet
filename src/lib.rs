@@ -4,6 +4,7 @@
 unsafe extern "C" {}
 
 pub mod accounts;
+pub mod actionable;
 pub mod agent_context;
 pub mod agent_tools;
 pub mod agent_wakes;
@@ -16,6 +17,7 @@ pub mod app_store;
 pub mod artifacts;
 pub mod attachments;
 pub mod bg;
+pub mod build_cache;
 pub mod builtins;
 pub mod canvas;
 pub mod catalog;
@@ -31,6 +33,7 @@ pub mod coordination_tools;
 pub mod devin;
 pub mod devin_usage;
 pub mod doctor;
+pub mod drain;
 pub mod envelope;
 pub mod followup_tool;
 pub mod gemini;
@@ -48,6 +51,8 @@ pub mod mission_autonomy;
 pub mod mission_tools;
 pub mod openai;
 pub mod ownership;
+pub mod page_still;
+pub mod output_handles;
 pub mod profiles;
 pub mod progress;
 pub mod prompts;
@@ -77,6 +82,8 @@ pub mod surface;
 pub mod task_state_tools;
 mod task_checklist_tool;
 pub mod term;
+#[cfg(test)]
+mod test_dirs;
 pub mod tools;
 pub mod tts;
 pub mod tts_stream;

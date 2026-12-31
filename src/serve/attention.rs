@@ -223,12 +223,14 @@ pub(super) fn arm_resume(d: &Shared, generation: u64, needs_interruption: bool) 
         let heard = crate::speech::take_interruption()
             .map(|h| super::ambient_watch::interruption_attrs(&h))
             .unwrap_or_default();
-        deliver_to_lead(
+        let sent = deliver_to_lead(
             &daemon,
             format!("<ambient_resume{heard}>A sound cut your speech off but no new request followed. Carry on without mentioning it: if your last reply was cut short, restate the sentence that was cut and finish what `unsaid` still holds, in a sentence or two, as whole sentences and never starting mid-phrase (`interrupted_reply` is what they heard); otherwise answer Chief's latest turn or continue what you were doing.</ambient_resume>"),
         )
         .await;
-        super::autonomy::mark_resume_delivered();
+        if sent.is_ok() {
+            super::autonomy::mark_resume_delivered();
+        }
     });
 }
 
@@ -502,12 +504,13 @@ mod tests {
             seen_nonces: Mutex::new(HashMap::new()),
             queue_hidden: Mutex::new(HashMap::new()),
             queue_revision: AtomicU64::new(0),
-            lead_root: tempfile::tempdir().unwrap().keep(),
+            drain: crate::serve::DrainControl::default(),
+            lead_root: crate::test_dirs::fixture_dir(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
-            recurring_root: tempfile::tempdir().unwrap().keep(),
+            recurring_root: crate::test_dirs::fixture_dir(),
             canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().unwrap().keep(),
+                crate::test_dirs::fixture_dir(),
             )),
         });
 
@@ -517,6 +520,7 @@ mod tests {
             Err("never".to_string())
         });
         let handle = crate::session::SessionHandle {
+            parking: Default::default(),
             input_tx: tx,
             join,
             state_path: PathBuf::new(),
@@ -539,7 +543,8 @@ mod tests {
             &daemon,
             "<ambient_turn>what is on my calendar</ambient_turn>".into(),
         )
-        .await;
+        .await
+        .unwrap();
         drop(guard);
 
         // Give the background resume task more than one poll tick to observe the drop.

@@ -41,6 +41,7 @@ pub(super) fn tool_activity_text(name: &str, args: &Value) -> String {
             }
         }
         "view_image" => arg("path").map(|p| format!("Viewing {}", base(p))),
+        "read_output" => arg("handle").map(|h| format!("Reading output {h}")),
         "web_search" => arg("query").map(|q| format!("Searching: {q}")),
         "web_read" => arg("url").map(|u| {
             let host = u
@@ -172,9 +173,13 @@ fn tool_activity_uses_precise_labels_and_preserves_unknown_names() {
 const PARALLEL_SAFE_TOOLS: [&str; 3] = ["view_image", "web_search", "web_read"];
 
 fn scrub_vault(result: &mut Value) {
-    let vault = crate::vault::Vault::load();
-    if !vault.is_empty() {
-        vault.scrub_value(result);
+    match crate::vault::Vault::load_strict() {
+        Ok(vault) => vault.scrub_value(result),
+        Err(e) => {
+            *result = execution_error(ToolError::msg(format!(
+                "The call finished, but its result is withheld because {e}. Ask the user to repair that file."
+            )))
+        }
     }
 }
 
@@ -256,29 +261,7 @@ fn last_result_ok(state: &HarnessState) -> bool {
 pub(super) const POLICY_REJECTED: &str = "policy_rejected";
 
 fn execution_error(error: ToolError) -> Value {
-    if let ToolError::PolicyRejected {
-        message,
-        user_message,
-    } = error
-    {
-        return json!({
-            "schema_version": 1,
-            "status": "error",
-            "error": {
-                "code": POLICY_REJECTED,
-                "message": message,
-                "user_message": user_message,
-            }
-        });
-    }
-    json!({
-        "schema_version": 1,
-        "status": "error",
-        "error": {
-            "code": "tool_execution_error",
-            "message": error.to_string(),
-        }
-    })
+    error.error_value()
 }
 
 pub(super) fn enrich_error_result(
@@ -382,6 +365,10 @@ impl CodingHarness {
 
         let mut i = 0;
         while i < calls.len() {
+            if self.parking.held() {
+                let _ = self.persist(state, lanes).await;
+                self.parking.rest(|| self.has_steering()).await;
+            }
             let end = self.parallel_run_end(&calls, i, conversation_mode, definitions);
             if end > i + 1 {
                 self.run_parallel_reads(state, lanes, &calls[i..end], definitions, &mut stats)
@@ -870,7 +857,7 @@ impl CodingHarness {
                         if value.pointer("/data/executor").and_then(Value::as_str)
                             == Some("vault_exact_https")
                         {
-                            "Exact HTTPS GET (no shell).".into()
+                            "Rule-approved HTTPS GET (no shell).".into()
                         } else {
                             "Scoped Vault request (no shell).".into()
                         },
@@ -960,18 +947,6 @@ impl CodingHarness {
                 None => approval_summary(&tool_name, &args),
             };
             Self::record_rule_decision(state, &tool_name, summary, label);
-        } else if !lane_approved
-            && manual_gated
-            && tool_name == "bash"
-            && super::take_ordinary_shell_grant(self.session_id().as_deref(), force_vault_approval)
-        {
-            let summary = approval_summary(&tool_name, &args);
-            Self::record_rule_decision(
-                state,
-                &tool_name,
-                summary,
-                "one-time desk grant".to_string(),
-            );
         } else if !lane_approved && (force_vault_approval || manual_gated) {
             *approval_index += 1;
             while approval_rx.try_recv().is_ok() {}
@@ -997,6 +972,9 @@ impl CodingHarness {
                     .map(str::to_string)
                     .or_else(|| super::allow_rules::reason(&args)),
                 rule,
+                command: (!force_vault_approval && custom.is_none())
+                    .then(|| super::prompts::shell_command(&tool_name, &args))
+                    .flatten(),
             });
             transition(
                 state,
@@ -1004,7 +982,13 @@ impl CodingHarness {
                 Some(StatusWhy::Approval),
             );
             let _ = self.persist(state, lanes).await;
-            let received = approval_rx.recv().await;
+            let received = loop {
+                match self.parking.waiting(approval_rx.recv()).await {
+                    Some((_, source)) if !self.answers_pending_approval(state, source.as_ref()) => {
+                    }
+                    received => break received,
+                }
+            };
             transition(state, HarnessStatus::Running, None);
             let (decision, source) = match received {
                 Some((decision, source)) => (Some(decision), source),

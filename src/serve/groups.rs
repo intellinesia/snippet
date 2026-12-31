@@ -82,6 +82,9 @@ fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response 
         crate::store::StoreError::InvalidInput(message) => {
             api_error(StatusCode::BAD_REQUEST, message)
         }
+        crate::store::StoreError::Refused(refusal) => {
+            api_error(StatusCode::BAD_REQUEST, refusal.message)
+        }
         other => api_error(status, format!("group: {other}")),
     }
 }
@@ -218,17 +221,17 @@ fn notify_added(d: &Shared, group: &crate::coordination::GroupSummary, agents: V
                 continue;
             }
             let session_id = super::direct::recipient_session_id(&agent_id);
-            if d.ensure_live(&session_id).await.is_none() {
-                continue;
-            }
-            super::direct::deliver_by_urgency(
+            if let Err(error) = super::direct::deliver_by_urgency(
                 &d,
                 &session_id,
                 envelope.clone(),
                 &serde_json::json!({}),
                 false,
             )
-            .await;
+            .await
+            {
+                eprintln!("[coordination] group notice for {agent_id} not delivered: {error}");
+            }
         }
     });
 }
@@ -832,7 +835,7 @@ async fn deliver_group(
         return Ok(GroupWake::Skipped);
     }
     if pending.recipient_kind == "group_unanswered" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
+        if d.store.group_post_engaged(event).unwrap_or(false) {
             return Ok(GroupWake::Skipped);
         }
         let waiting = chrono::DateTime::parse_from_rfc3339(&event.created_at)
@@ -875,11 +878,11 @@ async fn deliver_group(
             return Err(format!("could not start inbox session `{session_id}`"));
         };
         drop(tx);
-        super::direct::deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        super::direct::deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await?;
         return Ok(GroupWake::Delivered);
     }
     if pending.recipient_kind == "group_deferred" {
-        if d.store.group_post_answered(event).unwrap_or(false) {
+        if d.store.group_post_engaged(event).unwrap_or(false) {
             return Ok(GroupWake::Skipped);
         }
         let age = chrono::DateTime::parse_from_rfc3339(&event.created_at)
@@ -1053,7 +1056,7 @@ async fn deliver_group(
     };
     drop(tx);
     if wake == GroupWakeKind::Peer {
-        super::direct::deliver_steer(d, &session_id, envelope).await;
+        super::direct::deliver_steer(d, &session_id, envelope).await?;
     } else {
         let direction = (wake == GroupWakeKind::Asked)
             .then(|| group_human_direction(event))
@@ -1066,7 +1069,7 @@ async fn deliver_group(
             event.actor_kind == "human",
             direction,
         )
-        .await;
+        .await?;
     }
     Ok(GroupWake::Delivered)
 }
@@ -1141,7 +1144,7 @@ async fn check_round_failovers(d: &Shared) {
         let Some(post) = d.store.event_by_id(&round.latest_event_id).ok().flatten() else {
             continue;
         };
-        if d.store.group_post_answered(&post).unwrap_or(false) {
+        if d.store.group_post_engaged(&post).unwrap_or(false) {
             continue;
         }
         let limited_until = super::routing_routes::desk_limited_until(d, &round.lead_agent).await;
@@ -1214,6 +1217,8 @@ async fn check_round_failovers(d: &Shared) {
                         "from_lead": round.lead_agent,
                         "reason": reason,
                         "event_id": post.event_id,
+                        "origin_message_id": post.event_id,
+                        "open_thread_eligible": post.actor_kind == "human",
                     })),
                     wake: true,
                     ..Default::default()
@@ -1291,6 +1296,9 @@ pub async fn group_dispatch_loop(d: Shared) {
         {
             Ok(pending) => {
                 for message in pending {
+                    let Some(_pass) = d.queue_pass().await else {
+                        break;
+                    };
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_group(&d, &message).await {
                         Ok(GroupWake::Postponed) => {}
@@ -1560,6 +1568,22 @@ mod tests {
         )
         .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let bad_target = super::post_group(
+            State(d.clone()),
+            axum::extract::Path(group.id.clone()),
+            Json(super::GroupPostReq {
+                body: "look".into(),
+                mentions: Vec::new(),
+                in_reply_to: Some("nope".into()),
+                reaction: None,
+                remove: false,
+                idempotency_key: None,
+                attachments: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_target.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
             1
@@ -1572,6 +1596,34 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn group_posts_wait_in_their_own_queue_through_a_seal() {
+        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
+        d.store.create_agent(&worker("a")).unwrap();
+        let thread = d
+            .store
+            .create_group("build", ("human", "human"), &["a".into()], None, T0)
+            .unwrap()
+            .id;
+        let lease = d.advance_drain(None, "test", "deploy", 60).await.unwrap();
+        assert!(d.daemon_draining());
+        let req = serde_json::from_value(serde_json::json!({"body": "Which build?"})).unwrap();
+        saved_post(super::post_group(State(d.clone()), axum::extract::Path(thread), Json(req)).await)
+            .await;
+        let pending = || {
+            let now = chrono::Utc::now().to_rfc3339();
+            d.store.list_pending_group_deliveries(10, &now).unwrap().len()
+        };
+        let events = || d.store.list_open_desk_events("a", 10).unwrap().len();
+        let dispatch = tokio::spawn(super::group_dispatch_loop(d.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!((pending(), events()), (1, 0));
+        assert!(d.release_daemon_drain(&lease.id).await);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        dispatch.abort();
+        assert_eq!((pending(), events()), (0, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

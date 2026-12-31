@@ -104,7 +104,10 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              result_summary TEXT,
              -- Queued hand-off JSON ({to_agent, note, by, at}) applied at turn end.
              pending_handoff TEXT,
-             managed_by TEXT NOT NULL DEFAULT 'human'
+             managed_by TEXT NOT NULL DEFAULT 'human',
+             -- 1 when a desk started or already ran the session, 0 when a desk took over
+             -- one the user started, NULL when never recorded.
+             desk_started INTEGER
          );
          CREATE INDEX IF NOT EXISTS sessions_workspace
              ON sessions(workspace_key, updated_at DESC);
@@ -218,6 +221,8 @@ pub struct SessionRow {
     /// Queued hand-off payload JSON while waiting for turn end / input resolution.
     pub pending_handoff: Option<String>,
     pub managed_by: String,
+    /// A desk runs this session, but the user started it.
+    pub taken_over: bool,
 }
 
 /// Session metadata that used to live in sidecar files.
@@ -843,8 +848,24 @@ impl Store {
     pub fn set_session_managed_by(&self, id: &str, managed_by: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             Ok(conn.execute(
-                "UPDATE sessions SET managed_by = ?2 WHERE id = ?1",
+                "UPDATE sessions SET managed_by = ?2,
+                     desk_started = CASE WHEN 'agent' IN (?2, managed_by)
+                         THEN COALESCE(desk_started, 1) ELSE desk_started END
+                 WHERE id = ?1",
                 params![id, managed_by],
+            )? == 1)
+        })
+    }
+
+    /// Hand a session to a desk without the user having asked for that, so it
+    /// keeps alerting them unless a desk ran it before.
+    pub fn take_over_session(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET managed_by = 'agent',
+                     desk_started = COALESCE(desk_started, managed_by = 'agent')
+                 WHERE id = ?1",
+                params![id],
             )? == 1)
         })
     }
@@ -895,6 +916,19 @@ impl Store {
                 params![id, pending_json],
             )?;
             Ok(())
+        })
+    }
+
+    /// Idle sessions with a hand-off still to apply: `(session, pending_json)`.
+    pub fn pending_handoffs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, pending_handoff FROM sessions
+                 WHERE pending_handoff IS NOT NULL
+                   AND status NOT IN ('running', 'waiting_for_input')",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
         })
     }
 
@@ -1004,7 +1038,8 @@ impl Store {
 
 const SESSION_COLUMNS: &str = "id, workspace_key, workspace, title, status, created_at, \
      updated_at, last_active, profile, role, agent_id, kind, settled_at, keep_awake, resume_mode, last_changes, total_changes, \
-     user_seen_at, finished_at, result_summary, pending_handoff, managed_by";
+     user_seen_at, finished_at, result_summary, pending_handoff, managed_by, \
+     managed_by = 'agent' AND desk_started IS 0";
 
 impl Store {
     /// Save a session's scalar state, creating the row on first write.
@@ -1485,6 +1520,17 @@ impl Store {
         })
     }
 
+    /// Give back a claimed nonce whose request was not accepted, so a resend works.
+    pub fn release_request_nonce(&self, session_id: &str, nonce: &str) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM request_nonces WHERE session_id = ?1 AND nonce = ?2",
+                params![session_id, nonce],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Append events to the log, continuing from the current maximum ordinal.
     pub fn append_conversation_events(
         &self,
@@ -1520,6 +1566,21 @@ impl Store {
         start: usize,
         end: usize,
     ) -> Result<Vec<Option<i64>>, StoreError> {
+        Ok(self
+            .event_stamps(session_id, start, end)?
+            .into_iter()
+            .map(|at| stamp_millis(&at?))
+            .collect())
+    }
+
+    /// Stored `created_at` of each event ordinal in `[start, end)`, verbatim:
+    /// the second half of a request id.
+    pub fn event_stamps(
+        &self,
+        session_id: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<Option<String>>, StoreError> {
         let mut out = vec![None; end.saturating_sub(start)];
         if out.is_empty() {
             return Ok(out);
@@ -1534,11 +1595,8 @@ impl Store {
             })?;
             for row in rows {
                 let (ordinal, at) = row?;
-                if let (Some(slot), Ok(t)) = (
-                    out.get_mut((ordinal as usize).wrapping_sub(start)),
-                    chrono::DateTime::parse_from_rfc3339(&at),
-                ) {
-                    *slot = Some(t.timestamp_millis());
+                if let Some(slot) = out.get_mut((ordinal as usize).wrapping_sub(start)) {
+                    *slot = Some(at);
                 }
             }
             Ok(out)
@@ -1743,6 +1801,12 @@ impl Store {
     }
 }
 
+pub(crate) fn stamp_millis(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
 fn insert_event(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -1788,6 +1852,7 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Err
         result_summary: row.get(19)?,
         pending_handoff: row.get(20)?,
         managed_by: row.get(21)?,
+        taken_over: row.get(22)?,
     })
 }
 
@@ -1853,6 +1918,7 @@ mod tests {
             result_summary: None,
             pending_handoff: None,
             managed_by: "human".into(),
+            taken_over: false,
         }
     }
 
@@ -2053,6 +2119,7 @@ mod tests {
                     title: None,
                     reason: None,
                     rule: None,
+                    command: None,
                 },
                 crate::harness::HarnessEvent::Decision {
                     request: "approval".into(),
@@ -2271,7 +2338,7 @@ fn clip_keeping_lines(text: &str, max: usize) -> String {
 
 /// The label and real command of the call being approved. A lane's request or a
 /// parallel call has a different call before it, and a wrong one on an approval
-/// misleads, so the call must match the command in the summary.
+/// misleads, so the call must be the whole command in the summary.
 fn approval_call_detail(
     conn: &rusqlite::Connection,
     id: &str,
@@ -2290,11 +2357,12 @@ fn approval_call_detail(
     ).ok()?;
     let call: serde_json::Value = serde_json::from_str(&call).ok()?;
     let command = call["arguments"]["command"].as_str()?;
-    let head = clip(command, 40);
-    if !payload["summary"]
-        .as_str()?
-        .contains(head.trim_end_matches('…'))
-    {
+    let summary = payload["summary"].as_str()?;
+    let asked = summary
+        .strip_prefix("⚠ uses vault secret(s) [")
+        .and_then(|rest| rest.split_once("] — "))
+        .map_or(summary, |(_, command)| command);
+    if !asked.split_whitespace().eq(command.split_whitespace()) {
         return None;
     }
     attention["command"] = clip_keeping_lines(command, 2000).into();

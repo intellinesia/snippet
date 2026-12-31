@@ -241,37 +241,108 @@ pub struct LaneResult {
 }
 
 /// Messages waiting for a running lane: from the agent that delegated it, or
-/// replies from agents it wrote to. The lane picks them up between steps, or
-/// straight away while it waits in `message_parent`.
+/// replies from agents it wrote to. One that arrives while the lane waits in
+/// `message_parent` belongs to the oldest wait; every other one is steering.
 #[derive(Debug, Default)]
 pub struct LaneMailbox {
-    queue: Mutex<VecDeque<String>>,
+    inner: Mutex<MailboxInner>,
     notify: tokio::sync::Notify,
 }
 
+#[derive(Debug, Default)]
+struct MailboxInner {
+    steering: VecDeque<String>,
+    waits: VecDeque<tokio::sync::oneshot::Sender<LaneAnswer>>,
+}
+
+/// What a waiting `message_parent` call receives. `queued_before_question`
+/// marks steering that was already waiting when the call started, not a reply
+/// written in response to its question.
+#[derive(Debug)]
+struct LaneAnswer {
+    text: String,
+    queued_before_question: bool,
+}
+
+/// A claim on the next message to the lane. Dropped unread, it hands the
+/// message on, so an abandoned call loses nothing.
+pub(crate) struct AnswerWait {
+    mailbox: Arc<LaneMailbox>,
+    rx: tokio::sync::oneshot::Receiver<LaneAnswer>,
+}
+
+impl AnswerWait {
+    async fn answer(mut self, timeout: std::time::Duration) -> Option<LaneAnswer> {
+        tokio::time::timeout(timeout, &mut self.rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+}
+
+impl Drop for AnswerWait {
+    fn drop(&mut self) {
+        self.rx.close();
+        if let Ok(answer) = self.rx.try_recv() {
+            self.mailbox.push(answer.text);
+        }
+    }
+}
+
 impl LaneMailbox {
-    pub fn push(&self, text: String) {
-        self.queue.lock().unwrap().push_back(text);
+    pub fn push(&self, mut text: String) {
+        let mut inner = self.inner.lock().unwrap();
+        while let Some(wait) = inner.waits.pop_front() {
+            match wait.send(LaneAnswer {
+                text,
+                queued_before_question: false,
+            }) {
+                Ok(()) => return,
+                Err(unread) => text = unread.text,
+            }
+        }
+        inner.steering.push_back(text);
+        drop(inner);
         self.notify.notify_one();
     }
 
+    /// Steering only: a message claimed by a wait never shows up here.
     pub fn drain(&self) -> Vec<String> {
-        self.queue.lock().unwrap().drain(..).collect()
+        self.inner.lock().unwrap().steering.drain(..).collect()
     }
 
-    pub(crate) async fn wait(&self, timeout: std::time::Duration) -> Vec<String> {
-        let deadline = tokio::time::Instant::now() + timeout;
+    pub(crate) fn has_steering(&self) -> bool {
+        !self.inner.lock().unwrap().steering.is_empty()
+    }
+
+    pub(crate) async fn steering(&self) -> Vec<String> {
         loop {
             let waiting = self.drain();
             if !waiting.is_empty() {
                 return waiting;
             }
-            if tokio::time::timeout_at(deadline, self.notify.notified())
-                .await
-                .is_err()
-            {
-                return self.drain();
-            }
+            self.notify.notified().await;
+        }
+    }
+
+    /// `take_queued` is for a lane with no steering forwarder: nothing else
+    /// reads the queue until the wait ends, so what is there answers it.
+    pub(crate) fn expect_answer(self: &Arc<Self>, take_queued: bool) -> AnswerWait {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut inner = self.inner.lock().unwrap();
+        if take_queued && !inner.steering.is_empty() {
+            let queued: Vec<String> = inner.steering.drain(..).collect();
+            let _ = tx.send(LaneAnswer {
+                text: queued.join("\n\n"),
+                queued_before_question: true,
+            });
+        } else {
+            inner.waits.push_back(tx);
+        }
+        drop(inner);
+        AnswerWait {
+            mailbox: self.clone(),
+            rx,
         }
     }
 }
@@ -332,11 +403,28 @@ pub(crate) fn test_live_lane(session_id: &str, lane_id: &str) -> (impl Drop, Arc
 
 const PARENT_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[cfg(test)]
+pub(crate) fn test_message_parent(
+    mailbox: &Arc<LaneMailbox>,
+    cli_wait: Option<std::time::Duration>,
+) -> (MessageParent, mpsc::UnboundedReceiver<LaneProgress>) {
+    let (progress_tx, asked) = mpsc::unbounded_channel();
+    let tool = MessageParent {
+        lane_id: "lane-1".into(),
+        progress_tx,
+        mailbox: mailbox.clone(),
+        cli_wait,
+    };
+    (tool, asked)
+}
+
 /// A lane's line back to the agent that delegated it.
 pub struct MessageParent {
     lane_id: String,
     progress_tx: mpsc::UnboundedSender<LaneProgress>,
     mailbox: Arc<LaneMailbox>,
+    /// Set for a CLI lane, whose steering is forwarded while a call waits.
+    cli_wait: Option<std::time::Duration>,
 }
 
 #[derive(Deserialize)]
@@ -351,7 +439,7 @@ impl Tool for MessageParent {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "message_parent".into(),
-            description: "Write to the agent that handed you this work, while you're still on it: a question you can't settle yourself, a finding that changes its plan or another lane's, or a heads-up before something hard to undo. With wait: true you pause for its answer (up to 10 minutes) and get it back here; otherwise carry on, and an answer arrives as a <parent_message>.".into(),
+            description: "Write to the agent that handed you this work, while you're still on it: a question you can't settle yourself, a finding that changes its plan or another lane's, or a heads-up before something hard to undo. With wait: true you pause briefly for its answer and get it back here; otherwise carry on, and an answer arrives as a <parent_message>.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -375,6 +463,10 @@ impl Tool for MessageParent {
         if message.is_empty() {
             return Err(ToolError::msg("message must not be empty"));
         }
+        // Claimed before asking, so a fast answer cannot arrive as steering.
+        let wait = args
+            .wait
+            .then(|| self.mailbox.expect_answer(self.cli_wait.is_none()));
         self.progress_tx
             .send(LaneProgress {
                 id: self.lane_id.clone(),
@@ -409,24 +501,34 @@ impl Tool for MessageParent {
                 },
             );
         }
-        if !args.wait {
+        let Some(wait) = wait else {
             return Ok(ToolResult::success(serde_json::json!({
                 "sent": true,
                 "note": "Sent. Carry on; an answer, if one comes, arrives as a <parent_message>.",
             })));
-        }
-        let answers = self.mailbox.wait(PARENT_REPLY_WAIT).await;
-        if answers.is_empty() {
+        };
+        let timeout = self.cli_wait.unwrap_or(PARENT_REPLY_WAIT);
+        let Some(answer) = wait.answer(timeout).await else {
             return Ok(ToolResult::success(serde_json::json!({
                 "sent": true,
                 "answer": null,
-                "note": "No answer yet. Go on with your best judgment and say in your report what you assumed; a later answer arrives as a <parent_message>.",
+                "note": "No answer yet, and that is not approval: don't do anything irreversible or visible outside this workspace on the strength of it. Carry on with the rest using your best judgment and say in your report what you assumed or left undone; a later answer arrives as a <parent_message>.",
             })));
-        }
-        Ok(ToolResult::success(serde_json::json!({
+        };
+        let queued_before_question = answer.queued_before_question;
+        let mut result = serde_json::json!({
             "sent": true,
-            "answer": answers.join("\n\n"),
-        })))
+            "answer": answer.text,
+        });
+        if queued_before_question {
+            let object = result.as_object_mut().unwrap();
+            object.insert("answer_predates_question".into(), serde_json::json!(true));
+            object.insert(
+                "note".into(),
+                serde_json::json!("The text in `answer` was already queued before this question was sent. It may be earlier context or a reply to an earlier exchange, not direct approval of this question. If it does not clearly settle what you asked, do not treat it as approval; use your best judgment within the brief or ask again when explicit direction is needed."),
+            );
+        }
+        Ok(ToolResult::success(result))
     }
 }
 
@@ -448,6 +550,7 @@ struct LaneLink {
     title: String,
     write_scope: Vec<PathBuf>,
     lease_token: Option<u64>,
+    parking: crate::harness::parking::Parking,
 }
 
 /// Max lanes running at once; set high on purpose, CPU is rationed by the caller.
@@ -518,6 +621,7 @@ pub struct LaneManager {
     parent: Option<ToolContext>,
     parent_profile: Option<String>,
     mailboxes: HashMap<String, Arc<LaneMailbox>>,
+    parking: crate::harness::parking::Parking,
 }
 
 impl Drop for LaneManager {
@@ -552,6 +656,7 @@ impl LaneManager {
             parent: None,
             parent_profile: None,
             mailboxes: HashMap::new(),
+            parking: Default::default(),
         }
     }
 
@@ -674,7 +779,14 @@ impl LaneManager {
                 .zip(task.as_ref())
                 .and_then(|(p, (task_id, _))| p.store().ok()?.current_lease(task_id).ok().flatten())
                 .map(|lease| lease.fencing_token),
+            parking: self.parking.clone(),
         }
+    }
+
+    /// Lanes are held for a restart together with this session.
+    pub(crate) fn with_parking(mut self, parking: crate::harness::parking::Parking) -> Self {
+        self.parking = parking;
+        self
     }
 
     pub fn with_approvals(
@@ -1413,10 +1525,10 @@ pub(crate) fn lane_tool_registry(
     tools
 }
 
-pub const WORK_TOOL_BUDGET_BYTES: usize = 26_650;
+pub const WORK_TOOL_BUDGET_BYTES: usize = 27_500;
 pub const LEAD_TOOL_BUDGET_BYTES: usize = 31_900;
 pub const DESK_TOOL_BUDGET_BYTES: usize = 13_900;
-pub const LANE_TOOL_BUDGET_BYTES: usize = 10_500;
+pub const LANE_TOOL_BUDGET_BYTES: usize = 10_900;
 
 pub fn definition_byte_size(d: &NativeToolDefinition) -> usize {
     d.name.len() + d.description.len() + d.input_schema.to_string().len()
@@ -1468,6 +1580,7 @@ pub fn role_tool_definitions(
                 lane_id: "lane-1".into(),
                 progress_tx,
                 mailbox: Arc::new(LaneMailbox::default()),
+                cli_wait: None,
             };
             let mut defs = lane_tool_registry(key, None, parent, false).definitions();
             defs.push(crate::meta::terminate_loop_tool());
@@ -1651,7 +1764,13 @@ async fn run_lane_once(
     let start_snapshots = if read_only {
         Vec::new()
     } else {
-        snapshot_lane_roots(&workspace_for_grounding, &link.write_scope)
+        let root = workspace_for_grounding.clone();
+        let scope = link.write_scope.clone();
+        crate::checkpoint::spawn(link.origin_session.clone(), move || {
+            snapshot_lane_roots(&root, &scope)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let context = match ToolContext::with_owner(workspace_root, &owner) {
         Ok(context) => {
@@ -1677,6 +1796,7 @@ async fn run_lane_once(
             return Err(message);
         }
     };
+    let cli_profile = model.cli_agent_profile();
     let tools = lane_tool_registry(
         exa_api_key.clone(),
         agent.as_deref(),
@@ -1684,6 +1804,7 @@ async fn run_lane_once(
             lane_id: owner.clone(),
             progress_tx: progress_tx.clone(),
             mailbox: link.mailbox.clone(),
+            cli_wait: cli_profile.as_ref().map(crate::harness::cli_reply_wait),
         },
         read_only,
     );
@@ -1700,14 +1821,13 @@ async fn run_lane_once(
         });
         (agent_name.to_string(), body)
     });
-    let cli_profile = model.cli_agent_profile();
     let defaults = HarnessConfig::default();
     let (context_window_tokens, compact_at_pct) = lane_context(&*model, &defaults);
     let context_window_tokens = crate::agent_context::effective_context_window(
         context_window_tokens,
         crate::agent_context::limit_for(agent.as_deref()),
     );
-    let harness = CodingHarness::new(
+    let mut harness = CodingHarness::new(
         HarnessConfig {
             system_prompt: lane_prompt(
                 &PromptContext {
@@ -1734,6 +1854,7 @@ async fn run_lane_once(
         tools,
         context,
     );
+    harness.parking = link.parking.lane();
     let role = if read_only {
         "This is a read-only investigation: your file-editing tools are removed, and you must not change the workspace through the shell either. Investigate and report. "
     } else {
@@ -1769,15 +1890,20 @@ async fn run_lane_once(
             let _ = log.write_event(event);
         }
     }
-    let changed = if read_only {
-        None
+    let (outcome, changed) = if read_only {
+        (outcome, None)
     } else {
-        summarize_lane_outcome_with_snapshots(
-            &outcome,
-            &workspace_for_grounding,
-            &link.write_scope,
-            &start_snapshots,
-        )
+        crate::checkpoint::spawn(link.origin_session.clone(), move || {
+            let changed = summarize_lane_outcome_with_snapshots(
+                &outcome,
+                &workspace_for_grounding,
+                &link.write_scope,
+                &start_snapshots,
+            );
+            (outcome, changed)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let mut structured = build_structured_report(&outcome, changed);
     let mut grounding_text = structured.summary.clone();
@@ -1881,14 +2007,15 @@ pub(crate) fn format_numstat_line(entries: Vec<(String, u64, u64)>) -> Option<St
 
 fn is_git_root(dir: &Path) -> bool {
     dir.join(".git").exists()
-        || std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .arg("rev-parse")
-            .arg("--is-inside-work-tree")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        || crate::checkpoint::process::run(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .arg("rev-parse")
+                .arg("--is-inside-work-tree"),
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn lane_diff_roots(workspace: &Path, write_scope: &[PathBuf]) -> Vec<PathBuf> {
@@ -1999,19 +2126,17 @@ pub(crate) fn summarize_lane_outcome(
             if !is_git_root(root) {
                 continue;
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args([
+            let output = crate::checkpoint::process::run(
+                std::process::Command::new("git").arg("-C").arg(root).args([
                     "-c",
                     "core.quotepath=off",
                     "diff",
                     "--numstat",
                     "--no-renames",
                     "HEAD",
-                ])
-                .output()
-                .ok();
+                ]),
+            )
+            .ok();
             if let Some(out) = output
                 && out.status.success()
             {
@@ -2942,6 +3067,7 @@ Open: docs pending
             title: "ro check".into(),
             write_scope: Vec::new(),
             lease_token: None,
+            parking: Default::default(),
         };
         let (summary, _full, structured) = super::run_lane_once(
             factory,
@@ -2971,6 +3097,112 @@ Open: docs pending
         );
         let _ = std::fs::remove_dir_all(crate::checkpoint::shadow_dir(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_question_gets_its_answer_and_steering_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let mailbox = Arc::new(LaneMailbox::default());
+        let cli_wait = Some(std::time::Duration::from_secs(90));
+        let (tool, mut asked) = test_message_parent(&mailbox, cli_wait);
+        let tool = Arc::new(tool);
+        let (steer_tx, mut steered) = mpsc::unbounded_channel();
+        let steering = mailbox.clone();
+        let forward = tokio::spawn(async move {
+            loop {
+                for text in steering.steering().await {
+                    let _ = steer_tx.send(text);
+                }
+            }
+        });
+        let ask = || {
+            let (tool, ctx) = (tool.clone(), ctx.clone());
+            tokio::spawn(async move {
+                let args = serde_json::json!({"message": "Which room?", "wait": true});
+                tool.execute(&ctx, args).await.unwrap().value["data"]["answer"].clone()
+            })
+        };
+
+        mailbox.push("sent before the question".into());
+        assert_eq!(steered.recv().await.unwrap(), "sent before the question");
+        for round in 0..20 {
+            let waiting = ask();
+            asked.recv().await.unwrap();
+            mailbox.push(format!("answer {round}"));
+            mailbox.push(format!("steer {round}"));
+            assert_eq!(waiting.await.unwrap(), format!("answer {round}"));
+            assert_eq!(steered.recv().await.unwrap(), format!("steer {round}"));
+        }
+
+        let unanswered = ask();
+        asked.recv().await.unwrap();
+        assert!(unanswered.await.unwrap().is_null());
+        mailbox.push("too late".into());
+        assert_eq!(steered.recv().await.unwrap(), "too late");
+
+        let unread = mailbox.expect_answer(false);
+        mailbox.push("answered as the call died".into());
+        drop(unread);
+        assert_eq!(steered.recv().await.unwrap(), "answered as the call died");
+        forward.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_lane_question_takes_a_reply_that_is_already_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let mailbox = Arc::new(LaneMailbox::default());
+        let (tool, _asked) = test_message_parent(&mailbox, None);
+        let args = serde_json::json!({"message": "Which room?", "wait": true});
+        mailbox.push("use the staging room".into());
+        mailbox.push("and keep it short".into());
+
+        let started = tokio::time::Instant::now();
+        let reply = tool.execute(&ctx, args.clone()).await.unwrap().value;
+        assert_eq!(
+            reply["data"]["answer"],
+            "use the staging room\n\nand keep it short"
+        );
+        assert_eq!(reply["data"]["answer_predates_question"], true);
+        let note = reply["data"]["note"].as_str().unwrap();
+        assert!(note.contains("already queued before"), "{note}");
+        assert!(note.contains("not direct approval"), "{note}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(mailbox.drain().is_empty());
+
+        let reply = tool.execute(&ctx, args).await.unwrap().value;
+        assert!(reply["data"]["answer"].is_null());
+        let note = reply["data"]["note"].as_str().unwrap();
+        assert!(note.contains("not approval"), "{note}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cli_lane_question_does_not_take_a_message_that_is_already_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"));
+        let mailbox = Arc::new(LaneMailbox::default());
+        let cli_wait = Some(std::time::Duration::from_secs(90));
+        let (tool, _asked) = test_message_parent(&mailbox, cli_wait);
+        mailbox.push("sent before the question".into());
+
+        let reply = tool
+            .execute(
+                &ctx,
+                serde_json::json!({"message": "Which room?", "wait": true}),
+            )
+            .await
+            .unwrap()
+            .value;
+
+        assert!(reply["data"]["answer"].is_null());
+        assert_eq!(mailbox.drain(), vec!["sent before the question"]);
     }
 
     #[test]
@@ -3105,7 +3337,10 @@ Open: docs pending
         assert!(brief.contains("message_parent"), "{brief}");
         assert!(brief.contains("wait: true"), "{brief}");
         assert!(brief.contains("still in current scope"), "{brief}");
-        assert!(brief.contains("generic carry-on note does not authorize"), "{brief}");
+        assert!(
+            brief.contains("generic carry-on note does not authorize"),
+            "{brief}"
+        );
 
         drop(mgr);
     }
@@ -3193,7 +3428,9 @@ Open: docs pending
             progress_tx,
             None,
         );
-        let lane_id = mgr.spawn("audit", "watch the workspace", true, None, None).unwrap();
+        let lane_id = mgr
+            .spawn("audit", "watch the workspace", true, None, None)
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
             .await
             .expect("first lane reaches its live model call")
@@ -3207,10 +3444,7 @@ Open: docs pending
             .expect("follow-up relaunches a live model call")
             .unwrap();
         assert_eq!(
-            mgr.handles
-                .iter()
-                .filter(|(id, _)| id == &lane_id)
-                .count(),
+            mgr.handles.iter().filter(|(id, _)| id == &lane_id).count(),
             2,
             "the relaunch leaves the stale handle ahead of the live one"
         );

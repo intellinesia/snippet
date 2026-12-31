@@ -90,23 +90,20 @@ pub fn is_protected_path(path: &std::path::Path) -> bool {
 /// exfiltration useless.
 const PARTIAL_SEED: usize = 8;
 
-/// Redact every span of `text` that matches a run of `value` at least
-/// PARTIAL_SEED bytes long. Seeds on 8-grams of the value, then extends each
-/// hit maximally in both directions so a long fragment becomes ONE marker.
-fn scrub_partials(text: &str, value: &str, marker: &str) -> String {
+/// Every span of `tb` that matches a run of `vb` at least PARTIAL_SEED bytes
+/// long. Seeds on 8-grams of the value, then extends each hit maximally in both
+/// directions so a long fragment is ONE span.
+fn partial_spans(tb: &[u8], vb: &[u8]) -> Vec<(usize, usize)> {
     use std::collections::HashMap;
-    let tb = text.as_bytes();
-    let vb = value.as_bytes();
     let n = tb.len();
-    if n < PARTIAL_SEED {
-        return text.to_string();
+    let mut spans = Vec::new();
+    if n < PARTIAL_SEED || vb.len() < PARTIAL_SEED {
+        return spans;
     }
     let mut seeds: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for i in 0..=vb.len() - PARTIAL_SEED {
         seeds.entry(&vb[i..i + PARTIAL_SEED]).or_default().push(i);
     }
-    let mut redact = vec![false; n];
-    let mut any = false;
     let mut i = 0;
     while i + PARTIAL_SEED <= n {
         if let Some(offsets) = seeds.get(&tb[i..i + PARTIAL_SEED]) {
@@ -128,16 +125,27 @@ fn scrub_partials(text: &str, value: &str, marker: &str) -> String {
                 }
             }
             if let Some((s, e)) = best {
-                redact[s..e].fill(true);
-                any = true;
+                spans.push((s, e));
                 i = e;
                 continue;
             }
         }
         i += 1;
     }
-    if !any {
+    spans
+}
+
+/// Redact every partial match of `value` in `text`.
+fn scrub_partials(text: &str, value: &str, marker: &str) -> String {
+    let tb = text.as_bytes();
+    let n = tb.len();
+    let spans = partial_spans(tb, value.as_bytes());
+    if spans.is_empty() {
         return text.to_string();
+    }
+    let mut redact = vec![false; n];
+    for (s, e) in spans {
+        redact[s..e].fill(true);
     }
     // Rebuild: each contiguous redacted run collapses to one marker.
     let mut out: Vec<u8> = Vec::with_capacity(n);
@@ -156,6 +164,46 @@ fn scrub_partials(text: &str, value: &str, marker: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Carries no parser detail: serde errors can quote a secret value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VaultUnavailable {
+    #[error("secret redaction is unavailable: the vault file (~/.snippet/vault.json) could not be read")]
+    Unreadable,
+    #[error("secret redaction is unavailable: the vault file (~/.snippet/vault.json) is not valid")]
+    Invalid,
+    /// One of [`HARNESS_FILES`]; the vault itself is fine.
+    #[error(
+        "secret redaction is unavailable: ~/.snippet/{0} could not be read, is not valid, repeats a key, or has a credential-like name that holds something other than text"
+    )]
+    Credentials(&'static str),
+}
+
+/// `None` only when there really is no vault file.
+fn read_vault_file(path: &std::path::Path) -> Result<Option<Vec<u8>>, VaultUnavailable> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // A dangling symlink also reads as NotFound, but a vault was configured.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(VaultUnavailable::Unreadable),
+    }
+}
+
+fn parse_secrets(bytes: Option<&[u8]>) -> Result<BTreeMap<String, String>, VaultUnavailable> {
+    bytes.map_or_else(
+        || Ok(BTreeMap::new()),
+        |b| {
+            serde_json::from_slice(b)
+                .and_then(|UniqueKeys(value)| serde_json::from_value(value))
+                .map_err(|_| VaultUnavailable::Invalid)
+        },
+    )
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Vault {
     secrets: BTreeMap<String, String>,
@@ -165,6 +213,17 @@ pub struct Vault {
     /// sees like vault values, but never injected into commands: a script that
     /// needs one reads it from its file at run time.
     harness: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+impl Vault {
+    pub(crate) fn test_with_secrets(secrets: &[(&str, &str)]) -> Self {
+        let mut vault = Self::default();
+        for (name, value) in secrets {
+            vault.secrets.insert((*name).to_string(), (*value).to_string());
+        }
+        vault
+    }
 }
 
 // Keep vault.json a flat JSON string map even on downgrade. A version marker
@@ -242,20 +301,14 @@ fn lock_vault() -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn harness_files() -> Vec<PathBuf> {
-    let home = crate::config::snippet_home();
-    [
-        "serve.json",
-        "serve.json.bak",
-        "serve.token",
-        "config.toml",
-        "xai_auth.json",
-        "chatgpt_auth.json",
-    ]
-    .iter()
-    .map(|f| home.join(f))
-    .collect()
-}
+const HARNESS_FILES: [&str; 6] = [
+    "serve.json",
+    "serve.json.bak",
+    "serve.token",
+    "config.toml",
+    "xai_auth.json",
+    "chatgpt_auth.json",
+];
 
 fn sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
@@ -266,7 +319,71 @@ fn sensitive_key(key: &str) -> bool {
         || k.ends_with("password")
 }
 
-fn collect_json(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
+/// JSON or TOML with repeated keys refused: `Value` keeps only the last one,
+/// which would hide a credential held by the first.
+struct UniqueKeys(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueKeysVisitor)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a value without repeated keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(v.into()))
+    }
+
+    fn visit_unit<E>(self) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys(Value::Null))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueKeys, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueKeys(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(UniqueKeys(Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<UniqueKeys, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some((key, UniqueKeys(value))) = map.next_entry::<String, _>()? {
+            if out.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("repeated key"));
+            }
+        }
+        Ok(UniqueKeys(Value::Object(out)))
+    }
+}
+
+/// Collects the text under every credential key. `None` when such a key holds
+/// anything else, since the secret could be anywhere inside it.
+fn collect_credentials(value: &Value, path: &str, out: &mut Vec<(String, String)>) -> Option<()> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
@@ -277,64 +394,58 @@ fn collect_json(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
                 };
                 match v {
                     Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
-                    _ => collect_json(v, &p, out),
+                    Value::Null => {}
+                    _ if sensitive_key(k) => return None,
+                    _ => collect_credentials(v, &p, out)?,
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_json(item, path, out);
+                collect_credentials(item, path, out)?;
             }
         }
         _ => {}
     }
+    Some(())
 }
 
-fn collect_toml(value: &toml::Value, path: &str, out: &mut Vec<(String, String)>) {
-    match value {
-        toml::Value::Table(map) => {
-            for (k, v) in map {
-                let p = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                match v {
-                    toml::Value::String(s) if sensitive_key(k) => out.push((p, s.clone())),
-                    _ => collect_toml(v, &p, out),
-                }
-            }
-        }
-        toml::Value::Array(items) => {
-            for item in items {
-                collect_toml(item, path, out);
-            }
-        }
-        _ => {}
+/// Every credential in one of Snippet's own files, or `None` when the file
+/// can't be understood and so may hold some we don't know about.
+fn file_credentials(name: &str, bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if name == "serve.token" {
+        return Some(vec![("value".to_string(), text.trim().to_string())]);
     }
+    let UniqueKeys(value) = if name.ends_with(".toml") {
+        toml::from_str(text).ok()?
+    } else {
+        serde_json::from_str(text).ok()?
+    };
+    let mut found = Vec::new();
+    collect_credentials(value.is_object().then_some(&value)?, "", &mut found)?;
+    Some(found)
 }
+
+type HarnessFile = (&'static str, Result<Option<Vec<u8>>, VaultUnavailable>);
 
 /// The credentials in Snippet's own config files, named for the redaction
-/// marker (`[secret:serve.json token]`). Values shorter than a real secret are
-/// skipped so ordinary text isn't shredded.
-fn harness_secrets(files: &[(PathBuf, Vec<u8>)]) -> Vec<(String, String)> {
+/// marker (`[secret:serve.json token]`), and the first file that is present but
+/// unusable. Values shorter than a real secret are skipped so ordinary text
+/// isn't shredded.
+fn harness_secrets(files: &[HarnessFile]) -> (Vec<(String, String)>, Option<VaultUnavailable>) {
     let mut out = Vec::new();
-    for (path, bytes) in files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config");
-        let text = String::from_utf8_lossy(bytes);
-        let mut found = Vec::new();
-        if name == "serve.token" {
-            found.push(("value".to_string(), text.trim().to_string()));
-        } else if name.ends_with(".toml") {
-            if let Ok(value) = text.parse::<toml::Value>() {
-                collect_toml(&value, "", &mut found);
-            }
-        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            collect_json(&value, "", &mut found);
-        }
+    let mut fault = None;
+    for (name, read) in files {
+        let found = match read {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => file_credentials(name, bytes),
+            Err(_) => None,
+        };
+        let Some(found) = found else {
+            fault.get_or_insert(VaultUnavailable::Credentials(name));
+            continue;
+        };
         for (key, value) in found {
             if value.len() >= PARTIAL_SEED
                 && !out.iter().any(|(_, v): &(String, String)| *v == value)
@@ -343,47 +454,76 @@ fn harness_secrets(files: &[(PathBuf, Vec<u8>)]) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    (out, fault)
 }
 
 impl Vault {
-    /// Load the vault; missing or unreadable file → empty vault (never an error
-    /// on the hot path).
+    /// Skips whatever is broken, so never redact with this; use [`Vault::load_strict`].
     pub fn load() -> Self {
+        Self::load_parts().0
+    }
+
+    /// A missing file → no secrets; a broken vault or credential file is an error, so
+    /// callers withhold output.
+    pub fn load_strict() -> Result<Self, VaultUnavailable> {
+        match Self::load_parts() {
+            (vault, None) => Ok(vault),
+            (_, Some(fault)) => Err(fault),
+        }
+    }
+
+    /// For listing and editing the vault, which a broken credential file doesn't affect.
+    pub fn load_editable() -> Result<Self, VaultUnavailable> {
+        match Self::load_parts() {
+            (vault, None | Some(VaultUnavailable::Credentials(_))) => Ok(vault),
+            (_, Some(fault)) => Err(fault),
+        }
+    }
+
+    fn load_parts() -> (Self, Option<VaultUnavailable>) {
         // Keyed on the file's bytes, not its mtime: a secret changed to a
         // same-length value within one timestamp tick must never be served
         // stale, or scrubbing would miss the new value. The file is small, so
         // reading it is cheap; only the parse is skipped.
-        static CACHE: std::sync::Mutex<Option<(Vec<u8>, Vault)>> = std::sync::Mutex::new(None);
-        let bytes = std::fs::read(vault_path()).unwrap_or_default();
-        let files: Vec<(PathBuf, Vec<u8>)> = harness_files()
-            .into_iter()
-            .map(|p| {
-                let b = std::fs::read(&p).unwrap_or_default();
-                (p, b)
-            })
-            .collect();
+        type Cached = (Vec<u8>, Vault, Option<VaultUnavailable>);
+        static CACHE: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+        let read = read_vault_file(&vault_path());
+        let mut fault = read.as_ref().err().copied();
+        let file = read.ok().flatten();
+        let secrets = parse_secrets(file.as_deref()).unwrap_or_else(|e| {
+            fault = Some(e);
+            BTreeMap::new()
+        });
+        let bytes = file.unwrap_or_default();
+        let home = crate::config::snippet_home();
+        let files = HARNESS_FILES.map(|name| (name, read_vault_file(&home.join(name))));
         let mut key = bytes.clone();
-        for (_, b) in &files {
+        for (_, read) in &files {
+            let (state, b): (u8, &[u8]) = match read {
+                Ok(None) => (0, &[]),
+                Ok(Some(b)) => (1, b),
+                Err(_) => (2, &[]),
+            };
+            key.push(state);
             key.extend_from_slice(&(b.len() as u64).to_le_bytes());
             key.extend_from_slice(b);
         }
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached, vault)) = cache.as_ref()
+        if let Some((cached, vault, harness_fault)) = cache.as_ref()
             && *cached == key
         {
-            return vault.clone();
+            return (vault.clone(), fault.or(*harness_fault));
         }
-        let secrets: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
         let mut policy_generations = read_policy_generations(&bytes);
         policy_generations.retain(|name, _| secrets.contains_key(name));
+        let (harness, harness_fault) = harness_secrets(&files);
         let vault = Self {
             secrets,
             policy_generations,
-            harness: harness_secrets(&files),
+            harness,
         };
-        *cache = Some((key, vault.clone()));
-        vault
+        *cache = Some((key, vault.clone(), harness_fault));
+        (vault, fault.or(harness_fault))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -416,7 +556,8 @@ impl Vault {
             return Err(format!("value too short (min {MIN_SECRET_LEN} chars)"));
         }
         let lock = lock_vault()?;
-        let mut next = Self::load();
+        // Saving over a vault we could not read would destroy its other secrets.
+        let mut next = Self::load_editable().map_err(|e| e.to_string())?;
         let previous = next.policy_generations.remove(name);
         next.secrets
             .insert(name.to_string(), value.trim().to_string());
@@ -431,7 +572,7 @@ impl Vault {
 
     pub fn remove(&mut self, name: &str) -> Result<bool, String> {
         let lock = lock_vault()?;
-        let mut next = Self::load();
+        let mut next = Self::load_editable().map_err(|e| e.to_string())?;
         if next.secrets.remove(name).is_none() {
             return Ok(false);
         }
@@ -451,7 +592,7 @@ impl Vault {
 
     pub(crate) fn ensure_policy_generation(name: &str) -> Result<Option<String>, String> {
         let _lock = lock_vault()?;
-        let mut fresh = Self::load();
+        let mut fresh = Self::load_editable().map_err(|e| e.to_string())?;
         if !fresh.secrets.contains_key(name) {
             return Ok(None);
         }
@@ -545,11 +686,8 @@ impl Vault {
             .collect()
     }
 
-    /// Replace every occurrence of every secret value — whole OR partial — with
-    /// `[vault:NAME]`. Partial matters: `cut -c1-12 vault.json`, `${KEY:0:10}`,
-    /// `head -c`, hexdump-adjacent tricks all emit fragments, and leaking a
-    /// secret 8 chars at a time is still leaking it.
-    pub fn scrub_str(&self, text: &str) -> String {
+    /// Every (marker, form) to look for, longest form first.
+    fn forms(&self) -> Vec<(String, String)> {
         let mut entries: Vec<(String, String)> = Vec::new();
         let named = self
             .secrets
@@ -577,6 +715,58 @@ impl Vault {
         // Whole values first, longest first, so one secret's fragments can't
         // chew into another that shares a run with it (JWTs share headers).
         entries.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        entries
+    }
+
+    /// Bytes [`Vault::redact_range`] needs on each side to see edge-crossing secrets whole.
+    pub fn context_len(&self) -> usize {
+        self.forms().first().map_or(0, |(_, form)| form.len())
+    }
+
+    /// Redact `window[range]`, matching on the whole window so small pages can't be joined into a secret.
+    pub fn redact_range(&self, window: &[u8], range: std::ops::Range<usize>) -> (Vec<u8>, bool) {
+        let forms = self.forms();
+        let mut owner: Vec<Option<usize>> = vec![None; window.len()];
+        let mut mark = |s: usize, e: usize, id: usize| {
+            for slot in &mut owner[s..e] {
+                slot.get_or_insert(id);
+            }
+        };
+        for (id, (_, form)) in forms.iter().enumerate() {
+            for (at, candidate) in window.windows(form.len()).enumerate() {
+                if candidate == form.as_bytes() {
+                    mark(at, at + form.len(), id);
+                }
+            }
+        }
+        for (id, (_, form)) in forms.iter().enumerate() {
+            for (s, e) in partial_spans(window, form.as_bytes()) {
+                mark(s, e, id);
+            }
+        }
+        let mut out = Vec::with_capacity(range.len());
+        let mut redacted = false;
+        let mut previous = None;
+        for i in range {
+            match owner[i] {
+                None => out.push(window[i]),
+                Some(id) if previous != Some(id) => {
+                    out.extend_from_slice(forms[id].0.as_bytes());
+                    redacted = true;
+                }
+                Some(_) => {}
+            }
+            previous = owner[i];
+        }
+        (out, redacted)
+    }
+
+    /// Replace every occurrence of every secret value — whole OR partial — with
+    /// `[vault:NAME]`. Partial matters: `cut -c1-12 vault.json`, `${KEY:0:10}`,
+    /// `head -c`, hexdump-adjacent tricks all emit fragments, and leaking a
+    /// secret 8 chars at a time is still leaking it.
+    pub fn scrub_str(&self, text: &str) -> String {
+        let entries = self.forms();
         let mut out = text.to_string();
         for (marker, form) in &entries {
             if out.contains(form.as_str()) {
@@ -621,6 +811,45 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_vault_file_means_no_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str| {
+            read_vault_file(&dir.path().join(name)).and_then(|b| parse_secrets(b.as_deref()))
+        };
+        assert_eq!(load("missing.json"), Ok(BTreeMap::new()));
+
+        for (name, body) in [
+            ("empty.json", ""),
+            ("truncated.json", "{\"KEY\": \"synthetic-va"),
+            ("wrong_shape.json", "{\"KEY\": 12345678}"),
+        ] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+            assert_eq!(load(name), Err(VaultUnavailable::Invalid), "{name}");
+        }
+
+        // A directory is unreadable for every user, including root in CI.
+        std::fs::create_dir(dir.path().join("dir.json")).unwrap();
+        assert_eq!(load("dir.json"), Err(VaultUnavailable::Unreadable));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", dir.path().join("dangling.json")).unwrap();
+            assert_eq!(load("dangling.json"), Err(VaultUnavailable::Unreadable));
+        }
+    }
+
+    #[test]
+    fn redact_range_keeps_other_bytes_exact() {
+        let vault = Vault::test_with_secrets(&[("KEY", "synthetic-secret-1234")]);
+        let window = [&[0xff, 0x00], b"synthetic-secret-1234".as_slice(), &[0xfe]].concat();
+        let (out, redacted) = vault.redact_range(&window, 0..window.len());
+        assert!(redacted);
+        assert_eq!(out, [&[0xff, 0x00], b"[vault:KEY]".as_slice(), &[0xfe]].concat());
+
+        let binary: Vec<u8> = (0..=255).collect();
+        assert_eq!(vault.redact_range(&binary, 3..200), (binary[3..200].to_vec(), false));
+    }
 
     #[test]
     fn shell_var_requires_dollar() {

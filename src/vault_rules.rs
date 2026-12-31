@@ -136,7 +136,9 @@ pub(crate) fn read(path: &Path, name: &str) -> Result<Policy, Error> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct HttpsScope {
     pub provider: LiveProvider,
-    pub url: String,
+    // Keep existing JSON bindings pinned. Only a new owner save can widen consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub share_context: bool,
 }
 
@@ -151,7 +153,7 @@ pub(crate) fn write(
 }
 
 /// None: compatibility write. Some(None): explicit revoke. Some(Some):
-/// owner-authorized exact URL and classifier, saved with the rule text.
+/// owner-authorized classifier and context sharing, saved with the rule text.
 pub(crate) fn write_with_evaluation(
     path: &Path,
     name: &str,

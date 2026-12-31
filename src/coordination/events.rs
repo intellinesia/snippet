@@ -175,6 +175,30 @@ impl Store {
         })
     }
 
+    /// The `(after_sequence, limit)` that reads exactly the newest `limit` events
+    /// up to and including `through`, or none when there are none.
+    pub fn thread_window_through(
+        &self,
+        thread_id: &str,
+        through: u64,
+        limit: u32,
+    ) -> Result<Option<(u64, u32)>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT MIN(sequence), COUNT(*) FROM (
+                     SELECT sequence FROM board_events
+                     WHERE thread_id = ?1 AND sequence <= ?2
+                     ORDER BY sequence DESC LIMIT ?3)",
+                params![thread_id, through, limit],
+                |row| {
+                    let lowest: Option<u64> = row.get(0)?;
+                    let count: u32 = row.get(1)?;
+                    Ok(lowest.map(|lowest| (lowest.saturating_sub(1), count)))
+                },
+            )
+        })
+    }
+
     /// The newest `limit` non-auto events on `thread_id` with `sequence < sequence`,
     /// returned oldest→newest.
     pub fn events_before(

@@ -42,14 +42,13 @@ impl Store {
     pub fn load_control_settings(&self) -> Result<ControlSettings, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT lead_session_id, notification_policy, obligation_chase
+                "SELECT lead_session_id, notification_policy
                  FROM control_settings WHERE id = 1",
             )?;
             let mut rows = stmt.query_map([], |row| {
                 Ok(ControlSettings {
                     lead_session_id: row.get(0)?,
                     notification_policy: row.get(1)?,
-                    obligation_chase: row.get(2)?,
                 })
             })?;
             match rows.next() {
@@ -65,17 +64,12 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO control_settings
-                   (id, lead_session_id, notification_policy, obligation_chase)
-                 VALUES (1, ?1, ?2, ?3)
+                   (id, lead_session_id, notification_policy)
+                 VALUES (1, ?1, ?2)
                  ON CONFLICT(id) DO UPDATE SET
                    lead_session_id = excluded.lead_session_id,
-                   notification_policy = excluded.notification_policy,
-                   obligation_chase = excluded.obligation_chase",
-                params![
-                    settings.lead_session_id,
-                    settings.notification_policy,
-                    settings.obligation_chase
-                ],
+                   notification_policy = excluded.notification_policy",
+                params![settings.lead_session_id, settings.notification_policy],
             )?;
             Ok(())
         })

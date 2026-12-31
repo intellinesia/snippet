@@ -58,6 +58,8 @@ pub enum StoreError {
     AppDecode(String),
     #[error("{0}")]
     InvalidInput(String),
+    #[error("{}", .0.message)]
+    Refused(Box<crate::tools::ActionableError>),
 }
 
 /// Canonical location of the snippet database.
@@ -76,14 +78,7 @@ pub enum StoreError {
 pub fn default_db_path() -> PathBuf {
     #[cfg(test)]
     {
-        static TEST_DB: OnceLock<PathBuf> = OnceLock::new();
-        TEST_DB
-            .get_or_init(|| {
-                let dir = std::env::temp_dir().join(format!("snippet-test-{}", std::process::id()));
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join("snippet.db")
-            })
-            .clone()
+        crate::test_dirs::root().join("snippet.db")
     }
     #[cfg(not(test))]
     {
@@ -179,6 +174,20 @@ impl Store {
         Ok(f(&connection)?)
     }
 
+    /// Connection access for mutations whose validation failure is a domain
+    /// error rather than SQLite's. Keep the critical section short, exactly as
+    /// with `with_connection`.
+    pub(crate) fn with_connection_store<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        f(&connection)
+    }
+
     pub fn with_read_connection<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>,
@@ -230,6 +239,7 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     fold_wakes(connection)?;
     fold_leases(connection)?;
     fold_desk_fallbacks(connection)?;
+    crate::coordination::unread::backfill(connection)?;
     crate::coordination::timers::install(connection)
 }
 
@@ -350,6 +360,7 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;
     crate::reflection::ensure_schema(connection)?;
+    crate::drain::ensure_schema(connection)?;
     Ok(())
 }
 
@@ -511,6 +522,7 @@ mod tests {
         assert_eq!(row.result_summary, None);
         assert!(!crate::session::compute_came_back(
             &row.id,
+            row.managed_by == "agent",
             &row.status,
             row.finished_at,
             row.user_seen_at

@@ -335,7 +335,8 @@ fn agent_presence_and_items_from(
     for (session_id, status, updated_at, state_json) in rows {
         let since_secs = secs_from_rfc3339(&updated_at);
         if status == "waiting_for_input" {
-            let Some(attention) = visible_session_ask(store, &session_id) else {
+            let Some(attention) = crate::coordination::origin::user_attention(store, &session_id)
+            else {
                 continue;
             };
             let q_detail = extract_question_detail(&state_json);
@@ -883,12 +884,13 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
-            lead_root: tempfile::tempdir().expect("tempdir").keep(),
+            drain: crate::serve::DrainControl::default(),
+            lead_root: crate::test_dirs::fixture_dir(),
             store: Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
-            recurring_root: tempfile::tempdir().expect("tempdir").keep(),
+            recurring_root: crate::test_dirs::fixture_dir(),
             canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().expect("tempdir").keep(),
+                crate::test_dirs::fixture_dir(),
             )),
         })
     }
@@ -1063,6 +1065,7 @@ mod tests {
                 title: None,
                 reason: None,
                 rule: None,
+                command: None,
             }),
         );
         let (presence, needs_you) = agent_presence_and_needs(&store, "w");

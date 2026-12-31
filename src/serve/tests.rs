@@ -12,12 +12,13 @@ pub(super) fn test_daemon() -> Daemon {
         seen_nonces: std::sync::Mutex::new(HashMap::new()),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
-        lead_root: tempfile::tempdir().expect("temporary directory").keep(),
+        drain: DrainControl::default(),
+        lead_root: crate::test_dirs::fixture_dir(),
         store: crate::store::Store::open_in_memory().unwrap(),
         coordination_events: tokio::sync::broadcast::channel(256).0,
-        recurring_root: tempfile::tempdir().expect("temporary directory").keep(),
+        recurring_root: crate::test_dirs::fixture_dir(),
         canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-            tempfile::tempdir().expect("temporary directory").keep(),
+            crate::test_dirs::fixture_dir(),
         )),
     }
 }
@@ -59,6 +60,35 @@ async fn guarded_brief_acknowledges_stale_but_retries_store_failure() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn actionable_api_errors_keep_legacy_text_and_machine_fields() {
+    let error = serde_json::json!({
+        "code":"task_stale_revision",
+        "message":"read it again",
+        "field":"expected_version",
+        "retryable":false,
+        "allowed_next_actions":[{"tool":"task.ledger","arguments":{"task_id":"t"},"reason":"read current version"}],
+        "correlation_id":"err-test",
+    });
+    let response = actionable_api_error(StatusCode::CONFLICT, &error);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "read it again");
+    assert_eq!(body["code"], "task_stale_revision");
+    assert_eq!(body["field"], "expected_version");
+    assert_eq!(body["correlation_id"], "err-test");
+    assert_eq!(body["allowed_next_actions"][0]["tool"], "task.ledger");
+
+    let detail = crate::serve::sidecar::error_detail(&body.to_string());
+    assert!(detail.contains("read it again"));
+    assert!(detail.contains("code=task_stale_revision"));
+    assert!(detail.contains("field=expected_version"));
+    assert!(detail.contains("task.ledger"));
 }
 
 #[test]
@@ -361,7 +391,7 @@ async fn desk_limits_follow_assigned_profiles_not_the_global_default() {
     );
 }
 
-fn dummy_live_session(
+pub(super) fn dummy_live_session(
     state_path: PathBuf,
 ) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<LoopInput>) {
     let (input_tx, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -372,6 +402,7 @@ fn dummy_live_session(
     (
         live_from_handle(
             crate::session::SessionHandle {
+                parking: Default::default(),
                 input_tx,
                 join,
                 state_path,
@@ -1419,8 +1450,12 @@ async fn a_self_started_task_is_never_offered_back() {
     // Contrast: a task filed the old way (offered roster) IS offered back.
     let routed_folder = tempfile::tempdir().unwrap();
     let routed_session = crate::session::create_blank_session(
-        routed_folder.path(), "Routed work", true, crate::session::WorkspaceMode::Folder,
-    ).unwrap();
+        routed_folder.path(),
+        "Routed work",
+        true,
+        crate::session::WorkspaceMode::Folder,
+    )
+    .unwrap();
     let lead_ctx = crate::tools::ToolContext::lead(dir.path())
         .unwrap()
         .with_store_path(dir.path().join("snippet.db"))
@@ -1625,6 +1660,152 @@ fn a_separate_desk_profile_moves_only_the_desk() {
     d.store.set_agent_desk_profile("builder", None).unwrap();
     assert_eq!(d.store.agent_desk_profile("builder").unwrap(), None);
     assert_eq!(d.routed_profile("inbox-builder").as_deref(), Some("work"));
+}
+
+#[tokio::test]
+async fn agent_listing_hides_removed_profiles_and_reports_leads_running_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = test_daemon();
+    daemon.config_path = dir.path().join("config.toml");
+    let d = Arc::new(daemon);
+    let config: SnippetConfig = toml::from_str(
+        "[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n[setups.old]\nprovider = \"openai\"\nmodel = \"b\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    crate::config::save_config(&config, &d.config_path).unwrap();
+    *d.config.lock().unwrap() = config;
+    for id in ["lead", "builder"] {
+        create_agent(State(d.clone()), Json(create_agent_req(id))).await;
+    }
+    d.store.set_agent_profile("lead", Some("gone")).unwrap();
+    d.store.set_agent_profile("builder", Some("old")).unwrap();
+    d.store
+        .set_agent_desk_profile("builder", Some("old"))
+        .unwrap();
+    let (mut live, _rx) = dummy_live_session(PathBuf::new());
+    live.profile = Some("work".into());
+    d.sessions
+        .lock()
+        .await
+        .insert(crate::lead::SESSION_ID.into(), live);
+
+    let list = || async {
+        let response = list_agents(State(d.clone()), Query(agents_query())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        rows.into_iter()
+            .map(|row| (row["id"].as_str().unwrap().to_string(), row))
+            .collect::<HashMap<_, _>>()
+    };
+    let rows = list().await;
+    assert!(rows["lead"].get("profile").is_none());
+    assert_eq!(rows["lead"]["desk_profile"], "work");
+    assert_eq!(rows["builder"]["profile"], "old");
+    assert_eq!(rows["builder"]["desk_model"], "old");
+
+    let query = axum::http::Uri::from_static("/config/profile?name=old");
+    let removed =
+        config_routes::delete_profile(State(d.clone()), Query::try_from_uri(&query).unwrap()).await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(d.store.agent_profile("builder").unwrap(), None);
+    assert_eq!(d.store.agent_desk_profile("builder").unwrap(), None);
+    assert_eq!(
+        d.store.agent_profile("lead").unwrap().as_deref(),
+        Some("gone")
+    );
+}
+
+#[tokio::test]
+async fn lead_reports_the_profile_it_runs_on_or_would_start_with() {
+    let d = Arc::new(test_daemon());
+    *d.config.lock().unwrap() = toml::from_str(
+        "[routing]\nlead = [\"work\"]\n[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    let lead = crate::lead::SESSION_ID;
+    let reported = || async { d.desk_profiles().await.get(lead).cloned() };
+    insert_test_session(&d, lead, &d.lead_root, "idle", "lead", "conversation", None);
+    d.store.set_session_profile(lead, Some("gone")).unwrap();
+    assert_eq!(reported().await.as_deref(), Some("work"));
+
+    let (live, _rx) = dummy_live_session(PathBuf::new());
+    d.sessions.lock().await.insert(lead.into(), live);
+    assert_eq!(reported().await, None, "running on the default model");
+    d.sessions.lock().await.remove(lead).unwrap().join.abort();
+
+    for requested in [None, Some("gone".to_string())] {
+        super::lead::open_lead(&d, requested).await.unwrap();
+        let live = d.sessions.lock().await.remove(lead).unwrap();
+        live.join.abort();
+        assert_eq!(live.profile.as_deref(), Some("work"));
+    }
+}
+
+#[tokio::test]
+async fn a_session_settles_when_its_workspace_was_deleted_but_not_when_it_is_unusable() {
+    use settle_routes::{SettleOutcome, settle_session};
+    let d = Arc::new(test_daemon());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    for (id, workspace, settles) in [
+        (
+            "settle-gone/conversations/one",
+            dir.path().join("gone"),
+            true,
+        ),
+        ("settle-file/conversations/one", file, false),
+    ] {
+        persist_running_session(id, &workspace);
+        let store = crate::session::store_for_sessions().unwrap();
+        store
+            .park_session_row(id, &crate::harness::StatusWhy::Stale, None, None)
+            .unwrap();
+        let outcome = settle_session(&d, id).await;
+        assert_eq!(
+            matches!(outcome, SettleOutcome::Settled(_)),
+            settles,
+            "{id}"
+        );
+        assert_eq!(
+            matches!(outcome, SettleOutcome::Failed(_)),
+            !settles,
+            "{id}"
+        );
+        let row = store.get_session_row(id).unwrap().unwrap();
+        assert_eq!(row.settled_at.is_some(), settles, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn session_list_names_a_start_profile_only_for_a_stopped_session() {
+    let d = Arc::new(test_daemon());
+    *d.config.lock().unwrap() =
+        toml::from_str("[setups.work]\nprovider = \"openai\"\nmodel = \"a\"\napi_key = \"\"\n")
+            .unwrap();
+    lead::register_builtin_agents(&d);
+    d.store.set_agent_profile("snippet", Some("work")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "list-live-profile/conversations/one";
+    let state_path = persist_running_session(id, dir.path());
+    let listed = || async {
+        let query = ListQuery {
+            folder: Some(dir.path().display().to_string()),
+            limit: None,
+        };
+        let response = list_sessions(State(d.clone()), Query(query)).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        rows.into_iter().find(|row| row["id"] == id).unwrap()["profile"].clone()
+    };
+    assert_eq!(listed().await, "work");
+    let (live, _rx) = dummy_live_session(state_path);
+    d.sessions.lock().await.insert(id.into(), live);
+    assert!(listed().await.is_null(), "it runs on the default model");
 }
 
 fn task_in_review(store: &crate::store::Store, id: &str) {
@@ -2064,6 +2245,7 @@ fn insert_test_session(
                 result_summary: None,
                 pending_handoff: None,
                 managed_by: "human".into(),
+                taken_over: false,
             },
             &[],
             "[]",
@@ -2448,16 +2630,24 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
             .is_some()
     );
 
-    // Transitioning to idle applies the latest pending hand-off.
+    // Idle under a restart seal: the hand-off stays queued for the sweep.
+    let idle = crate::harness::HarnessState::blank(ws.path().display().to_string(), None);
     d.store
         .with_connection(|c| {
             c.execute(
-                "UPDATE sessions SET status = 'idle' WHERE id = 's-pend'",
-                [],
+                "UPDATE sessions SET status = 'idle', state_json = ?1 WHERE id = 's-pend'",
+                [crate::harness::scalar_json(&idle).unwrap()],
             )
         })
         .unwrap();
+    let lease = d.advance_drain(None, "test", "deploy", 60).await.unwrap();
+    assert!(d.daemon_draining());
     handoff::apply_pending_handoff(&d, "s-pend", None).await;
+    let waiting = d.store.get_session_row("s-pend").unwrap().unwrap();
+    assert!(waiting.pending_handoff.is_some());
+    assert_ne!(waiting.agent_id.as_deref(), Some("sage"));
+    assert!(d.release_daemon_drain(&lease.id).await);
+    handoff::sweep_pending(&d).await;
 
     let row = d.store.get_session_row("s-pend").unwrap().unwrap();
     assert_eq!(row.pending_handoff, None);
@@ -2553,6 +2743,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(crate::session::compute_came_back(
         &row.id,
+        row.managed_by == "agent",
         &row.status,
         row.finished_at,
         row.user_seen_at
@@ -2567,6 +2758,7 @@ async fn seen_route_clears_came_back_and_404s_unknown() {
     let row = d.store.get_session_row("s-seen").unwrap().unwrap();
     assert!(!crate::session::compute_came_back(
         &row.id,
+        row.managed_by == "agent",
         &row.status,
         row.finished_at,
         row.user_seen_at

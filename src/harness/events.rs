@@ -11,16 +11,6 @@ impl CodingHarness {
         }
     }
 
-    pub(super) async fn accept_user_message(
-        &self,
-        state: &mut HarnessState,
-        vars: &mut LoopVars,
-        text: String,
-    ) {
-        self.accept_user_message_with_source(state, vars, text, None)
-            .await;
-    }
-
     pub(super) async fn accept_user_message_with_source(
         &self,
         state: &mut HarnessState,
@@ -132,9 +122,9 @@ impl CodingHarness {
             _ => false,
         });
         if let Some(pos) = request_pos
-            && state.events[pos + 1..].iter().any(
-                |event| matches!(event, HarnessEvent::Decision { request: r, .. } if r == request),
-            )
+            && state.events[pos + 1..]
+                .iter()
+                .any(|event| event.settles(request))
         {
             return;
         }
@@ -191,7 +181,7 @@ impl CodingHarness {
             outcome: outcome.to_string(),
             answer,
             tool_name,
-            summary,
+            summary: summary.map(|s| super::prompts::decided_summary(&s)),
             by: by.to_string(),
             via: via.to_string(),
             at: Utc::now().timestamp(),
@@ -213,9 +203,9 @@ impl CodingHarness {
             outcome: "approved".into(),
             answer: None,
             tool_name: Some(tool_name.to_string()),
-            summary: Some(summary),
+            summary: Some(super::prompts::decided_summary(&summary)),
             by: "rule".into(),
-            via: "rule".into(),
+            via: RULE_VIA.into(),
             at: Utc::now().timestamp(),
             rule: Some(rule),
         });
@@ -244,16 +234,40 @@ impl CodingHarness {
     }
 
     pub(super) fn has_pending_approval_event(state: &HarnessState) -> bool {
-        let Some(pos) = state
-            .events
-            .iter()
-            .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))
-        else {
-            return false;
+        pending_approval_index(&state.events).is_some()
+    }
+
+    /// Whether a decision may settle the approval waiting now. One that names a
+    /// request settles only that request; checked where decisions are applied
+    /// because the waiting request can change while a decision is in flight.
+    pub(super) fn answers_pending_approval(
+        &self,
+        state: &HarnessState,
+        source: Option<&DecisionSource>,
+    ) -> bool {
+        let Some(wanted) = source.and_then(|source| source.request_id.as_deref()) else {
+            return true;
         };
-        !state.events[pos + 1..]
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::Decision { request, .. } if request == "approval"))
+        let current = self.pending_approval_id(state);
+        if current.as_deref() == Some(wanted) {
+            return true;
+        }
+        eprintln!(
+            "[approval] {}: dropped a decision for {wanted:?}; waiting now: {}",
+            self.session_id().unwrap_or_default(),
+            current.as_deref().unwrap_or("none")
+        );
+        false
+    }
+
+    fn pending_approval_id(&self, state: &HarnessState) -> Option<String> {
+        let at = pending_approval_index(&state.events)?;
+        let stamp = self
+            .store()?
+            .event_stamps(&self.session_id()?, at, at + 1)
+            .ok()?
+            .pop()??;
+        Some(format!("{at}:{stamp}"))
     }
 
     pub(super) fn record_outdated_approval(&self, state: &mut HarnessState, by: &str, via: &str) {
@@ -494,7 +508,7 @@ impl CodingHarness {
         let label: String = prompt.chars().take(80).collect();
         let workspace = self.context.workspace_root().to_path_buf();
         let snap_label = label.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = crate::checkpoint::spawn(self.session_id(), move || {
             crate::checkpoint::snapshot_diagnostic(&workspace, &snap_label)
         });
         // A message landing mid-turn must not move the turn's start, or earlier edits go uncounted.
@@ -536,16 +550,17 @@ impl CodingHarness {
         };
         let Some(start) = start else { return };
         let workspace = self.context.workspace_root().to_path_buf();
-        let work = tokio::task::spawn_blocking(move || {
+        let work = crate::checkpoint::spawn(self.session_id(), move || {
             let end = crate::checkpoint::tree_snapshot(&workspace).ok()?;
-            crate::checkpoint::numstat(&workspace, &start, &end)
+            let files = crate::checkpoint::turn_files(&workspace, &start, &end)?;
+            Some((files, start, end))
         });
-        let Ok(Ok(Some(entries))) =
+        let Ok(Ok(Some((files, start, end)))) =
             tokio::time::timeout(std::time::Duration::from_secs(15), work).await
         else {
             return;
         };
-        let Some(event) = turn_changes_event(entries) else {
+        let Some(event) = turn_files_event(files, Some(start), Some(end)) else {
             return;
         };
         if let (
@@ -620,7 +635,9 @@ impl CodingHarness {
         // by every session in the workspace. Runs in the background; the shadow
         // lock keeps it from overlapping the next snapshot.
         let keep: Vec<String> = state.checkpoints.iter().map(|c| c.id.clone()).collect();
-        tokio::task::spawn_blocking(move || crate::checkpoint::prune(&workspace, &keep, &dropped));
+        tokio::spawn(crate::checkpoint::spawn(self.session_id(), move || {
+            crate::checkpoint::prune(&workspace, &keep, &dropped)
+        }));
     }
 
     pub(super) fn new_lane_manager(
@@ -647,6 +664,15 @@ impl CodingHarness {
         .with_records(state.lanes.clone())
         .with_parent(self.context.clone())
         .with_parent_profile(self.config.profile.clone())
+        .with_parking(self.parking.clone())
+    }
+
+    /// A lane's unread steering is in memory only, so it is no place to stop.
+    pub(super) fn has_steering(&self) -> bool {
+        self.config
+            .lane_mailbox
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.has_steering())
     }
 
     /// A running lane wrote to this agent mid-work.
@@ -891,7 +917,7 @@ impl CodingHarness {
                 false
             }
             LoopInput::SteerQueued(id) => {
-                if let Some(text) = take_steerable_queued(state, &id) {
+                if let Some(QueuedInput { text, .. }) = take_steerable_queued(state, &id) {
                     state
                         .messages
                         .push(HarnessMessage::user(steer_message(&text)));
@@ -926,7 +952,9 @@ impl CodingHarness {
                 false
             }
             // Spawned by `drain_pending`, which holds the lane manager.
-            LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => false,
+            LoopInput::DrainQueue { .. } | LoopInput::SpawnLane(_) | LoopInput::Sourced { .. } => {
+                false
+            }
             LoopInput::CancelLane { request_id, .. } | LoopInput::RetryLane { request_id, .. } => {
                 crate::lanes::complete_control(
                     &request_id,
@@ -962,7 +990,10 @@ impl CodingHarness {
         };
         // Watched files can carry vault secrets too (a process logging its env) —
         // scrub the appended text like any tool result.
-        let appended = crate::vault::Vault::load().scrub_str(event.appended.trim_end());
+        let appended = match crate::vault::Vault::load_strict() {
+            Ok(vault) => vault.scrub_str(event.appended.trim_end()),
+            Err(e) => format!("[appended text withheld: {e}]"),
+        };
         state.messages.push(HarnessMessage::User {
             human_direction: None,
             content: crate::envelope::Envelope::new("file_watch")
@@ -1133,17 +1164,66 @@ pub(crate) fn render_lane_report(result: &LaneResult, outstanding: usize) -> Str
 }
 
 /// The `turn_changes` event for a turn's per-file numstat, or `None` when nothing changed.
+#[cfg(test)]
 pub(super) fn turn_changes_event(entries: Vec<(String, u64, u64)>) -> Option<HarnessEvent> {
+    let files = entries
+        .into_iter()
+        .map(|(path, add, del)| crate::checkpoint::TurnFile {
+            path,
+            add,
+            del,
+            status: 'M',
+            from: None,
+        })
+        .collect();
+    turn_files_event(files, None, None)
+}
+
+/// The `turn_changes` event: the biggest few files in `files`, which every app
+/// shows, and the rest in `more` (to a limit), so a newer app can list them all.
+pub(super) fn turn_files_event(
+    mut entries: Vec<crate::checkpoint::TurnFile>,
+    from: Option<String>,
+    to: Option<String>,
+) -> Option<HarnessEvent> {
     const MAX_FILES: usize = 12;
-    let (files, total_files, add, del) = crate::checkpoint::summarize_numstat(entries, MAX_FILES)?;
+    const MAX_LISTED: usize = 2000;
+    if entries.is_empty() {
+        return None;
+    }
+    let total_files = entries.len();
+    let add = entries.iter().map(|e| e.add).sum();
+    let del = entries.iter().map(|e| e.del).sum();
+    entries.sort_by(|a, b| {
+        (b.add + b.del)
+            .cmp(&(a.add + a.del))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries.truncate(MAX_LISTED);
+    let mut all: Vec<FileChange> = entries
+        .into_iter()
+        .map(|e| FileChange {
+            status: match e.status {
+                'A' => Some("added".to_string()),
+                'D' => Some("deleted".to_string()),
+                'R' => Some("renamed".to_string()),
+                _ => None,
+            },
+            from: e.from,
+            path: e.path,
+            add: e.add,
+            del: e.del,
+        })
+        .collect();
+    let more = all.split_off(all.len().min(MAX_FILES));
     Some(HarnessEvent::TurnChanges {
-        files: files
-            .into_iter()
-            .map(|(path, add, del)| FileChange { path, add, del })
-            .collect(),
+        files: all,
         total_files,
         add,
         del,
+        more,
+        from,
+        to,
     })
 }
 
@@ -1263,17 +1343,22 @@ mod turn_changes_tests {
             total_files,
             add,
             del,
+            more,
+            ..
         }) = turn_changes_event(entries)
         else {
             panic!("expected an event");
         };
         assert_eq!(files.len(), 12);
+        assert_eq!(more.len(), 4, "the rest are listed apart");
         assert_eq!(
             files[0],
             FileChange {
                 path: "big.rs".into(),
                 add: 100,
-                del: 40
+                del: 40,
+                status: None,
+                from: None,
             }
         );
         assert_eq!(total_files, 16);
@@ -1790,6 +1875,7 @@ mod d1_decision_record_harness_tests {
                     by: "lead".into(),
                     via: "agent".into(),
                     human_direction: None,
+                    request_id: None,
                 }),
             )
             .await;
@@ -1826,6 +1912,83 @@ mod d1_decision_record_harness_tests {
     }
 
     #[test]
+    fn a_covered_call_does_not_answer_the_approval_waiting_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = crate::store::Store::open(&db_path).unwrap();
+        let rule = crate::harness::allow_rules::AllowRule {
+            id: "bash:git push".into(),
+            label: "pushes".into(),
+        };
+        let mut state = HarnessState::blank(dir.path().to_str().unwrap(), None);
+        state.updated_at = "2026-12-23T16:00:00Z".into();
+        state.events.push(HarnessEvent::ApprovalRequest {
+            tool_name: "bash".into(),
+            summary: "git push".into(),
+            index: 1,
+            total: 1,
+            title: None,
+            reason: None,
+            rule: Some(rule.clone()),
+            command: None,
+        });
+        store
+            .import_session("s1", "wk", &state, &Default::default())
+            .unwrap();
+        let harness = CodingHarness::new(
+            HarnessConfig {
+                memory_enabled: false,
+                ..HarnessConfig::default()
+            },
+            ToolRegistry::new(),
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(&db_path)
+                .with_durable_session_id("s1"),
+        );
+        CodingHarness::record_rule_decision(
+            &mut state,
+            "bash",
+            "cargo test".into(),
+            "tests".into(),
+        );
+
+        let answers = |state: &HarnessState, id: Option<&str>| {
+            let source = DecisionSource {
+                by: "human".into(),
+                via: "app".into(),
+                human_direction: None,
+                request_id: id.map(str::to_string),
+            };
+            harness.answers_pending_approval(state, Some(&source))
+        };
+        let waiting = "0:2026-12-23T16:00:00Z";
+        assert!(answers(&state, Some(waiting)));
+        assert!(answers(&state, None));
+        assert!(!answers(&state, Some("0:2026-12-23T15:00:00Z")));
+
+        let granted = CodingHarness::grant_pending_rule(&mut state);
+        assert_eq!(state.allow_rules, [rule]);
+        harness.record_decision_with_rule(
+            &mut state, "approval", "approved", None, "human", "app", granted,
+        );
+        let Some(HarnessEvent::Decision {
+            request_id,
+            summary,
+            by,
+            rule,
+            ..
+        }) = state.events.last()
+        else {
+            panic!("the user's decision is recorded");
+        };
+        assert_eq!(request_id, waiting);
+        assert_eq!(summary.as_deref(), Some("git push"));
+        assert_eq!((by.as_str(), rule.as_deref()), ("human", Some("pushes")));
+        assert!(!answers(&state, Some(waiting)));
+    }
+
+    #[test]
     fn record_outdated_approval_deduplicates_and_copies_request_fields() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("store.db");
@@ -1847,6 +2010,7 @@ mod d1_decision_record_harness_tests {
             title: None,
             reason: None,
             rule: None,
+            command: None,
         };
         store
             .append_conversation_events("s1", &[req.clone()], "2026-11-16T00:02:00Z")

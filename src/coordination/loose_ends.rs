@@ -1,11 +1,13 @@
 use super::{Store, StoreError};
+use crate::actionable::{next_action, simple_action};
+use crate::tools::ActionableError;
 use chrono::{DateTime, Duration};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use uuid::Uuid;
 
-const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
+pub(super) const HUMAN_VISIBLE: &str = "kind='thread' AND thread_id IS NOT NULL
      AND (thread_id LIKE '%|human:local' OR thread_id LIKE 'direct:human:local|%'
           OR EXISTS(SELECT 1 FROM board_participants bp WHERE bp.thread_id=open_threads.thread_id AND bp.actor_kind='human'))";
 const LATEST_TEXT_LIMIT: usize = 280;
@@ -611,9 +613,19 @@ fn review_candidate_filter_sql() -> &'static str {
     "lo.owner = ?1 AND lo.eligible = 1
      AND be.actor_kind = 'human'
      AND di.resolved_at IS NOT NULL
-     AND di.settled_via IN ('message.send','message.group')
+     AND COALESCE(di.resolution, 'ack') IN ('ack','noop')
      AND di.settled_link IS NULL
+     AND json_extract(be.payload_json, '$.reaction') IS NULL
      AND NOT EXISTS(SELECT 1 FROM open_threads ot WHERE ot.origin_message = lo.message_id)
+     AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.origin_message = lo.message_id)
+     AND NOT EXISTS(SELECT 1 FROM open_threads ask WHERE ask.kind = 'ask' AND ask.ref = lo.message_id
+       AND (ask.state = 'open' OR ask.settled_via IN ('answered','later_post','user_replied','released')))
+     AND NOT EXISTS(SELECT 1 FROM group_replies r JOIN board_events re ON re.event_id = r.reply_event_id
+       WHERE r.post_event_id = lo.message_id AND json_extract(re.payload_json, '$.unsent') IS NULL)
+     AND NOT EXISTS(SELECT 1 FROM board_events re
+       WHERE re.thread_id = be.thread_id AND re.sequence > be.sequence AND re.actor_kind = 'agent'
+         AND json_extract(re.payload_json, '$.reply_to') = be.event_id
+         AND json_extract(re.payload_json, '$.kind') = 'result')
      AND json_extract(be.payload_json, '$.unsent') IS NULL
      AND json_extract(be.payload_json, '$.answers') IS NULL
      AND json_extract(be.payload_json, '$.choice') IS NULL
@@ -682,6 +694,113 @@ fn artifact_destination_tx(
     })
 }
 
+/// Only one-call binding needs a request version, but every link refresh needs integrity.
+#[derive(Clone, Copy)]
+pub(crate) struct ExactShare {
+    pub request_version: Option<i64>,
+    pub intact: Option<bool>,
+}
+
+impl ExactShare {
+    fn check_binding(
+        self,
+        request_version: i64,
+        item: &OpenThread,
+        wanted: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let refuse = |code: &str, field: &str, message: &str, next, details| {
+            Err(StoreError::Refused(Box::new(
+                ActionableError::new(code, message)
+                    .field(field)
+                    .allowed_next_actions(vec![next])
+                    .details(details),
+            )))
+        };
+        let bind = serde_json::json!({
+            "id": item.id, "version": item.version, "select_artifact": wanted["id"],
+            "artifact_version": wanted["version"], "artifact_session": wanted["session"],
+        });
+        if item.version != request_version {
+            return refuse(
+                "artifact_request_stale",
+                "request_version",
+                &format!(
+                    "The request is at version {}, not {}. Read it again before sharing.",
+                    item.version, request_version
+                ),
+                next_action(
+                    "loose.list",
+                    serde_json::json!({"detail":"compact"}),
+                    "check what changed on the request",
+                ),
+                serde_json::json!({"expected": request_version, "actual": item.version}),
+            );
+        }
+        if let Some(bound) = item
+            .selected_artifact
+            .as_ref()
+            .filter(|bound| *bound != wanted)
+        {
+            return refuse(
+                "artifact_request_bound_elsewhere",
+                "artifact_id",
+                &format!(
+                    "The request is already bound to artifact:{}/{}@{}. Share that one, or bind this one with loose.update and then share it.",
+                    bound["session"].as_str().unwrap_or_default(),
+                    bound["id"].as_str().unwrap_or_default(),
+                    bound["version"],
+                ),
+                next_action(
+                    "loose.update",
+                    bind,
+                    "only if the bound file is no longer the right one",
+                ),
+                serde_json::json!({"bound": bound}),
+            );
+        }
+        if self.intact.is_none() {
+            return refuse(
+                "artifact_version_unverifiable",
+                "version",
+                "This version was stored before content checks existed. Present it again and share the new version, or check it yourself, bind it with loose.update and share without request_version.",
+                next_action(
+                    "loose.update",
+                    bind,
+                    "bind this version after checking it yourself",
+                ),
+                serde_json::json!({"artifact": wanted}),
+            );
+        }
+        self.require_intact(wanted)
+    }
+
+    fn require_intact(self, wanted: &serde_json::Value) -> Result<(), StoreError> {
+        let (code, reason) = match self.intact {
+            Some(true) => return Ok(()),
+            Some(false) => (
+                "artifact_version_changed",
+                "The stored file no longer matches what was presented as this version.",
+            ),
+            None => (
+                "artifact_version_unverifiable",
+                "The stored version cannot be verified for link renewal.",
+            ),
+        };
+        Err(StoreError::Refused(Box::new(
+            ActionableError::new(
+                code,
+                format!("{reason} Present it again and share the new version."),
+            )
+            .field("version")
+            .allowed_next_actions(vec![simple_action(
+                "present_again",
+                "a new version records the current content",
+            )])
+            .details(serde_json::json!({"artifact": wanted})),
+        )))
+    }
+}
+
 impl Store {
     /// Atomically record the user-visible artifact and finish its Open Thread.
     /// Use the regular chat event and receipt tables, not a second outbox. A
@@ -694,13 +813,14 @@ impl Store {
         to: &str,
         body: &str,
         artifact: &serde_json::Value,
+        exact: ExactShare,
         now: &str,
         readable: impl Fn(&serde_json::Value) -> bool,
     ) -> Result<(super::types::CoordinationEvent, bool, bool), StoreError> {
         let now = norm(now)?;
-        self.with_connection(|conn| {
+        self.with_connection_store(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-            let item: OpenThread = tx.query_row(
+            let mut item: OpenThread = tx.query_row(
                 &format!("{SELECT} WHERE id=?1 AND owner=?2 AND kind='thread' AND require_artifact_delivery=1"),
                 params![id, owner],
                 row,
@@ -709,23 +829,40 @@ impl Store {
                 "Use the request's original chat and the exact requested artifact".into(),
             );
             let Some((target, event_type, human)) = artifact_destination_tx(&tx, &item)? else {
-                return Err(invalid());
+                return Err(invalid().into());
             };
             if target != to {
-                return Err(invalid());
+                return Err(invalid().into());
             }
             let thread_id = item.thread_id.as_deref().ok_or_else(invalid)?;
             let origin = item.origin_message.as_deref().ok_or_else(invalid)?;
             let key = format!("artifact-delivery:{id}:{}", item.cycle);
             let replay = item.state == "done" && item.settled_via.as_deref() == Some("artifact_delivery");
             if !replay && !matches!(item.state.as_str(), "open" | "asked" | "tasked") {
-                return Err(invalid());
+                return Err(invalid().into());
             }
             let identity = serde_json::json!({"session":artifact["session"], "id":artifact["id"], "version":artifact["version"]});
+            if let Some(version) = exact.request_version.filter(|_| !replay) {
+                exact.check_binding(version, &item, &identity)?;
+                if item.selected_artifact.is_none() {
+                    // Same transaction as the post: a failed share leaves nothing bound.
+                    tx.execute(
+                        "UPDATE open_threads SET selected_artifact_json=?2,version=version+1,updated_at=?3 WHERE id=?1",
+                        params![id, serde_json::json!({"owner":owner, "cycle":item.cycle, "output":identity}).to_string(), now],
+                    )?;
+                    item.version += 1;
+                    tx.execute(
+                        "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
+                         VALUES(?1,?2,?3,?4,'select_artifact',?5,?6)",
+                        params![id, item.version, item.cycle, owner, now, Uuid::new_v4().to_string()],
+                    )?;
+                    item.selected_artifact = Some(identity.clone());
+                }
+            }
             if !replay && item.selected_artifact.as_ref() != Some(&identity) {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "This request is bound to a different output, or no output has been selected. Select the intended version with loose.update before sharing.".into(),
-                ));
+                ).into());
             }
             let proposed = super::types::CoordinationEvent {
                 event_id: Uuid::new_v4().to_string(),
@@ -755,7 +892,7 @@ impl Store {
                 || saved.event_type != event_type || saved.causation_id.as_deref() != Some(origin)
                 || ["id", "session", "version"].iter().any(|&field| prior[field] != artifact[field])
             {
-                return Err(invalid());
+                return Err(invalid().into());
             }
             // This is an exact final result, not a new request. Commit its
             // claim alongside the artifact; retries repair the same card and
@@ -768,14 +905,15 @@ impl Store {
             }
             if replay {
                 if item.settled_link.as_deref() != Some(&saved.event_id) {
-                    return Err(invalid());
+                    return Err(invalid().into());
                 }
                 let refreshed = !readable(&prior["url"]);
                 if refreshed {
+                    exact.require_intact(&identity)?;
                     if !readable(&artifact["url"]) {
                         return Err(rusqlite::Error::InvalidParameterName(
                             "Original file link has expired and could not be refreshed".into(),
-                        ));
+                        ).into());
                     }
                     saved.payload["artifact"]["url"] = artifact["url"].clone();
                     tx.execute(
@@ -1168,6 +1306,9 @@ impl Store {
             Ok(Some(item))
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery) => StoreError::InvalidInput(
                 "only an open, asked or tasked Open Thread can be marked done".into(),
             ),
@@ -1235,6 +1376,12 @@ impl Store {
             let out = tx.query_row(&format!("{SELECT} WHERE id=?1 AND kind='thread'"), [id], row)?;
             tx.commit()?;
             Ok(Some(out))
+        })
+        .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
+            other => other,
         })
     }
     pub fn track_open_thread_origin_with_check(
@@ -1362,6 +1509,9 @@ impl Store {
             Ok(item)
         })
         .map_err(|e| match e {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+                StoreError::InvalidInput(message)
+            }
             StoreError::Sqlite(rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows) => {
                 StoreError::InvalidInput(
                     "origin is unavailable, ineligible, already owned by another desk, or check_in is not in the future".into(),
@@ -1383,6 +1533,8 @@ impl Store {
         let now_dt = DateTime::parse_from_rfc3339(&now)
             .map_err(|_| StoreError::InvalidInput("timestamp must be RFC3339".into()))?
             .to_utc();
+        let older_than = (now_dt - Duration::hours(48)).to_rfc3339();
+        let oldest = (now_dt - Duration::days(7)).to_rfc3339();
         let owners = self.with_connection(|c| {
             let mut stmt = c.prepare("SELECT id FROM agents WHERE status = 'active' UNION SELECT owner FROM loose_origins ORDER BY 1")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1414,12 +1566,6 @@ impl Store {
                 let Some((start_ts, start_id)) = decode_review_cutoff(&cutoff) else {
                     return Err(rusqlite::Error::InvalidQuery);
                 };
-                let start_dt = DateTime::parse_from_rfc3339(&start_ts)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?
-                    .to_utc();
-                let end_dt = (start_dt + Duration::hours(24)).min(now_dt);
-                let end_ts = end_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
                 tx.execute(
                     "UPDATE desk_inbox SET resolved_at=?2,resolution='expired',updated_at=?2
                      WHERE agent_id=?1 AND kind='loose_end_review' AND resolved_at IS NULL",
@@ -1427,18 +1573,20 @@ impl Store {
                 )?;
 
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT lo.message_id,di.resolved_at,be.payload_json
+                    "SELECT DISTINCT lo.message_id,be.created_at,be.payload_json
                      FROM loose_origins lo
                      JOIN desk_inbox di ON di.id = lo.inbox_id AND di.agent_id = lo.owner
                      JOIN board_events be ON be.event_id = lo.message_id
                      WHERE {}
                        AND (di.resolved_at > ?2 OR (di.resolved_at = ?2 AND lo.message_id > ?3))
-                       AND di.resolved_at <= ?4
-                     ORDER BY di.resolved_at,lo.message_id",
+                       AND di.resolved_at <= ?4 AND di.resolved_at >= ?5
+                       AND NOT EXISTS(SELECT 1 FROM loose_reviews lr, json_each(lr.candidates_json) c
+                         WHERE lr.owner = ?1 AND json_extract(c.value, '$.id') = lo.message_id)
+                     ORDER BY be.created_at DESC,lo.message_id",
                     review_candidate_filter_sql()
                 ))?;
                 let rows = stmt
-                    .query_map(params![owner, start_ts, start_id, end_ts], |r| {
+                    .query_map(params![owner, start_ts, start_id, now, oldest], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1448,25 +1596,30 @@ impl Store {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 drop(stmt);
                 let mut candidates = Vec::new();
-                let mut twentieth_position: Option<(String, String)> = None;
-                for (message_id, resolved_at, payload_raw) in rows {
-                    if candidates.len() >= REVIEW_MAX_CANDIDATES {
-                        break;
+                let mut hidden = 0;
+                for (message_id, asked_at, payload_raw) in rows {
+                    let older = asked_at < older_than;
+                    let shown = candidates
+                        .iter()
+                        .filter(|c: &&serde_json::Value| c["older"] == older)
+                        .count();
+                    if shown >= REVIEW_MAX_CANDIDATES {
+                        hidden += 1;
+                        continue;
                     }
                     let payload: serde_json::Value =
                         serde_json::from_str(&payload_raw).unwrap_or_default();
                     candidates.push(serde_json::json!({
                         "id": message_id,
                         "excerpt": review_excerpt(&payload),
+                        "older": older,
                     }));
-                    if candidates.len() == REVIEW_MAX_CANDIDATES {
-                        twentieth_position = Some((resolved_at, message_id.clone()));
-                    }
                 }
-                let new_cutoff = if let Some((resolved_at, inbox_id)) = twentieth_position {
-                    encode_review_cutoff(&resolved_at, &inbox_id)
+                // Anything not listed keeps the cursor back; offered ones never return.
+                let new_cutoff = if hidden > 0 {
+                    encode_review_cutoff(&start_ts, &start_id)
                 } else {
-                    encode_review_cutoff(&end_ts, REVIEW_CURSOR_HIGH)
+                    encode_review_cutoff(&now, REVIEW_CURSOR_HIGH)
                 };
                 let candidates_json = serde_json::to_string(&candidates)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1475,10 +1628,13 @@ impl Store {
                     let raw = Uuid::new_v4().simple().to_string();
                     event_id = format!("ev-{}", &raw[..10]);
                     let count = candidates.len();
-                    let summary = format!(
-                        "Daily Open Thread review: {count} settled human message{} may still be loose ends.",
-                        if count == 1 { "" } else { "s" }
+                    let mut summary = format!(
+                        "Daily review: {count} user message{} closed with no clear answer. Check whether each was dealt with.",
+                        if count == 1 { " was" } else { "s were" }
                     );
+                    if hidden > 0 {
+                        summary.push_str(&format!(" {hidden} more will follow tomorrow."));
+                    }
                     let payload = serde_json::json!({
                         "review_id": event_id,
                         "local_day": local_day,
@@ -1733,8 +1889,24 @@ impl Store {
         let now = norm(now)?;
         self.with_connection(|c|{let mut q=c.prepare(&format!("{SELECT} WHERE kind='thread' AND state='open' AND ((phase IN ('scheduled','action_requested') AND next_check_at<=?1 AND (not_before IS NULL OR not_before<=?1)) OR (phase='checking' AND next_check_at<=?1 AND (check_event IS NOT NULL OR (check_inbox_id IS NULL AND check_version IS NULL)))) ORDER BY next_check_at,id LIMIT ?2"))?;let rows=q.query_map(params![now,limit.min(100) as i64],row)?;rows.collect::<Result<Vec<_>,_>>()})
     }
+    pub(crate) fn follow_up_checked_since(
+        &self,
+        owner: &str,
+        since: &str,
+    ) -> Result<bool, StoreError> {
+        let since = norm(since)?;
+        self.with_connection(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_inbox WHERE agent_id=?1 AND kind='loose_end'
+                   AND source_ref LIKE 'loose:%' AND created_at>?2)",
+                params![owner, since],
+                |r| r.get(0),
+            )
+        })
+    }
     /// Task reconciliation owns progress and completion. At the deadline, let
     /// the owning desk look once, without making a task, a human ask or a chase.
+    /// Follow-ups waiting on the same task share that look.
     pub(crate) fn check_linked_open_thread_deadlines(
         &self,
         now: &str,
@@ -1755,8 +1927,23 @@ impl Store {
                 q.query_map(params![now, limit.min(100) as i64], row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let mut asked: std::collections::HashMap<(String, Option<String>), String> =
+                std::collections::HashMap::new();
+            let titles: Vec<_> = items
+                .iter()
+                .map(|i| (i.owner.clone(), i.task_id.clone(), format!("‘{}’ ({})", i.title, i.id)))
+                .collect();
             for item in &mut items {
-                let id = format!("de-{}", Uuid::new_v4());
+                let shared = asked.get(&(item.owner.clone(), item.task_id.clone())).cloned();
+                let first = shared.is_none();
+                let id = shared.unwrap_or_else(|| format!("de-{}", Uuid::new_v4()));
+                asked.insert((item.owner.clone(), item.task_id.clone()), id.clone());
+                let title = titles
+                    .iter()
+                    .filter(|(owner, task, _)| *owner == item.owner && *task == item.task_id)
+                    .map(|(_, _, title)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let source = format!("loose-deadline:{}:{}", item.id, item.cycle);
                 let version = item.version + 1;
                 let payload = serde_json::json!({
@@ -1764,14 +1951,16 @@ impl Store {
                     "deadline_at": item.deadline_at, "cycle": item.cycle, "version": version,
                 });
                 let summary = format!(
-                    "Check the linked task for ‘{}’. Its follow-up deadline has arrived. Keep any required review open; only contact the user if there is a new decision for them.",
-                    item.title
+                    "Check the linked task for {}. Its follow-up deadline has arrived. Keep any required review open; only contact the user if there is a new decision for them.",
+                    title
                 );
+                if first {
                 tx.execute(
                     "INSERT INTO desk_inbox(id,agent_id,kind,thread_id,reply_thread,source_ref,priority,is_mention,summary,payload_json,wake,created_at,updated_at)
                      VALUES(?1,?2,'loose_end',?3,?3,?4,10,0,?5,?6,1,?7,?7)",
                     params![id, item.owner, item.thread_id, source, summary, payload.to_string(), now],
                 )?;
+                }
                 tx.execute(
                     "UPDATE open_threads SET deadline_checked_at=?3,check_inbox_id=?4,version=?5,updated_at=?3
                      WHERE id=?1 AND version=?2 AND state='tasked' AND deadline_checked_at IS NULL",
@@ -3755,6 +3944,58 @@ mod tests {
             .items
             .iter()
             .chain(&second.items)
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn list_page_keyset_remains_stable_when_check_times_tie() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-12-15T10:00:00Z";
+        let same_check = "2026-12-15T12:00:00Z";
+        let mut ids = Vec::new();
+        for title in ["one", "two", "three"] {
+            ids.push(
+                store
+                    .track_open_thread_with_check(
+                        "a",
+                        title,
+                        None,
+                        None,
+                        None,
+                        now,
+                        &format!("tie-{title}"),
+                        Some(same_check),
+                    )
+                    .unwrap()
+                    .id,
+            );
+        }
+        ids.sort();
+
+        let first = store
+            .list_open_threads_page("a", None, None, None, 1)
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, ids[0]);
+        let cursor = first.next_cursor.clone().unwrap();
+        let second = store
+            .list_open_threads_page("a", None, None, Some(&cursor), 1)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, ids[1]);
+        let third = store
+            .list_open_threads_page("a", None, None, second.next_cursor.as_deref(), 10)
+            .unwrap();
+        assert_eq!(third.items.len(), 1);
+        assert_eq!(third.items[0].id, ids[2]);
+        assert!(third.next_cursor.is_none());
+        let seen: Vec<_> = first
+            .items
+            .iter()
+            .chain(&second.items)
+            .chain(&third.items)
             .map(|item| item.id.clone())
             .collect();
         assert_eq!(seen, ids);

@@ -86,9 +86,17 @@ fn document_kind(subkind: &str) -> &'static str {
 
 pub fn document_card(secret: &str, session: &str, a: &Artifact) -> Card {
     let latest = a.latest();
-    let thumb_url = latest
-        .filter(|_| a.kind == "image")
-        .map(|v| crate::artifacts::signed_path(secret, session, &a.id, v, LINK_TTL_SECS));
+    let thumb_url = latest.and_then(|v| match a.kind.as_str() {
+        "image" => Some(crate::artifacts::signed_path(
+            secret,
+            session,
+            &a.id,
+            v,
+            LINK_TTL_SECS,
+        )),
+        "html" => crate::artifacts::still_link(secret, session, a, v, LINK_TTL_SECS),
+        _ => None,
+    });
     Card {
         id: format!("{session}/{}", a.id),
         kind: document_kind(&a.kind),
@@ -178,7 +186,11 @@ pub async fn resolve(State(d): State<Shared>, Query(q): Query<ResolveQuery>) -> 
             .list_canvases()
             .ok()
             .and_then(|l| l.into_iter().find(|c| c.canvas_id == canvas_id))
-            .map(|c| canvas_card(&secret, &c)),
+            .map(|c| canvas_card(&secret, &c))
+            .or_else(|| {
+                crate::artifacts::find_unique_by_id(&canvas_id)
+                    .map(|(session, a)| document_card(&secret, &session, &a))
+            }),
     })
     .await;
     match res {

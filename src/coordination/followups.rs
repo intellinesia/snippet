@@ -127,6 +127,23 @@ impl Store {
         })
     }
 
+    pub fn has_unstarted_followup_after(
+        &self,
+        session_id: &str,
+        unix: i64,
+    ) -> Result<bool, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM wakes
+                     WHERE session_id = ?1 AND {PENDING} AND enabled <> 0 AND last_error IS NULL AND next_run_at > ?2)"
+                ),
+                params![session_id, unix],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Drop a pending wake; only the session that set it may.
     pub fn cancel_followup(&self, session_id: &str, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|conn| {

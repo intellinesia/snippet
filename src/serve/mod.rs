@@ -54,7 +54,7 @@ mod direct;
 mod due;
 pub(crate) use direct::{
     desk_answer, human_dm_thread, post_to_human, relay_desk_reply, relay_question, relay_restart,
-    relay_stop,
+    relay_stop, take_over_session,
 };
 mod artifact_routes;
 pub(crate) mod attention;
@@ -63,6 +63,7 @@ mod canvas_routes;
 mod canvas_share_routes;
 mod fs;
 mod git;
+mod github_batch;
 mod github_routes;
 mod lifecycle;
 mod link_preview;
@@ -128,6 +129,7 @@ pub(crate) struct LiveSession {
     /// harness so /attach can push partial answer/thinking without waiting for
     /// the next state write.
     stream: crate::llm::StreamHandle,
+    parking: crate::harness::parking::Parking,
     /// Interactive human PTYs for this session (not used by the agent bash tool).
     terms: Arc<SessionTerms>,
 }
@@ -156,6 +158,7 @@ pub(crate) fn live_from_handle(
         stream: handle.stream.unwrap_or_else(|| {
             std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default()))
         }),
+        parking: handle.parking,
         terms: SessionTerms::new(cwd),
     }
 }
@@ -218,6 +221,9 @@ pub(crate) struct Daemon {
     /// for every connected client; the harness later persists the real removal.
     queue_hidden: std::sync::Mutex<HashMap<String, Vec<String>>>,
     queue_revision: AtomicU64,
+    /// Deploy/restart admission lease. Sealing is serialized with `sessions` so
+    /// no work can slip between the idle scan and the closed door.
+    drain: DrainControl,
     lead_root: PathBuf,
     store: crate::store::Store,
     coordination_events:
@@ -242,8 +248,11 @@ type Shared = Arc<Daemon>;
 
 // A stale task brief is acknowledged; a delivery failure must stay retryable.
 #[derive(Debug, PartialEq, Eq)]
-enum DeliveryOutcome {
+pub(crate) enum DeliveryOutcome {
     Delivered,
+    /// Accepted durably while the daemon drains for restart; the drain-start
+    /// flusher owns exactly one later delivery attempt.
+    Held,
     Stale,
 }
 
@@ -293,6 +302,7 @@ pub(crate) fn wakes_settled(input: &LoopInput) -> bool {
         input.inner(),
         LoopInput::UserMessage(_)
             | LoopInput::Answer(_)
+            | LoopInput::DrainQueue { .. }
             | LoopInput::Queue(_)
             | LoopInput::SteerQueued(_)
     )
@@ -335,6 +345,16 @@ impl Daemon {
         true
     }
 
+    fn forget_nonce(&self, session_id: &str, nonce: &str) {
+        self.seen_nonces
+            .lock()
+            .unwrap()
+            .remove(&format!("{session_id}:{nonce}"));
+        if let Err(error) = self.store.release_request_nonce(session_id, nonce) {
+            eprintln!("[nonce] `{session_id}` cannot resend a refused input: {error}");
+        }
+    }
+
     /// Re-read the on-disk config so provider profiles added or removed out-of-band
     /// (from the TUI, or a hand-edit) are reflected here. `config.toml` is the
     /// single source of truth: the TUI and this daemon are independent writers, so
@@ -374,6 +394,13 @@ impl Daemon {
         // database has no state file, and reading the file directly would make
         // every such session unopenable.
         let state = read_session_meta(&sp)?;
+        // Passive opens/websocket attaches must not resurrect a parked session
+        // while the daemon is draining: resurrection is a process start too.
+        // Durable deliveries are already captured before this point and flush
+        // after the restart.
+        if self.daemon_draining() {
+            return None;
+        }
         let folder = PathBuf::from(&state.workspace);
         if state.workspace.is_empty() || !folder.is_dir() {
             return None;
@@ -542,6 +569,21 @@ impl Daemon {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .or_else(|| read_session_profile(sp))
+            .filter(|p| self.profile_defined(p))
+    }
+
+    /// Whether the config still defines profile `name`.
+    pub(crate) fn profile_defined(&self, name: &str) -> bool {
+        self.config
+            .lock()
+            .is_ok_and(|c| c.setups.as_ref().is_some_and(|s| s.contains_key(name)))
+    }
+
+    /// The profile Lead starts on: its saved one, else its route.
+    pub(crate) fn lead_start_profile(&self) -> Option<String> {
+        let lead = crate::lead::SESSION_ID;
+        self.pinned_session_profile(lead, &crate::lead::session_state_path())
+            .or_else(|| self.routed_profile(lead))
     }
 
     pub(crate) fn owner_agent_profile(&self, id: &str) -> Option<String> {
@@ -594,6 +636,7 @@ impl Daemon {
                     .filter(|p| !p.is_empty())
                     .map(str::to_string)
                     .or_else(|| state_path_for_id(&s.id).and_then(|sp| read_session_profile(&sp)))
+                    .filter(|p| self.profile_defined(p))
             })
             .or_else(|| self.owner_agent_profile(&s.id))
             .or_else(|| self.routed_profile(&s.id))
@@ -783,28 +826,42 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            d.deliver(&id, LoopInput::UserMessage(steer)).await;
+            d.deliver_or_log(&id, LoopInput::UserMessage(steer)).await;
             for _ in 0..GRACE_POLLS {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if !running(&d, &id) {
                     return;
                 }
             }
-            d.deliver(&id, LoopInput::Interrupt).await;
+            d.deliver_or_log(&id, LoopInput::Interrupt).await;
         });
     }
 
-    /// The profile a live desk is running on right now, by agent id.
+    /// The profile each live desk runs on, by agent id. A stopped Lead is
+    /// reported on the profile it would start with.
     pub(crate) async fn desk_profiles(&self) -> HashMap<String, String> {
-        self.sessions
-            .lock()
-            .await
+        let lead = crate::lead::SESSION_ID;
+        let sessions = self.sessions.lock().await;
+        let lead_live = sessions
             .iter()
+            .any(|(id, live)| mc::is_session_id(id) && !live.join.is_finished());
+        let mut desks: HashMap<String, String> = sessions
+            .iter()
+            .filter(|(id, _)| lead_live || !mc::is_session_id(id))
             .filter_map(|(id, live)| {
-                let agent = id.strip_prefix("inbox-")?;
+                let agent = if mc::is_session_id(id) {
+                    lead
+                } else {
+                    id.strip_prefix("inbox-")?
+                };
                 Some((agent.to_string(), live.profile.clone()?))
             })
-            .collect()
+            .collect();
+        drop(sessions);
+        if !lead_live && let Some(profile) = self.lead_start_profile() {
+            desks.insert(lead.to_string(), profile);
+        }
+        desks
     }
 
     /// The profile an agent is configured to work on, when it names one the
@@ -926,6 +983,9 @@ impl Daemon {
             w
         };
         let mut sessions = self.sessions.lock().await;
+        if self.daemon_draining() {
+            return Err("daemon is draining; restart request deferred".to_string());
+        }
         if let Some(old) = sessions.remove(session) {
             old.join.abort();
         }
@@ -935,15 +995,13 @@ impl Daemon {
                 .append_conversation_events(session, &[ev], &now)
                 .map_err(|e| e.to_string())?;
         }
-        // Role-aware restart keeps Lead and agent identities intact.
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         if persist && let Some(name) = profile {
             crate::session::write_session_profile_in(&self.store, &sp, name);
         }
-        sessions.insert(
-            session.to_string(),
-            live_from_handle(handle, profile.map(str::to_string)),
-        );
+        let live = live_from_handle(handle, profile.map(str::to_string));
+
+        sessions.insert(session.to_string(), live);
         Ok(())
     }
 
@@ -982,6 +1040,9 @@ impl Daemon {
     /// A busy session is left alone (returns Busy) so a running turn isn't cut off.
     async fn rebuild_session_model(&self, id: &str) -> RebuildOutcome {
         let mut sessions = self.sessions.lock().await;
+        if self.daemon_draining() {
+            return RebuildOutcome::Busy;
+        }
         let Some(existing) = sessions.get(id) else {
             return RebuildOutcome::Gone;
         };
@@ -1053,10 +1114,10 @@ impl Daemon {
     /// before the input reaches the harness, so every model/provider receives the
     /// same transcript plus the original attachment reference.
     pub(crate) async fn broadcast_mode(&self, mode: crate::harness::ApprovalMode) {
-        let sessions = self.sessions.lock().await;
+        let sessions = self.unsealed_sessions().await;
         for s in sessions.values() {
             if !s.join.is_finished() {
-                let _ = s.input_tx.send(LoopInput::SetMode(mode));
+                let _ = s.parking.send(&s.input_tx, LoopInput::SetMode(mode));
             }
         }
     }
@@ -1072,19 +1133,36 @@ impl Daemon {
 
     /// A wake with nobody there to choose: the session's resume mode decides
     /// whether a lapsed cache continues lean first.
-    pub(crate) async fn deliver_wake(&self, id: &str, input: LoopInput) {
+    pub(crate) async fn deliver_wake(
+        &self,
+        id: &str,
+        input: LoopInput,
+    ) -> Result<DeliveryOutcome, String> {
         let lean = match input.inner() {
             LoopInput::UserMessage(text) => !skip_lean_for_voice(text) && resume_lean(id, false),
             _ => false,
         };
-        if lean {
-            Box::pin(self.deliver(id, LoopInput::ContinueLean)).await;
+        if lean && let Err(error) = Box::pin(self.deliver(id, LoopInput::ContinueLean)).await {
+            eprintln!("[deliver] `{id}` wakes without lean context: {error}");
         }
-        Box::pin(self.deliver(id, input)).await;
+        Box::pin(self.deliver(id, input)).await
     }
 
-    pub(crate) async fn deliver(&self, id: &str, input: LoopInput) {
-        let _ = self.deliver_guarded(id, input, None).await;
+    /// `Ok` means the input reached the session or is held durably for it; on
+    /// `Err` nothing was accepted, so a caller must not record it as sent.
+    pub(crate) async fn deliver(
+        &self,
+        id: &str,
+        input: LoopInput,
+    ) -> Result<DeliveryOutcome, String> {
+        self.deliver_guarded(id, input, None).await
+    }
+
+    /// `deliver` for a caller with nobody to tell and nothing to retry.
+    pub(crate) async fn deliver_or_log(&self, id: &str, input: LoopInput) {
+        if let Err(error) = self.deliver(id, input).await {
+            eprintln!("[deliver] `{id}` did not take an input: {error}");
+        }
     }
 
     fn task_delivery_current(
@@ -1102,15 +1180,16 @@ impl Daemon {
     fn send_delivery_input(
         &self,
         id: &str,
-        channel: &tokio::sync::mpsc::UnboundedSender<LoopInput>,
+        live: &LiveSession,
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
         wake: bool,
     ) -> Result<DeliveryOutcome, String> {
         let send = || {
-            channel
-                .send(input)
-                .map_err(|_| format!("session `{id}` closed before input delivery"))
+            if matches!(input.inner(), LoopInput::Interrupt) {
+                crate::checkpoint::cancel_session(id);
+            }
+            live.parking.send(&live.input_tx, input)
         };
         if let Some(task) = guard {
             let Some(sent) = self
@@ -1136,18 +1215,29 @@ impl Daemon {
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
     ) -> Result<DeliveryOutcome, String> {
+        let hide = match input.inner() {
+            LoopInput::Unqueue(queued) | LoopInput::SteerQueued(queued) => Some(queued.clone()),
+            _ => None,
+        };
+        let outcome = self.deliver_guarded_inner(id, input, guard).await?;
+        if let Some(queued) = hide {
+            self.hide_queued(id, &queued).await;
+        }
+        Ok(outcome)
+    }
+
+    async fn deliver_guarded_inner(
+        &self,
+        id: &str,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+    ) -> Result<DeliveryOutcome, String> {
         if let Some(task) = guard
             && !self
                 .task_delivery_current(task, id)
                 .map_err(|e| e.to_string())?
         {
             return Ok(DeliveryOutcome::Stale);
-        }
-        match input.inner() {
-            LoopInput::Unqueue(queue_id) | LoopInput::SteerQueued(queue_id) => {
-                self.hide_queued(id, queue_id).await
-            }
-            _ => {}
         }
         let wake = wakes_settled(&input);
         if guard.is_none() && wake {
@@ -1187,10 +1277,19 @@ impl Daemon {
         {
             return Ok(DeliveryOutcome::Stale);
         }
+        // This check is intentionally inside the sessions mutex. Drain lease
+        // acquisition takes the same mutex, so a start cannot pass this check
+        // in the gap between the deployer's final idle check and the swap.
+        let live = sessions.get(id).is_some_and(|s| !s.join.is_finished());
+        if let Some(outcome) =
+            self.admit_input_for_drain_locked(id, &input, guard.is_some(), live)?
+        {
+            return Ok(outcome);
+        }
         if let Some(s) = sessions.get(id)
             && !s.join.is_finished()
         {
-            return self.send_delivery_input(id, &s.input_tx, input, guard, wake);
+            return self.send_delivery_input(id, s, input, guard, wake);
         }
         // The resident loop isn't alive — e.g. after a daemon restart, before this
         // session has been activated this run. Revive it, then deliver the input.
@@ -1243,10 +1342,12 @@ impl Daemon {
         let handle = self.start_role_aware(&cfg, sp.clone(), initial).await;
         // Control inputs weren't consumed as the first turn — hand them to the
         // freshly-parked loop so it acts on them (idle-arm compaction, goal, etc.).
-        let delivery = handle.input_tx.clone();
-        sessions.insert(id.to_string(), live_from_handle(handle, profile));
+        let live = live_from_handle(handle, profile);
+
+        sessions.insert(id.to_string(), live);
         if forward {
-            return self.send_delivery_input(id, &delivery, input, guard, wake);
+            let live = sessions.get(id).expect("newly revived session is present");
+            return self.send_delivery_input(id, live, input, guard, wake);
         }
         Ok(DeliveryOutcome::Delivered)
     }
@@ -1324,121 +1425,18 @@ fn compression()
     )
 }
 
-/// Run the daemon's HTTP/WS server on `127.0.0.1:port`, bring up the tunnel, and
-/// print a scannable QR + connection string. The token is the app-layer auth gate.
-pub async fn run_serve(
-    config: SnippetConfig,
-    config_path: PathBuf,
-    host: &str,
-    port: u16,
-    token: String,
-    tunnel: Tunnel,
-    supervised: bool,
-) -> Result<(), String> {
-    crate::serve::lifecycle::stamp_binary_hash();
-    let token_for_print = token.clone();
-    let mut config = config;
-    config.ensure_setups();
-    let store = crate::store::Store::open(crate::store::default_db_path())
-        .map_err(|error| format!("open store: {error}"))?;
-    let daemon: Shared = Arc::new(Daemon {
-        config: std::sync::Mutex::new(config),
-        config_path,
-        token,
-        hostname: machine_hostname(),
-        sessions: Mutex::new(HashMap::new()),
-        shells: crate::term::SessionTerms::new(global_shell_cwd()),
-        git_write: Mutex::new(()),
-        seen_nonces: std::sync::Mutex::new(HashMap::new()),
-        queue_hidden: std::sync::Mutex::new(HashMap::new()),
-        queue_revision: AtomicU64::new(0),
-        lead_root: mc::LeadStore::default_root(None),
-        store,
-        coordination_events: tokio::sync::broadcast::channel(256).0,
-        recurring_root: crate::recurring::default_root(),
-        canvas: crate::canvas::CanvasService::default_instance(),
-    });
-
-    let _ = LIVE_DAEMON.set(daemon.clone());
-    // Register the built-in agents before anything can address them.
-    lead::register_builtin_agents(&daemon);
-    call_track::sweep_loop(daemon.clone());
-    // Background self-update: periodically check for a newer release, replace the
-    // binary in place, wait for every session to be between turns (so nothing
-    // in-flight is lost), then restart to run the new code.
-    if !crate::update::disabled() {
-        let d = daemon.clone();
-        tokio::spawn(async move { self_update_loop(d, supervised).await });
-    }
-    // Binary watch: detect external replacement (manual `cp` + `mv`) and
-    // auto-restart so the new binary takes effect within ~30s.
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { binary_watch_loop(d, supervised).await });
-    }
-    // Watch config.toml: when it changes (a profile edited in the app/TUI, an
-    // added model, image support toggled, …) reload it and rebuild the model of
-    // every live session so the change takes effect WITHOUT a manual model switch.
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { config_watch_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { worktree_totals_loop(d).await });
-    }
-    tokio::spawn(github_routes::pr_refresh_loop());
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { lead::dispatch_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { autonomy::autonomy_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        let groups_d = d.clone();
-        let fallback_d = d.clone();
-        tokio::spawn(async move { direct::direct_dispatch_loop(d).await });
-        tokio::spawn(async move { groups::group_dispatch_loop(groups_d).await });
-        let restart_d = fallback_d.clone();
-        tokio::spawn(async move { due::due_loop(fallback_d).await });
-        tokio::spawn(async move { direct::restart_continuation(restart_d).await });
-        tokio::spawn(crate::bg::watch_loop());
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { recurring::tick_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { coordination::coordination_wake_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { memory_routes::consolidation_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { settle_routes::settle_loop(d).await });
-    }
-    {
-        let d = daemon.clone();
-        tokio::spawn(async move { ws::terminal_pump_loop(d).await });
-    }
-    if let Some(rx) = crate::routing::subscribe() {
-        let d = daemon.clone();
-        tokio::spawn(async move { routing_routes::routing_loop(d, rx).await });
-    }
+fn daemon_router(daemon: &Shared) -> Router {
     // The upload endpoint carries the file base64-encoded inside a JSON body, which
     // inflates it by ~4/3. Size the request-body limit so a ~1 GB file still fits
     // once encoded (≈1.33 GB) plus headroom for the JSON envelope. Every other route
     // keeps axum's small default body limit.
     const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
     const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_FILE_BYTES / 3 * 4 + 64 * 1024;
-    let app = Router::new()
+    Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/build", get(build_info))
+        .route("/drain", get(drain_status).post(begin_drain))
+        .route("/drain/release", post(release_drain))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{agent_id}/now", get(agent_now::agent_now))
         .route("/agents/{agent_id}/board", get(agent_board))
@@ -1459,6 +1457,10 @@ pub async fn run_serve(
         .route(
             "/agents/{agent_id}/overflow",
             post(agent_routes::set_agent_overflow),
+        )
+        .route(
+            "/agents/{agent_id}/unread",
+            post(agent_routes::set_agent_unread),
         )
         .route(
             "/agents/{agent_id}/reach",
@@ -1482,7 +1484,10 @@ pub async fn run_serve(
             get(direct::direct_list_threads),
         )
         .route("/coordination/direct/read", post(direct::direct_mark_read))
-        .route("/coordination/direct/read-through", post(direct::direct_mark_read_through))
+        .route(
+            "/coordination/direct/read-through",
+            post(direct::direct_mark_read_through),
+        )
         .route(
             "/coordination/messages/{event_id}/unsend",
             post(direct::unsend_message),
@@ -1609,6 +1614,7 @@ pub async fn run_serve(
         .route("/git/stash", post(git_stash))
         .route("/git/discard", post(git_discard))
         .route("/session/checkpoint-stats", post(checkpoint_stats))
+        .route("/session/turn-diff", get(session_routes::turn_diff))
         .route("/session/lane", get(session_routes::lane_detail))
         .route("/session/lane/cancel", post(session_routes::cancel_lane))
         .route("/session/lane/retry", post(session_routes::retry_lane))
@@ -1620,7 +1626,127 @@ pub async fn run_serve(
             require_token,
         ))
         .layer(compression())
-        .with_state(daemon.clone());
+        .with_state(daemon.clone())
+}
+
+/// Run the daemon's HTTP/WS server on `127.0.0.1:port`, bring up the tunnel, and
+/// print a scannable QR + connection string. The token is the app-layer auth gate.
+pub async fn run_serve(
+    config: SnippetConfig,
+    config_path: PathBuf,
+    host: &str,
+    port: u16,
+    token: String,
+    tunnel: Tunnel,
+    supervised: bool,
+) -> Result<(), String> {
+    crate::serve::lifecycle::stamp_binary_hash();
+    let token_for_print = token.clone();
+    let mut config = config;
+    config.ensure_setups();
+    let store = crate::store::Store::open(crate::store::default_db_path())
+        .map_err(|error| format!("open store: {error}"))?;
+    let daemon: Shared = Arc::new(Daemon {
+        config: std::sync::Mutex::new(config),
+        config_path,
+        token,
+        hostname: machine_hostname(),
+        sessions: Mutex::new(HashMap::new()),
+        shells: crate::term::SessionTerms::new(global_shell_cwd()),
+        git_write: Mutex::new(()),
+        seen_nonces: std::sync::Mutex::new(HashMap::new()),
+        queue_hidden: std::sync::Mutex::new(HashMap::new()),
+        queue_revision: AtomicU64::new(0),
+        drain: DrainControl::default(),
+        lead_root: mc::LeadStore::default_root(None),
+        store,
+        coordination_events: tokio::sync::broadcast::channel(256).0,
+        recurring_root: crate::recurring::default_root(),
+        canvas: crate::canvas::CanvasService::default_instance(),
+    });
+
+    let _ = LIVE_DAEMON.set(daemon.clone());
+    // Register the built-in agents before anything can address them.
+    lead::register_builtin_agents(&daemon);
+    // Before any loop runs: an event this process presents must not be requeued.
+    if let Err(error) = daemon.store.requeue_inflight_desk_events() {
+        eprintln!("[restart] requeue inflight desk events failed: {error}");
+    }
+    call_track::sweep_loop(daemon.clone());
+
+    // Background self-update: periodically check for a newer release and replace
+    // the binary in place; the binary watch below restarts onto it.
+    if !crate::update::disabled() {
+        tokio::spawn(self_update_loop());
+    }
+    // Binary watch: detect external replacement (manual `cp` + `mv`) and
+    // restart onto it once every session is between turns.
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { binary_watch_loop(d, supervised).await });
+    }
+    // Watch config.toml: when it changes (a profile edited in the app/TUI, an
+    // added model, image support toggled, …) reload it and rebuild the model of
+    // every live session so the change takes effect WITHOUT a manual model switch.
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { config_watch_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { worktree_totals_loop(d).await });
+    }
+    tokio::spawn(github_routes::pr_refresh_loop());
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { lead::dispatch_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { autonomy::autonomy_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        let groups_d = d.clone();
+        let fallback_d = d.clone();
+        tokio::spawn(async move { direct::direct_dispatch_loop(d).await });
+        tokio::spawn(async move { groups::group_dispatch_loop(groups_d).await });
+        let restart_d = fallback_d.clone();
+        let disk_d = fallback_d.clone();
+        tokio::spawn(async move { due::due_loop(fallback_d).await });
+        tokio::spawn(async move { disk::watch_loop(disk_d).await });
+        tokio::spawn(async move { direct::restart_continuation(restart_d).await });
+        tokio::spawn(crate::bg::watch_loop());
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { recurring::tick_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { coordination::coordination_wake_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { memory_routes::consolidation_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { drain_start_flush_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { settle_routes::settle_loop(d).await });
+    }
+    {
+        let d = daemon.clone();
+        tokio::spawn(async move { ws::terminal_pump_loop(d).await });
+    }
+    if let Some(rx) = crate::routing::subscribe() {
+        let d = daemon.clone();
+        tokio::spawn(async move { routing_routes::routing_loop(d, rx).await });
+    }
+    let app = daemon_router(&daemon);
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;
@@ -1661,6 +1787,7 @@ pub async fn run_serve(
         },
         _ = shutdown_signal() => Ok(()),
     };
+    crate::checkpoint::shutdown();
     let interrupted = tokio::time::timeout(
         Duration::from_secs(2),
         snapshot_interrupted_sessions(&daemon),
@@ -1698,11 +1825,17 @@ async fn snapshot_interrupted_sessions(d: &Shared) -> Vec<(String, crate::harnes
         if meta.status == crate::harness::HarnessStatus::Running
             || meta.status == crate::harness::HarnessStatus::WaitingForInput
             || !meta.human_waiting.is_empty()
+            || has_running_lane(&meta)
         {
             out.push((id, meta));
         }
     }
     out
+}
+
+fn has_running_lane(state: &crate::harness::HarnessState) -> bool {
+    let running = crate::lanes::LaneStatus::Running;
+    state.lanes.iter().any(|lane| lane.status == running)
 }
 
 async fn announce_restart(d: &Shared, interrupted: Vec<(String, crate::harness::HarnessState)>) {
@@ -1729,6 +1862,34 @@ pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> 
         Json(serde_json::json!({ "error": message.to_string() })),
     )
         .into_response()
+}
+
+/// Project a tool error envelope onto the HTTP API. The top-level `error`
+/// string remains the compatibility shape while stable machine fields travel
+/// beside it, so older clients can keep reading prose and newer callers do not
+/// have to parse it.
+pub(crate) fn actionable_api_error(status: StatusCode, error: &serde_json::Value) -> Response {
+    let Some(object) = error.as_object() else {
+        return api_error(status, "tool execution failed");
+    };
+    let Some(message) = object.get("message").and_then(serde_json::Value::as_str) else {
+        return api_error(status, "tool execution failed");
+    };
+    let machine_keys = object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "code" | "message" | "user_message"));
+    if !machine_keys {
+        return api_error(status, message);
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), serde_json::json!(message));
+    for (key, value) in object {
+        if matches!(key.as_str(), "message" | "user_message") {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 async fn obligations_health(State(d): State<Shared>) -> Response {
@@ -1761,14 +1922,15 @@ struct TokenQuery {
 }
 
 /// Every route needs the daemon token except `/health`, the MCP bridge (its token
-/// is in the path) and signed artifact links (`/a/{exp}/{sig}`, checked by their handler).
+/// is in the path) and signed artifact links (`/a/{exp}/{sig}` and the stills at
+/// `/a-still/{exp}/{sig}`, checked by their handlers).
 async fn require_token(
     State(d): State<Shared>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    let open = path == "/health" || path.starts_with("/a/");
+    let open = path == "/health" || path.starts_with("/a/") || path.starts_with("/a-still/");
     let token = Query::<TokenQuery>::try_from_uri(request.uri())
         .ok()
         .and_then(|q| q.0.token);
@@ -1874,12 +2036,18 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                 s.status = "idle".to_string();
             }
             let running = s.status == "running";
-            s.came_back =
-                crate::session::compute_came_back(&s.id, &s.status, s.finished_at, s.user_seen_at)
-                    && !alive;
+            s.came_back = crate::session::compute_came_back(
+                &s.id,
+                s.managed_by == "agent" && !s.taken_over,
+                &s.status,
+                s.finished_at,
+                s.user_seen_at,
+            ) && !alive;
             crate::session_stats::attach_running_since(&mut s);
+            // A live session without a profile runs on the default, whatever it would start on now.
             let profile = live_s.and_then(|(_, p)| p.clone()).or_else(|| {
-                state_path_for_id(&s.id).and_then(|_| d.listed_profile(&s, &task_profiles))
+                (!alive).then(|| state_path_for_id(&s.id))??;
+                d.listed_profile(&s, &task_profiles)
             });
             let mut v = serde_json::to_value(&s).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
@@ -2019,11 +2187,11 @@ fn default_true() -> bool {
 
 // POST /sessions {folder, resume?} — open a folder, start/resume its session.
 async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Response {
-    let folder = PathBuf::from(&req.folder);
-    if !folder.is_dir() {
-        return api_error(StatusCode::BAD_REQUEST, "not a directory");
-    }
-    let folder = crate::session::session_workspace(&folder, req.workspace);
+    let folder =
+        match crate::session::checked_session_workspace(Path::new(&req.folder), req.workspace) {
+            Ok(folder) => folder,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        };
     let base_state = {
         let c = d.config.lock().unwrap();
         c.for_workspace(folder.clone()).state_path
@@ -2071,6 +2239,16 @@ async fn open_session(State(d): State<Shared>, Json(req): Json<OpenReq>) -> Resp
 
     let mut sessions = d.sessions.lock().await;
     if !sessions.contains_key(&id) {
+        if d.daemon_draining() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "daemon is draining for restart; new session admission is closed",
+                    "draining": true
+                })),
+            )
+                .into_response();
+        }
         let handle = if resume {
             d.start_role_aware(&cfg, sp.clone(), None).await
         } else {

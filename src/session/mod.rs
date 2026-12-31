@@ -21,6 +21,7 @@ use crate::prompts::{conversation_prompt, lead_system_prompt};
 use crate::tools::{ToolContext, ToolError, ToolRegistry};
 
 pub struct SessionHandle {
+    pub(crate) parking: crate::harness::parking::Parking,
     pub input_tx: mpsc::UnboundedSender<LoopInput>,
     pub join: tokio::task::JoinHandle<Result<HarnessState, String>>,
     pub state_path: PathBuf,
@@ -519,6 +520,7 @@ impl AgentRuntime {
 pub(crate) fn lead_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.insert(crate::builtins::BashTool);
+    tools.insert(crate::builtins::ReadOutputTool);
     tools.insert(crate::builtins::ViewImageTool);
     // Lead may research current docs and issues while routing work.
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
@@ -581,6 +583,7 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     tools.insert(crate::mission_tools::StartTask);
     tools.insert(crate::task_checklist_tool::TaskChecklistTool);
     tools.insert(crate::mission_tools::SettleBlockedTask);
+    tools.insert(crate::review_tools::SubmitReview);
     tools.insert(crate::mission_tools::AnswerSession);
     tools.insert(crate::mission_tools::SteerSession);
     tools.insert(crate::mission_tools::SessionState);
@@ -592,6 +595,7 @@ pub(crate) fn coordination_tool_registry(exa_api_key: Option<String>) -> ToolReg
     tools.insert(crate::followup_tool::SessionWakeTool);
     tools.insert(crate::profiles::ListProfiles);
     tools.insert(crate::builtins::BashTool);
+    tools.insert(crate::builtins::ReadOutputTool);
     tools.insert(crate::builtins::ChangeFilesTool);
     tools.insert(crate::builtins::ViewImageTool);
     if let Some(key) = exa_api_key.filter(|k| !k.trim().is_empty()) {
@@ -641,6 +645,8 @@ fn start_session_with_role(
     let sp = state_path.clone();
     let stream_out = stream.clone();
 
+    let parking = crate::harness::parking::Parking::default();
+    let receiver = parking.clone();
     let join = tokio::spawn(async move {
         let durable_id = Some(session_id_for_state_path(&sp));
         let mut model = model_config.build_model_for_session(durable_id.clone());
@@ -672,7 +678,7 @@ fn start_session_with_role(
         )
         .map_err(|e| e.to_string())?;
 
-        let harness = CodingHarness::new(
+        let mut harness = CodingHarness::new(
             HarnessConfig {
                 system_prompt: runtime.prompt,
                 state_path: Some(sp.clone()),
@@ -692,6 +698,7 @@ fn start_session_with_role(
             runtime.tools,
             runtime.context,
         );
+        harness.parking = receiver;
         if let Some(mut profile) = cli_profile {
             profile.context_window = crate::agent_context::effective_context_window(
                 profile.context_window,
@@ -723,6 +730,7 @@ fn start_session_with_role(
     });
 
     SessionHandle {
+        parking,
         input_tx,
         join,
         state_path,
@@ -885,6 +893,9 @@ pub struct SessionInfo {
     pub came_back: bool,
     /// `human` when the user leads the session, `agent` when its agent runs it.
     pub managed_by: String,
+    /// A desk runs this session, but the user started it.
+    #[serde(skip)]
+    pub taken_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -983,14 +994,19 @@ pub fn owner_agent_id_for(session_id: &str, agent_id: Option<&str>) -> String {
         .to_string()
 }
 
-/// True when a standard session finished after the user last saw it.
+/// True when a session the user leads or started finished after they last saw it.
 pub fn compute_came_back(
     id: &str,
+    desk_led: bool,
     status: &str,
     finished_at: Option<i64>,
     user_seen_at: Option<i64>,
 ) -> bool {
-    if crate::lead::is_session_id(id) || is_inbox_session_id(id) || is_lane_session_id(id) {
+    if desk_led
+        || crate::lead::is_session_id(id)
+        || is_inbox_session_id(id)
+        || is_lane_session_id(id)
+    {
         return false;
     }
     if matches!(status, "waiting_for_input" | "running") {
@@ -1256,7 +1272,9 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
         .map(|row| {
             let origin = worktree_origin(Path::new(&row.workspace));
             let attention = (row.status == "waiting_for_input")
-                .then(|| store.and_then(|s| s.current_attention(&row.id).ok().flatten()))
+                .then(|| {
+                    store.and_then(|s| crate::coordination::origin::user_attention(s, &row.id))
+                })
                 .flatten();
             let (task_id, parent_session_id, agent_id, members) =
                 if let Some((parent_id, task_id, seated_agent)) = contexts.seats.get(&row.id) {
@@ -1295,8 +1313,13 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
                 wake_db
             };
             let owner_agent_id = owner_agent_id_for(&row.id, agent_id.as_deref());
-            let came_back =
-                compute_came_back(&row.id, &row.status, row.finished_at, row.user_seen_at);
+            let came_back = compute_came_back(
+                &row.id,
+                row.managed_by == "agent" && !row.taken_over,
+                &row.status,
+                row.finished_at,
+                row.user_seen_at,
+            );
             SessionInfo {
                 attention,
                 conversation: conversation_name_from_id(&row.id).to_string(),
@@ -1340,6 +1363,7 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
                 user_seen_at: row.user_seen_at,
                 came_back,
                 managed_by: row.managed_by,
+                taken_over: row.taken_over,
             }
         })
         .collect();
@@ -1668,6 +1692,18 @@ pub fn read_event_times(state_path: &Path, start: usize, len: usize) -> Option<V
         .ok()
 }
 
+/// Stored `created_at` of `len` events starting at ordinal `start`, verbatim.
+pub fn read_event_stamps(
+    state_path: &Path,
+    start: usize,
+    len: usize,
+) -> Option<Vec<Option<String>>> {
+    let id = session_id_for_state_path(state_path);
+    store_for_sessions()?
+        .event_stamps(&id, start, start + len)
+        .ok()
+}
+
 /// Open the session store, if one exists at the canonical path.
 pub(crate) fn store_for_sessions() -> Option<crate::store::Store> {
     crate::store::Store::open_cached(crate::store::default_db_path()).ok()
@@ -1751,6 +1787,8 @@ pub fn subscribe_device_events() -> broadcast::Receiver<serde_json::Value> {
 #[cfg(test)]
 mod notification_attention_tests;
 #[cfg(test)]
+mod notification_managed_tests;
+#[cfg(test)]
 mod notification_paging_tests;
 #[cfg(test)]
 mod notification_stop_tests;
@@ -1823,6 +1861,7 @@ fn emit_device_event_with_store(
         }
         if let Ok(settings) = store.load_control_settings()
             && notification_allowed(&settings, &notification)
+            && crate::coordination::origin::notifies_user(store, &notification)
         {
             match store.append_notification_event(notification, NOTIFICATION_RETENTION_SECS) {
                 Ok(saved) => {
@@ -1947,6 +1986,16 @@ fn notification_attention_current(store: &crate::store::Store, event: &serde_jso
         .is_some_and(|attention| event["attention"] == attention)
 }
 
+/// Whether the user's notification policy lets this session alert them.
+pub(crate) fn session_may_alert(store: &crate::store::Store, session: &str) -> bool {
+    store.load_control_settings().is_ok_and(|settings| {
+        notification_allowed(
+            &settings,
+            &serde_json::json!({"destination": {"type": "session", "id": session}}),
+        )
+    })
+}
+
 fn notification_allowed(
     settings: &crate::lead::ControlSettings,
     event: &serde_json::Value,
@@ -2054,6 +2103,7 @@ fn notification_tuple_page(
                 .as_i64()
                 .is_some_and(|expiry| expiry > now)
             && notification_allowed(settings, &row)
+            && crate::coordination::origin::notifies_user(store, &row)
             && notification_attention_current(store, &row);
         if eligible && events.len() == limit.clamp(1, 500) {
             has_more = true;
@@ -2092,7 +2142,9 @@ fn notification_page_from_store(
     let rows = rows
         .into_iter()
         .map(|mut row| {
-            if !notification_attention_current(store, &row) {
+            if !crate::coordination::origin::notifies_user(store, &row)
+                || !notification_attention_current(store, &row)
+            {
                 row.as_object_mut()
                     .map(|object| object.remove("notification_id"));
             }
@@ -2192,6 +2244,15 @@ pub fn create_blank_session(
     create_blank_session_in(&store, folder, title, new_conversation, mode)
 }
 
+pub(crate) fn checked_session_workspace(
+    folder: &Path,
+    mode: WorkspaceMode,
+) -> Result<PathBuf, String> {
+    let folder = crate::checkpoint::validate_workspace(folder)?;
+    // Worktree creation can change the root or fall back to the requested folder.
+    crate::checkpoint::validate_workspace(&session_workspace(&folder, mode))
+}
+
 /// [`create_blank_session`] against an explicit store, so tests can use an
 /// in-memory one instead of writing fixtures into the real database.
 pub fn create_blank_session_in(
@@ -2201,17 +2262,7 @@ pub fn create_blank_session_in(
     new_conversation: bool,
     mode: WorkspaceMode,
 ) -> Result<SessionInfo, String> {
-    let mut folder = folder
-        .canonicalize()
-        .map_err(|e| format!("folder is not a directory: {e}"))?;
-    if !folder.is_dir() {
-        return Err("folder is not a directory".into());
-    }
-    // The workspace, not the session's storage — the two are independent.
-    folder = session_workspace(&folder, mode);
-    if let Ok(canonical) = folder.canonicalize() {
-        folder = canonical;
-    }
+    let folder = checked_session_workspace(folder, mode)?;
     let base = crate::config::state_path_for_workspace(&folder);
     let dest = if new_conversation {
         base.join("conversations")
@@ -2300,6 +2351,7 @@ pub fn create_blank_session_in(
         user_seen_at: None,
         came_back: false,
         managed_by: "agent".into(),
+        taken_over: false,
     })
 }
 

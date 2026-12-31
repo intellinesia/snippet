@@ -130,7 +130,7 @@ fn session_json(id: &str) -> serde_json::Value {
 }
 
 /// Save the session's memory (awaited, bounded by `REFLECT_TIMEOUT_SECS`), then mark it settled.
-/// A failed or timed-out reflection leaves the session awake.
+/// A failed or timed-out reflection leaves the session awake; a deleted workspace skips it.
 pub(crate) async fn settle_session(d: &Shared, id: &str) -> SettleOutcome {
     let Some(g) = gather(d, id).await else {
         return SettleOutcome::Gone;
@@ -159,8 +159,13 @@ async fn settle_locked(d: &Shared, g: Gathered) -> SettleOutcome {
     let last_active = g.row.last_active;
     let profile = d.resume_profile(&sid, &g.state_path);
     let folder = PathBuf::from(&g.row.workspace);
-    if !folder.is_dir() {
-        return SettleOutcome::Failed(format!("workspace {} is missing", g.row.workspace));
+    // Retrying cannot help a deleted folder; an unreadable one may recover.
+    let folder_gone = matches!(folder.try_exists(), Ok(false));
+    if !folder_gone && !folder.is_dir() {
+        return SettleOutcome::Failed(format!(
+            "workspace {} is not a readable folder",
+            g.row.workspace
+        ));
     }
     let cfg = {
         let c = d.config.lock().unwrap();
@@ -172,19 +177,26 @@ async fn settle_locked(d: &Shared, g: Gathered) -> SettleOutcome {
     if let Some(old) = d.sessions.lock().await.remove(&sid) {
         old.join.abort();
     }
-    let reflected = tokio::time::timeout(
-        Duration::from_secs(REFLECT_TIMEOUT_SECS),
-        crate::session::reflect_stored_session(&cfg, &g.state_path),
-    )
-    .await;
-    match reflected {
-        Err(_) => {
-            return SettleOutcome::Failed(format!(
-                "memory save timed out after {REFLECT_TIMEOUT_SECS}s"
-            ));
+    if folder_gone {
+        eprintln!(
+            "settle {sid}: workspace {} is gone; settling without a memory save",
+            g.row.workspace
+        );
+    } else {
+        let reflected = tokio::time::timeout(
+            Duration::from_secs(REFLECT_TIMEOUT_SECS),
+            crate::session::reflect_stored_session(&cfg, &g.state_path),
+        )
+        .await;
+        match reflected {
+            Err(_) => {
+                return SettleOutcome::Failed(format!(
+                    "memory save timed out after {REFLECT_TIMEOUT_SECS}s"
+                ));
+            }
+            Ok(Err(e)) => return SettleOutcome::Failed(format!("memory save failed: {e}")),
+            Ok(Ok(_)) => {}
         }
-        Ok(Err(e)) => return SettleOutcome::Failed(format!("memory save failed: {e}")),
-        Ok(Ok(_)) => {}
     }
     // Addressed while reflecting: it is awake again, so leave it.
     let Some(fresh) = gather(d, &sid).await else {

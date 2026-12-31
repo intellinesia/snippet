@@ -68,6 +68,7 @@ pub(super) fn tool_call_parts(tool_name: &str, arguments: &Value) -> (String, St
             let detail = arguments
                 .get("path")
                 .or_else(|| arguments.get("id"))
+                .or_else(|| arguments.get("handle"))
                 .or_else(|| arguments.get("query"))
                 .or_else(|| arguments.get("name"))
                 .or_else(|| arguments.get("title"))

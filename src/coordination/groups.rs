@@ -15,10 +15,13 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
+use serde_json::json;
 
 use super::direct::{EVENT_COLUMNS_QUALIFIED, PendingDirectMessage, actor_ref, event_from_row};
 use super::types::CoordinationEvent;
 use super::{Store, StoreError};
+use crate::actionable::{next_action, simple_action};
+use crate::tools::ActionableError;
 
 /// How long a deferred group wake waits for someone else to answer first.
 pub const GROUP_DEFER_SECONDS: i64 = 10;
@@ -260,6 +263,58 @@ fn group_store_result<T>(result: Result<T, StoreError>) -> Result<T, StoreError>
         }
         other => other,
     })
+}
+
+fn reply_target_invalid(post_id: &str) -> StoreError {
+    StoreError::Refused(Box::new(
+        ActionableError::new(
+            "group_reply_target_invalid",
+            format!(
+                "`{post_id}` is not a post in this group. Pass the event id of the group post you are answering"
+            ),
+        )
+        .field("in_reply_to")
+        .allowed_next_actions(vec![simple_action(
+            "use_the_post_id",
+            "Pass the event id of the group post you are answering. read.thread on this group lists them.",
+        )])
+        .details(json!({"in_reply_to": post_id})),
+    ))
+}
+
+fn reply_exists(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    agent: &str,
+    post_id: &str,
+) -> Result<StoreError, StoreError> {
+    let (reply_id, sequence): (String, Option<i64>) = tx.query_row(
+        "SELECT r.reply_event_id, e.sequence FROM group_replies r
+         LEFT JOIN board_events e ON e.event_id = r.reply_event_id
+         WHERE r.post_event_id = ?1 AND r.agent_id = ?2",
+        params![post_id, agent],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut read = json!({"thread_id": thread_id});
+    if let Some(sequence) = sequence {
+        read["after_sequence"] = json!(sequence - 1);
+        read["limit"] = json!(1);
+    }
+    Ok(StoreError::Refused(Box::new(
+        ActionableError::new(
+            "group_reply_exists",
+            format!("{agent} already replied to this post. Nothing was posted. Read the earlier reply `{reply_id}`, then post again only if you have a distinct result."),
+        )
+        .field("in_reply_to")
+        .allowed_next_actions(vec![
+            next_action("read.thread", read, "read your earlier reply first"),
+            simple_action(
+                "send_only_a_distinct_result",
+                "Post again only if you have a result the earlier reply does not contain. Never repeat the same answer in another form.",
+            ),
+        ])
+        .details(json!({"in_reply_to": post_id, "reply_event_id": reply_id})),
+    )))
 }
 
 fn group_from_row(
@@ -599,8 +654,8 @@ impl Store {
             )?;
             for member in members {
                 tx.execute(
-                    "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
-                     VALUES (?1, ?2, 'agent')",
+                    "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind, read_through)
+                     VALUES (?1, ?2, 'agent', 0)",
                     params![thread_id, member],
                 )?;
             }
@@ -768,8 +823,9 @@ impl Store {
     pub fn add_group_member(&self, thread_id: &str, agent_id: &str) -> Result<(), StoreError> {
         self.with_connection(|conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind)
-                 VALUES (?1, ?2, 'agent')",
+                "INSERT OR IGNORE INTO board_participants (thread_id, actor_id, actor_kind, read_through)
+                 VALUES (?1, ?2, 'agent',
+                         (SELECT COALESCE(MAX(sequence), 0) FROM board_events WHERE thread_id = ?1))",
                 params![thread_id, agent_id],
             )?;
             Ok(())
@@ -1128,8 +1184,12 @@ impl Store {
             )
             && event.payload.get("choices").is_none();
         let stamp = ts(created_at)?;
-        group_store_result(self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        group_store_result(self.with_connection_store(|conn| {
+            // Reserve the writer before taking a WAL snapshot that cannot be upgraded.
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let scope: Option<String> = tx
                 .query_row(
                     "SELECT scope FROM board_threads WHERE id = ?1",
@@ -1140,7 +1200,8 @@ impl Store {
             if scope.as_deref() != Some("group") {
                 return Err(invalid_input(format!(
                     "`{thread_id}` is not a group thread"
-                )));
+                ))
+                .into());
             }
             refuse_if_archived(&tx, thread_id)?;
             let member: Option<i64> = tx
@@ -1155,7 +1216,8 @@ impl Store {
                 return Err(invalid_input(format!(
                     "{}:{} is not a member of this group",
                     actor.0, actor.1
-                )));
+                ))
+                .into());
             }
             if let Some(existing) = tx.query_row(
                 &format!("SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_events e WHERE e.thread_id=?1 AND e.actor_id=?2 AND e.idempotency_key=?3"),
@@ -1172,13 +1234,8 @@ impl Store {
                         |row| row.get(0),
                     )
                     .optional()?;
-                match kind.as_deref() {
-                    Some("group_message") => {}
-                    _ => {
-                        return Err(invalid_input(format!(
-                            "`{post_id}` is not a post in this group"
-                        )));
-                    }
+                if kind.as_deref() != Some("group_message") {
+                    return Err(reply_target_invalid(post_id));
                 }
                 if final_reply {
                     let claimed = tx.execute(
@@ -1188,10 +1245,7 @@ impl Store {
                         params![post_id, actor.1, event_id, created_at],
                     )?;
                     if claimed == 0 {
-                        return Err(invalid_input(format!(
-                            "{} already replied to this post",
-                            actor.1
-                        )));
+                        return Err(reply_exists(&tx, thread_id, actor.1, post_id)?);
                     }
                 }
             }
@@ -1354,7 +1408,9 @@ impl Store {
                     params![event_id, agent, actor_ref("group_deferred", agent), created_at, defer_at],
                 )?;
             }
-            if let (None, Some(lead)) = (poster_agent, lead.as_deref()) {
+            // The nudge goes to whoever owes the reply, not always the group lead.
+            let owes = round_lead.as_ref().map(|(agent, _)| agent.as_str());
+            if let (None, Some(lead)) = (poster_agent, owes.or(lead.as_deref())) {
                 tx.execute(
                     "INSERT OR IGNORE INTO message_deliveries
                      (event_id, recipient_kind, recipient_id, recipient, queued_at, retry_at)
@@ -2335,6 +2391,8 @@ impl Store {
         });
         if post.as_ref().is_some_and(|p| p.actor_kind == "human") {
             payload["awaits_reply"] = serde_json::json!(true);
+            payload["origin_message_id"] = serde_json::json!(round.latest_event_id);
+            payload["open_thread_eligible"] = serde_json::json!(true);
         }
         self.enqueue_desk_event(
             &super::desk_inbox::NewDeskEvent {
@@ -2411,7 +2469,8 @@ impl Store {
         })
     }
 
-    /// An unrelated message, status, reaction or clarification cannot discharge an ask.
+    /// Only an exact answer discharges an ask. Whether to wake someone about it
+    /// is [`Self::group_post_engaged`].
     pub fn group_post_answered(&self, event: &CoordinationEvent) -> Result<bool, StoreError> {
         self.group_has_replies(&event.event_id)
     }
@@ -2903,7 +2962,37 @@ mod tests {
             "k3",
             T1,
         );
-        assert!(second.is_err(), "one reply per agent per post");
+        let Err(StoreError::Refused(refusal)) = second else {
+            panic!("one reply per agent per post: {second:?}");
+        };
+        assert_eq!(refusal.code, "group_reply_exists");
+        assert_eq!(
+            refusal.details.as_ref().unwrap()["reply_event_id"],
+            reply.event_id
+        );
+        let posts = || {
+            db.with_connection(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM board_events WHERE thread_id=?1 AND actor_id='a'",
+                    params![id],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(posts(), 1, "the refused answer is not posted");
+        db.unsend_message(&reply.event_id, Some(&id), ("agent", "a"), T1)
+            .unwrap();
+        db.post_group_message(
+            &id,
+            ("agent", "a"),
+            "corrected",
+            &[],
+            Some(&post.event_id),
+            "k5",
+            T1,
+        )
+        .unwrap();
         // A different agent may still reply to the same post.
         db.post_group_message(
             &id,
@@ -2920,10 +3009,30 @@ mod tests {
     #[test]
     fn replies_must_name_a_post_in_the_same_group() {
         let (db, id) = three_agent_group();
-        let err = db
-            .post_group_message(&id, ("agent", "a"), "hi", &[], Some("nope"), "k1", T0)
-            .unwrap_err();
-        assert!(matches!(err, StoreError::InvalidInput(_)), "{err}");
+        let other = db
+            .create_group("Other", ("human", "human"), &["b".into()], None, T0)
+            .unwrap();
+        let elsewhere = db
+            .post_group_message(&other.id, ("human", "human"), "secret", &[], None, "o1", T0)
+            .unwrap()
+            .event_id;
+        let refusal = |target: &str| {
+            let err = db
+                .post_group_message(&id, ("agent", "a"), "hi", &[], Some(target), "k1", T0)
+                .unwrap_err();
+            let StoreError::Refused(refusal) = err else {
+                panic!("{err}");
+            };
+            assert_eq!(refusal.code, "group_reply_target_invalid");
+            serde_json::to_string(&refusal)
+                .unwrap()
+                .replace(target, "ID")
+        };
+        assert_eq!(
+            refusal("nope"),
+            refusal(&elsewhere),
+            "a post in another group looks the same as a missing one"
+        );
         let err = db
             .post_group_message(&id, ("agent", "ghost"), "hi", &[], None, "k2", T0)
             .unwrap_err();
@@ -3531,6 +3640,13 @@ mod round_tests {
         assert_eq!(b[0].kind, "group");
         assert!(b[0].wake && b[0].is_mention);
         assert_eq!(b[0].payload["awaits_reply"], true);
+        assert_eq!(
+            db.settling_reply_target("b", &[b[0].id.clone()], &g)
+                .unwrap()
+                .as_deref(),
+            Some(post.event_id.as_str()),
+            "the assignee's answer lands on the user's message"
+        );
         assert!(
             b[0].summary.contains("assigned to you by a: client UI"),
             "{}",

@@ -1,19 +1,26 @@
 //! Heartbeat stall check: flags in-progress work that has gone quiet, whatever
 //! its session is doing.
 
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 
 use crate::coordination::{
     TaskStatus, progress_stamp, stall_marker_for_current_spell, stalled_minutes,
 };
 use crate::store::Store;
+use crate::watches::WatchRecord;
 
 /// What the session behind a task is doing: its status and, if paused, the question.
+#[derive(Default)]
 pub(super) struct SessionProbe {
     pub status: String,
     pub why: Option<crate::harness::StatusWhy>,
     pub question: Option<String>,
     pub last_said: Option<String>,
+    pub workspace: String,
+    pub watches: Vec<WatchRecord>,
+    pub lane_ids: Vec<String>,
 }
 
 pub(super) fn probe_session(session_id: &str) -> Option<SessionProbe> {
@@ -38,12 +45,60 @@ pub(super) fn probe_session(session_id: &str) -> Option<SessionProbe> {
         why: state.why.clone(),
         question,
         last_said,
+        workspace: state.workspace.clone(),
+        watches: state.watches.clone(),
+        lane_ids: state.lanes.iter().map(|lane| lane.id.clone()).collect(),
     })
 }
 
 fn active_declared_wait(why: &Option<crate::harness::StatusWhy>, now: DateTime<Utc>) -> bool {
-    matches!(why, Some(crate::harness::StatusWhy::WaitingOn { until, .. }) if
-        until.as_deref().and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok()).is_none_or(|at| at.with_timezone(&Utc) > now))
+    matches!(why, Some(crate::harness::StatusWhy::WaitingOn { on, until }) if
+        on.as_deref().is_some_and(|subject| !subject.trim().is_empty())
+            && until
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .is_some_and(|at| at.with_timezone(&Utc) > now))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn active_process_watch(session_id: &str, session: &SessionProbe) -> bool {
+    if session.status != "idle" || session.watches.is_empty() || session.workspace.is_empty() {
+        return false;
+    }
+    let workspace = Path::new(&session.workspace);
+    let processes = crate::bg::list(workspace);
+    session.watches.iter().any(|watch| {
+        let watched = Path::new(&watch.path);
+        processes.iter().any(|process| {
+            process.running
+                && process.session.as_deref().is_some_and(|owner| {
+                    owner == session_id || session.lane_ids.iter().any(|lane| lane == owner)
+                })
+                && (same_path(watched, Path::new(&process.log))
+                    || same_path(watched, &crate::bg::log_path(workspace, &process.id))
+                    || same_path(watched, &crate::bg::err_path(workspace, &process.id)))
+        })
+    })
+}
+
+fn active_scheduled_watch_wait(
+    store: &Store,
+    session_id: &str,
+    session: &SessionProbe,
+    now: DateTime<Utc>,
+) -> bool {
+    if session.status != "idle" || session.watches.is_empty() {
+        return false;
+    }
+    store
+        .has_unstarted_followup_after(session_id, now.timestamp())
+        .unwrap_or(false)
 }
 
 fn last_assistant_text(session_id: &str) -> Option<String> {
@@ -85,9 +140,13 @@ pub(super) fn open_thread_sweep_broadcast(
         }
         Err(error) => eprintln!("[open_threads] reconcile failed: {error}"),
     }
-    match store.check_linked_open_thread_deadlines(&stamp, 100) {
-        Ok(items) => items.iter().for_each(|item| item.emit_update()),
-        Err(error) => eprintln!("[open_threads] linked deadline check failed: {error}"),
+    let (quiet, on_call) = crate::mission_autonomy::quiet_and_call_at_in(store, now);
+    let hold = quiet && !on_call;
+    if !hold {
+        match store.check_linked_open_thread_deadlines(&stamp, 100) {
+            Ok(items) => items.iter().for_each(|item| item.emit_update()),
+            Err(error) => eprintln!("[open_threads] linked deadline check failed: {error}"),
+        }
     }
     let due = match store.due_open_threads(&stamp, 100) {
         Ok(due) => due,
@@ -96,6 +155,9 @@ pub(super) fn open_thread_sweep_broadcast(
             return Vec::new();
         }
     };
+    // One wake an hour at most: everything a desk has due goes out together.
+    let hour_ago = (now - chrono::Duration::minutes(60)).to_rfc3339();
+    let mut waiting = std::collections::HashMap::new();
     for mut item in due {
         if item.phase == "checking" {
             match store.expire_open_thread_check(
@@ -109,9 +171,29 @@ pub(super) fn open_thread_sweep_broadcast(
             }
             continue;
         }
+        if !item.action_requested
+            && (hold
+                || *waiting.entry(item.owner.clone()).or_insert_with(|| {
+                    store
+                        .follow_up_checked_since(&item.owner, &hour_ago)
+                        .unwrap_or(false)
+                }))
+        {
+            continue;
+        }
         let event_id = format!("loose:{}:{}:{}", item.id, item.cycle, item.checks + 1);
+        let evidence = store
+            .owner_check_evidence(
+                &item.owner,
+                item.thread_id.as_deref(),
+                item.origin_message.as_deref(),
+            )
+            .ok()
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(" So far: {e}."))
+            .unwrap_or_default();
         let summary = format!(
-            "Open Thread {} needs an owner check: {}. Decide whether it is done, needs a task, or should be checked later. Use loose.update with the current version.",
+            "Follow-up {} is due a private check: {}.{evidence} Decide if it is done, needs a task or a later date, and record that with loose.update and the current version. Post only a result, a failure or a decision for the user.",
             item.id, item.title
         );
         let event = crate::coordination::desk_inbox::NewDeskEvent {
@@ -147,7 +229,6 @@ pub(super) fn open_thread_sweep_broadcast(
     }
 
     let autonomy = crate::mission_autonomy::load_from(store);
-    let (_, on_call) = crate::mission_autonomy::quiet_and_call_at_in(store, now);
     let mut recovery = store.attention_posts_pending_notify().unwrap_or_default();
     let mut fresh = Vec::new();
     match store.dispatch_open_thread_attention(now, &autonomy.settings, on_call) {
@@ -228,10 +309,11 @@ pub(super) fn sweep(
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| task.session_id.clone());
         let session = probe(&watched);
-        if session
-            .as_ref()
-            .is_some_and(|s| active_declared_wait(&s.why, now))
-        {
+        if session.as_ref().is_some_and(|s| {
+            active_declared_wait(&s.why, now)
+                || active_process_watch(&watched, s)
+                || active_scheduled_watch_wait(store, &watched, s, now)
+        }) {
             continue;
         }
         let question = session.as_ref().and_then(|s| s.question.clone());
@@ -715,6 +797,95 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_checks_share_one_wake_an_hour_and_wait_out_quiet_hours() {
+        let store = Store::open_in_memory().unwrap();
+        crate::mission_autonomy::save_to(
+            &store,
+            &crate::mission_autonomy::AutonomyState {
+                settings: crate::mission_autonomy::AutonomySettings {
+                    quiet_start: Some("22:00".into()),
+                    quiet_end: Some("08:00".into()),
+                    utc_offset_minutes: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (n, due) in ["02:00", "03:00", "08:20"].iter().enumerate() {
+            store
+                .track_open_thread_with_check(
+                    "snippet",
+                    &format!("chore {n}"),
+                    None,
+                    None,
+                    None,
+                    "2026-12-15T00:00:00Z",
+                    &format!("k{n}"),
+                    Some(&format!("2026-12-16T{due}:00Z")),
+                )
+                .unwrap();
+        }
+        let checks = |at: &str| {
+            open_thread_sweep(&store, at.parse().unwrap());
+            store
+                .list_open_desk_events("snippet", 10)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "loose_end")
+                .count()
+        };
+        assert_eq!(checks("2026-12-16T04:00:00Z"), 0);
+        assert_eq!(checks("2026-12-16T08:01:00Z"), 2);
+        let batches = store.due_desk_batches("2026-12-16T08:01:00Z").unwrap();
+        assert_eq!((batches.len(), batches[0].events.len()), (1, 2));
+        assert_eq!(checks("2026-12-16T08:30:00Z"), 2);
+        assert_eq!(checks("2026-12-16T09:02:00Z"), 3);
+    }
+
+    #[test]
+    fn follow_ups_on_one_task_share_its_deadline_check() {
+        let store = Store::open_in_memory().unwrap();
+        let start = "2026-12-15T00:00:00Z";
+        store
+            .create_task(&Task::dispatched_to(
+                "shared".into(),
+                "sess".into(),
+                "shared".into(),
+                "brief".into(),
+                vec![],
+                crate::coordination::HandoffMode::Resume,
+                "agent",
+                "snippet",
+                start.into(),
+            ))
+            .unwrap();
+        let ids: Vec<String> = ["one", "two"]
+            .iter()
+            .map(|t| {
+                store
+                    .track_open_thread("snippet", t, None, None, None, start, t)
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE open_threads SET state='tasked',phase='off',task_id='shared',deadline_at='2026-12-15T12:00:00Z'",
+                    [],
+                )
+            })
+            .unwrap();
+        for at in ["2026-12-16T09:00:00Z", "2026-12-16T11:00:00Z"] {
+            open_thread_sweep(&store, at.parse().unwrap());
+        }
+        let wakes = store.list_open_desk_events("snippet", 10).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(ids.iter().all(|id| wakes[0].summary.contains(id)));
+    }
+
+    #[test]
     fn open_thread_sweep_retries_are_bounded_and_only_legacy_checks_queue_attention() {
         let store = Store::open_in_memory().unwrap();
         let item = store
@@ -740,7 +911,7 @@ mod tests {
                 Some("2026-12-15T12:00:00Z"),
             )
             .unwrap();
-        let mut now = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+        let mut now = DateTime::parse_from_rfc3339("2026-12-16T09:00:00Z")
             .unwrap()
             .to_utc();
         for ordinal in 1..=3 {
@@ -926,6 +1097,7 @@ mod tests {
             why: None,
             question: None,
             last_said: None,
+            ..Default::default()
         })
     }
 
@@ -935,6 +1107,7 @@ mod tests {
             why: None,
             question: None,
             last_said: None,
+            ..Default::default()
         })
     }
 
@@ -949,6 +1122,7 @@ mod tests {
                 why: None,
                 question: None,
                 last_said: Some("please log in".into()),
+                ..Default::default()
             })
         };
         assert_eq!(sweep(&store, Utc::now(), said), vec!["parked".to_string()]);
@@ -1012,6 +1186,7 @@ mod tests {
                 why: None,
                 question: Some("- which db?".into()),
                 last_said: None,
+                ..Default::default()
             })
         };
         assert_eq!(sweep(&store, Utc::now(), waiting), vec!["ask".to_string()]);
@@ -1474,6 +1649,248 @@ mod tests {
         assert!(seat_sweep(&store, Utc::now()).is_empty());
     }
 
+    fn recorded_process(
+        workspace: &Path,
+        id: &str,
+        owner: Option<&str>,
+        pid: u32,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(crate::bg::bg_dir(workspace)).unwrap();
+        let log = crate::bg::log_path(workspace, id);
+        std::fs::File::create(&log).unwrap();
+        crate::bg::record(workspace, id, "build", None, pid, owner).unwrap();
+        log
+    }
+
+    fn file_watch(path: &Path) -> WatchRecord {
+        WatchRecord {
+            id: "watch-1".into(),
+            label: "build".into(),
+            path: path.display().to_string(),
+            filter: None,
+            offset: 0,
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    fn probe_watching(workspace: &Path, path: &Path) -> impl Fn(&str) -> Option<SessionProbe> {
+        let workspace = workspace.display().to_string();
+        let watch = file_watch(path);
+        move |_| {
+            Some(SessionProbe {
+                status: "idle".into(),
+                workspace: workspace.clone(),
+                watches: vec![watch.clone()],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn declared_waits_count_only_with_a_live_deadline() {
+        let store = Store::open_in_memory().unwrap();
+        for id in ["future", "expired", "missing", "invalid", "empty"] {
+            running_task(&store, id, 25, None);
+        }
+        let now = Utc::now();
+        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
+        let past = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let probe = move |session: &str| {
+            let waiting = |until: Option<String>| {
+                Some(crate::harness::StatusWhy::WaitingOn {
+                    on: Some("CI".into()),
+                    until,
+                })
+            };
+            let why = match session {
+                "s-future" => waiting(Some(future.clone())),
+                "s-expired" => waiting(Some(past.clone())),
+                "s-missing" => waiting(None),
+                "s-invalid" => waiting(Some("soon".into())),
+                "s-empty" => Some(crate::harness::StatusWhy::WaitingOn {
+                    on: Some(" ".into()),
+                    until: Some(future.clone()),
+                }),
+                _ => None,
+            };
+            Some(SessionProbe {
+                status: "idle".into(),
+                why,
+                ..Default::default()
+            })
+        };
+        let mut flagged = sweep(&store, now, probe);
+        flagged.sort();
+        assert_eq!(flagged, vec!["empty", "expired", "invalid", "missing"]);
+        assert!(
+            store
+                .get_task("future")
+                .unwrap()
+                .unwrap()
+                .notifications
+                .iter()
+                .all(|n| n.kind != "stalled")
+        );
+    }
+
+    #[test]
+    fn a_watch_on_a_live_owned_process_counts_as_aliveness() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        running_task(&store, "watch", 25, None);
+        let log = recorded_process(
+            dir.path(),
+            "build001",
+            Some("s-watch"),
+            std::process::id(),
+        );
+        assert!(
+            sweep(&store, Utc::now(), probe_watching(dir.path(), &log)).is_empty(),
+            "a live owned process behind the watch is aliveness"
+        );
+        let err = crate::bg::err_path(dir.path(), "build001");
+        std::fs::File::create(&err).unwrap();
+        assert!(sweep(&store, Utc::now(), probe_watching(dir.path(), &err)).is_empty());
+    }
+
+    #[test]
+    fn a_lane_process_counts_as_owned_by_its_parent_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        running_task(&store, "lane-watch", 25, None);
+        let log = recorded_process(
+            dir.path(),
+            "lane0001",
+            Some("lane-1"),
+            std::process::id(),
+        );
+        let workspace = dir.path().display().to_string();
+        let watch = file_watch(&log);
+        let probe = move |_session: &str| {
+            Some(SessionProbe {
+                status: "idle".into(),
+                workspace: workspace.clone(),
+                watches: vec![watch.clone()],
+                lane_ids: vec!["lane-1".into()],
+                ..Default::default()
+            })
+        };
+        assert!(sweep(&store, Utc::now(), probe).is_empty());
+    }
+
+    #[test]
+    fn a_future_scheduled_wake_bounds_only_a_file_watch_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        for id in [
+            "bounded-wake",
+            "expired-wake",
+            "wake-only",
+            "watch-only",
+            "attempted-wake",
+        ] {
+            running_task(&store, id, 25, None);
+        }
+        let now = Utc::now();
+        let created = now.to_rfc3339();
+        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
+        let past = (now - chrono::Duration::hours(1)).to_rfc3339();
+        for (session, due) in [
+            ("s-bounded-wake", future.clone()),
+            ("s-expired-wake", past),
+            ("s-wake-only", future.clone()),
+            ("s-attempted-wake", future),
+        ] {
+            store
+                .schedule_followup(session, None, &due, "check the external result", &created)
+                .unwrap();
+        }
+        store
+            .with_connection(|conn| {
+                Ok(conn.execute(
+                    "UPDATE wakes SET last_error = 'awaiting session receipt' WHERE session_id = 's-attempted-wake'",
+                    [],
+                )?)
+            })
+            .unwrap();
+        let watched_file = dir.path().join("external.log");
+        std::fs::write(&watched_file, "waiting\n").unwrap();
+        let workspace = dir.path().display().to_string();
+        let probe = move |session: &str| {
+            let watches = if session == "s-wake-only" {
+                Vec::new()
+            } else {
+                vec![file_watch(&watched_file)]
+            };
+            Some(SessionProbe {
+                status: "idle".into(),
+                workspace: workspace.clone(),
+                watches,
+                ..Default::default()
+            })
+        };
+        let mut flagged = sweep(&store, now, probe);
+        flagged.sort();
+        assert_eq!(
+            flagged,
+            vec!["attempted-wake", "expired-wake", "wake-only", "watch-only"]
+        );
+        assert!(
+            store
+                .get_task("bounded-wake")
+                .unwrap()
+                .unwrap()
+                .notifications
+                .iter()
+                .all(|n| n.kind != "stalled")
+        );
+    }
+
+    #[test]
+    fn watches_end_when_their_process_is_exited_or_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        for id in ["exited", "foreign", "unowned", "plain"] {
+            running_task(&store, id, 25, None);
+        }
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let exited_pid = child.id();
+        child.wait().unwrap();
+        let exited = recorded_process(dir.path(), "exit0001", Some("s-exited"), exited_pid);
+        let foreign = recorded_process(
+            dir.path(),
+            "foreign1",
+            Some("another-session"),
+            std::process::id(),
+        );
+        let unowned = recorded_process(dir.path(), "unown001", None, std::process::id());
+        let plain = dir.path().join("external.log");
+        std::fs::write(&plain, "waiting\n").unwrap();
+        let workspace = dir.path().display().to_string();
+        let probe = move |session: &str| {
+            let path = match session {
+                "s-exited" => &exited,
+                "s-foreign" => &foreign,
+                "s-unowned" => &unowned,
+                "s-plain" => &plain,
+                _ => &exited,
+            };
+            Some(SessionProbe {
+                status: "idle".into(),
+                workspace: workspace.clone(),
+                watches: vec![file_watch(path)],
+                ..Default::default()
+            })
+        };
+        let mut flagged = sweep(&store, Utc::now(), probe);
+        flagged.sort();
+        assert_eq!(flagged, vec!["exited", "foreign", "plain", "unowned"]);
+    }
+
     #[test]
     fn declared_wait_is_active_only_until_deadline() {
         let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -1491,6 +1908,20 @@ mod tests {
         assert!(!active_declared_wait(&past, now));
         assert!(!active_declared_wait(
             &Some(crate::harness::StatusWhy::TurnEnd),
+            now
+        ));
+        assert!(!active_declared_wait(
+            &Some(crate::harness::StatusWhy::WaitingOn {
+                on: Some("review".into()),
+                until: None,
+            }),
+            now
+        ));
+        assert!(!active_declared_wait(
+            &Some(crate::harness::StatusWhy::WaitingOn {
+                on: Some("review".into()),
+                until: Some("soon".into()),
+            }),
             now
         ));
     }

@@ -1,7 +1,7 @@
 //! Settled sessions: parked conversations that routing skips and that are deleted later.
 //!
 //! A session idle for `COLD_AFTER_SECS` is assumed to have lost its provider prompt cache.
-//! One idle for `AUTO_SETTLE_AFTER_SECS` is settled once its memory is saved, and deleted
+//! One idle for `AUTO_SETTLE_AFTER_SECS` is settled once its memory is saved (or its folder is gone), and deleted
 //! `DELETE_AFTER_SECS` after it was settled. Any message sent into it wakes it.
 
 use crate::store::Store;
@@ -332,6 +332,7 @@ mod tests {
             result_summary: None,
             pending_handoff: None,
             managed_by: "human".into(),
+            taken_over: false,
         }
     }
 

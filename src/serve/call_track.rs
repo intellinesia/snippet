@@ -1063,6 +1063,8 @@ async fn deliver_ended(
     ended_at: i64,
     lines: &[Heard],
 ) {
+    // An unsummarised row is the queue: `recover` picks it up after a restart.
+    let _pass = d.next_queue_pass().await;
     let saved = crate::recordings::write(
         &crate::recordings::dir(),
         id,
@@ -1080,7 +1082,9 @@ async fn deliver_ended(
         }
     };
     let msg = ended_message(id, device, started_at, ended_at, lines, path.as_deref());
-    super::autonomy::deliver_to_lead(d, msg).await;
+    if super::autonomy::deliver_to_lead(d, msg).await.is_err() {
+        return;
+    }
     set_row_state(d, id, "summarised");
     crate::session::emit_device_event(state_event(id, "summarised"));
 }

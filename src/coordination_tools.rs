@@ -7,7 +7,130 @@ use crate::coordination::{
     NotificationMarker, Store, StoreError, TaskStatus, types::CoordinationEvent,
 };
 use crate::llm::NativeToolDefinition;
-use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::tools::{ActionableError, Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadDetail {
+    Compact,
+    All,
+}
+
+impl ReadDetail {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "summary",
+            Self::All => "all",
+        }
+    }
+}
+
+fn read_detail(
+    raw: Option<&str>,
+    retry_tool: &str,
+    retry_args: Value,
+) -> Result<ReadDetail, ToolError> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("compact" | "summary") => Ok(ReadDetail::Compact),
+        Some("all" | "full" | "detail") => Ok(ReadDetail::All),
+        Some(other) => Err(crate::actionable::invalid_input(
+            "coordination_invalid_detail",
+            format!(
+                "unknown detail `{other}`; use summary, or all for the compatibility projection"
+            ),
+            "detail",
+            vec![crate::actionable::next_action(
+                retry_tool,
+                retry_args,
+                "detail=all preserves the legacy full rows",
+            )],
+        )),
+    }
+}
+
+fn clip_chars(text: &str, limit: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let clipped: String = chars.by_ref().take(limit).collect();
+    (clipped, chars.next().is_some())
+}
+
+const COMPACT_READ_BYTES: usize = 7_500;
+
+fn take_within_budget(rows: &[Value], byte_budget: usize) -> (Vec<Value>, usize) {
+    // Conservative allowance for the page envelope, cursor and metadata. The
+    // first row is always kept so a caller can make progress even with a tight
+    // explicit budget; compact projections are expected to fit comfortably.
+    let mut used = 256usize;
+    let mut out = Vec::new();
+    for row in rows {
+        let cost = serde_json::to_vec(row).map(|v| v.len() + 1).unwrap_or(1024);
+        if !out.is_empty() && used.saturating_add(cost) > byte_budget {
+            break;
+        }
+        used = used.saturating_add(cost);
+        out.push(row.clone());
+    }
+    let consumed = out.len();
+    (out, consumed)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let value = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((value(pair[0])? << 4) | value(pair[1])?);
+    }
+    Some(out)
+}
+
+fn encode_keyset_cursor(parts: &[&str]) -> String {
+    hex_encode(serde_json::to_string(&parts).unwrap_or_default().as_bytes())
+}
+
+fn decode_keyset_cursor(raw: &str, len: usize) -> Result<Vec<String>, ToolError> {
+    let invalid = || {
+        crate::actionable::invalid_input(
+            "coordination_invalid_cursor",
+            "invalid cursor; omit it for the first page or pass the exact next_cursor returned by the previous page",
+            "cursor",
+            vec![crate::actionable::simple_action(
+                "restart_without_cursor",
+                "start again without cursor when the saved cursor is not trusted",
+            )],
+        )
+    };
+    let Some(bytes) = hex_decode(raw) else {
+        return Err(invalid());
+    };
+    let parts: Vec<String> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if parts.len() != len {
+        return Err(invalid());
+    }
+    Ok(parts)
+}
+
+fn actionable_result(error: ActionableError) -> ToolResult {
+    ToolResult::actionable_error(error)
+}
 
 #[derive(Deserialize)]
 struct OpenThreadTrackArgs {
@@ -79,7 +202,11 @@ impl Tool for OpenThreadTrack {
                     "settled": true,
                     "outcomes": outcomes,
                 }))),
-                Err(e) => Ok(ToolResult::error(e.to_string())),
+                Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                    error,
+                    "loose.track review acceptance",
+                    Some(json!({"review_id": review_id, "ids": a.ids})),
+                ))),
             };
         }
         if !a.ids.is_empty() {
@@ -144,7 +271,11 @@ impl Tool for OpenThreadTrack {
                 item.emit_update();
                 Ok(ToolResult::success(json!(item)))
             }
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+            Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                error,
+                "loose.track",
+                Some(json!({"title": title, "request_key": key})),
+            ))),
         }
     }
 }
@@ -158,28 +289,83 @@ struct OpenThreadListArgs {
     cursor: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    byte_budget: Option<usize>,
 }
+
+fn open_thread_summary(item: &crate::coordination::loose_ends::OpenThread, now: &str) -> Value {
+    let (title, title_clipped) = clip_chars(&item.title, 96);
+    let due = chrono::DateTime::parse_from_rfc3339(&item.next_check_at)
+        .ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(now).ok())
+        .is_some_and(|(at, now)| at <= now);
+    let mut row = json!({
+        "id": item.id,
+        "title": title,
+        "state": item.state,
+        "phase": item.phase,
+        "next_check_at": item.next_check_at,
+        "due": due,
+        "version": item.version,
+        "cycle": item.cycle,
+        "action_requested": item.action_requested,
+        "allowed_actions": crate::coordination::loose_ends::allowed_open_thread_actions(item),
+    });
+    if let Some(object) = row.as_object_mut() {
+        for (key, value) in [
+            ("thread_id", item.thread_id.as_deref()),
+            ("deadline_at", item.deadline_at.as_deref()),
+            ("not_before", item.not_before.as_deref()),
+            ("task_id", item.task_id.as_deref()),
+            ("check_event", item.check_inbox_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                object.insert(key.into(), json!(value));
+            }
+        }
+        if title_clipped {
+            object.insert("title_clipped".into(), json!(true));
+        }
+        if item.require_artifact_delivery {
+            object.insert("require_artifact_delivery".into(), json!(true));
+        }
+    }
+    row
+}
+
 pub struct OpenThreadList;
 #[async_trait]
 impl Tool for OpenThreadList {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "loose_list".into(),
-            description: "List Open Threads owned by your desk.".into(),
+            description: "List your Open Threads. Default is bounded actionable rows; detail=all returns legacy rows. next_cursor is keyset.".into(),
             input_schema: schema(
-                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100}}),
+                json!({"state":{"type":"string"},"thread_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","maximum":100},"detail":{"type":"string","enum":["summary","compact","full","all"],"description":"summary default; all preserves legacy rows"},"byte_budget":{"type":"integer","minimum":512,"maximum":65536}}),
                 &[],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let a: OpenThreadListArgs = serde_json::from_value(args)?;
+        let detail = read_detail(a.detail.as_deref(), "loose.list", json!({"detail":"all"}))?;
         let Some(owner) = ctx.agent_id() else {
-            return Ok(ToolResult::error(
-                "Open Threads require an owning agent desk",
+            return Ok(actionable_result(
+                ActionableError::new(
+                    "coordination_desk_required",
+                    "Open Threads require an owning agent desk",
+                )
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::simple_action(
+                    "call_from_owning_desk",
+                    "loose.list is scoped to the owning desk",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id()),
             ));
         };
-        match ctx.store().and_then(|s| {
+        let result = ctx.store().and_then(|s| {
             s.list_open_threads_page(
                 owner,
                 a.state.as_deref(),
@@ -187,10 +373,72 @@ impl Tool for OpenThreadList {
                 a.cursor.as_deref(),
                 a.limit.unwrap_or(50),
             )
-        }) {
-            Ok(page) => Ok(ToolResult::success(json!(page))),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+        });
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                let mut error = crate::actionable::store_error(
+                    error,
+                    "loose.list",
+                    Some(json!({"owner": owner, "state": a.state, "thread_id": a.thread_id})),
+                );
+                if error.message.contains("state") {
+                    error.field = Some("state".into());
+                } else if a.cursor.is_some() {
+                    error.field = Some("cursor".into());
+                    if error.message.contains("cursor") || error.message.contains("timestamp") {
+                        error.code = "coordination_invalid_cursor".into();
+                        error.allowed_next_actions = vec![crate::actionable::simple_action(
+                            "restart_without_cursor",
+                            "start again without cursor when the saved cursor is not trusted",
+                        )];
+                    }
+                }
+                return Err(ToolError::actionable(error));
+            }
+        };
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let rows: Vec<Value> = match detail {
+            ReadDetail::Compact => page
+                .items
+                .iter()
+                .map(|item| open_thread_summary(item, &now))
+                .collect(),
+            ReadDetail::All => page
+                .items
+                .iter()
+                .map(|item| serde_json::to_value(item).unwrap_or_default())
+                .collect(),
+        };
+        let explicit_budget = a.byte_budget.map(|budget| budget.clamp(512, 65_536));
+        let budget = match (detail, explicit_budget) {
+            (_, Some(budget)) => Some(budget),
+            (ReadDetail::Compact, None) => Some(COMPACT_READ_BYTES),
+            (ReadDetail::All, None) => None,
+        };
+        let (items, consumed) = match budget {
+            Some(budget) => take_within_budget(&rows, budget),
+            None => (rows, page.items.len()),
+        };
+        let budget_truncated = consumed < page.items.len();
+        let next_cursor = if budget_truncated {
+            page.items
+                .get(consumed.saturating_sub(1))
+                .map(|item| format!("{}|{}", item.next_check_at, item.id))
+        } else {
+            page.next_cursor
+        };
+        let mut out = json!({
+            "items": items,
+            "next_cursor": next_cursor,
+            "detail": detail.as_str(),
+            "returned": consumed,
+        });
+        if let (Some(object), Some(budget)) = (out.as_object_mut(), budget) {
+            object.insert("byte_budget".into(), json!(budget));
+            object.insert("budget_truncated".into(), json!(budget_truncated));
         }
+        Ok(ToolResult::success(out))
     }
 }
 #[derive(Deserialize)]
@@ -223,6 +471,15 @@ struct OpenThreadUpdateArgs {
     artifact_session: Option<String>,
 }
 pub struct OpenThreadUpdate;
+
+const LOOSE_UPDATE_SHAPE_ERROR: &str = concat!(
+    "loose.update accepts exactly one operation per call. Working done call: ",
+    "loose.update {\"id\":\"thread-id\",\"version\":3,\"state\":\"done\",\"reason\":\"outcome evidence\"}. ",
+    "Other single operations are check_in, task_id, title/detail, owner, or select_artifact with artifact_version. ",
+    "state=done requires a non-empty reason. Check events must be settled separately with ",
+    "event.ack {\"ids\":\"check-event-id\"} or event.noop {\"ids\":\"check-event-id\"}; do not pass re= on loose tools."
+);
+
 #[async_trait]
 impl Tool for OpenThreadUpdate {
     fn definition(&self) -> NativeToolDefinition {
@@ -290,9 +547,7 @@ impl Tool for OpenThreadUpdate {
         if operations != 1
             || (a.state.is_some() && a.reason.as_deref().is_none_or(|r| r.trim().is_empty()))
         {
-            return Ok(ToolResult::error(
-                "loose.update requires exactly one operation; done requires reason, Drop is user-only",
-            ));
+            return Ok(ToolResult::error(LOOSE_UPDATE_SHAPE_ERROR));
         }
         if a.fulfills.is_some() && a.task_id.is_none() {
             return Ok(ToolResult::error("fulfills requires task_id"));
@@ -400,10 +655,26 @@ impl Tool for OpenThreadUpdate {
                 item.emit_update();
                 Ok(ToolResult::success(json!(item)))
             }
-            Ok(None) => Ok(ToolResult::error(
-                "Open Thread not found, not owned, or stale version",
+            Ok(None) => Ok(actionable_result(
+                ActionableError::new(
+                    "loose_thread_not_found_or_stale",
+                    "Open Thread not found, not owned, or stale version",
+                )
+                .field("version")
+                .retryable(false)
+                .allowed_next_actions(vec![crate::actionable::next_action(
+                    "loose.list",
+                    json!({"detail":"compact"}),
+                    "read the current row and version before retrying the mutation",
+                )])
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(json!({"id": a.id, "expected_version": a.version})),
             )),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
+            Err(error) => Ok(actionable_result(crate::actionable::store_error(
+                error,
+                "loose.update",
+                Some(json!({"id": a.id, "expected_version": a.version})),
+            ))),
         }
     }
 }
@@ -454,7 +725,7 @@ fn db(ctx: &ToolContext) -> Result<Store, ToolError> {
     let path = ctx
         .store_path()
         .unwrap_or_else(crate::store::default_db_path);
-    Store::open(path).map_err(|e| ToolError::msg(format!("open store: {e}")))
+    Store::open(path).map_err(|e| crate::actionable::store_tool_error(e, "open store", None))
 }
 
 /// The board identity of the current session. The model never supplies this: a
@@ -510,9 +781,24 @@ fn require_thread_access(
     if thread_id == crate::serve::COORDINATION_THREAD {
         return Ok(());
     }
-    let lookup = |e: StoreError| ToolError::msg(format!("look up thread: {e}"));
+    let lookup = |error: StoreError| {
+        ToolError::actionable(crate::actionable::store_error(
+            error,
+            "thread access lookup",
+            Some(json!({"thread_id": thread_id})),
+        ))
+    };
     if !db.thread_exists(thread_id).map_err(lookup)? {
-        return Err(ToolError::msg(format!("no thread `{thread_id}`")));
+        return Err(crate::actionable::invalid_input(
+            "coordination_thread_not_found",
+            format!("no thread `{thread_id}`"),
+            "thread_id",
+            vec![crate::actionable::next_action(
+                "read.chats",
+                json!({}),
+                "find a thread visible to this actor",
+            )],
+        ));
     }
     if actor_id == crate::lead::SESSION_ID
         || db
@@ -530,9 +816,21 @@ fn require_thread_access(
     if own_task {
         return Ok(());
     }
-    Err(ToolError::msg(format!(
-        "this session is not a member of `{thread_id}`"
-    )))
+    Err(ToolError::actionable(
+        ActionableError::new(
+            "coordination_thread_access_denied",
+            format!("this session is not a member of `{thread_id}`"),
+        )
+        .field("thread_id")
+        .retryable(false)
+        .allowed_next_actions(vec![crate::actionable::next_action(
+            "read.chats",
+            json!({}),
+            "use a visible thread or message the thread owner instead of retrying this id",
+        )])
+        .correlation_id(crate::actionable::new_correlation_id())
+        .details(json!({"thread_id": thread_id, "actor": format!("{actor_kind}:{actor_id}")})),
+    ))
 }
 
 /// The specialized agent holding the lease on a task this session is running.
@@ -765,7 +1063,13 @@ impl Tool for ListCoordinationAgents {
             &ctx.lead_root()
                 .unwrap_or_else(|| crate::config::snippet_home().join("lead")),
         );
-        let profiles = db(ctx)?.agent_profiles().unwrap_or_default();
+        let mut profiles = db(ctx)?.agent_profiles().unwrap_or_default();
+        if let Ok(config) =
+            crate::config::SnippetConfig::load(crate::config::default_config_path()).await
+        {
+            let known = config.profile_names();
+            profiles.retain(|_, name| known.contains(name));
+        }
         let agents: Vec<Value> = agents
             .into_iter()
             .map(|agent| {
@@ -786,6 +1090,38 @@ impl Tool for ListCoordinationAgents {
             .collect();
         Ok(ToolResult::success(json!({"agents": agents})))
     }
+}
+
+/// What an agent-managed session, or a lane of one, says to the user goes to
+/// its desk. `None` when the caller speaks to the user itself.
+pub(crate) fn tell_desk_instead(
+    db: &Store,
+    ctx: &ToolContext,
+    kind: &str,
+    body: &str,
+) -> Result<Option<ToolResult>, ToolError> {
+    let Some(session) = ctx
+        .durable_session_id()
+        .or(ctx.lane_origin().map(|(session, _)| session))
+        .filter(|id| crate::coordination::origin::managing_desk(db, id).is_some())
+    else {
+        return Ok(None);
+    };
+    let mut extra = serde_json::Map::new();
+    extra.insert("kind".into(), json!(kind));
+    extra.insert("for_user".into(), json!(true));
+    crate::coordination::origin::tell_managing_desk(
+        db,
+        session,
+        &Uuid::new_v4().to_string(),
+        body,
+        extra,
+    )
+    .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
+    Ok(Some(ToolResult::success(json!({
+        "to": "desk",
+        "note": "your desk decides what reaches the user",
+    }))))
 }
 
 pub(crate) fn identity_summary(identity: &str) -> String {
@@ -885,9 +1221,50 @@ struct ReadThreadArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// One board message, flattened for the model: who said what, when.
+fn flatten_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value {
+    let out = flatten_event(event);
+    if detail != ReadDetail::Compact {
+        return out;
+    }
+    let mut out = out;
+    if let Some(body) = out.get("body").and_then(Value::as_str).map(str::to_string) {
+        let (body, clipped) = clip_chars(&body, 800);
+        if let Some(object) = out.as_object_mut() {
+            object.insert("body".into(), json!(body));
+            if clipped {
+                object.insert("body_clipped".into(), json!(true));
+            }
+        }
+    }
+    out
+}
+
+fn raw_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value {
+    let mut out = json!(event);
+    if detail != ReadDetail::Compact {
+        return out;
+    }
+    if let Some(body) = out
+        .pointer("/payload/body")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let (body, clipped) = clip_chars(&body, 800);
+        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.insert("body".into(), json!(body));
+            if clipped {
+                payload.insert("body_clipped".into(), json!(true));
+            }
+        }
+    }
+    out
+}
+
 fn flatten_event(event: &CoordinationEvent) -> Value {
     let mut out = json!({
         "event_id": event.event_id,
@@ -923,7 +1300,8 @@ impl Tool for ReadCoordinationThread {
                 json!({
                     "thread_id":{"type":"string","description":"defaults to the shared room"},
                     "after_sequence":{"type":"integer","minimum":0,"description":"omit for the most recent messages"},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
+                    "limit":{"type":"integer","minimum":1,"maximum":100},
+                    "detail":{"type":"string","enum":["summary","compact","full","all"],"description":"summary clips bodies; all preserves legacy messages"}
                 }),
                 &[],
             ),
@@ -938,16 +1316,44 @@ impl Tool for ReadCoordinationThread {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| crate::serve::COORDINATION_THREAD.to_string());
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.room",
+            json!({"thread_id": thread_id, "detail":"all"}),
+        )?;
         let db = db(ctx)?;
         let (actor_kind, actor_id) = actor(ctx)?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
-        Ok(ToolResult::success(thread_page(
-            &db,
-            &thread_id,
-            args.after_sequence,
-            limit,
-            false,
-        )?))
+        let page = thread_page(&db, &thread_id, args.after_sequence, limit, false, detail)?;
+        note_opened_page(ctx, &db, &thread_id, &page);
+        Ok(ToolResult::success(page))
+    }
+}
+
+fn note_opened_page(ctx: &ToolContext, db: &Store, thread_id: &str, page: &Value) {
+    let posts = page["messages"].as_array().map_or(&[][..], Vec::as_slice);
+    note_opened(ctx, db, thread_id, page, posts);
+}
+
+/// Only the agent's own desk opens a channel; a failure never fails the read.
+fn note_opened(ctx: &ToolContext, db: &Store, thread_id: &str, page: &Value, posts: &[Value]) {
+    let (Ok(agent), Some(first), Some(last)) = (
+        question_owner(ctx),
+        page["oldest_sequence"].as_u64(),
+        page["newest_sequence"].as_u64(),
+    ) else {
+        return;
+    };
+    if first == 0 {
+        return;
+    }
+    let clipped = posts
+        .iter()
+        .filter(|p| p["body_clipped"] == true || p["payload"]["body_clipped"] == true)
+        .filter_map(|p| p["sequence"].as_u64())
+        .collect();
+    if let Err(error) = db.note_group_opened(&agent, thread_id, first, last, &clipped) {
+        eprintln!("[unread] opened_through for {agent}: {error}");
     }
 }
 
@@ -961,18 +1367,31 @@ fn thread_page(
     after_sequence: Option<u64>,
     limit: u32,
     hide_auto: bool,
+    detail: ReadDetail,
 ) -> Result<Value, ToolError> {
     // No cursor → the most recent messages. Cursor → the next page forward.
     // `after_sequence: 0` deliberately means "from the beginning".
     let (events, page_forward) = match after_sequence {
         Some(after) => (
             db.events_for_thread(thread_id, after, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                })?,
             true,
         ),
         None => (
             db.recent_events_for_thread(thread_id, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "thread read",
+                        Some(json!({"thread_id": thread_id})),
+                    ))
+                })?,
             false,
         ),
     };
@@ -986,7 +1405,7 @@ fn thread_page(
         .iter()
         .filter(|event| !hide_auto || event.payload.get("auto").is_none())
         .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
-        .map(flatten_event)
+        .map(|event| flatten_event_detail(event, detail))
         .collect();
     Ok(json!({
         "thread_id": thread_id,
@@ -995,6 +1414,7 @@ fn thread_page(
         "newest_sequence": newest,
         "may_have_more": full_page,
         "direction": if page_forward { "forward" } else { "recent" },
+        "detail": detail.as_str(),
     }))
 }
 
@@ -1186,24 +1606,10 @@ impl Tool for SendAgentMessage {
         // which is exactly what the guidance in the description failed to prevent.
         if requested_kind == "human"
             && reaction.is_none()
-            && let Some(session) = ctx.durable_session_id()
-            && crate::coordination::origin::managing_desk(&db, session).is_some()
+            && let Some(told) =
+                tell_desk_instead(&db, ctx, args.kind.as_deref().unwrap_or("note"), &body)?
         {
-            let mut extra = serde_json::Map::new();
-            extra.insert("kind".into(), json!(args.kind.as_deref().unwrap_or("note")));
-            extra.insert("for_user".into(), json!(true));
-            crate::coordination::origin::tell_managing_desk(
-                &db,
-                session,
-                &Uuid::new_v4().to_string(),
-                &body,
-                extra,
-            )
-            .ok_or_else(|| ToolError::msg("could not reach your desk"))?;
-            return Ok(ToolResult::success(json!({
-                "to": "desk",
-                "note": "your desk decides what reaches the user",
-            })));
+            return Ok(told);
         }
         let (sender_kind, sender_id) = actor(ctx)?;
         let quoted = reply_to
@@ -1490,6 +1896,8 @@ struct ReadAgentThreadArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// Read the direct conversation between this session's actor and one peer.
@@ -1504,7 +1912,8 @@ impl Tool for ReadAgentThread {
                 json!({
                     "peer":{"type":"string","description":"peer agent id or `human`"},
                     "after_sequence":{"type":"integer","minimum":0},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
+                    "limit":{"type":"integer","minimum":1,"maximum":100},
+                    "detail":{"type":"string","enum":["summary","compact","full","all"]}
                 }),
                 &["peer"],
             ),
@@ -1525,14 +1934,31 @@ impl Tool for ReadAgentThread {
         };
         let thread_id = crate::coordination::direct_thread_id((kind, &id), (peer_kind, peer_id));
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.agent",
+            json!({"peer": peer, "detail":"all"}),
+        )?;
         let db = db(ctx)?;
         let events = match args.after_sequence {
             Some(after) => db
                 .direct_thread_events(&thread_id, after, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "direct thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                })?,
             None => db
                 .recent_direct_thread_events(&thread_id, limit)
-                .map_err(|e| ToolError::msg(format!("read thread: {e}")))?,
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "direct thread read",
+                        Some(json!({"thread_id": thread_id})),
+                    ))
+                })?,
         };
         Ok(ToolResult::success(json!({
             "thread_id": thread_id,
@@ -1540,10 +1966,11 @@ impl Tool for ReadAgentThread {
             "messages": events
                 .iter()
                 .filter(|e| !crate::coordination::unsend::is_unsent(&e.payload))
-                .map(flatten_event)
+                .map(|event| flatten_event_detail(event, detail))
                 .collect::<Vec<_>>(),
             "oldest_sequence": events.first().map(|e| e.sequence).unwrap_or(0),
             "newest_sequence": events.last().map(|e| e.sequence).unwrap_or(0),
+            "detail": detail.as_str(),
         })))
     }
 }
@@ -2636,6 +3063,55 @@ fn require_group_member(
     )))
 }
 
+fn group_read_cursor(arguments: &Value, thread_id: &str) -> Result<Option<u64>, ToolError> {
+    let Some(raw) = arguments.get("after_sequence").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    raw.as_u64()
+        .filter(|after| i64::try_from(*after).is_ok())
+        .map(Some)
+        .ok_or_else(|| {
+            crate::actionable::invalid_input(
+                "group_read_cursor_invalid",
+                "`after_sequence` must be a whole number, 0 or higher. Omit it for the newest posts; 0 starts from the oldest.",
+                "after_sequence",
+                vec![crate::actionable::next_action(
+                    "read.group",
+                    json!({"thread_id": thread_id}),
+                    "read the newest posts",
+                )],
+            )
+        })
+}
+
+/// Cursors cover the raw page, unsent posts included, so paging never skips.
+/// `older` is the exact window before this page, whatever is posted meanwhile.
+fn group_read_page(
+    db: &Store,
+    thread_id: &str,
+    events: &[CoordinationEvent],
+    after: Option<u64>,
+    limit: u32,
+    more: bool,
+) -> Result<Value, StoreError> {
+    let mut page = json!({
+        "oldest_sequence": events.first().map_or(0, |e| e.sequence),
+        "newest_sequence": events.last().map_or(after.unwrap_or(0), |e| e.sequence),
+        "may_have_more": more,
+        "direction": if after.is_some() { "forward" } else { "recent" },
+    });
+    let through = events
+        .first()
+        .map(|e| e.sequence.saturating_sub(1))
+        .or(after);
+    if let Some(through) = through
+        && let Some((start, count)) = db.thread_window_through(thread_id, through, limit)?
+    {
+        page["older"] = json!({"after_sequence": start, "limit": count});
+    }
+    Ok(page)
+}
+
 /// An address as the envelopes write it (`agent:snippet`, `human:local`) in
 /// the bare form the tools take (`snippet`, `human`).
 pub(crate) fn bare_address(raw: &str) -> &str {
@@ -2784,7 +3260,8 @@ impl Tool for GroupThread {
                     "choices": {"type": "array", "items": {"type": "string"}},
                     "reaction": {"type": "string"},
                     "after_sequence": {"type": "integer"},
-                    "limit": {"type": "integer"}
+                    "limit": {"type": "integer"},
+                    "detail": {"type": "string"}
                 }),
                 &["action"],
             ),
@@ -2867,20 +3344,46 @@ impl Tool for GroupThread {
                     .ok_or_else(|| ToolError::msg("`thread_id` is required"))?;
                 let group = require_group(&db, thread_id)?;
                 require_group_member(&group, &agent_id)?;
-                let after = arguments
-                    .get("after_sequence")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let after = group_read_cursor(&arguments, thread_id)?;
                 let limit = arguments
                     .get("limit")
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 200) as u32;
-                let mut events = db
-                    .events_for_thread(thread_id, after, limit)
-                    .map_err(|e| ToolError::msg(format!("read group: {e}")))?;
+                let detail = read_detail(
+                    arguments.get("detail").and_then(Value::as_str),
+                    "read.group",
+                    json!({"thread_id": thread_id, "detail":"all"}),
+                )?;
+                // One row past the page tells an exactly full page from one with more.
+                let failed = |error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "group thread read",
+                        Some(json!({"thread_id": thread_id, "after_sequence": after})),
+                    ))
+                };
+                let mut events = match after {
+                    Some(after) => db.events_for_thread(thread_id, after, limit + 1),
+                    None => db.recent_events_for_thread(thread_id, limit + 1),
+                }
+                .map_err(failed)?;
+                let more = events.len() > limit as usize;
+                if more {
+                    events.remove(if after.is_some() { limit as usize } else { 0 });
+                }
+                let page =
+                    group_read_page(&db, thread_id, &events, after, limit, more).map_err(failed)?;
                 events.retain(|e| !crate::coordination::unsend::is_unsent(&e.payload));
-                Ok(ToolResult::success(json!(events)))
+                let posts: Vec<Value> = events
+                    .iter()
+                    .map(|event| raw_event_detail(event, detail))
+                    .collect();
+                note_opened(ctx, &db, thread_id, &page, &posts);
+                let mut result = ToolResult::success(json!(posts));
+                // Beside `data`, which stays the plain array callers already read.
+                result.value["page"] = page;
+                Ok(result)
             }
             "post" => {
                 let thread_id = arguments
@@ -2966,7 +3469,7 @@ impl Tool for GroupThread {
                         &now_rfc3339(),
                         extra,
                     )
-                    .map_err(|e| ToolError::msg(format!("post to group: {e}")))?;
+                    .map_err(|e| crate::actionable::store_tool_error(e, "post to group", None))?;
                 crate::session::emit_device_event(json!({
                     "kind": "coordination_event",
                     "event": event.clone(),
@@ -3052,7 +3555,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, bind and share its exact session, id and version with request_id. The card is the delivery; don't announce it again.",
+            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, share its exact session, id and version with request_id and request_version. The card is the delivery; don't announce it again.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -3077,9 +3580,17 @@ fn artifact_source(ctx: &ToolContext, own: &str, named: Option<&str>) -> Result<
     let manager = crate::coordination::origin::managing_desk(&db, named);
     match (manager, ctx.agent_id()) {
         (Some(desk), Some(me)) if desk == me => Ok(named.to_string()),
-        _ => Err(ToolError::msg(format!(
-            "session `{named}` is not one you manage; share only your own artifacts or a managed session's"
-        ))),
+        _ => Err(crate::actionable::invalid_input(
+            "artifact_session_not_managed",
+            format!(
+                "session `{named}` is not one you manage; share only your own artifacts or a managed session's"
+            ),
+            "session",
+            vec![crate::actionable::simple_action(
+                "correct_input",
+                "name your own session or one you manage",
+            )],
+        )),
     }
 }
 
@@ -3089,6 +3600,16 @@ const SHARE_ARTIFACT_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 /// The `payload.artifact` object `share_artifact` builds and origin mirrors
 /// post: the latest version's signed link, valid for
 /// [`SHARE_ARTIFACT_TTL_SECS`].
+fn artifact_ref_from_payload(payload: &Value) -> Option<String> {
+    let session = payload.get("session")?.as_str()?;
+    let id = payload.get("id")?.as_str()?;
+    let version = payload.get("version").and_then(Value::as_u64);
+    Some(match version {
+        Some(v) => format!("artifact:{session}/{id}@{v}"),
+        None => format!("artifact:{session}/{id}"),
+    })
+}
+
 pub(crate) fn artifact_payload(
     session: &str,
     artifact: &crate::artifacts::Artifact,
@@ -3165,6 +3686,8 @@ struct ShareArtifactArgs {
     session: Option<String>,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(default)]
+    request_version: Option<i64>,
     #[serde(default)]
     version: Option<u32>,
 }
@@ -3377,6 +3900,65 @@ fn deliver_share(
     })
 }
 
+fn artifact_delivery_error(
+    error: StoreError,
+    request: &str,
+    target: &str,
+    artifact: &Value,
+) -> ToolError {
+    let actions = vec![crate::actionable::next_action(
+        "loose.list",
+        json!({"detail":"compact","limit":50}),
+        "read the request's current state and version before binding or retrying delivery",
+    )];
+    let details = || {
+        json!({
+            "request_id": request,
+            "to": target,
+            "artifact_id": artifact.get("id").cloned().unwrap_or(Value::Null),
+            "artifact_version": artifact.get("version").cloned().unwrap_or(Value::Null),
+        })
+    };
+    match error {
+        StoreError::Sqlite(rusqlite::Error::InvalidParameterName(message)) => {
+            ToolError::actionable(
+                ActionableError::new(
+                    "artifact_delivery_mismatch",
+                    format!("artifact delivery not confirmed; the request stays open unless already delivered: {message}"),
+                )
+                .field("request_id")
+                .retryable(false)
+                .allowed_next_actions(actions)
+                .correlation_id(crate::actionable::new_correlation_id())
+                .details(details()),
+            )
+        }
+        StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => ToolError::actionable(
+            ActionableError::new(
+                "artifact_delivery_request_not_found",
+                "artifact delivery not confirmed; the request stays open unless already delivered: no matching tracked request belongs to this desk",
+            )
+            .field("request_id")
+            .retryable(false)
+            .allowed_next_actions(actions)
+            .correlation_id(crate::actionable::new_correlation_id())
+            .details(details()),
+        ),
+        other => {
+            let mut error = crate::actionable::store_error(
+                other,
+                "tracked artifact delivery",
+                Some(details()),
+            );
+            error.message = format!(
+                "artifact delivery not confirmed; the request stays open unless already delivered. {}",
+                error.message
+            );
+            ToolError::actionable(error)
+        }
+    }
+}
+
 pub struct ShareArtifactTool;
 
 #[async_trait]
@@ -3389,12 +3971,13 @@ impl Tool for ShareArtifactTool {
                 json!({
                     "artifact_id": {"type": "string"},
                     "path": {"type": "string", "description":"File path or canvas:<id>."},
-                    "title": {"type": "string", "description":"Reader-facing card label, e.g. Latest Android APK."},
+                    "title": {"type": "string", "description":"Card label, e.g. Latest Android APK."},
                     "to": {"type": "string", "description": "`human`, agent id, `group:<id>`, or `channel:<id>`"},
-                    "note": {"type": "string", "description":"Optional description. Put any essential caveat in the chat reply."},
+                    "note": {"type": "string", "description":"Optional. Put any essential caveat in the chat reply."},
                     "session": {"type": "string"},
-                    "request_id": {"type":"string","description":"Open Thread ID. Bind the exact artifact via loose.update first; share closes it in its original chat."},
-                    "version": {"type":"integer","minimum":1,"description":"Exact artifact version; required with request_id"}
+                    "request_id": {"type":"string","description":"Open Thread ID. Bind via loose.update, or pass its version as request_version."},
+                    "request_version": {"type":"integer"},
+                    "version": {"type":"integer","minimum":1,"description":"Exact version; needed with request_id"}
                 }),
                 &["to"],
             ),
@@ -3437,6 +4020,17 @@ impl Tool for ShareArtifactTool {
                     "request_id requires an existing artifact_id and its exact version",
                 ));
             }
+        } else if args.request_version.is_some() {
+            return Err(crate::actionable::invalid_input(
+                "artifact_request_required",
+                "request_version is the current version of the request named by request_id",
+                "request_id",
+                vec![crate::actionable::next_action(
+                    "loose.list",
+                    json!({"detail":"compact"}),
+                    "find the request and its version",
+                )],
+            ));
         } else if args.version.is_some() {
             return Err(ToolError::msg("version is used with request_id"));
         }
@@ -3470,7 +4064,15 @@ impl Tool for ShareArtifactTool {
             (Some(id), None) => {
                 let source = artifact_source(ctx, session, args.session.as_deref())?;
                 let artifact = crate::artifacts::get(&source, id).ok_or_else(|| {
-                    ToolError::msg(format!("unknown artifact `{id}` in session `{source}`"))
+                    crate::actionable::invalid_input(
+                        "artifact_unknown",
+                        format!("unknown artifact `{id}` in session `{source}`"),
+                        "artifact_id",
+                        vec![crate::actionable::simple_action(
+                            "correct_input",
+                            "pass the artifact's id and the session that presented it",
+                        )],
+                    )
                 })?;
                 if source != session {
                     shared_from = Some(source);
@@ -3493,7 +4095,22 @@ impl Tool for ShareArtifactTool {
         };
         let mut artifact = artifact;
         if let Some(version) = args.version {
+            let stored: Vec<u32> = artifact.versions.iter().map(|v| v.n).collect();
             artifact.versions.retain(|v| v.n == version);
+            if artifact.versions.is_empty() {
+                return Err(crate::actionable::invalid_input(
+                    "artifact_version_missing",
+                    format!(
+                        "artifact `{}` has no version {version}; stored versions: {stored:?}",
+                        artifact.id
+                    ),
+                    "version",
+                    vec![crate::actionable::simple_action(
+                        "correct_input",
+                        "pass the exact version you checked",
+                    )],
+                ));
+            }
         }
         // title labels this share, not the underlying artifact or its selected version.
         if let Some(title) = title {
@@ -3503,6 +4120,15 @@ impl Tool for ShareArtifactTool {
             artifact_payload(shared_from.as_deref().unwrap_or(session), &artifact).ok_or_else(
                 || ToolError::msg(format!("artifact `{}` has no versions", artifact.id)),
             )?;
+        let artifact_ref = format!(
+            "artifact:{}/{}{}",
+            artifact_payload["session"].as_str().unwrap_or(session),
+            artifact.id,
+            artifact_payload["version"]
+                .as_u64()
+                .map(|v| format!("@{v}"))
+                .unwrap_or_default()
+        );
         let body = args
             .note
             .as_deref()
@@ -3517,10 +4143,27 @@ impl Tool for ShareArtifactTool {
             let secret = artifact_signing_secret();
             let readable = |link: &Value| artifact_download_readable(&secret, link);
             if !readable(&artifact_payload["url"]) {
-                return Err(ToolError::msg(
+                return Err(crate::actionable::invalid_input(
+                    "artifact_version_unreadable",
                     "the exact artifact version is not readable; no new delivery was recorded",
+                    "version",
+                    vec![crate::actionable::simple_action(
+                        "present_again",
+                        "present the file again and share the new version",
+                    )],
                 ));
             }
+            let source = shared_from.unwrap_or_else(|| session.to_string());
+            let intact = tokio::task::spawn_blocking(move || {
+                let version = artifact.latest()?;
+                crate::artifacts::version_intact(&source, &artifact.id, version)
+            })
+            .await
+            .map_err(|e| ToolError::msg(format!("check artifact: {e}")))?;
+            let exact = crate::coordination::loose_ends::ExactShare {
+                request_version: args.request_version,
+                intact,
+            };
             let now = now_rfc3339();
             let mut attempt = 0;
             let (event, replay, refreshed) = loop {
@@ -3530,6 +4173,7 @@ impl Tool for ShareArtifactTool {
                     target,
                     &body,
                     &artifact_payload,
+                    exact,
                     &now,
                     readable,
                 ) {
@@ -3544,9 +4188,12 @@ impl Tool for ShareArtifactTool {
                         tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
                     }
                     Err(err) => {
-                        return Err(ToolError::msg(format!(
-                            "artifact delivery not confirmed; the request stays open unless already delivered: {err}"
-                        )));
+                        return Err(artifact_delivery_error(
+                            err,
+                            request,
+                            target,
+                            &artifact_payload,
+                        ));
                     }
                 }
             };
@@ -3558,8 +4205,10 @@ impl Tool for ShareArtifactTool {
                     json!({"kind": "coordination_event", "event": event}),
                 );
             }
+            let delivered_ref = artifact_ref_from_payload(&event.payload["artifact"])
+                .unwrap_or_else(|| artifact_ref.clone());
             return Ok(ToolResult::success(json!({
-                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"],
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"], "ref":delivered_ref,
                 "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
             })));
         }
@@ -3569,6 +4218,7 @@ impl Tool for ShareArtifactTool {
             return Ok(ToolResult::success(json!({
                 "to": "desk",
                 "artifact": artifact_payload,
+                "ref": artifact_ref,
                 "note": "available to your desk, not delivered to the requester",
             })));
         }
@@ -3598,6 +4248,7 @@ impl Tool for ShareArtifactTool {
             "thread_id": saved.thread_id,
             "to": target,
             "artifact": artifact_payload,
+            "ref": artifact_ref,
         })))
     }
 }
@@ -3606,6 +4257,31 @@ impl Tool for ShareArtifactTool {
 struct ChatsArgs {
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    byte_budget: Option<usize>,
+}
+
+fn compact_chat_row(row: &Value) -> Value {
+    let mut compact = row.clone();
+    if let Some(object) = compact.as_object_mut()
+        && let Some(title) = object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        let (title, clipped) = clip_chars(&title, 72);
+        object.insert("title".into(), json!(title));
+        if clipped {
+            object.insert("title_clipped".into(), json!(true));
+        }
+    }
+    compact
 }
 
 /// The kind of chat thread an id names: a `direct:` thread, a group thread or
@@ -3662,9 +4338,15 @@ impl Tool for Chats {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "chats".into(),
-            description: "List your chat threads, most recent first: direct conversations (the human included), your groups, and the rooms of open tasks you sit on. Rows carry thread_id, kind, title, last_sequence, last_at and a `last` preview; direct rows add `peer` and `unread`. Open one with read_chat.".into(),
+            description: "List direct/group/task chats, newest first. Default is a bounded page with keyset next_cursor; detail=all preserves legacy rows. Open one with read_chat.".into(),
             input_schema: schema(
-                json!({"kind": {"type": "string", "enum": ["direct", "group", "task"]}}),
+                json!({
+                    "kind": {"type": "string", "enum": ["direct", "group", "task"]},
+                    "cursor": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]},
+                    "byte_budget": {"type": "integer", "minimum": 512, "maximum": 65536}
+                }),
                 &[],
             ),
         }
@@ -3682,11 +4364,22 @@ impl Tool for Chats {
             None => None,
             Some(kind @ ("direct" | "group" | "task")) => Some(kind),
             Some(other) => {
-                return Err(ToolError::msg(format!(
-                    "unknown kind `{other}`; use direct, group or task"
-                )));
+                return Err(crate::actionable::invalid_input(
+                    "coordination_invalid_chat_kind",
+                    format!("unknown kind `{other}`; use direct, group or task"),
+                    "kind",
+                    vec![crate::actionable::simple_action(
+                        "retry_with_valid_kind",
+                        "use direct, group, task, or omit kind",
+                    )],
+                ));
             }
         };
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.chats",
+            json!({"detail":"all"}),
+        )?;
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
         let lead = ctx.is_lead() || actor_id == crate::lead::SESSION_ID;
@@ -3695,7 +4388,13 @@ impl Tool for Chats {
         if only.is_none() || only == Some("direct") {
             for thread in db
                 .list_direct_threads(actor_kind, &actor_id)
-                .map_err(|e| ToolError::msg(format!("list direct threads: {e}")))?
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "read.chats direct list",
+                        Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                    ))
+                })?
             {
                 let (sequence, at, last) = chat_preview(&db, &thread.thread_id);
                 let last_at = at.unwrap_or_else(|| thread.created_at.clone());
@@ -3721,10 +4420,13 @@ impl Tool for Chats {
         }
 
         if only.is_none() || only == Some("group") {
-            for group in db
-                .list_groups(false)
-                .map_err(|e| ToolError::msg(format!("list groups: {e}")))?
-            {
+            for group in db.list_groups(false).map_err(|error| {
+                ToolError::actionable(crate::actionable::store_error(
+                    error,
+                    "read.chats group list",
+                    Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                ))
+            })? {
                 if !lead
                     && !group
                         .members
@@ -3753,7 +4455,13 @@ impl Tool for Chats {
         if only.is_none() || only == Some("task") {
             let tasks = db
                 .list_open_tasks((!lead).then_some(actor_id.as_str()))
-                .map_err(|e| ToolError::msg(format!("list tasks: {e}")))?;
+                .map_err(|error| {
+                    ToolError::actionable(crate::actionable::store_error(
+                        error,
+                        "read.chats task list",
+                        Some(json!({"actor": format!("{actor_kind}:{actor_id}")})),
+                    ))
+                })?;
             for task in tasks {
                 let (sequence, at, last) = chat_preview(&db, &task.thread_id);
                 let last_at = at.unwrap_or_else(|| task.created_at.clone());
@@ -3771,11 +4479,77 @@ impl Tool for Chats {
             }
         }
 
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(ToolResult::success(json!({
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                a.1.get("thread_id")
+                    .and_then(Value::as_str)
+                    .cmp(&b.1.get("thread_id").and_then(Value::as_str))
+            })
+        });
+        let mut rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+        if let Some(cursor) = args.cursor.as_deref() {
+            let parts = decode_keyset_cursor(cursor, 2)?;
+            let (cursor_at, cursor_id) = (parts[0].as_str(), parts[1].as_str());
+            rows.retain(|row| {
+                let at = row
+                    .get("last_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = row
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                at < cursor_at || (at == cursor_at && id > cursor_id)
+            });
+        }
+        let explicit_budget = args.byte_budget.map(|budget| budget.clamp(512, 65_536));
+        let unpaged_legacy = detail == ReadDetail::All
+            && args.cursor.is_none()
+            && args.limit.is_none()
+            && explicit_budget.is_none();
+        let total_after_cursor = rows.len();
+        let limit = args.limit.unwrap_or(30).clamp(1, 100);
+        let visible = if unpaged_legacy {
+            rows
+        } else {
+            rows.into_iter().take(limit).collect()
+        };
+        let projected: Vec<Value> = visible
+            .iter()
+            .map(|row| match detail {
+                ReadDetail::Compact => compact_chat_row(row),
+                ReadDetail::All => row.clone(),
+            })
+            .collect();
+        let budget = match (detail, explicit_budget) {
+            (_, Some(budget)) => Some(budget),
+            (ReadDetail::Compact, None) => Some(COMPACT_READ_BYTES),
+            (ReadDetail::All, None) => None,
+        };
+        let (chats, consumed) = match budget {
+            Some(budget) => take_within_budget(&projected, budget),
+            None => (projected, visible.len()),
+        };
+        let next_cursor = if consumed < total_after_cursor {
+            visible.get(consumed.saturating_sub(1)).and_then(|row| {
+                let at = row.get("last_at").and_then(Value::as_str)?;
+                let id = row.get("thread_id").and_then(Value::as_str)?;
+                Some(encode_keyset_cursor(&[at, id]))
+            })
+        } else {
+            None
+        };
+        let mut out = json!({
             "actor": format!("{actor_kind}:{actor_id}"),
-            "chats": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
-        })))
+            "chats": chats,
+            "next_cursor": next_cursor,
+            "detail": detail.as_str(),
+            "returned": consumed,
+        });
+        if let (Some(object), Some(budget)) = (out.as_object_mut(), budget) {
+            object.insert("byte_budget".into(), json!(budget));
+        }
+        Ok(ToolResult::success(out))
     }
 }
 
@@ -3786,6 +4560,73 @@ struct ReadChatArgs {
     after_sequence: Option<u64>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    unread: bool,
+}
+
+/// Must fit the 20,000 bytes a desk shell shows, or posts count as opened unseen.
+const UNREAD_PAGE_BYTES: usize = 14_000;
+
+/// The posts this desk was never shown, whole and oldest first.
+fn unread_page(
+    ctx: &ToolContext,
+    db: &Store,
+    thread_id: &str,
+    args: &ReadChatArgs,
+) -> Result<Value, ToolError> {
+    let agent = question_owner(ctx)
+        .map_err(|_| ToolError::msg("only the agent's own desk has unread channels"))?;
+    let mode = db
+        .unread_mode(&agent)
+        .map_err(|e| ToolError::msg(format!("read unread mode: {e}")))?;
+    if mode != crate::coordination::unread::UnreadMode::On {
+        return Err(ToolError::actionable(
+            ActionableError::new(
+                "unread_not_on",
+                "Unread is not turned on for you. Read the thread without `unread`",
+            )
+            .field("unread")
+            .allowed_next_actions(vec![crate::actionable::next_action(
+                "read.thread",
+                json!({"thread_id": thread_id}),
+                "read the newest posts",
+            )]),
+        ));
+    }
+    let page = db
+        .group_unread_page(
+            &agent,
+            thread_id,
+            args.after_sequence.unwrap_or(0).min(i64::MAX as u64),
+            args.limit.unwrap_or(100).clamp(1, 100) as usize,
+            UNREAD_PAGE_BYTES,
+        )
+        .map_err(|e| crate::actionable::store_tool_error(e, "read unread posts", None))?;
+    let messages: Vec<Value> = page
+        .posts
+        .iter()
+        .map(|event| {
+            let mut out = flatten_event_detail(event, ReadDetail::All);
+            if let Some(standing) = page.standing.get(&event.event_id) {
+                out["standing"] = json!(standing);
+            }
+            out
+        })
+        .collect();
+    let mut out = json!({
+        "thread_id": thread_id,
+        "messages": messages,
+        "still_unread_after_page": page.remaining,
+    });
+    if let Some(last) = page.posts.last().map(|e| e.sequence) {
+        // The page holds every unread post from the cursor on, so nothing is skipped.
+        let read = json!({"oldest_sequence": page.after + 1, "newest_sequence": last});
+        note_opened(ctx, db, thread_id, &read, &[]);
+        out["mark_through"] = json!(last);
+    }
+    Ok(out)
 }
 
 /// Read any chat thread — the general form of `read_agent_thread` and
@@ -3801,7 +4642,9 @@ impl Tool for ReadChat {
                 json!({
                     "thread_id": {"type": "string"},
                     "after_sequence": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "detail": {"type": "string", "enum": ["summary", "compact", "full", "all"]},
+                    "unread": {"type": "boolean", "description": "a group's posts you were never shown, oldest first; then read.mark"}
                 }),
                 &["thread_id"],
             ),
@@ -3817,10 +4660,21 @@ impl Tool for ReadChat {
         }
         let (actor_kind, actor_id) = actor(ctx)?;
         let db = db(ctx)?;
+        if args.unread {
+            return Ok(ToolResult::success(unread_page(
+                ctx, &db, &thread_id, &args,
+            )?));
+        }
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let detail = read_detail(
+            args.detail.as_deref(),
+            "read.thread",
+            json!({"thread_id": thread_id, "detail":"all"}),
+        )?;
         require_thread_access(&db, ctx, (actor_kind, actor_id.as_str()), &thread_id)?;
-        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true)?;
+        let mut page = thread_page(&db, &thread_id, args.after_sequence, limit, true, detail)?;
         page["thread_kind"] = json!(chat_thread_kind(&db, &thread_id).unwrap_or("room"));
+        note_opened_page(ctx, &db, &thread_id, &page);
         Ok(ToolResult::success(page))
     }
 }
@@ -3836,6 +4690,7 @@ pub fn add_desk_event_tools(registry: &mut ToolRegistry) {
     registry.insert(DeskEventList);
     registry.insert(DeskQuestions);
     registry.insert(WithdrawDeskQuestion);
+    registry.insert(MarkChannelRead);
     registry.insert(DeskEventAck);
     registry.insert(DeskEventNoop);
     registry.insert(DeskEventDefer);
@@ -3956,28 +4811,40 @@ impl Tool for DeskQuestions {
         NativeToolDefinition {
             name: "desk_questions".into(),
             description:
-                "List your open human DM questions, oldest first. Continue using after_sequence."
+                "List your open human DM questions, oldest first. Continue using after_sequence. With `id`, show that one question and, if you withdrew it, its closure record."
                     .into(),
             input_schema: schema(
-                json!({"after_sequence":{"type":"integer","minimum":0}}),
+                json!({"id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0}}),
                 &[],
             ),
         }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
         let owner = question_owner(ctx)?;
+        let row = |q: &crate::coordination::types::CoordinationEvent| {
+            json!({"id":q.event_id, "thread_id":q.thread_id,
+            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
+        };
+        if let Some(id) = args["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let (event, open, closure) = db(ctx)?
+                .desk_question(&owner, id)
+                .map_err(|e| crate::actionable::store_tool_error(e, "read question", None))?;
+            let mut question = row(&event);
+            question["open"] = json!(open);
+            question["closure"] = json!(closure);
+            return Ok(ToolResult::success(
+                json!({"questions":[question],"next_after_sequence":null}),
+            ));
+        }
         let events = db(ctx)?
             .desk_questions_page(&owner, Some(11), args["after_sequence"].as_i64(), true)
             .map_err(|e| ToolError::msg(e.to_string()))?;
         let next = (events.len() > 10).then(|| events[9].sequence);
-        let questions: Vec<_> = events
-            .iter()
-            .take(10)
-            .map(|q| {
-                json!({"id":q.event_id, "thread_id":q.thread_id,
-            "question":q.payload["body"],"task":q.payload["about_task"],"asked_at":q.created_at})
-            })
-            .collect();
+        let questions: Vec<_> = events.iter().take(10).map(row).collect();
         Ok(ToolResult::success(
             json!({"questions":questions,"next_after_sequence":next}),
         ))
@@ -4003,11 +4870,50 @@ impl Tool for WithdrawDeskQuestion {
                 val("reason"),
                 &now_rfc3339(),
             )
-            .map_err(|e| ToolError::msg(e.to_string()))?;
+            .map_err(|e| crate::actionable::store_tool_error(e, "withdraw question", None))?;
         if status == "withdrawn" {
             crate::session::emit_device_event(json!({"kind":"agent_attention","agent_id":owner}));
         }
         Ok(ToolResult::success(json!({"id":val("id"),"status":status})))
+    }
+}
+
+pub struct MarkChannelRead;
+#[async_trait]
+impl Tool for MarkChannelRead {
+    fn definition(&self) -> NativeToolDefinition {
+        NativeToolDefinition {
+            name: "mark_channel_read".into(),
+            description: "Move your group bookmark to post `through`. Later posts stay unread. It answers and settles nothing.".into(),
+            input_schema: schema(
+                json!({
+                    "thread_id": {"type": "string"},
+                    "through": {"type": "integer", "minimum": 0},
+                    "skip": {"type": "boolean"}
+                }),
+                &["thread_id", "through"],
+            ),
+        }
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        let agent = question_owner(ctx)
+            .map_err(|_| ToolError::msg("only the agent's own desk can mark a channel read"))?;
+        let thread_id = args["thread_id"].as_str().unwrap_or("").trim();
+        let through = args["through"]
+            .as_u64()
+            .filter(|n| i64::try_from(*n).is_ok())
+            .ok_or_else(|| {
+                ToolError::msg("`through` is required: the sequence of the last post you read")
+            })?;
+        let skip = args["skip"].as_bool().unwrap_or(false);
+        let mark = db(ctx)?
+            .mark_group_read_through(&agent, thread_id, through, skip)
+            .map_err(|e| crate::actionable::store_tool_error(e, "mark channel read", None))?;
+        eprintln!(
+            "[unread] mark agent={agent} group={thread_id} through={} moved={} marked={} skipped={} skipped_from_user={}",
+            mark.read_through, mark.moved, mark.marked, mark.skipped, mark.skipped_from_user
+        );
+        Ok(ToolResult::success(json!(mark)))
     }
 }
 
@@ -5241,6 +6147,265 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn thread_reads_clip_long_bodies_only_in_summary_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        db.create_task(&crate::coordination::Task::filed_by_human(
+            "t-long".into(),
+            "Long read".into(),
+            "work".into(),
+            "work-long".into(),
+            0,
+            "2026-01-01T00:00:00Z".into(),
+        ))
+        .unwrap();
+        let room = crate::coordination::Task::thread_for("t-long");
+        let worker = context(dir.path(), "work-long");
+        let body = "x".repeat(1_500);
+        PostCoordinationMessage
+            .execute(&worker, json!({"thread_id": room, "body": body}))
+            .await
+            .unwrap();
+
+        let compact = ReadChat
+            .execute(&worker, json!({"thread_id": room}))
+            .await
+            .unwrap();
+        let message = &compact.value["data"]["messages"][0];
+        assert_eq!(compact.value["data"]["detail"], "summary");
+        assert_eq!(message["body"].as_str().unwrap().chars().count(), 800);
+        assert_eq!(message["body_clipped"], true);
+        let newest = compact.value["data"]["newest_sequence"].as_u64().unwrap();
+        assert!(newest > 0);
+
+        let full = ReadChat
+            .execute(&worker, json!({"thread_id": room, "detail":"all"}))
+            .await
+            .unwrap();
+        let full_message = &full.value["data"]["messages"][0];
+        assert_eq!(full.value["data"]["detail"], "all");
+        assert_eq!(full_message["body"].as_str().unwrap().len(), 1_500);
+        assert!(full_message.get("body_clipped").is_none());
+
+        let forward = ReadChat
+            .execute(
+                &worker,
+                json!({"thread_id": room, "after_sequence": newest, "detail":"compact"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forward.value["data"]["direction"], "forward");
+        assert!(
+            forward.value["data"]["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_list_is_bounded_compact_and_keeps_detail_all_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let detail = "detail ".repeat(180);
+        for index in 0..105 {
+            db.track_open_thread(
+                "a",
+                &format!("follow up {index}: {}", "title ".repeat(12)),
+                Some(&detail),
+                None,
+                None,
+                "2026-12-15T10:00:00Z",
+                &format!("loose-{index}"),
+            )
+            .unwrap();
+        }
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+
+        let compact = OpenThreadList.execute(&ctx, json!({})).await.unwrap();
+        let data = &compact.value["data"];
+        assert_eq!(data["detail"], "summary");
+        assert_eq!(data["byte_budget"], COMPACT_READ_BYTES);
+        assert_eq!(data["budget_truncated"], true);
+        let rows = data["items"].as_array().unwrap();
+        assert!(
+            rows.len() < 105,
+            "compact page was not bounded: {}",
+            rows.len()
+        );
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.get("owner").is_none()));
+        assert!(rows.iter().all(|row| row.get("checks").is_none()));
+        assert!(rows.iter().all(|row| row.get("allowed_actions").is_some()));
+        assert!(data["next_cursor"].as_str().is_some());
+        let compact_bytes = serde_json::to_vec(&compact.value).unwrap().len();
+        assert!(
+            compact_bytes <= COMPACT_READ_BYTES,
+            "compact response is {compact_bytes} bytes"
+        );
+
+        let cursor = data["next_cursor"].as_str().unwrap().to_string();
+        let second = OpenThreadList
+            .execute(&ctx, json!({"cursor": cursor}))
+            .await
+            .unwrap();
+        let first_ids: std::collections::HashSet<_> =
+            rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert!(
+            second.value["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .all(|id| !first_ids.contains(id)),
+            "keyset continuation repeated a row"
+        );
+
+        let full = OpenThreadList
+            .execute(&ctx, json!({"detail":"all"}))
+            .await
+            .unwrap();
+        let full_rows = full.value["data"]["items"].as_array().unwrap();
+        assert_eq!(full_rows.len(), 50);
+        assert!(full_rows.iter().all(|row| row.get("owner").is_some()));
+        assert!(full_rows.iter().all(|row| row.get("checks").is_some()));
+        assert!(full.value["data"]["next_cursor"].as_str().is_some());
+
+        let stale = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id": rows[0]["id"], "version": 999, "check_in": "2027-01-01T00:00:00Z"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale.value["error"]["code"],
+            "loose_thread_not_found_or_stale"
+        );
+        assert_eq!(stale.value["error"]["field"], "version");
+        assert_eq!(
+            stale.value["error"]["allowed_next_actions"][0]["tool"],
+            "loose.list"
+        );
+
+        let invalid = OpenThreadList
+            .execute(&ctx, json!({"detail":"everything"}))
+            .await
+            .unwrap_err();
+        let error = invalid.error_value();
+        assert_eq!(error["error"]["code"], "coordination_invalid_detail");
+        assert_eq!(error["error"]["field"], "detail");
+        assert!(error["error"]["correlation_id"].as_str().is_some());
+
+        let bad_cursor = OpenThreadList
+            .execute(&ctx, json!({"cursor":"not-a-keyset-cursor"}))
+            .await
+            .unwrap_err();
+        let error = bad_cursor.error_value();
+        assert_eq!(error["error"]["code"], "coordination_invalid_cursor");
+        assert_eq!(error["error"]["field"], "cursor");
+        assert_eq!(
+            error["error"]["allowed_next_actions"][0]["action"],
+            "restart_without_cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn chats_pages_tied_rows_with_a_stable_keyset_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "peer-b", "peer-c", "peer-d"] {
+            db.create_agent(&Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: AgentKind::Worker,
+                status: AgentStatus::Active,
+                capabilities: vec![],
+            })
+            .unwrap();
+        }
+        for peer in ["peer-b", "peer-c", "peer-d"] {
+            db.send_direct_message(
+                ("agent", "a"),
+                ("agent", peer),
+                &format!("hello {peer}"),
+                &format!("chat-{peer}"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        let mut expected: Vec<String> = ["peer-b", "peer-c", "peer-d"]
+            .iter()
+            .map(|peer| crate::coordination::direct_thread_id(("agent", "a"), ("agent", peer)))
+            .collect();
+        expected.sort();
+
+        let first = Chats
+            .execute(&ctx, json!({"kind":"direct","limit":1}))
+            .await
+            .unwrap();
+        let first_rows = first.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(first_rows.len(), 1);
+        assert_eq!(first_rows[0]["thread_id"], json!(expected[0]));
+        let cursor = first.value["data"]["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let second = Chats
+            .execute(&ctx, json!({"kind":"direct","limit":1,"cursor":cursor}))
+            .await
+            .unwrap();
+        let second_rows = second.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(second_rows.len(), 1);
+        assert_eq!(second_rows[0]["thread_id"], json!(expected[1]));
+        let third = Chats
+            .execute(
+                &ctx,
+                json!({
+                    "kind":"direct",
+                    "limit":1,
+                    "cursor":second.value["data"]["next_cursor"].as_str().unwrap()
+                }),
+            )
+            .await
+            .unwrap();
+        let third_rows = third.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(third_rows.len(), 1);
+        assert_eq!(third_rows[0]["thread_id"], json!(expected[2]));
+        assert!(third.value["data"]["next_cursor"].is_null());
+
+        let legacy = Chats
+            .execute(&ctx, json!({"kind":"direct","detail":"all"}))
+            .await
+            .unwrap();
+        assert_eq!(legacy.value["data"]["chats"].as_array().unwrap().len(), 3);
+        assert!(legacy.value["data"]["next_cursor"].is_null());
+
+        let full_second = Chats
+            .execute(
+                &ctx,
+                json!({"kind":"direct","detail":"all","limit":1,"cursor":cursor}),
+            )
+            .await
+            .unwrap();
+        let full_rows = full_second.value["data"]["chats"].as_array().unwrap();
+        assert_eq!(full_rows.len(), 1);
+        assert_eq!(full_rows[0]["thread_id"], json!(expected[1]));
+        assert!(full_rows[0].get("last").is_some());
+
+        let invalid = Chats
+            .execute(&ctx, json!({"cursor":"not-a-cursor"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid.error_value()["error"]["code"],
+            "coordination_invalid_cursor"
+        );
+    }
+
     /// Claiming takes the lease (demoting the holder) and queues the task for
     /// the dispatcher; it used to mark the task running and deliver nothing.
     #[tokio::test]
@@ -6159,6 +7324,10 @@ mod tests {
         assert_eq!(art["title"], "Weekly Report");
         assert_eq!(art["version"], 1);
         assert_eq!(art["kind"], "html");
+        assert_eq!(
+            shared_human.value["data"]["ref"],
+            format!("artifact:{session}/{aid}@1")
+        );
         let url = art["url"].as_str().unwrap();
         assert!(url.starts_with("/a/"), "{url}");
 
@@ -6225,6 +7394,121 @@ mod tests {
         assert!(bad_chan.contains("supported targets"), "{bad_chan}");
 
         crate::artifacts::delete_session(&session);
+    }
+
+    fn assert_loose_invalid_input(result: ToolResult, instruction: &str) {
+        assert_eq!(result.value["status"], "error", "{:?}", result.value);
+        let error = &result.value["error"];
+        assert_eq!(error["code"], "coordination_invalid_input");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["message"], instruction);
+    }
+
+    #[tokio::test]
+    async fn loose_track_requires_a_human_chat_for_artifact_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let ctx = context(dir.path(), "inbox-owner").with_agent_id("owner");
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO loose_origins(inbox_id,message_id,owner,eligible)
+                 VALUES('event','origin','owner',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let result = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Send report", "message_id":"origin", "require_artifact_delivery":true}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "Artifact delivery requires an open request from a human group chat or direct chat",
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_update_preserves_artifact_selection_and_fulfilling_task_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let session = format!("inbox-{}", Uuid::new_v4());
+        let owner = session.trim_start_matches("inbox-");
+        let ctx = context(dir.path(), &session).with_agent_id(owner);
+        let tracked = OpenThreadTrack
+            .execute(
+                &ctx,
+                json!({"title":"Check report", "request_key":"report"}),
+            )
+            .await
+            .unwrap();
+        let id = tracked.value["data"]["id"].as_str().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::write(&path, "report").unwrap();
+        let report = crate::artifacts::present(&session, &path, None, None, None).unwrap();
+        let selection = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":1, "select_artifact":report.artifact.id,
+                       "artifact_version":report.version}),
+            )
+            .await
+            .unwrap();
+        crate::artifacts::delete_session(&session);
+        assert_loose_invalid_input(selection, "not an artifact request");
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let task = crate::coordination::Task::filed_by_human(
+            "report".into(),
+            "Check report".into(),
+            "Verify figures".into(),
+            "work-report".into(),
+            0,
+            now.clone(),
+        );
+        db.create_task(&task).unwrap();
+        let linked = db
+            .link_open_thread_task(id, owner, 1, &task.id, true, &now)
+            .unwrap()
+            .unwrap();
+        let result = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":id, "version":linked.version, "state":"done", "reason":"checked"}),
+            )
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            result,
+            "The fulfilling task must finish with any required review before closing this follow-up",
+        );
+    }
+
+    #[tokio::test]
+    async fn loose_update_validation_error_shows_the_accepted_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "inbox-owner").with_agent_id("owner");
+        let expected = concat!(
+            "loose.update accepts exactly one operation per call. Working done call: ",
+            "loose.update {\"id\":\"thread-id\",\"version\":3,\"state\":\"done\",\"reason\":\"outcome evidence\"}. ",
+            "Other single operations are check_in, task_id, title/detail, owner, or select_artifact with artifact_version. ",
+            "state=done requires a non-empty reason. Check events must be settled separately with ",
+            "event.ack {\"ids\":\"check-event-id\"} or event.noop {\"ids\":\"check-event-id\"}; do not pass re= on loose tools."
+        );
+
+        for args in [
+            json!({"id":"thread-id","version":3}),
+            json!({"id":"thread-id","version":3,"state":"done","reason":"outcome evidence","check_in":"future-RFC3339-time"}),
+            json!({"id":"thread-id","version":3,"state":"done"}),
+            json!({"id":"thread-id","version":3,"state":"done","reason":"  "}),
+        ] {
+            let result = OpenThreadUpdate.execute(&ctx, args).await.unwrap();
+            assert_eq!(result.value["status"], "error");
+            assert_eq!(result.value["error"]["message"], expected);
+        }
     }
 
     #[tokio::test]
@@ -6298,20 +7582,16 @@ mod tests {
         assert_eq!(db.reconcile_open_thread_tasks(now, 10).unwrap(), 1);
         let open = db.list_open_threads(Some(&owner), None).unwrap().remove(0);
         assert_eq!(open.state, "open");
-        assert!(
-            db.update_open_thread(
-                request,
-                &owner,
-                open.version,
-                Some("done"),
-                None,
-                None,
-                Some("worker done"),
-                &owner,
-                "incorrect-close",
-                now
+        let premature_close = OpenThreadUpdate
+            .execute(
+                &ctx,
+                json!({"id":request, "version":open.version, "state":"done", "reason":"worker done"}),
             )
-            .is_err()
+            .await
+            .unwrap();
+        assert_loose_invalid_input(
+            premature_close,
+            "This request stays open until present.share records the artifact delivery",
         );
 
         let worker = format!("build-{}", Uuid::new_v4());
@@ -6339,7 +7619,18 @@ mod tests {
         let send = json!({"to":group.id, "session":worker, "artifact_id":built.artifact.id,
             "title":"Latest Android APK", "version":built.version, "request_id":request});
         // Both are valid and belong to this desk. Only the version deliberately selected for this request settles it.
-        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let unselected = ShareArtifactTool
+            .execute(&ctx, send.clone())
+            .await
+            .unwrap_err()
+            .error_value();
+        assert_eq!(unselected["error"]["code"], "artifact_delivery_mismatch");
+        assert_eq!(unselected["error"]["field"], "request_id");
+        assert!(unselected["error"]["correlation_id"].as_str().is_some());
+        assert_eq!(
+            unselected["error"]["allowed_next_actions"][0]["tool"],
+            "loose.list"
+        );
         let selection = OpenThreadUpdate.execute(&ctx, json!({
             "id":request, "version":open.version, "select_artifact":built.artifact.id, "artifact_session":worker, "artifact_version":built.version
         })).await.unwrap();
@@ -6391,7 +7682,26 @@ mod tests {
             "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads WHEN NEW.settled_via='artifact_delivery'
              BEGIN SELECT RAISE(ABORT,'test delivery transaction failure'); END;"
         )).unwrap();
-        assert!(ShareArtifactTool.execute(&ctx, send.clone()).await.is_err());
+        let failed_delivery = ShareArtifactTool
+            .execute(&ctx, send.clone())
+            .await
+            .unwrap_err()
+            .error_value();
+        assert_eq!(failed_delivery["error"]["code"], "coordination_store_error");
+        let message = failed_delivery["error"]["message"].as_str().unwrap();
+        assert!(
+            !message.contains("test delivery transaction failure"),
+            "{message}"
+        );
+        assert!(
+            !message.to_ascii_lowercase().contains("sqlite"),
+            "{message}"
+        );
+        assert!(
+            failed_delivery["error"]["correlation_id"]
+                .as_str()
+                .is_some()
+        );
         assert_eq!(db.events_for_thread(&group.id, 0, 20).unwrap().len(), 1);
         assert_eq!(
             db.list_open_threads(Some(&owner), None).unwrap()[0].state,
@@ -6409,6 +7719,9 @@ mod tests {
             "Latest Android APK"
         );
         assert_eq!(replay.value["data"]["link_refreshed"], false);
+        let expected_ref = format!("artifact:{worker}/{}@{}", built.artifact.id, built.version);
+        assert_eq!(first.value["data"]["ref"], expected_ref);
+        assert_eq!(replay.value["data"]["ref"], expected_ref);
         assert_eq!(first.value["data"]["request_closed"], true);
         assert_eq!(replay.value["data"]["replayed"], true);
         assert_eq!(
@@ -6425,6 +7738,7 @@ mod tests {
             [event_id],
         )).unwrap();
         let repaired = ShareArtifactTool.execute(&ctx, send).await.unwrap();
+        assert_eq!(repaired.value["data"]["ref"], expected_ref);
         assert_eq!(repaired.value["data"]["replayed"], true);
         assert_eq!(repaired.value["data"]["link_refreshed"], true);
         assert_eq!(repaired.value["data"]["event_id"], event_id);
@@ -6459,6 +7773,481 @@ mod tests {
             first.value["data"]["event_id"].as_str()
         );
         crate::artifacts::delete_session(&worker);
+    }
+
+    /// A desk that owes a file to a human group, with the file presented.
+    struct OwedFile {
+        dir: tempfile::TempDir,
+        db: Store,
+        session: String,
+        owner: String,
+        group: String,
+        request: String,
+        file: std::path::PathBuf,
+        artifact: String,
+    }
+
+    impl OwedFile {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = migrate(dir.path());
+            let session = format!("inbox-{}", Uuid::new_v4());
+            let owner = session.trim_start_matches("inbox-").to_string();
+            db.create_agent(&chat_agent(&owner)).unwrap();
+            let group = db
+                .create_group(
+                    "Release",
+                    ("human", "human"),
+                    &[owner.clone()],
+                    None,
+                    CHAT_T0,
+                )
+                .unwrap()
+                .id;
+            let origin = db
+                .post_group_message(
+                    &group,
+                    ("human", "human"),
+                    "Send it",
+                    &[],
+                    None,
+                    "ask",
+                    CHAT_T0,
+                )
+                .unwrap()
+                .event_id;
+            db.with_connection(|c| {
+                c.execute(
+                    "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                     VALUES('event',?1,?2,?3,1)",
+                    rusqlite::params![origin, owner, group],
+                )
+            })
+            .unwrap();
+            let file = dir.path().join("report.txt");
+            std::fs::write(&file, "one").unwrap();
+            let artifact = crate::artifacts::present(&session, &file, None, None, None)
+                .unwrap()
+                .artifact
+                .id;
+            let mut owed = Self {
+                dir,
+                db,
+                session,
+                owner,
+                group,
+                request: String::new(),
+                file,
+                artifact,
+            };
+            let tracked = OpenThreadTrack
+                .execute(
+                    &owed.ctx(),
+                    json!({"title":"Send it", "message_id":origin, "require_artifact_delivery":true}),
+                )
+                .await
+                .unwrap();
+            owed.request = tracked.value["data"]["id"].as_str().unwrap().into();
+            owed
+        }
+
+        fn ctx(&self) -> ToolContext {
+            context(self.dir.path(), &self.session).with_agent_id(&self.owner)
+        }
+
+        fn args(&self, extra: Value) -> Value {
+            let mut args = json!({"to":self.group, "artifact_id":self.artifact, "version":1,
+                "request_id":self.request, "request_version":1});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            args
+        }
+
+        async fn share(&self, extra: Value) -> Result<Value, Value> {
+            ShareArtifactTool
+                .execute(&self.ctx(), self.args(extra))
+                .await
+                .map(|r| r.value["data"].clone())
+                .map_err(|e| e.error_value()["error"].clone())
+        }
+
+        fn item(&self) -> crate::coordination::loose_ends::OpenThread {
+            self.db
+                .with_connection(|c| {
+                    c.query_row(
+                        &format!("{} WHERE id=?1", crate::coordination::loose_ends::SELECT),
+                        [&self.request],
+                        crate::coordination::loose_ends::row,
+                    )
+                })
+                .unwrap()
+        }
+
+        fn posts(&self) -> usize {
+            self.db.events_for_thread(&self.group, 0, 20).unwrap().len() - 1
+        }
+
+        /// Refused with `code`, with nothing posted, bound or moved on.
+        async fn refuses(&self, extra: Value, code: &str) -> Value {
+            let before = json!(self.item());
+            let error = self.share(extra.clone()).await.unwrap_err();
+            assert_eq!(error["code"], code, "{extra}: {error}");
+            assert!(!error["allowed_next_actions"].as_array().unwrap().is_empty());
+            assert_eq!(json!(self.item()), before, "{extra}");
+            assert_eq!(self.posts(), 0, "{extra}");
+            error
+        }
+    }
+
+    impl Drop for OwedFile {
+        fn drop(&mut self) {
+            crate::artifacts::delete_session(&self.session);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_call_binds_and_delivers_the_exact_version_once() {
+        let owed = OwedFile::new().await;
+        std::fs::write(&owed.file, "two").unwrap();
+        crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+            .unwrap();
+
+        // Without request_version an unbound request is refused, as before.
+        owed.refuses(
+            json!({"request_version": null}),
+            "artifact_delivery_mismatch",
+        )
+        .await;
+
+        let first = owed.share(json!({})).await.unwrap();
+        let exact = format!("artifact:{}/{}@1", owed.session, owed.artifact);
+        assert_eq!(first["ref"], exact, "the version named, not the latest");
+        assert_eq!(first["request_closed"], true);
+        assert_eq!(first["replayed"], false);
+        let item = owed.item();
+        assert_eq!((item.state.as_str(), item.version), ("done", 3));
+        assert_eq!(item.selected_artifact.unwrap()["version"], 1);
+        let steps: Vec<String> = owed
+            .db
+            .with_connection(|c| {
+                c.prepare("SELECT action FROM loose_changes WHERE item_id=?1 AND version>1 ORDER BY version")?
+                    .query_map([&owed.request], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(steps, ["select_artifact", "artifact_delivery"]);
+
+        for request_version in [json!(1), json!(3), json!(null)] {
+            let again = owed
+                .share(json!({"request_version": request_version}))
+                .await
+                .unwrap();
+            assert_eq!(again["replayed"], true);
+            assert_eq!(again["event_id"], first["event_id"]);
+        }
+        assert!(
+            owed.share(json!({"version": 2})).await.is_err(),
+            "a repeat cannot swap the delivered version"
+        );
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_refresh_requires_intact_bytes_even_without_request_version() {
+        let owed = OwedFile::new().await;
+        let first = owed.share(json!({})).await.unwrap();
+        let event = first["event_id"].as_str().unwrap();
+        let closed = json!(owed.item());
+        let copy = crate::artifacts::version_dir(
+            &crate::artifacts::session_dir_name(&owed.session),
+            &owed.artifact,
+            1,
+        )
+        .unwrap()
+        .join("report.txt");
+        let card = || owed.db.event_by_id(event).unwrap().unwrap().payload;
+        std::fs::write(&copy, "changed").unwrap();
+        // Returning the existing receipt is not a new publication.
+        let receipt = owed.share(json!({})).await.unwrap();
+        assert_eq!(receipt["link_refreshed"], false);
+        assert_eq!(receipt["event_id"], event);
+        owed.db
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE board_events SET payload_json=json_set(payload_json,'$.artifact.url','/a/1/expired/path') WHERE event_id=?1",
+                    [event],
+                )
+            })
+            .unwrap();
+        let expired = card();
+        for args in [json!({}), json!({"request_version": null})] {
+            let error = owed.share(args).await.unwrap_err();
+            assert_eq!(error["code"], "artifact_version_changed");
+            assert_eq!(card(), expired);
+            assert_eq!(json!(owed.item()), closed);
+            assert_eq!(owed.posts(), 1);
+        }
+
+        // The original request version is stale after delivery, but still valid for retry.
+        std::fs::write(&copy, "one").unwrap();
+        let repaired = owed.share(json!({})).await.unwrap();
+        assert_eq!(repaired["event_id"], event);
+        assert_eq!(repaired["replayed"], true);
+        assert_eq!(repaired["link_refreshed"], true);
+        assert!(artifact_download_readable(
+            &artifact_signing_secret(),
+            &card()["artifact"]["url"]
+        ));
+        assert_eq!(json!(owed.item()), closed);
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_call_delivery_refuses_anything_but_the_exact_file_and_request() {
+        let owed = OwedFile::new().await;
+        let stale = owed
+            .refuses(json!({"request_version": 7}), "artifact_request_stale")
+            .await;
+        assert_eq!(stale["details"]["actual"], 1);
+        let missing = owed
+            .refuses(json!({"version": 9}), "artifact_version_missing")
+            .await;
+        assert!(missing["message"].as_str().unwrap().contains("[1]"));
+        owed.refuses(json!({"artifact_id": "nope"}), "artifact_unknown")
+            .await;
+        owed.refuses(json!({"to": "human"}), "artifact_delivery_mismatch")
+            .await;
+        let elsewhere = owed
+            .db
+            .create_group(
+                "Other",
+                ("human", "human"),
+                &[owed.owner.clone()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap();
+        owed.refuses(json!({"to": elsewhere.id}), "artifact_delivery_mismatch")
+            .await;
+        owed.refuses(
+            json!({"session": "someone-elses-session"}),
+            "artifact_session_not_managed",
+        )
+        .await;
+        owed.refuses(json!({"request_id": null}), "artifact_request_required")
+            .await;
+        for version in [json!(null), json!(0)] {
+            assert!(owed.share(json!({"version": version})).await.is_err());
+        }
+
+        // Another desk cannot settle or learn about this request.
+        let outsider = context(owed.dir.path(), "inbox-outsider").with_agent_id("outsider");
+        let path = owed.dir.path().join("other.txt");
+        std::fs::write(&path, "other").unwrap();
+        let theirs = crate::artifacts::present("inbox-outsider", &path, None, None, None).unwrap();
+        let error = ShareArtifactTool
+            .execute(
+                &outsider,
+                owed.args(json!({"artifact_id": theirs.artifact.id})),
+            )
+            .await
+            .unwrap_err()
+            .error_value();
+        crate::artifacts::delete_session("inbox-outsider");
+        assert_eq!(
+            error["error"]["code"],
+            "artifact_delivery_request_not_found"
+        );
+        assert_eq!(owed.posts(), 0);
+
+        // Bound to something else in the meantime: the exact current version is not enough.
+        std::fs::write(&owed.file, "two").unwrap();
+        crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+            .unwrap();
+        OpenThreadUpdate
+            .execute(
+                &owed.ctx(),
+                json!({"id":owed.request, "version":1, "select_artifact":owed.artifact, "artifact_version":2}),
+            )
+            .await
+            .unwrap();
+        owed.refuses(json!({}), "artifact_request_stale").await;
+        let bound = owed
+            .refuses(
+                json!({"request_version": 2}),
+                "artifact_request_bound_elsewhere",
+            )
+            .await;
+        assert_eq!(bound["details"]["bound"]["version"], 2);
+        let sent = owed
+            .share(json!({"request_version": 2, "version": 2}))
+            .await
+            .unwrap();
+        assert_eq!(sent["artifact"]["version"], 2);
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_call_delivery_detects_changed_files_and_binds_nothing_when_it_fails() {
+        let owed = OwedFile::new().await;
+        let dir = crate::artifacts::version_dir(
+            &crate::artifacts::session_dir_name(&owed.session),
+            &owed.artifact,
+            1,
+        )
+        .unwrap();
+        std::fs::write(dir.join("report.txt"), "tampered").unwrap();
+        owed.refuses(json!({}), "artifact_version_changed").await;
+        // Presenting the same file again must give a version that can be shared.
+        let again = || {
+            crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+                .unwrap()
+        };
+        assert_eq!(again().version, 2);
+        assert!(again().unchanged);
+
+        // Stored before content checks: the original still passes, a changed one is not vouched for.
+        let manifest = dir.parent().unwrap().join("manifest.json");
+        let mut old: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        old["versions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stored_hash")
+            .unwrap();
+        std::fs::write(&manifest, old.to_string()).unwrap();
+        owed.refuses(json!({}), "artifact_version_unverifiable")
+            .await;
+        std::fs::remove_file(dir.join("report.txt")).unwrap();
+        owed.refuses(json!({}), "artifact_version_unreadable").await;
+        std::fs::write(dir.join("report.txt"), "one").unwrap();
+
+        owed.db
+            .with_connection(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_delivery BEFORE UPDATE ON open_threads
+                     WHEN NEW.settled_via='artifact_delivery'
+                     BEGIN SELECT RAISE(ABORT,'forced'); END;",
+                )
+            })
+            .unwrap();
+        owed.refuses(json!({}), "coordination_store_error").await;
+        owed.db
+            .with_connection(|c| c.execute_batch("DROP TRIGGER fail_delivery"))
+            .unwrap();
+        let sent = owed.share(json!({})).await.unwrap();
+        assert_eq!(
+            sent["replayed"], false,
+            "the same call works once the fault clears"
+        );
+        assert_eq!(owed.posts(), 1);
+    }
+
+    #[test]
+    fn stored_content_checks_cover_every_stored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("test-intact-{}", Uuid::new_v4());
+        let assets = [
+            "style.css",
+            "node_modules/app.js",
+            "target/app.js",
+            ".hidden/app.js",
+        ];
+        let mut page = String::new();
+        for asset in assets {
+            let path = dir.path().join(asset);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "original").unwrap();
+            page.push_str(&format!("<link href=\"{asset}\">"));
+        }
+        std::fs::write(dir.path().join("page.html"), page).unwrap();
+        // A presented folder leaves out the last three; a page brings what it refers to.
+        for (source, stored_assets) in [
+            (dir.path().join("page.html"), &assets[..]),
+            (dir.path().to_path_buf(), &assets[..1]),
+        ] {
+            let made =
+                crate::artifacts::present(&session, &source, Some("Page"), None, None).unwrap();
+            let version = made.artifact.latest().unwrap();
+            let check = || crate::artifacts::version_intact(&session, &made.artifact.id, version);
+            let stored = crate::artifacts::version_dir(
+                &crate::artifacts::session_dir_name(&session),
+                &made.artifact.id,
+                version.n,
+            )
+            .unwrap();
+            assert_eq!(check(), Some(true));
+            for asset in stored_assets {
+                let path = stored.join(asset);
+                std::fs::write(&path, "changed!").unwrap();
+                assert_eq!(check(), Some(false), "changed {asset}");
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(check(), Some(false), "deleted {asset}");
+                std::os::unix::fs::symlink(dir.path().join(asset), &path).unwrap();
+                assert_eq!(check(), Some(false), "symlinked {asset}");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, "original").unwrap();
+                assert_eq!(check(), Some(true), "restored {asset}");
+            }
+            for extra in ["extra.js", "node_modules/extra.js"] {
+                let path = stored.join(extra);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "added").unwrap();
+                assert_eq!(check(), Some(false), "added {extra}");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        crate::artifacts::delete_session(&session);
+    }
+
+    #[tokio::test]
+    async fn an_old_artifact_presented_again_becomes_shareable() {
+        for damage in ["none", "changed", "deleted"] {
+            let owed = OwedFile::new().await;
+            let dir = crate::artifacts::version_dir(
+                &crate::artifacts::session_dir_name(&owed.session),
+                &owed.artifact,
+                1,
+            )
+            .unwrap();
+            let manifest = dir.parent().unwrap().join("manifest.json");
+            let mut old: Value =
+                serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            old["versions"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("stored_hash")
+                .unwrap();
+            std::fs::write(&manifest, old.to_string()).unwrap();
+            let present = || {
+                crate::artifacts::present(
+                    &owed.session,
+                    &owed.file,
+                    None,
+                    Some(&owed.artifact),
+                    None,
+                )
+                .unwrap()
+            };
+            match damage {
+                "changed" => {
+                    std::fs::write(dir.join("report.txt"), "tampered").unwrap();
+                    owed.refuses(json!({}), "artifact_version_unverifiable")
+                        .await;
+                }
+                "deleted" => {
+                    std::fs::remove_file(dir.join("report.txt")).unwrap();
+                    owed.refuses(json!({}), "artifact_version_unreadable").await;
+                }
+                _ => {}
+            }
+            let version = if damage == "none" { 1 } else { 2 };
+            assert_eq!(present().version, version, "{damage}");
+            assert!(present().unchanged, "{damage}: the good copy is reused");
+            let sent = owed.share(json!({"version": version})).await.unwrap();
+            assert_eq!(sent["artifact"]["version"], version, "{damage}");
+        }
     }
 
     #[tokio::test]
@@ -7038,6 +8827,437 @@ mod tests {
             )
             .await
             .unwrap();
+        let compact = GroupThread
+            .execute(&ctx, json!({"action": "read", "thread_id": group.id}))
+            .await
+            .unwrap();
+        let compact_long = compact.value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["payload"]["body"]
+                    .as_str()
+                    .is_some_and(|body| body.starts_with("word"))
+            })
+            .unwrap();
+        assert_eq!(compact_long["payload"]["body"].as_str().unwrap().len(), 800);
+        assert_eq!(compact_long["payload"]["body_clipped"], true);
+        let full = GroupThread
+            .execute(
+                &ctx,
+                json!({"action": "read", "thread_id": group.id, "detail": "all"}),
+            )
+            .await
+            .unwrap();
+        let full_long = full.value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["payload"]["body"]
+                    .as_str()
+                    .is_some_and(|body| body.starts_with("word"))
+            })
+            .unwrap();
+        assert!(full_long["payload"]["body"].as_str().unwrap().len() > 800);
+        assert!(full_long["payload"].get("body_clipped").is_none());
+    }
+
+    #[tokio::test]
+    async fn group_read_starts_at_the_newest_posts_and_pages_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let group = |title: &str| {
+            db.create_group(title, ("human", "human"), &["a".into()], None, CHAT_T0)
+                .unwrap()
+                .id
+        };
+        let post = |group: &str, n: u64| {
+            let body = format!("p{n}");
+            db.post_group_message(group, ("human", "human"), &body, &[], None, &body, CHAT_T0)
+                .unwrap()
+        };
+        let member = context(dir.path(), "s-a").with_agent_id("a");
+        let read = |thread: String, extra: Value| {
+            let ctx = member.clone();
+            async move {
+                let mut args = json!({"action": "read", "thread_id": thread});
+                for (key, value) in extra.as_object().unwrap() {
+                    args[key.as_str()] = value.clone();
+                }
+                GroupThread.execute(&ctx, args).await.map(|r| r.value)
+            }
+        };
+        let seqs = |value: &Value| -> Vec<u64> {
+            value["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["sequence"].as_u64().unwrap())
+                .collect()
+        };
+
+        let id = group("Busy");
+        let empty = read(id.clone(), json!({})).await.unwrap();
+        assert!(seqs(&empty).is_empty());
+        assert_eq!(
+            empty["page"],
+            json!({"oldest_sequence": 0, "newest_sequence": 0, "may_have_more": false, "direction": "recent"})
+        );
+
+        for n in 1..=50 {
+            post(&id, n);
+        }
+        let small = read(id.clone(), json!({"limit": 60})).await.unwrap();
+        assert_eq!(seqs(&small), (1..=50).collect::<Vec<_>>());
+        for value in [&small, &read(id.clone(), json!({})).await.unwrap()] {
+            assert_eq!(seqs(value).len(), 50);
+            assert_eq!(value["page"]["may_have_more"], false);
+            assert!(value["page"].get("older").is_none());
+        }
+
+        for n in 51..=125 {
+            post(&id, n);
+        }
+        let newest = read(id.clone(), json!({})).await.unwrap();
+        assert_eq!(seqs(&newest), (76..=125).collect::<Vec<_>>());
+        assert_eq!(newest["page"]["may_have_more"], true);
+        assert_eq!(newest["page"]["newest_sequence"], 125);
+
+        db.unsend_message(
+            &db.events_for_thread(&id, 74, 1).unwrap()[0].event_id,
+            None,
+            ("human", "human"),
+            CHAT_T0,
+        )
+        .unwrap();
+        post(&id, 126);
+        let mut walked = seqs(&newest);
+        let mut page = newest["page"].clone();
+        while let Some(older) = page.get("older") {
+            let value = read(id.clone(), older.clone()).await.unwrap();
+            let mut batch = seqs(&value);
+            batch.extend(walked);
+            walked = batch;
+            page = value["page"].clone();
+        }
+        assert_eq!(
+            walked,
+            (1..=125).filter(|n| *n != 75).collect::<Vec<_>>(),
+            "no gaps or repeats, and a post made meanwhile does not shift the window"
+        );
+
+        let next = read(id.clone(), json!({"after_sequence": 125}))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&next), [126]);
+        assert_eq!(next["page"]["direction"], "forward");
+        let caught_up = read(id.clone(), json!({"after_sequence": 126}))
+            .await
+            .unwrap();
+        assert!(seqs(&caught_up).is_empty());
+        assert_eq!(caught_up["page"]["newest_sequence"], 126);
+        let start = read(id.clone(), json!({"after_sequence": 0, "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&start), [1, 2]);
+        assert_eq!(start["page"]["may_have_more"], true);
+        let last_two = read(id.clone(), json!({"after_sequence": 124, "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(last_two["page"]["may_have_more"], false);
+
+        for bad in [
+            json!(-1),
+            json!("12"),
+            json!(1.5),
+            json!([]),
+            json!(u64::MAX),
+        ] {
+            let error = read(id.clone(), json!({"after_sequence": bad}))
+                .await
+                .unwrap_err()
+                .error_value();
+            assert_eq!(error["error"]["code"], "group_read_cursor_invalid", "{bad}");
+        }
+
+        let outsider = context(dir.path(), "s-b").with_agent_id("b");
+        for cursor in [json!(null), json!(0), json!("bad")] {
+            let error = GroupThread
+                .execute(
+                    &outsider,
+                    json!({"action": "read", "thread_id": id, "after_sequence": cursor}),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a member"), "{error}");
+        }
+        assert!(read("group:nope".into(), json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn group_paging_back_follows_the_posts_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        let id = db
+            .create_group("Gaps", ("human", "human"), &["a".into()], None, CHAT_T0)
+            .unwrap()
+            .id;
+        for n in 1..=130 {
+            let body = format!("p{n}");
+            db.post_group_message(&id, ("human", "human"), &body, &[], None, &body, CHAT_T0)
+                .unwrap();
+        }
+        let ctx = context(dir.path(), "s-a").with_agent_id("a");
+        // Reads back from `first` to the start; returns every sequence seen and the reads used.
+        let walk = |first: Value| {
+            let (ctx, id) = (ctx.clone(), id.clone());
+            async move {
+                let (mut seen, mut reads, mut next) = (Vec::<u64>::new(), 0, Some(first));
+                while let Some(mut args) = next {
+                    reads += 1;
+                    assert!(reads <= 200, "paging back never ends: {args}");
+                    args["action"] = json!("read");
+                    args["thread_id"] = json!(id);
+                    let value = GroupThread.execute(&ctx, args).await.unwrap().value;
+                    let mut batch: Vec<u64> = value["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["sequence"].as_u64().unwrap())
+                        .collect();
+                    batch.extend(seen);
+                    seen = batch;
+                    next = value["page"].get("older").cloned();
+                }
+                (seen, reads)
+            }
+        };
+
+        let all: Vec<u64> = (1..=130).collect();
+        for past in [130, 131, 100_000, i64::MAX as u64] {
+            let (seen, reads) = walk(json!({"after_sequence": past})).await;
+            assert_eq!(seen, all, "from {past}");
+            assert_eq!(reads, 4, "one empty page, then the posts, from {past}");
+        }
+
+        let missing = |n: &u64| matches!(n, 1 | 40 | 81..=93 | 129);
+        db.with_connection(|c| {
+            c.execute(
+                "DELETE FROM board_events WHERE thread_id = ?1
+                 AND (sequence IN (1, 40, 129) OR sequence BETWEEN 81 AND 93)",
+                [&id],
+            )
+        })
+        .unwrap();
+        let left: Vec<u64> = all.into_iter().filter(|n| !missing(n)).collect();
+        for limit in [1, 7, 10, 50, 113, 114, 115, 200] {
+            let (seen, _) = walk(json!({"limit": limit})).await;
+            assert_eq!(seen, left, "limit {limit}");
+            let (seen, _) = walk(json!({"after_sequence": 5_000, "limit": limit})).await;
+            assert_eq!(seen, left, "limit {limit} from past the end");
+        }
+        // A cursor inside a hole still pages back over everything at or below it.
+        let (seen, _) = walk(json!({"after_sequence": 90, "limit": 200})).await;
+        assert_eq!(seen, left);
+    }
+
+    #[tokio::test]
+    async fn an_unread_page_holds_only_missed_posts_and_leads_to_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b", "c"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let group = db
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                Some("a"),
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let key = std::cell::Cell::new(0);
+        let post = |actor: (&str, &str), body: &str, reply: Option<&str>| {
+            key.set(key.get() + 1);
+            db.post_group_message(
+                &group,
+                actor,
+                body,
+                &[],
+                reply,
+                &key.get().to_string(),
+                CHAT_T0,
+            )
+            .unwrap()
+            .event_id
+        };
+        let human = ("human", "human");
+        let done = post(human, "is it done?", None);
+        post(("agent", "a"), "yes, it shipped", Some(&done));
+        post(("agent", "b"), "my own post", None);
+        post(("agent", "a"), &"long ".repeat(300), None);
+        post(human, "what next?", None);
+        let seen = post(human, "shown live", None);
+        db.enqueue_desk_event(
+            &crate::coordination::desk_inbox::NewDeskEvent {
+                agent_id: "b".into(),
+                kind: "group".into(),
+                thread_id: Some(group.clone()),
+                summary: format!("[build] human [msg:{seen}]: shown live"),
+                wake: true,
+                ..Default::default()
+            },
+            CHAT_T0,
+        )
+        .unwrap();
+        let batch = db.due_desk_batches("2026-01-02T00:00:00Z").unwrap();
+        let row = batch.into_iter().find(|b| b.agent_id == "b").unwrap();
+        db.claim_desk_batch(&row, CHAT_T0).unwrap();
+        db.mark_group_seen("b", &[seen], CHAT_T0).unwrap();
+
+        let desk = context(dir.path(), "inbox-b").with_agent_id("b");
+        let read = |more: Value| {
+            let mut args = json!({"thread_id": group, "unread": true});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            args
+        };
+        for ctx in [
+            context(dir.path(), "work").with_agent_id("b"),
+            context(dir.path(), "inbox-c").with_agent_id("c"),
+        ] {
+            assert!(ReadChat.execute(&ctx, read(json!({}))).await.is_err());
+        }
+
+        let refused = ReadChat.execute(&desk, read(json!({}))).await.unwrap_err();
+        assert!(refused.to_string().contains("not turned on"), "{refused}");
+        db.with_connection(|c| c.execute("INSERT INTO agent_unread_modes VALUES ('b', 'on')", []))
+            .unwrap();
+
+        let page = ReadChat
+            .execute(&desk, read(json!({"limit": 2})))
+            .await
+            .unwrap();
+        let page = &page.value["data"];
+        assert_eq!(page["messages"][0]["standing"], "answered by a");
+        assert_eq!(page["messages"][1]["body"], "yes, it shipped");
+        assert_eq!(
+            (&page["mark_through"], &page["still_unread_after_page"]),
+            (&json!(2), &json!(2))
+        );
+
+        let rest = ReadChat
+            .execute(&desk, read(json!({"after_sequence": 2})))
+            .await
+            .unwrap();
+        let rest = &rest.value["data"];
+        let sequences: Vec<u64> = rest["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sequences, [4, 5], "own and shown posts are left out");
+        assert!(rest["messages"][0]["body"].as_str().unwrap().len() > 1_000);
+        assert_eq!(rest["messages"][1]["standing"], "unanswered, with a");
+        assert_eq!(
+            db.group_unread("b", &Default::default()).unwrap()[0].opened,
+            4
+        );
+
+        post(human, "one more", None);
+        let mark = MarkChannelRead
+            .execute(&desk, json!({"thread_id": group, "through": 5}))
+            .await
+            .unwrap();
+        let mark = &mark.value["data"];
+        assert_eq!(
+            (&mark["marked"], &mark["skipped"], &mark["still_unread"]),
+            (&json!(4), &json!(0), &json!(1))
+        );
+        let last = ReadChat.execute(&desk, read(json!({}))).await.unwrap();
+        assert_eq!(last.value["data"]["mark_through"], 7);
+        assert!(
+            db.open_group_round(&group).unwrap().is_some(),
+            "marking read settles nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_desk_opens_and_marks_a_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["a", "b"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let group = db
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let post = |body: &str, key: &str| {
+            db.post_group_message(&group, ("agent", "a"), body, &[], None, key, CHAT_T0)
+                .unwrap()
+        };
+        post("one", "k1");
+        post(&"long ".repeat(300), "k2");
+        post("three", "k3");
+        let desk = context(dir.path(), "inbox-b").with_agent_id("b");
+        let work = context(dir.path(), "work").with_agent_id("b");
+        let through = |n: u64| json!({"thread_id": group, "through": n});
+        let opened = || db.group_unread("b", &Default::default()).unwrap()[0].opened;
+
+        let read = json!({"action": "read", "thread_id": group, "detail": "all"});
+        GroupThread.execute(&work, read.clone()).await.unwrap();
+        assert_eq!(
+            opened(),
+            0,
+            "a work session does not open the desk's channel"
+        );
+        let refused = MarkChannelRead
+            .execute(&work, through(3))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("own desk"), "{refused}");
+        for bad in [
+            json!({"thread_id": group}),
+            json!({"thread_id": group, "through": "all"}),
+        ] {
+            assert!(MarkChannelRead.execute(&desk, bad).await.is_err());
+        }
+
+        ReadChat
+            .execute(&desk, json!({"thread_id": group}))
+            .await
+            .unwrap();
+        assert_eq!(opened(), 1, "a clipped post is not opened");
+        let refused = MarkChannelRead
+            .execute(&desk, through(3))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("never opened"), "{refused}");
+        GroupThread.execute(&desk, read).await.unwrap();
+        assert_eq!(opened(), 3);
+
+        let mark = MarkChannelRead.execute(&desk, through(3)).await.unwrap();
+        assert_eq!(mark.value["data"]["marked"], 3);
+        assert_eq!(mark.value["data"]["skipped"], 0);
+        assert!(
+            db.group_unread("b", &Default::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

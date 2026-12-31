@@ -664,7 +664,9 @@ pub(crate) fn relay_question(
     let Some(question) = state.pending_question.as_ref() else {
         return;
     };
-    let Some(agent_id) = question_desk(store, session_id, state) else {
+    let managing = crate::coordination::origin::managing_desk(store, session_id);
+    let managed = managing.is_some();
+    let Some(agent_id) = managing.or_else(|| question_desk(store, session_id, state)) else {
         return;
     };
     let Some(index) = state
@@ -702,7 +704,7 @@ pub(crate) fn relay_question(
         return;
     }
     let name = relay_agent_name(store, &agent_id, session_id);
-    let key = format!("ask:{session_id}:{index}");
+    let key = crate::coordination::origin::question_key(session_id, index);
     let origin = session_id.starts_with("inbox-").then_some(session_id);
     let task = store.open_task_of_session(session_id).ok().flatten();
     let about_task = task.as_ref().map(|t| t.id.as_str());
@@ -724,8 +726,10 @@ pub(crate) fn relay_question(
     }
     extra.insert("question".into(), question_obj);
     if !crate::session::is_inbox_session_id(session_id) {
-        if question_reaches_desk(store, session_id, state) {
-            tell_desk_of_question(store, &agent_id, session_id, index, question, &body, extra);
+        if managed || question_reaches_desk(state) {
+            tell_desk_of_question(
+                store, &agent_id, session_id, managed, index, question, &body, extra,
+            );
         }
         return;
     }
@@ -744,24 +748,16 @@ pub(crate) fn relay_question(
 }
 
 const DESK_FALLBACK_SECS: i64 = 120;
+/// A managing desk owns its sessions' questions; this bounds a stalled desk.
+const QUESTION_FALLBACK_SECS: i64 = 600;
 
 /// One place per question: a task's origin chat shows it, a session the user
 /// leads shows it, and only a managed or desk-forwarded one goes to the desk.
-fn question_reaches_desk(
-    store: &crate::store::Store,
-    session_id: &str,
-    state: &crate::harness::HarnessState,
-) -> bool {
-    let managed = store
-        .get_session_row(session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.managed_by == "agent");
-    managed
-        || turn_about_thread(&state.events)
-            .as_deref()
-            .and_then(agent_from_thread_id)
-            .is_some()
+fn question_reaches_desk(state: &crate::harness::HarnessState) -> bool {
+    turn_about_thread(&state.events)
+        .as_deref()
+        .and_then(agent_from_thread_id)
+        .is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,6 +766,7 @@ fn schedule_desk_fallback(
     desk: &str,
     session_id: &str,
     what: &str,
+    after_secs: i64,
     key: String,
     index: usize,
     body: String,
@@ -803,7 +800,7 @@ fn schedule_desk_fallback(
         body,
         extra,
         created_at: now.to_rfc3339(),
-        due_at: (now + chrono::Duration::seconds(DESK_FALLBACK_SECS)).to_rfc3339(),
+        due_at: (now + chrono::Duration::seconds(after_secs)).to_rfc3339(),
     };
     if let Err(error) = store.schedule_desk_fallback(&fallback) {
         eprintln!("[relay] schedule fallback for {session_id}: {error}");
@@ -819,7 +816,11 @@ fn schedule_desk_fallback(
         )),
         source_ref: Some(fallback.key.clone()),
         priority: crate::coordination::desk_inbox::APPROVAL_PRIORITY,
-        summary: format!("{label} ({session_id}) waits on the user's {what}"),
+        summary: if after_secs == QUESTION_FALLBACK_SECS {
+            format!("{label} ({session_id}) waits on you for an answer")
+        } else {
+            format!("{label} ({session_id}) waits on the user's {what}")
+        },
         payload: Some(json!({"session": session_id})),
         wake: false,
         ..Default::default()
@@ -831,10 +832,12 @@ fn schedule_desk_fallback(
 
 /// A work session's question goes to its desk, which passes it on in its own
 /// words; the card itself is the fallback when the desk stays silent.
+#[allow(clippy::too_many_arguments)]
 fn tell_desk_of_question(
     store: &crate::store::Store,
     desk: &str,
     session_id: &str,
+    managed: bool,
     index: usize,
     question: &serde_json::Value,
     body: &str,
@@ -842,24 +845,24 @@ fn tell_desk_of_question(
 ) {
     let label = crate::coordination::origin::session_label(store, session_id);
     let refusal = desk_answer_refusal(question);
-    if refusal.is_some() {
+    if managed || refusal.is_some() {
         card.insert("fallback".into(), json!(true));
         schedule_desk_fallback(
             store,
             desk,
             session_id,
             "question",
-            format!("ask:{session_id}:{index}"),
+            if managed {
+                QUESTION_FALLBACK_SECS
+            } else {
+                DESK_FALLBACK_SECS
+            },
+            crate::coordination::origin::question_key(session_id, index),
             index,
             format!("{label} asks:\n{body}"),
             card,
         );
     }
-    let managed = store
-        .get_session_row(session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.managed_by == "agent");
     if managed {
         return;
     }
@@ -918,7 +921,7 @@ pub(super) fn fallback_still_pending(
         ("approval", "approval_request") => {
             let (events, _) = store
                 .load_conversation_events_from(&f.session_id, f.event_index.saturating_add(1))?;
-            Ok(!events.iter().any(|e| matches!(e, crate::harness::HarnessEvent::Decision {request, ..} if request == "approval")))
+            Ok(!events.iter().any(|e| e.settles("approval")))
         }
         _ => Ok(false),
     }
@@ -974,7 +977,10 @@ pub(super) fn run_desk_fallbacks(
     for row in due {
         let f = crate::coordination::desk_fallbacks::from_due(row.clone());
         let posted = match pending(&f) {
-            Ok(pending) => pending,
+            // Failing to tell means posting: a spare card beats a silent stall.
+            Ok(pending) => {
+                pending && !(f.what == "question" && store.user_was_asked(&f).unwrap_or(false))
+            }
             Err(error) => {
                 retry_desk_fallback(store, row, now, &error.to_string());
                 continue;
@@ -984,6 +990,12 @@ pub(super) fn run_desk_fallbacks(
             let mut extra = f.extra.clone();
             extra.insert("fallback".into(), json!(true));
             extra.insert("session".into(), json!(f.session_id));
+            let push = f.what == "question"
+                && crate::coordination::origin::managing_desk(store, &f.session_id).is_some()
+                && !crate::coordination::origin::question_alerts_user(store, &f.session_id);
+            if push {
+                extra.insert("notify_key".into(), json!(f.key));
+            }
             if !post_to_human(
                 store,
                 &f.desk,
@@ -996,6 +1008,9 @@ pub(super) fn run_desk_fallbacks(
             ) {
                 retry_desk_fallback(store, row, now, "message not stored");
                 continue;
+            }
+            if push {
+                crate::coordination::reach::push_question(store, &f.desk, &f.body, &f.key);
             }
         }
         let _ = store.finish_desk_fallback(&f.key, now);
@@ -1080,6 +1095,8 @@ pub(crate) fn with_aliases(store: &crate::store::Store, self_id: &str, envelope:
     }
 }
 
+const SHELL_APPROVAL_NOTE: &str = "A shell_approval line approves the one command in its allow_next_shell. Run it exactly as written, and only if the user already authorized that command; otherwise leave it to the user.";
+
 /// One `<desk_events>` envelope for a batch, most pressing first, with one
 /// `<roster>` line per group it touches so ownership survives compaction.
 pub(crate) fn desk_events_envelope(
@@ -1139,8 +1156,16 @@ pub(crate) fn desk_events_envelope(
                 .cloned()
                 .unwrap_or_default();
             if !candidates.is_empty() {
-                body.push_str("\nCandidates:");
-                for candidate in candidates {
+                let (older, recent): (Vec<_>, Vec<_>) =
+                    candidates.into_iter().partition(|c| c["older"] == true);
+                if !recent.is_empty() {
+                    body.push_str("\nCandidates:");
+                }
+                let recent_count = recent.len();
+                for (n, candidate) in recent.into_iter().chain(older).enumerate() {
+                    if n == recent_count {
+                        body.push_str("\nOlder than two days:");
+                    }
                     let id = candidate
                         .get("id")
                         .and_then(serde_json::Value::as_str)
@@ -1158,6 +1183,19 @@ pub(crate) fn desk_events_envelope(
             }
         }
         envelope = envelope.child_with("event", &attrs, &body);
+        if e.payload["shell_approval"].is_object() {
+            envelope = envelope.child_with(
+                "shell_approval",
+                &[("event", e.id.as_str())],
+                shell_approval_call(&e.payload["shell_approval"]),
+            );
+        }
+    }
+    if events
+        .iter()
+        .any(|e| e.payload["shell_approval"].is_object())
+    {
+        envelope = envelope.child("note", SHELL_APPROVAL_NOTE);
     }
     envelope
         .child(
@@ -1280,6 +1318,10 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
         }
     };
     for mut batch in due {
+        // Presenting is this queue's receipt, so a sealed daemon leaves the batch due.
+        let Some(_pass) = d.queue_pass().await else {
+            return;
+        };
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
             continue;
         }
@@ -1355,8 +1397,7 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 user_waiting,
                 direction,
             )
-            .await;
-            Ok::<(), String>(())
+            .await
         }
         .await;
         if let Err(error) = &delivered {
@@ -1374,19 +1415,85 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 batch.agent_id
             );
         }
+        log_unread(d, &batch, now);
+    }
+}
+
+/// Counts behind the unread list at this steer, for measuring it. Never text.
+fn log_unread(d: &Shared, batch: &crate::coordination::desk_inbox::DeskBatch, now: &str) {
+    use crate::coordination::unread::UnreadMode;
+    let tag = match d.store.unread_mode(&batch.agent_id) {
+        Ok(UnreadMode::Off) => return,
+        Ok(UnreadMode::Shadow) => "[unread shadow]",
+        Ok(UnreadMode::On) => "[unread steer]",
+        Err(error) => {
+            eprintln!("[unread] mode for {}: {error}", batch.agent_id);
+            return;
+        }
+    };
+    let showing = batch
+        .events
+        .iter()
+        .filter(|e| e.kind == "group")
+        .map(|e| e.id.clone())
+        .collect();
+    let groups = match d.store.group_unread(&batch.agent_id, &showing) {
+        Ok(groups) => groups,
+        Err(error) => {
+            eprintln!("{tag} {}: {error}", batch.agent_id);
+            return;
+        }
+    };
+    let secs = |at: &str| {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        let now = chrono::DateTime::parse_from_rfc3339(now).ok()?;
+        Some((now - at).num_seconds().max(0))
+    };
+    let user_waiting = batch.events.iter().any(awaits_user_reply);
+    for g in groups {
+        eprintln!(
+            "{tag} agent={} group={} unread={} from_user={} opened={} oldest_secs={} user_waiting={user_waiting}",
+            batch.agent_id,
+            g.thread_id,
+            g.posts,
+            g.from_user,
+            g.opened,
+            secs(&g.oldest_at).unwrap_or(-1),
+        );
     }
 }
 
 const RESTART_SETTLE_SECS: u64 = 3;
 
-/// After a restart, re-queue in-flight desk events, notify owning desks about
-/// interrupted agent-managed tasks, and auto-resume every session (desk,
-/// agent-managed, or human-managed) that was actively running at shutdown.
+/// What an interrupted session is told, or `None` if loading it was enough: its
+/// lanes restart with it, and a saved question still waits for its answer.
+fn resume_note(before: &crate::harness::HarnessState) -> Option<&'static str> {
+    use crate::harness::{HarnessStatus, StatusWhy};
+    if before.pending_question.is_some() {
+        return None;
+    }
+    if before.status == HarnessStatus::WaitingForInput
+        && matches!(before.why, Some(StatusWhy::Approval | StatusWhy::Vault))
+    {
+        return Some(
+            "Snippet restarted while an approval was waiting. The request lapsed and the action did not run. If it is still needed, make the same call again so the user is asked again. Then carry on from where you left off.",
+        );
+    }
+    if before.status.is_parked()
+        && before.human_waiting.is_empty()
+        && super::has_running_lane(before)
+    {
+        return None;
+    }
+    Some("Snippet restarted while this turn was running. Carry on from where you left off.")
+}
+
+/// After a restart, notify owning desks about interrupted agent-managed tasks,
+/// and auto-resume every session (desk, agent-managed, or human-managed) that
+/// was actively running at shutdown.
 pub(crate) async fn restart_continuation(d: Shared) {
     tokio::time::sleep(std::time::Duration::from_secs(RESTART_SETTLE_SECS)).await;
-    if let Err(error) = d.store.requeue_inflight_desk_events() {
-        eprintln!("[restart] requeue inflight desk events failed: {error}");
-    }
+    let _pass = d.next_queue_pass().await;
     let now_dt = chrono::Utc::now();
     let now = now_dt.to_rfc3339();
     let cutoff_dt = now_dt - chrono::Duration::minutes(5);
@@ -1396,13 +1503,18 @@ pub(crate) async fn restart_continuation(d: Shared) {
     let mut resumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     match d.store.restart_interrupted_resumable(&cutoff, cutoff_unix) {
         Ok(resumable) => {
-            let resume_envelope = crate::envelope::Envelope::new("daemon_restart")
-                .child(
-                    "note",
-                    "Snippet restarted while this turn was running. Carry on from where you left off.",
-                )
-                .render();
             for session_id in resumable {
+                let Some(before) = state_path_for_id(&session_id)
+                    .and_then(|path| crate::session::read_session_meta(&path))
+                else {
+                    continue;
+                };
+                if session_id == crate::lead::SESSION_ID
+                    && let Err(error) = super::lead::open_lead(&d, None).await
+                {
+                    eprintln!("[restart] Lead not reopened: {error}");
+                    continue;
+                }
                 if let Some(agent_id) = session_id.strip_prefix("inbox-") {
                     if super::routing_routes::is_desk_profile_limited(&d, agent_id).await {
                         continue;
@@ -1411,10 +1523,25 @@ pub(crate) async fn restart_continuation(d: Shared) {
                         continue;
                     }
                 }
-                if d.ensure_live(&session_id).await.is_some() {
-                    d.deliver(&session_id, LoopInput::UserMessage(resume_envelope.clone()))
-                        .await;
+                if d.ensure_live(&session_id).await.is_none() {
+                    continue;
+                }
+                let Some(note) = resume_note(&before) else {
                     resumed.insert(session_id);
+                    continue;
+                };
+                let resume_envelope = crate::envelope::Envelope::new("daemon_restart")
+                    .child("note", note)
+                    .render();
+                // Left out of `resumed` on failure, so its desk hears it was interrupted.
+                match d
+                    .deliver(&session_id, LoopInput::UserMessage(resume_envelope))
+                    .await
+                {
+                    Ok(_) => {
+                        resumed.insert(session_id);
+                    }
+                    Err(error) => eprintln!("[restart] `{session_id}` not resumed: {error}"),
                 }
             }
         }
@@ -1447,16 +1574,7 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
     if state.status != crate::harness::HarnessStatus::WaitingForInput {
         return None;
     }
-    let index = state
-        .events
-        .iter()
-        .rposition(|e| matches!(e, E::ApprovalRequest { .. }))?;
-    if state.events[index + 1..]
-        .iter()
-        .any(|e| matches!(e, E::Decision { request, .. } if request == "approval"))
-    {
-        return None;
-    }
+    let index = crate::harness::pending_approval_index(&state.events)?;
     let E::ApprovalRequest {
         tool_name,
         summary,
@@ -1467,8 +1585,46 @@ fn pending_approval(state: &crate::harness::HarnessState) -> Option<(usize, Stri
         return None;
     };
     let line = title.clone().unwrap_or_else(|| summary.clone());
-    let line: String = line.chars().take(200).collect();
+    let line = crate::attachments::clip(&line, 200, "…");
     Some((index, format!("{tool_name}: {line}")))
+}
+
+/// Id and exact command of an ordinary shell approval a desk may answer.
+fn shell_request(
+    store: &crate::store::Store,
+    session_id: &str,
+    state: &crate::harness::HarnessState,
+    index: usize,
+) -> Option<serde_json::Value> {
+    let crate::harness::HarnessEvent::ApprovalRequest {
+        command: Some(command),
+        ..
+    } = state.events.get(index)?
+    else {
+        return None;
+    };
+    if command.chars().count() > crate::mission_tools::SHELL_APPROVAL_MAX_CHARS {
+        return None;
+    }
+    let stamp = store
+        .event_stamps(session_id, index, index + 1)
+        .ok()?
+        .pop()??;
+    Some(json!({
+        "session_id": session_id,
+        "approval_id": format!("{index}:{stamp}"),
+        "allow_next_shell": command,
+    }))
+}
+
+/// The call that answers a shell approval, as one line a desk can run verbatim:
+/// JSON escapes keep newlines, and leave nothing for XML or the shell to change.
+fn shell_approval_call(args: &serde_json::Value) -> String {
+    let mut json = args.to_string();
+    for c in ['\'', '&', '<', '>'] {
+        json = json.replace(c, &format!("\\u{:04x}", c as u32));
+    }
+    format!("snippet tool task.session '{json}'")
 }
 
 /// When an agent-managed session stops, tell the desk that manages it. The
@@ -1484,7 +1640,7 @@ pub(crate) fn stop_notifies(status: &str, why: Option<&crate::harness::StatusWhy
     }
 }
 
-/// Held asks reach the user by fallback and idle task holders by the stall sweep, so only these wake.
+/// Approvals reach the user directly and idle task holders by the stall sweep, so only these wake.
 fn stop_wakes_desk(
     store: &crate::store::Store,
     session_id: &str,
@@ -1505,6 +1661,30 @@ fn stop_wakes_desk(
             .unwrap_or(true),
         _ => false,
     }
+}
+
+/// Give `desk` a session the user led. What it already waits on goes to the
+/// desk, which never saw it stop.
+pub(crate) fn take_over_session(
+    store: &crate::store::Store,
+    session_id: &str,
+    desk: &str,
+) -> Result<(), crate::store::StoreError> {
+    let role = crate::session::role_str(crate::session::SessionRole::Standard);
+    store.set_session_role(session_id, role, Some(desk))?;
+    store.take_over_session(session_id)?;
+    let Some(scalar) = store.load_session_scalar(session_id)? else {
+        return Ok(());
+    };
+    let events = store.load_conversation_events(session_id)?;
+    let Ok(state) = crate::harness::state_from_scalar(&scalar, Vec::new(), events) else {
+        return Ok(());
+    };
+    if state.status == crate::harness::HarnessStatus::WaitingForInput {
+        relay_question(store, session_id, &state);
+        relay_stop(store, session_id, "waiting_for_input", &state);
+    }
+    Ok(())
 }
 
 pub(crate) fn relay_stop(
@@ -1570,6 +1750,7 @@ pub(crate) fn relay_stop(
         envelope = envelope.child("last_said", text);
     }
     let mut desk_decides = false;
+    let mut shell_approval = None;
     let mut note =
         format!("a session you manage stopped. message.send to session:{session_id} reaches it.");
     if let Some((index, summary)) = approval {
@@ -1577,12 +1758,25 @@ pub(crate) fn relay_stop(
             .child("approval", &summary)
             .attr("desk_may_answer", "no")
             .child("held_for_user", "approvals stay with the user");
+        let replaced = matches!(
+            state.events[..index].last(),
+            Some(E::Decision { request, outcome, .. })
+                if request == "approval" && outcome == "outdated"
+        );
         {
             note.push_str(&format!(
-                " Do not post prose telling the user to approve it in the session; the daemon forwards the approval after {} minutes if still pending. If the user already authorized this single shell command, task.session session_id={session_id} allow_next_shell=true unblocks it once.",
+                " {}Do not post prose telling them to approve it; the daemon posts it in chat after {} minutes if still pending.",
+                if replaced {
+                    "It replaced an earlier approval, which can no longer be answered; the user gets no new alert. "
+                } else if crate::session::session_may_alert(store, session_id) {
+                    "The user is alerted directly. "
+                } else {
+                    "The user's notification setting does not alert them for this session. "
+                },
                 DESK_FALLBACK_SECS / 60
             ));
         }
+        shell_approval = shell_request(store, session_id, state, index);
         if crate::coordination::origin::managing_desk(store, session_id).is_some() {
             let mut extra = serde_json::Map::new();
             extra.insert("kind".into(), json!("notice"));
@@ -1592,6 +1786,7 @@ pub(crate) fn relay_stop(
                 &desk,
                 session_id,
                 "approval",
+                DESK_FALLBACK_SECS,
                 format!("desk-approval:{session_id}:{index}"),
                 index,
                 format!("{title} is waiting on your approval: {summary}."),
@@ -1601,12 +1796,15 @@ pub(crate) fn relay_stop(
     }
     if let Some(text) = question.as_deref() {
         envelope = envelope.child("question", text);
-        {
-            note.push_str(&format!(
-                " Answer it with task.answer when you can; if it is held for the user, do not post prose; the daemon forwards the question card after {} minutes if still pending.",
-                DESK_FALLBACK_SECS / 60
-            ));
-        }
+        note.push_str(&format!(
+            " The question is yours to settle and the user was {}alerted. The session stays paused until task.answer. If you need the user, ask them yourself with kind=question and link [{title}](session:{session_id}) in it, then pass their reply on with task.answer user_reply=<its event id>. After {} minutes still pending, the daemon posts the question to them unless you asked with that link.",
+            if crate::coordination::origin::question_alerts_user(store, session_id) {
+                "also "
+            } else {
+                "not "
+            },
+            QUESTION_FALLBACK_SECS / 60
+        ));
         match state
             .pending_question
             .as_ref()
@@ -1629,6 +1827,9 @@ pub(crate) fn relay_stop(
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), json!("status"));
     extra.insert("auto".into(), json!("session_stopped"));
+    if let Some(approval) = shell_approval {
+        extra.insert("shell_approval".into(), approval);
+    }
     extra.insert(
         "wake".into(),
         json!(stop_wakes_desk(
@@ -1636,7 +1837,7 @@ pub(crate) fn relay_stop(
             session_id,
             status,
             desk_decides,
-            question.is_some() || approval_pending
+            approval_pending
         )),
     );
     if let Err(error) = store.send_direct_message_typed(
@@ -1741,6 +1942,7 @@ pub(crate) fn desk_answer(
     desk: &str,
     session_id: &str,
     answer: &str,
+    user_reply: Option<&str>,
 ) -> Result<String, String> {
     let answer = answer.trim();
     if answer.is_empty() {
@@ -1773,17 +1975,35 @@ pub(crate) fn desk_answer(
             "session `{session_id}` is not yours to answer: the user leads it or another desk manages it"
         ));
     }
-    if let Some(reason) = desk_answer_refusal(question) {
-        return Err(format!("refused: {reason}. Ask the user."));
+    let request = store
+        .current_attention_request(session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("session `{session_id}` isn't waiting on a question"))?;
+    let (ordinal, asked_at) = request.id.split_once(':').unwrap_or((&request.id, ""));
+    let quoted = user_reply
+        .map(|id| user_reply_text(store, desk, id, asked_at))
+        .transpose()?;
+    if quoted.is_none()
+        && let Some(reason) = desk_answer_refusal(question)
+    {
+        return Err(format!(
+            "refused: {reason}. Ask the user, then pass their reply's event id as user_reply."
+        ));
     }
-    crate::mission_autonomy::queue_answer_in(store, session_id, answer, desk)?;
+    let relayed = match &quoted {
+        Some(words) => format!("{answer}\n\nThe user's own words: {words}"),
+        None => answer.to_string(),
+    };
+    crate::mission_autonomy::queue_answer_in(store, session_id, &relayed, desk)?;
+    // The fallback stays armed in case the queued answer never lands.
+    let _ = store.settle_desk_events_for_source(
+        desk,
+        &crate::coordination::origin::question_key(session_id, ordinal),
+        "ack",
+        &chrono::Utc::now().to_rfc3339(),
+    );
     let question_text = super::autonomy::question_text(question);
     let name = relay_agent_name(store, desk, desk);
-    let index = state
-        .events
-        .iter()
-        .rposition(|e| matches!(e, crate::harness::HarnessEvent::UserQuestion { .. }))
-        .unwrap_or(state.events.len());
     let mut extra = serde_json::Map::new();
     extra.insert("system".into(), json!(true));
     extra.insert("kind".into(), json!("notice"));
@@ -1799,13 +2019,68 @@ pub(crate) fn desk_answer(
         session_id,
         None,
         task.as_ref().map(|t| t.id.as_str()),
-        &format!("desk-answer:{session_id}:{index}"),
+        &format!("desk-answer:{session_id}:{ordinal}"),
         &format!(
             "System audit: desk {name} answered on your behalf: {answer}\nQuestion: {question_text}"
         ),
         extra,
     );
     Ok(question_text)
+}
+
+/// The user's message a desk cites as the answer: theirs, after the question,
+/// in the desk's own chat with them or a group it sits in.
+fn user_reply_text(
+    store: &crate::store::Store,
+    desk: &str,
+    event_id: &str,
+    asked_at: &str,
+) -> Result<String, String> {
+    let event_id = event_id
+        .trim()
+        .trim_start_matches('[')
+        .trim_start_matches("msg:")
+        .trim_end_matches(']');
+    let event = store
+        .event_by_id(event_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no message `{event_id}`"))?;
+    let own_chat = crate::coordination::direct_thread_id(
+        ("agent", desk),
+        ("human", crate::coordination::LOCAL_HUMAN_ID),
+    );
+    let reachable = match event.event_type.as_str() {
+        "direct_message.sent" => event.thread_id == own_chat,
+        "group_message" => store
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM board_participants
+                     WHERE thread_id=?1 AND actor_kind='agent' AND actor_id=?2)",
+                    [event.thread_id.as_str(), desk],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(|e| e.to_string())?,
+        _ => false,
+    };
+    let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok();
+    let after = time(&event.created_at)
+        .zip(time(asked_at))
+        .is_some_and(|(reply, asked)| reply >= asked);
+    let words = event.payload["body"].as_str().unwrap_or_default().trim();
+    if event.actor_kind != "human"
+        || !reachable
+        || !after
+        || words.is_empty()
+        || crate::coordination::unsend::is_unsent(&event.payload)
+        || event.payload.get("reaction").is_some()
+        || event.payload["system"] == true
+    {
+        return Err(format!(
+            "`{event_id}` is not the user's reply to this question: cite a message they sent you after it was asked"
+        ));
+    }
+    Ok(crate::attachments::clip(words, 2_000, "…"))
 }
 
 /// The newest relayed `ask_user` question for `session_id`, when its agent's
@@ -2043,12 +2318,17 @@ pub(super) fn session_busy(d: &Shared, session_id: &str) -> bool {
 
 /// Hand an envelope to a session now: a steer when it is mid-run, so it can
 /// change course or stop, otherwise a fresh turn.
-pub(super) async fn deliver_steer(d: &Shared, session_id: &str, envelope: String) {
+pub(super) async fn deliver_steer(
+    d: &Shared,
+    session_id: &str,
+    envelope: String,
+) -> Result<(), String> {
     if !session_busy(d, session_id) {
         crate::session::wake_settled(session_id);
     }
     d.deliver(session_id, LoopInput::UserMessage(envelope))
-        .await;
+        .await
+        .map(drop)
 }
 
 pub(super) async fn deliver_by_urgency(
@@ -2057,12 +2337,11 @@ pub(super) async fn deliver_by_urgency(
     envelope: String,
     payload: &serde_json::Value,
     from_human: bool,
-) {
+) -> Result<(), String> {
     let direction = from_human
         .then(|| payload.get("body")?.as_str().map(str::to_owned))
         .flatten();
-    deliver_by_urgency_with_direction(d, session_id, envelope, payload, from_human, direction)
-        .await;
+    deliver_by_urgency_with_direction(d, session_id, envelope, payload, from_human, direction).await
 }
 
 pub(super) async fn deliver_by_urgency_with_direction(
@@ -2072,7 +2351,7 @@ pub(super) async fn deliver_by_urgency_with_direction(
     payload: &serde_json::Value,
     from_human: bool,
     direction: Option<String>,
-) {
+) -> Result<(), String> {
     let is_reaction = payload.get("reaction").is_some_and(|v| !v.is_null())
         || payload.get("kind").and_then(|v| v.as_str()) == Some("reaction");
     let from_human = from_human && !is_reaction;
@@ -2091,37 +2370,39 @@ pub(super) async fn deliver_by_urgency_with_direction(
             let item = crate::harness::QueuedInput {
                 id: uuid::Uuid::new_v4().to_string(),
                 text: envelope,
+                source: None,
             };
-            d.deliver(session_id, LoopInput::Queue(item)).await;
+            d.deliver(session_id, LoopInput::Queue(item)).await?;
         }
-        return;
+        return Ok(());
     }
     match crate::coordination::typed::urgency_of(payload) {
         crate::coordination::typed::Urgency::Urgent => {
             if busy {
-                d.deliver(session_id, LoopInput::Interrupt).await;
+                d.deliver(session_id, LoopInput::Interrupt).await?;
             }
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
         crate::coordination::typed::Urgency::Normal if busy && from_human => {
             if is_stop_command(&body_of(payload, &envelope)) {
                 let envelope = prefix_envelope_note(envelope, STOP_NOTE_PREFIX);
-                d.deliver(session_id, LoopInput::Interrupt).await;
-                d.deliver(session_id, input(envelope)).await;
+                d.deliver(session_id, LoopInput::Interrupt).await?;
+                d.deliver(session_id, input(envelope)).await?;
             } else {
                 let envelope = prefix_envelope_note(envelope, STEER_NOTE_PREFIX);
-                d.deliver(session_id, input(envelope)).await;
+                d.deliver(session_id, input(envelope)).await?;
             }
         }
         crate::coordination::typed::Urgency::Normal if busy => {
             let envelope = prefix_envelope_note(envelope, COLLEAGUE_STEER_NOTE_PREFIX);
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
         crate::coordination::typed::Urgency::Normal => {
             crate::session::wake_settled(session_id);
-            d.deliver(session_id, input(envelope)).await;
+            d.deliver(session_id, input(envelope)).await?;
         }
     }
+    Ok(())
 }
 
 async fn deliver_direct(
@@ -2190,6 +2471,7 @@ async fn deliver_direct(
                 let input = LoopInput::Queue(crate::harness::QueuedInput {
                     id: format!("checklist:{}", event.event_id),
                     text,
+                    source: None,
                 });
                 d.deliver_guarded(
                     &session_id,
@@ -2240,8 +2522,7 @@ async fn deliver_direct(
             {
                 return Ok(());
             }
-            deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
-            return Ok(());
+            return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
         }
         if event
             .payload
@@ -2276,7 +2557,7 @@ async fn deliver_direct(
                         .and_then(|v| v.as_str())
                         .is_some_and(|s| s.trim().starts_with("direct:agent:")),
             )
-            .await;
+            .await?;
             return Ok(());
         }
         let ask = asked_from_session(d, event, &session_id);
@@ -2323,7 +2604,7 @@ async fn deliver_direct(
                     LoopInput::UserMessage(envelope).with_source(source_by, source_via)
                 },
             )
-            .await;
+            .await?;
             return Ok(());
         }
         // By the session it came from, not the actor's name: agent `snippet`
@@ -2363,7 +2644,7 @@ async fn deliver_direct(
                 &event.payload,
                 event.actor_kind == "human",
             )
-            .await;
+            .await?;
             return Ok(());
         }
         if crate::session::is_lane_session_id(&session_id)
@@ -2429,8 +2710,7 @@ async fn deliver_direct(
     if event.payload.get("reaction").is_some() {
         let envelope = direct_message_envelope(event, &[]);
         drop(tx);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
-        return Ok(());
+        return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
     }
     // Exclude the message being delivered: the envelope carries it as `body`.
     let history = prior_dm_history(&d.store, event);
@@ -2444,14 +2724,13 @@ async fn deliver_direct(
     // wait behind it, as an agent's reply already does.
     if event.actor_kind == "human" {
         let envelope = desk_open_tasks_envelope(&d.store, agent_id, envelope);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, true).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, true).await
     } else if is_task_offer(&event.payload) {
         let envelope = desk_open_tasks_envelope(&d.store, agent_id, envelope);
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await
     } else {
-        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
+        deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await
     }
-    Ok(())
 }
 
 fn prior_dm_history(
@@ -2575,6 +2854,10 @@ fn enqueue_direct_for_desk(
     }
     if let Some(reply_to) = event.payload.get("reply_to").and_then(|v| v.as_str()) {
         payload["reply_to"] = serde_json::json!(reply_to);
+    }
+    // The summary is clipped and flattened; an exact command has to survive both.
+    if auto == Some("session_stopped") && event.payload["shell_approval"].is_object() {
+        payload["shell_approval"] = event.payload["shell_approval"].clone();
     }
     payload["origin_message_id"] = serde_json::json!(event.event_id);
     payload["open_thread_eligible"] = serde_json::json!(
@@ -2830,6 +3113,9 @@ pub(super) async fn direct_dispatch_loop(d: Shared) {
         match d.store.list_pending_direct_deliveries(DELIVER_BATCH, &now) {
             Ok(pending) => {
                 for message in pending {
+                    let Some(_pass) = d.queue_pass().await else {
+                        break;
+                    };
                     let at = chrono::Utc::now().to_rfc3339();
                     match deliver_direct(&d, &message).await {
                         Ok(())
@@ -3357,12 +3643,19 @@ pub(super) async fn direct_answer(
     let _ = d
         .store
         .set_session_user_seen(session, crate::session::now_unix_secs());
-    d.deliver(
-        session,
-        LoopInput::Answer(req.text.trim().to_string())
-            .with_human_direction("desk", req.text.trim().to_string()),
-    )
-    .await;
+    if let Err(error) = d
+        .deliver(
+            session,
+            LoopInput::Answer(req.text.trim().to_string())
+                .with_human_direction("desk", req.text.trim().to_string()),
+        )
+        .await
+    {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the answer was not delivered: {error}"),
+        );
+    }
     match record_question_answer(
         &d.store,
         session,
@@ -3579,6 +3872,24 @@ mod tests {
             None
         );
         assert_eq!(super::human_dm_thread("hello"), None);
+    }
+
+    #[test]
+    fn a_lost_approval_is_asked_again_and_a_question_is_left_alone() {
+        use crate::harness::{HarnessState, HarnessStatus, StatusWhy};
+        let mut state = HarnessState {
+            status: HarnessStatus::WaitingForInput,
+            why: Some(StatusWhy::Vault),
+            ..Default::default()
+        };
+        let note = super::resume_note(&state).unwrap();
+        assert!(note.contains("did not run") && note.contains("asked again"));
+        state.why = Some(StatusWhy::Question);
+        state.pending_question = Some(serde_json::json!({}));
+        assert_eq!(super::resume_note(&state), None);
+        state.pending_question = None;
+        state.status = HarnessStatus::Running;
+        assert!(super::resume_note(&state).unwrap().contains("Carry on"));
     }
 
     #[test]
@@ -4007,12 +4318,13 @@ mod tests {
             seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
-            lead_root: tempfile::tempdir().expect("tempdir").keep(),
+            drain: crate::serve::DrainControl::default(),
+            lead_root: crate::test_dirs::fixture_dir(),
             store: crate::store::Store::open_in_memory().unwrap(),
             coordination_events: tokio::sync::broadcast::channel(16).0,
-            recurring_root: tempfile::tempdir().expect("tempdir").keep(),
+            recurring_root: crate::test_dirs::fixture_dir(),
             canvas: std::sync::Arc::new(crate::canvas::CanvasService::with_stub_renderer(
-                tempfile::tempdir().expect("tempdir").keep(),
+                crate::test_dirs::fixture_dir(),
             )),
         })
     }
@@ -4326,6 +4638,7 @@ mod tests {
             state_path: std::path::PathBuf::new(),
             profile: None,
             stream: std::sync::Arc::new(std::sync::Mutex::new(crate::llm::StreamBuffer::default())),
+            parking: Default::default(),
             terms: crate::term::SessionTerms::new(std::env::temp_dir()),
         };
         d.sessions.lock().await.insert(id.to_string(), live);
@@ -4799,6 +5112,15 @@ mod tests {
                 .is_empty()
         );
 
+        let ping = crate::mission_tools::PingUser
+            .execute(
+                &ctx,
+                json!({"title": "Built", "message": "APK ready", "kind": "result"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ping.value["data"]["to"], "desk");
+
         // Ordinary coordination in the same coalesced thread must not inherit the last
         // message's relay flag. The next question is for the worker, not a public update.
         let peer = store
@@ -4983,6 +5305,100 @@ mod tests {
             .unwrap();
         super::present_desk_batches(&d, &later).await;
         assert!(desk_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missed_group_posts_wake_nobody_and_show_as_one_line_without_text() {
+        let d = test_daemon();
+        for id in ["a", "b"] {
+            d.store.create_agent(&agent(id)).unwrap();
+        }
+        let group = d
+            .store
+            .create_group(
+                "build",
+                ("human", "human"),
+                &["a".into(), "b".into()],
+                None,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap()
+            .id;
+        d.store
+            .set_unread_mode("a", crate::coordination::unread::UnreadMode::On)
+            .unwrap();
+        let mut desk_rx = fake_session(&d, "inbox-a").await;
+        for n in 0..100 {
+            d.store
+                .post_group_message(
+                    &group,
+                    ("agent", "b"),
+                    &format!("private body {n}"),
+                    &[],
+                    None,
+                    &format!("k{n}"),
+                    "2026-01-01T00:00:00Z",
+                )
+                .unwrap();
+        }
+        let after = (chrono::Utc::now() + chrono::Duration::seconds(35)).to_rfc3339();
+        super::present_desk_batches(&d, &after).await;
+        assert!(desk_rx.try_recv().is_err(), "unread wakes nobody");
+
+        let event = human_says(&d.store, "how is it going", "k1");
+        super::enqueue_direct_for_desk(&d.store, "a", &event).unwrap();
+        super::present_desk_batches(&d, &after).await;
+        let LoopInput::UserMessage(text) = desk_rx.try_recv().expect("the message wakes the desk")
+        else {
+            panic!("expected a steer");
+        };
+        assert_eq!(text.matches(&group).count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("- build {group}: 100 missed #1-100, newest ")),
+            "{text}"
+        );
+        assert!(!text.contains("private body"), "{text}");
+        assert!(text.contains("user_waiting=\"yes\""), "{text}");
+        assert!(text.find("unread, awareness only").unwrap() < text.find("<desk_events").unwrap());
+        assert!(desk_rx.try_recv().is_err());
+        let unread = d.store.group_unread("a", &Default::default()).unwrap();
+        assert_eq!(unread[0].posts, 100);
+
+        d.store
+            .mark_group_read_through("a", &group, 100, true)
+            .unwrap();
+        let post = d
+            .store
+            .post_group_message(
+                &group,
+                ("human", "human"),
+                "shown live",
+                &["a".into()],
+                None,
+                "live",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        d.store
+            .enqueue_desk_event(
+                &crate::coordination::desk_inbox::NewDeskEvent {
+                    agent_id: "a".into(),
+                    kind: "group".into(),
+                    thread_id: Some(group.clone()),
+                    summary: format!("[build] human [msg:{}]: shown live", post.event_id),
+                    wake: true,
+                    ..Default::default()
+                },
+                &after,
+            )
+            .unwrap();
+        super::present_desk_batches(&d, &after).await;
+        let LoopInput::UserMessage(text) = desk_rx.try_recv().expect("the post wakes the desk")
+        else {
+            panic!("expected a steer");
+        };
+        assert!(text.contains("shown live"), "{text}");
+        assert!(!text.contains("unread, awareness only"), "{text}");
     }
 
     #[tokio::test]
@@ -5412,6 +5828,7 @@ mod tests {
                 stream: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::llm::StreamBuffer::default(),
                 )),
+                parking: Default::default(),
                 terms: crate::term::SessionTerms::new(std::env::temp_dir()),
             },
         );
@@ -5450,14 +5867,14 @@ mod tests {
             &reaction_ev.payload,
             true,
         )
-        .await;
+        .await.unwrap();
         assert!(
             idle_rx.try_recv().is_err(),
             "reaction must not wake an idle session"
         );
 
         let mut busy_rx = fake_busy_session(&d, "busy-react").await;
-        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true).await.unwrap();
         assert!(
             matches!(busy_rx.try_recv(), Ok(LoopInput::Queue(_))),
             "reaction to busy session still queues"
@@ -5594,7 +6011,7 @@ mod tests {
 
         let human_ev = event(1, "local", "use sqlite instead", "agent:a");
         let human_env = direct_message_envelope(&human_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await.unwrap();
         let (input, source) = rx
             .try_recv()
             .expect("human normal message delivered")
@@ -5619,7 +6036,7 @@ mod tests {
         let mut agent_ev = event(2, "peer", "status update", "agent:a");
         agent_ev.actor_kind = "agent".into();
         let agent_env = direct_message_envelope(&agent_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false).await;
+        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false).await.unwrap();
         match rx.try_recv().expect("agent normal message steers") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<body>status update</body>"), "{text}");
@@ -5634,7 +6051,7 @@ mod tests {
 
         let design = event(3, "local", "Stop button color looks wrong", "agent:a");
         let env = direct_message_envelope(&design, &[]);
-        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await.unwrap();
         let (input, _) = rx.try_recv().expect("ordinary steer").unwrap_source();
         assert!(
             matches!(input, LoopInput::UserMessage(text) if text.contains("Stop button color looks wrong") && text.contains("steer:"))
@@ -5646,7 +6063,7 @@ mod tests {
 
         let stop_ev = event(4, "local", "stop now", "agent:a");
         let stop_env = direct_message_envelope(&stop_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await;
+        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await.unwrap();
         assert!(matches!(
             rx.try_recv().expect("interrupt first"),
             LoopInput::Interrupt
@@ -5946,7 +6363,7 @@ mod tests {
         );
         assert!(
             !wakes("waiting_for_input", false, true),
-            "a held approval or question waits for its fallback"
+            "an approval alerts the user itself"
         );
         assert!(!wakes("interrupted", false, false));
         assert!(
@@ -6266,11 +6683,11 @@ mod tests {
         let store = crate::store::Store::open_in_memory().unwrap();
         for session in [crate::lead::SESSION_ID, "inbox-snippet", "sess-missing"] {
             assert!(
-                super::desk_answer(&store, "snippet", session, "blue").is_err(),
+                super::desk_answer(&store, "snippet", session, "blue", None).is_err(),
                 "{session}"
             );
         }
-        assert!(super::desk_answer(&store, "snippet", "sess-missing", "  ").is_err());
+        assert!(super::desk_answer(&store, "snippet", "sess-missing", "  ", None).is_err());
     }
 
     #[test]
@@ -6286,6 +6703,7 @@ mod tests {
             title: None,
             reason: None,
             rule: None,
+            command: None,
         });
         for id in ["sess-agent", "sess-human"] {
             store
@@ -6319,10 +6737,97 @@ mod tests {
         let body = stopped[0].payload["body"].as_str().unwrap();
         assert!(body.contains("desk_may_answer=\"no\""));
         assert!(body.contains("approvals stay with the user"));
+        assert!(stopped[0].payload.get("shell_approval").is_none(), "vault");
     }
 
     #[test]
-    fn a_desk_ack_or_a_settled_wait_suppresses_the_fallback() {
+    fn a_desk_gets_a_shell_approval_it_can_run_back_exactly() {
+        use crate::mission_tools::{SHELL_APPROVAL_MAX_CHARS, shell_approval};
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let steer = |id: &str, command: &str| {
+            let mut state = crate::harness::HarnessState::blank("/tmp", Some("Ship".into()));
+            state.status = crate::harness::HarnessStatus::WaitingForInput;
+            state.events.push(E::AssistantText {
+                text: "Long update. ".repeat(200),
+                quiet: false,
+            });
+            state.events.push(E::ApprovalRequest {
+                tool_name: "bash".into(),
+                summary: command.into(),
+                index: 1,
+                total: 1,
+                title: Some("Tidy up".into()),
+                reason: None,
+                rule: None,
+                command: Some(command.into()),
+            });
+            store
+                .import_session(id, "wk", &state, &Default::default())
+                .unwrap();
+            store.set_session_managed_by(id, "agent").unwrap();
+            super::relay_stop(&store, id, "waiting_for_input", &state);
+            let thread =
+                crate::coordination::direct_thread_id(("agent", "snippet"), ("session", id));
+            let stopped = store.recent_direct_thread_events(&thread, 50).unwrap();
+            super::enqueue_direct_for_desk(&store, "snippet", &stopped[0]).unwrap();
+            let open = store.list_open_desk_events("snippet", 50).unwrap();
+            let rows: Vec<_> = open
+                .into_iter()
+                .filter(|e| e.source_ref.as_deref() == Some(stopped[0].event_id.as_str()))
+                .collect();
+            assert_eq!(rows.len(), 1);
+            super::desk_events_envelope(&rows, &[])
+        };
+
+        let command = format!(
+            "cat <<'EOF' > \"a b\"\n\tit's $(x) `y` &amp; [msg:e1]\nEOF\n\n  git add . && echo '{}é' \\\n  | wc\n",
+            "x".repeat(1200)
+        );
+        let text = steer("wk/conversations/one", &command);
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("<shell_approval "))
+            .and_then(|l| l.split_once('>'))
+            .and_then(|(_, l)| l.strip_suffix("</shell_approval>"))
+            .expect("the approval is one line of its own");
+        assert!(crate::harness::desk_cap::desk_command(line), "{line}");
+        let argument = line.strip_prefix("snippet tool task.session ").unwrap();
+        let shell = std::process::Command::new("bash")
+            .args(["-c", &format!("printf %s {argument}")])
+            .output()
+            .unwrap();
+        let args: serde_json::Value = serde_json::from_slice(&shell.stdout).unwrap();
+        assert_eq!(args["allow_next_shell"], command);
+        let answer = |command: &str| {
+            shell_approval(
+                &store,
+                args["session_id"].as_str().unwrap(),
+                args["approval_id"].as_str().unwrap(),
+                command,
+                "snippet",
+            )
+        };
+        assert!(answer(args["allow_next_shell"].as_str().unwrap()).is_ok());
+        assert!(answer(command.trim_end()).is_err());
+
+        let long = "x".repeat(SHELL_APPROVAL_MAX_CHARS + 1);
+        assert!(!steer("wk/conversations/two", &long).contains("shell_approval"));
+        let waiting = store
+            .current_attention_request("wk/conversations/two")
+            .unwrap()
+            .unwrap();
+        let refused = shell_approval(
+            &store,
+            "wk/conversations/two",
+            &waiting.id,
+            &long,
+            "snippet",
+        );
+        assert!(refused.unwrap_err().contains("only the user"));
+    }
+
+    #[test]
+    fn a_desk_asking_the_user_or_a_settled_wait_suppresses_the_fallback() {
         let store = crate::store::Store::open_in_memory().unwrap();
         store.create_agent(&agent("a")).unwrap();
         let state = waiting_question_state();
@@ -6353,13 +6858,15 @@ mod tests {
             .send_direct_message_typed(
                 ("agent", "a"),
                 ("human", crate::coordination::LOCAL_HUMAN_ID),
-                "The build session asks whether to ship now.",
+                "[Build](session:sess-1) asks whether to ship now.",
                 "desk-own",
                 &chrono::Utc::now().to_rfc3339(),
                 None,
                 None,
                 None,
-                serde_json::Map::new(),
+                [("kind".to_string(), json!("question"))]
+                    .into_iter()
+                    .collect(),
             )
             .unwrap();
         store
@@ -6397,6 +6904,169 @@ mod tests {
         assert_eq!(events.len(), 2, "the fallback still reaches the user");
         let closed = store.list_open_desk_events("a", 10).unwrap();
         assert!(closed.is_empty(), "a posted fallback closes its event");
+    }
+
+    fn managed_wait(store: &crate::store::Store) -> crate::harness::HarnessState {
+        store.create_agent(&agent("a")).unwrap();
+        let state = waiting_question_state();
+        import_waiting_session(store, "sess-1", "a", &state);
+        store.set_session_managed_by("sess-1", "agent").unwrap();
+        super::relay_question(store, "sess-1", &state);
+        state
+    }
+
+    fn held_pings(store: &crate::store::Store, key: &str) -> usize {
+        let mut held = 0;
+        crate::mission_autonomy::update_in(store, |st| {
+            held = st
+                .held_pings
+                .iter()
+                .filter(|p| p.source_key.as_deref() == Some(key))
+                .count();
+        })
+        .unwrap();
+        held
+    }
+
+    #[test]
+    fn a_stalled_desk_hands_its_sessions_question_to_the_user_once_after_ten_minutes() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        force_quiet_hours(&store, true);
+        managed_wait(&store);
+        let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+        let run = |minutes: i64| {
+            let at = (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339();
+            super::run_desk_fallbacks(&store, &at, |f| super::fallback_still_pending(&store, f));
+        };
+        let relay = store.list_open_desk_events("a", 10).unwrap().remove(0);
+        store
+            .ack_desk_events("a", &[relay.id], &chrono::Utc::now().to_rfc3339())
+            .unwrap();
+        run(9);
+        assert!(thread_events(&store, "a").is_empty() && !shown());
+        run(11);
+        run(12);
+        assert_eq!(
+            thread_events(&store, "a").len(),
+            1,
+            "an ack is not an answer"
+        );
+        assert_eq!(held_pings(&store, "ask:sess-1:0"), 1);
+        assert!(shown(), "the question is the user's now");
+    }
+
+    #[test]
+    fn asking_the_user_about_something_else_leaves_a_question_owed() {
+        for (body, named) in [
+            ("[Other](session:sess-10) asks which colour?", false),
+            ("Which release first?", false),
+            ("[Build](session:sess-1) asks: ship now?", true),
+        ] {
+            let store = crate::store::Store::open_in_memory().unwrap();
+            managed_wait(&store);
+            let relay = store.list_open_desk_events("a", 10).unwrap().remove(0);
+            let now = chrono::Utc::now();
+            store
+                .send_direct_message_typed(
+                    ("agent", "a"),
+                    ("human", crate::coordination::LOCAL_HUMAN_ID),
+                    body,
+                    "desk-own",
+                    &now.to_rfc3339(),
+                    None,
+                    None,
+                    None,
+                    [("kind".to_string(), json!("question"))]
+                        .into_iter()
+                        .collect(),
+                )
+                .unwrap();
+            store
+                .ack_desk_events("a", &[relay.id], &now.to_rfc3339())
+                .unwrap();
+            let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+            assert!(!shown());
+            let later = (now + chrono::Duration::minutes(11)).to_rfc3339();
+            super::run_desk_fallbacks(&store, &later, |f| super::fallback_still_pending(&store, f));
+            let cards = thread_events(&store, "a").len() - 1;
+            assert_eq!(cards, usize::from(!named), "{body}");
+            assert!(shown(), "still unanswered, so the user sees it: {body}");
+        }
+    }
+
+    #[test]
+    fn taking_over_a_waiting_session_hands_its_question_to_the_desk() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store.create_agent(&agent("a")).unwrap();
+        force_quiet_hours(&store, true);
+        let mut settings = crate::lead::ControlSettings::default();
+        settings.notification_policy = "all_sessions".into();
+        store.save_control_settings(&settings).unwrap();
+        import_waiting_session(&store, "sess-1", "b", &waiting_question_state());
+        let shown = || crate::coordination::origin::user_attention(&store, "sess-1").is_some();
+        assert!(shown());
+        super::take_over_session(&store, "sess-1", "a").unwrap();
+        super::take_over_session(&store, "sess-1", "a").unwrap();
+        assert!(shown(), "the user started it, so it stays in front of them");
+        assert_eq!(store.list_open_desk_events("a", 10).unwrap().len(), 1);
+        let desk_thread =
+            crate::coordination::direct_thread_id(("agent", "a"), ("session", "sess-1"));
+        let told = store.recent_direct_thread_events(&desk_thread, 10).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].payload["wake"], true);
+        let later = (chrono::Utc::now() + chrono::Duration::minutes(11)).to_rfc3339();
+        super::run_desk_fallbacks(&store, &later, |f| super::fallback_still_pending(&store, f));
+        assert_eq!(thread_events(&store, "a").len(), 1);
+        assert_eq!(
+            held_pings(&store, "ask:sess-1:0"),
+            0,
+            "alerted when it asked"
+        );
+        assert!(shown());
+    }
+
+    #[test]
+    fn a_desk_answers_a_user_bound_question_only_with_the_users_own_reply() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let before = human_says(&store, "yes to everything", "early");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        managed_wait(&store);
+        let own = store
+            .send_direct_message(
+                ("agent", "a"),
+                ("human", "local"),
+                "Ship now?",
+                "desk-own",
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let after = store
+            .send_direct_message(
+                ("human", "local"),
+                ("agent", "a"),
+                "ship it",
+                "late",
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let reply = |id: &str| super::user_reply_text(&store, "a", id, &asked_at(&store));
+        assert!(reply(&before.event_id).is_err(), "said before the question");
+        assert!(reply(&own.event_id).is_err(), "the desk's own words");
+        assert!(reply("missing").is_err());
+        assert!(
+            super::user_reply_text(&store, "b", &after.event_id, &asked_at(&store)).is_err(),
+            "another desk's chat"
+        );
+        assert_eq!(reply(&after.event_id).unwrap(), "ship it");
+    }
+
+    fn asked_at(store: &crate::store::Store) -> String {
+        let id = store
+            .current_attention_request("sess-1")
+            .unwrap()
+            .unwrap()
+            .id;
+        id.split_once(':').unwrap().1.to_string()
     }
 
     #[test]

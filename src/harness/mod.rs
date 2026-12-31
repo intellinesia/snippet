@@ -128,6 +128,12 @@ pub struct FileChange {
     pub path: String,
     pub add: u64,
     pub del: u64,
+    /// added, deleted or renamed; absent for a changed file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// A renamed file's old path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +145,15 @@ pub enum HarnessEvent {
         total_files: usize,
         add: u64,
         del: u64,
+        /// The rest of the files, past the first few in `files`, so the app can
+        /// list them all. Older apps read `files` only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<FileChange>,
+        /// The snapshots the turn is counted between, for one file's diff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
     UserInput {
         text: String,
@@ -244,6 +259,9 @@ pub enum HarnessEvent {
         /// The session allow-rule `approve_rule` would grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<allow_rules::AllowRule>,
+        /// The exact command, only when this is an ordinary shell approval.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     /// Record of how an approval or question request was resolved.
     Decision {
@@ -383,6 +401,9 @@ pub struct HumanWait {
 pub struct QueuedInput {
     pub id: String,
     pub text: String,
+    /// Who sent it, kept only for a message a restart drain turned into a queue entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DecisionSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -648,6 +669,12 @@ pub enum LoopInput {
     /// Hold a message until the current run ends (idle / interrupted). Shown on
     /// every attached client. Does not steer the in-flight turn.
     Queue(QueuedInput),
+    #[serde(skip)]
+    DrainQueue {
+        id: String,
+        item: QueuedInput,
+        receipt: std::sync::Arc<()>,
+    },
     /// Drop one held message by its stable ID.
     Unqueue(String),
     /// Send one held message now as a mid-run steer and remove it by ID.
@@ -689,15 +716,39 @@ pub enum LoopInput {
         by: String,
         via: String,
         human_direction: Option<String>,
+        request_id: Option<String>,
     },
 }
 
+const RULE_VIA: &str = "rule";
+
+impl HarnessEvent {
+    /// Whether this settles the `request` (approval or question) shown before
+    /// it. A call an allow-rule covers can run while another waits, and its
+    /// decision answers nothing that was asked.
+    pub(crate) fn settles(&self, request: &str) -> bool {
+        matches!(self, HarnessEvent::Decision { request: r, via, .. } if r == request && via != RULE_VIA)
+    }
+}
+
+/// Index of the approval request still waiting for an answer in `events`.
+pub(crate) fn pending_approval_index(events: &[HarnessEvent]) -> Option<usize> {
+    let at = events
+        .iter()
+        .rposition(|e| matches!(e, HarnessEvent::ApprovalRequest { .. }))?;
+    (!events[at + 1..].iter().any(|e| e.settles("approval"))).then_some(at)
+}
+
 /// Who resolved an approval or question, and from which surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionSource {
     pub by: String,
     pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) human_direction: Option<String>,
+    /// The approval this decision was made for; `None` answers whichever is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_id: Option<String>,
 }
 
 impl LoopInput {
@@ -709,7 +760,19 @@ impl LoopInput {
                 by: by.into(),
                 via: via.into(),
                 human_direction: None,
+                request_id: None,
             },
+        }
+    }
+
+    pub(crate) fn with_request_id(self, id: Option<String>) -> Self {
+        let (input, source) = self.unwrap_source();
+        match source {
+            Some(source) => input.with_decision_source(DecisionSource {
+                request_id: id,
+                ..source
+            }),
+            None => input,
         }
     }
 
@@ -719,6 +782,7 @@ impl LoopInput {
             by: "human".into(),
             via: via.into(),
             human_direction: Some(text),
+            request_id: None,
         })
     }
 
@@ -729,6 +793,7 @@ impl LoopInput {
             by: String::new(),
             via: String::new(),
             human_direction: Some(text),
+            request_id: None,
         })
     }
 
@@ -740,6 +805,7 @@ impl LoopInput {
                 by: source.by,
                 via: source.via,
                 human_direction: source.human_direction,
+                request_id: source.request_id,
             },
         }
     }
@@ -751,6 +817,7 @@ impl LoopInput {
                 by,
                 via,
                 human_direction,
+                request_id,
             } => {
                 let (inner, nested) = input.unwrap_source();
                 (
@@ -759,6 +826,7 @@ impl LoopInput {
                         by,
                         via,
                         human_direction,
+                        request_id,
                     })),
                 )
             }
@@ -884,7 +952,10 @@ struct LoopVars {
 }
 
 struct PendingCheckpoint {
-    snapshot: tokio::task::JoinHandle<Result<String, String>>,
+    snapshot: futures_util::future::BoxFuture<
+        'static,
+        Result<Result<String, String>, tokio::task::JoinError>,
+    >,
     /// The snapshot's result once awaited, so it can be awaited only once.
     resolved: Option<Result<String, String>>,
     label: String,
@@ -927,7 +998,9 @@ enum MetaControl {
     },
 }
 
+pub(crate) mod parking;
 pub struct CodingHarness {
+    pub(crate) parking: parking::Parking,
     pub(super) config: HarnessConfig,
     pub(super) tools: ToolRegistry,
     pub(super) context: ToolContext,
@@ -940,7 +1013,7 @@ pub struct CodingHarness {
 
 pub mod allow_rules;
 mod cli_agent;
-pub(crate) use cli_agent::{claude_binary, claude_supported_models};
+pub(crate) use cli_agent::{claude_binary, claude_supported_models, cli_reply_wait};
 mod compactor;
 pub(crate) mod desk_cap;
 mod dispatch;
@@ -998,28 +1071,4 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
         return true;
     }
     crate::envelope::kind(first).is_some_and(|tag| tag != "ambient_turn")
-}
-
-static NEXT_SHELL_GRANTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Arm an ordinary, one-time shell approval. This never authorizes use of Vault.
-pub fn grant_next_shell(session_id: &str) {
-    if let Ok(mut set) = NEXT_SHELL_GRANTS.lock() {
-        set.insert(session_id.to_string());
-    }
-}
-
-/// Consume a pending one-time shell grant for `session_id`.
-pub fn take_next_shell(session_id: &str) -> bool {
-    NEXT_SHELL_GRANTS
-        .lock()
-        .map(|mut set| set.remove(session_id))
-        .unwrap_or(false)
-}
-
-/// A desk grant is for the ordinary shell approval only. A separate Vault or
-/// first-use decision must go to its existing human approval path instead.
-pub(crate) fn take_ordinary_shell_grant(session_id: Option<&str>, separate_approval: bool) -> bool {
-    !separate_approval && session_id.is_some_and(take_next_shell)
 }

@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use super::Shared;
+use super::github_batch;
 use super::session_routes::resolve_session_dir;
 use crate::session::{SessionInfo, SessionPr};
 
@@ -396,6 +397,7 @@ pub fn router() -> Router<Shared> {
     Router::new()
         .route("/github/status", get(status))
         .route("/github/prs", get(list))
+        .route("/github/prs/batch", post(github_batch::batch))
         .route("/github/pr", get(detail))
         .route("/github/pr/diff", get(diff))
         .route("/github/pr/review", post(review))
@@ -408,7 +410,7 @@ pub fn router() -> Router<Shared> {
         .route("/github/pr/state", post(pr_state))
 }
 
-async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+pub(crate) async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(args)
         .current_dir(dir)
@@ -447,6 +449,32 @@ async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, St
     }
 }
 
+/// stdout and stderr whether or not gh succeeded: `gh api graphql` exits with
+/// an error when any part of a query failed, though it still prints the parts
+/// that answered.
+pub(crate) async fn gh_capture(dir: &Path, args: &[&str]) -> (String, String) {
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(GH_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            if out.status.success() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&out.stderr).trim().to_string()
+            },
+        ),
+        Ok(Err(e)) => (String::new(), format!("gh isn't available: {e}")),
+        Err(_) => (String::new(), "gh timed out".to_string()),
+    }
+}
+
 async fn gh_json(dir: &Path, args: &[&str]) -> Result<Value, String> {
     let text = gh(dir, args, None).await?;
     serde_json::from_str(&text).map_err(|e| format!("gh returned unreadable JSON: {e}"))
@@ -470,13 +498,14 @@ async fn status(Query(q): Query<SessionQuery>) -> Response {
             return Json(json!({ "available": false, "reason": "no workspace" })).into_response();
         }
     };
-    if gh(&dir, &["--version"], None).await.is_err() {
-        return Json(json!({ "available": false, "reason": "gh is not installed" }))
-            .into_response();
+    let fingerprint = github_batch::fingerprint(&dir).await;
+    if let Some(status) = github_batch::remembered_status(&dir, &fingerprint) {
+        return Json(status).into_response();
     }
-    if gh(&dir, &["auth", "status"], None).await.is_err() {
-        return Json(json!({ "available": false, "reason": "gh is not logged in" }))
-            .into_response();
+    if let Err(reason) = github_batch::gh_ready(&dir).await {
+        let status = json!({ "available": false, "reason": reason });
+        github_batch::remember_status(&dir, &fingerprint, &status);
+        return Json(status).into_response();
     }
     let repo = match gh_json(
         &dir,
@@ -491,8 +520,9 @@ async fn status(Query(q): Query<SessionQuery>) -> Response {
     {
         Ok(repo) => repo,
         Err(_) => {
-            return Json(json!({ "available": false, "reason": "not a GitHub repository" }))
-                .into_response();
+            let status = json!({ "available": false, "reason": "not a GitHub repository" });
+            github_batch::remember_status(&dir, &fingerprint, &status);
+            return Json(status).into_response();
         }
     };
     let viewer = gh(&dir, &["api", "user", "--jq", ".login"], None)
@@ -503,7 +533,7 @@ async fn status(Query(q): Query<SessionQuery>) -> Response {
         .await
         .unwrap_or(Value::Null);
     let allowed = |key: &str| settings.get(key).and_then(Value::as_bool).unwrap_or(true);
-    Json(json!({
+    let status = json!({
         "available": true,
         "repo": repo.get("nameWithOwner"),
         "url": repo.get("url"),
@@ -516,13 +546,19 @@ async fn status(Query(q): Query<SessionQuery>) -> Response {
         },
         "auto_merge": settings.get("allow_auto_merge").and_then(Value::as_bool).unwrap_or(false),
         "delete_branch_on_merge": settings.get("delete_branch_on_merge").and_then(Value::as_bool).unwrap_or(false),
-    }))
-    .into_response()
+    });
+    // A lookup that half failed (no viewer) is asked again next time.
+    if !viewer.is_empty() && !settings.is_null() {
+        github_batch::remember_status(&dir, &fingerprint, &status);
+    }
+    Json(status).into_response()
 }
 
-// The per-check detail `gh pr list` asks for costs more than every other field
-// together on a busy repo; a row only shows the commit's overall state.
-const PR_ROW_FIELDS: &str = "number title author{login} headRefName baseRefName isDraft state reviewDecision additions deletions updatedAt url reviewRequests(first:10){nodes{requestedReviewer{...on User{login}...on Bot{login}...on Team{name}}}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
+// The full per-check detail `gh pr list` asks for costs more than every other
+// field together on a busy repo. A row asks for the first checks' names and
+// states, and the count of every check by state, which GitHub gives without
+// listing them.
+pub(crate) const PR_ROW_FIELDS: &str = "number title author{login} headRefName baseRefName isDraft state reviewDecision additions deletions updatedAt url reviewRequests(first:10){nodes{requestedReviewer{...on User{login}...on Bot{login}...on Team{name}}}} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:10){checkRunCountsByState{state count} statusContextCountsByState{state count} nodes{__typename ...on CheckRun{name conclusion status} ...on StatusContext{context state}}}}}}}";
 const LIST_PAGE: u32 = 25;
 const LIST_PAGE_MAX: u32 = 100;
 
@@ -629,7 +665,7 @@ async fn list(Query(q): Query<ListQuery>) -> Response {
 }
 
 /// A GraphQL row in the shape `gh pr view --json` gives, which the app parses.
-fn pr_row(node: &Value) -> Value {
+pub(crate) fn pr_row(node: &Value) -> Value {
     let mut row = node.clone();
     let reviewers: Vec<Value> = node
         .pointer("/reviewRequests/nodes")
@@ -641,17 +677,86 @@ fn pr_row(node: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    let checks: Vec<Value> = node
-        .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
-        .map(|state| json!({ "state": state }))
-        .into_iter()
-        .collect();
+    let checks = row_checks(node.pointer("/commits/nodes/0/commit/statusCheckRollup"));
     if let Some(obj) = row.as_object_mut() {
         obj.remove("commits");
         obj.insert("reviewRequests".to_string(), Value::Array(reviewers));
         obj.insert("statusCheckRollup".to_string(), Value::Array(checks));
     }
     row
+}
+
+/// The checks on a row: the first ones by name, then one unnamed entry for
+/// each further check by its state, so the count of each kind is right however
+/// many there are. Without the counts (an older answer), the overall state.
+fn row_checks(rollup: Option<&Value>) -> Vec<Value> {
+    let Some(rollup) = rollup.filter(|r| !r.is_null()) else {
+        return Vec::new();
+    };
+    let Some(contexts) = rollup.get("contexts") else {
+        return rollup
+            .get("state")
+            .map(|state| vec![json!({ "state": state })])
+            .unwrap_or_default();
+    };
+    let mut named: Vec<Value> = Vec::new();
+    let mut left: HashMap<(bool, String), i64> = HashMap::new();
+    for (key, run) in [
+        ("checkRunCountsByState", true),
+        ("statusContextCountsByState", false),
+    ] {
+        for c in contexts
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(state), Some(count)) = (
+                c.get("state").and_then(Value::as_str),
+                c.get("count").and_then(Value::as_i64),
+            ) {
+                *left.entry((run, state.to_string())).or_default() += count;
+            }
+        }
+    }
+    for n in contexts
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let run = n.get("__typename").and_then(Value::as_str) == Some("CheckRun");
+        let state = if run {
+            n.get("conclusion")
+                .and_then(Value::as_str)
+                .or_else(|| n.get("status").and_then(Value::as_str))
+        } else {
+            n.get("state").and_then(Value::as_str)
+        }
+        .unwrap_or_default()
+        .to_string();
+        if let Some(c) = left.get_mut(&(run, state)) {
+            *c -= 1;
+        }
+        named.push(n.clone());
+    }
+    let mut rest: Vec<((bool, String), i64)> = left.into_iter().filter(|(_, c)| *c > 0).collect();
+    rest.sort();
+    for ((_, state), count) in rest {
+        for _ in 0..count.min(200) {
+            named.push(if state == "COMPLETED" {
+                json!({ "status": "COMPLETED" })
+            } else {
+                json!({ "state": state })
+            });
+        }
+    }
+    if named.is_empty()
+        && let Some(state) = rollup.get("state")
+    {
+        named.push(json!({ "state": state }));
+    }
+    named
 }
 
 const DETAIL_FIELDS: &str = "number,title,body,author,state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,files,commits,reviews,comments,reviewDecision,statusCheckRollup,mergeable,mergeStateStatus,url,createdAt,updatedAt,labels,reviewRequests,headRefOid,autoMergeRequest,isCrossRepository";
@@ -1164,6 +1269,47 @@ async fn commit_diff(Query(q): Query<CommitQuery>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_checks_name_the_first_and_count_the_rest() {
+        let rollup = json!({
+            "state": "FAILURE",
+            "contexts": {
+                "checkRunCountsByState": [
+                    { "state": "SUCCESS", "count": 11 },
+                    { "state": "FAILURE", "count": 2 },
+                    { "state": "IN_PROGRESS", "count": 1 }
+                ],
+                "statusContextCountsByState": [{ "state": "PENDING", "count": 1 }],
+                "nodes": [
+                    { "__typename": "CheckRun", "name": "test", "conclusion": "FAILURE", "status": "COMPLETED" },
+                    { "__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS", "status": "COMPLETED" },
+                    { "__typename": "CheckRun", "name": "e2e", "conclusion": null, "status": "IN_PROGRESS" },
+                    { "__typename": "StatusContext", "context": "ci/legacy", "state": "PENDING" }
+                ]
+            }
+        });
+        let checks = row_checks(Some(&rollup));
+        assert_eq!(checks.len(), 15, "every check is counted");
+        assert_eq!(checks[0]["name"], "test");
+        assert_eq!(checks[3]["context"], "ci/legacy");
+        let unnamed: Vec<&str> = checks[4..]
+            .iter()
+            .filter_map(|c| c["state"].as_str())
+            .collect();
+        assert_eq!(unnamed.iter().filter(|s| **s == "FAILURE").count(), 1);
+        assert_eq!(unnamed.iter().filter(|s| **s == "SUCCESS").count(), 10);
+        assert!(
+            !unnamed.contains(&"IN_PROGRESS"),
+            "the running one was named"
+        );
+        // An answer without counts keeps the overall state, as before.
+        assert_eq!(
+            row_checks(Some(&json!({ "state": "SUCCESS" }))),
+            vec![json!({ "state": "SUCCESS" })]
+        );
+        assert!(row_checks(None).is_empty());
+    }
 
     #[test]
     fn open_pr_count_reads_the_session_pr_cache() {

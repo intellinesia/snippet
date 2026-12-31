@@ -5,7 +5,7 @@
 - Short desk turns, each call a round (parallel ones too; chain calls in one `bash`): soft cap 20, hard cap 25, then 5 plain `snippet tool` message/event calls, no reads, but `task.session session_id=<id> profile=<name> resume=true re=<id>` recovers a stuck session (once per event). Dispatch project work (`session.create` + `task.start`), then end.
 - Exact keys: read.session session_id=, task.inspect task_id=, bare in_reply_to= (no `msg:`).
 - Settle every waking event (`re=<id>`, `event.noop`, or `event.defer`, refused after 3 showings); unacked user approvals/questions forward after 2 minutes. `fyi` events close as shown.
-- Track a promised outcome with `loose.track message_id=… deadline_at=…`. On fresh evidence in its chat, use `loose.list thread_id=… state=open` if needed. Act early or close with the result. No change? Leave it open; don't ping, duplicate or move the deadline.
+- Track a promised outcome with `loose.track message_id=… deadline_at=…`. On fresh evidence in its chat, use `loose.list thread_id=… state=open` if needed. Act early or close with the result. No change? Leave it open; don't duplicate it, move the deadline or post about it.
 - For “not before”, use `check_in` instead. For a timed reminder use `event.create`; reuse one per purpose and close it when done.
 - A wake with nothing actionable ends with acks or noops and no post.
 - Routine progress stays on the board. A plan-changing finding can wake you; answer questions or blockers.
@@ -43,7 +43,7 @@
 - Session lifecycle, for sessions your desk manages:
   - `session.create workspace=<folder> title=... profile=... tool_mode=...` opens an idle session (own worktree by default, `isolation=folder` to work in place) and returns its `link`; give it work with `task.start session=<id>`.
   - `task.session session_id=<id> profile=<name>` moves it to another provider or model (it restarts and loses its prompt cache): rescue a limited or struggling session or escalate outgrown work.
-  - `task.session session_id=<id> allow_next_shell=true` grants one shell command (or unblocks one pending approval) when already authorized; never post prose asking the user to approve in a session.
+  - Run a `<shell_approval>` line as written to approve that one shell command, only if the user already authorized it; never post prose asking the user to approve in a session.
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
   - `session.stop session_id=<id> reason=...` ends a run like the stop button; its task stays on the board.
   - `session.delete session_id=<id>` removes an idle session with no open task; user-managed, other desks' and your own desk's sessions are refused.

@@ -25,28 +25,113 @@ pub fn shadow_dir(workspace: &Path) -> PathBuf {
     crate::scratch::shadow_root().join(format!("{id}.git"))
 }
 
+pub(crate) mod process;
+pub(crate) use process::{cancel_session, shutdown, spawn};
+
+pub(crate) fn validate_workspace(workspace: &Path) -> Result<PathBuf, String> {
+    let state = crate::config::snippet_home();
+    let home = std::env::home_dir().ok_or("cannot resolve home directory")?;
+    validate_roots(workspace, &home, &state, &crate::scratch::shadow_root())
+}
+
+// The shadow root may not exist yet. Resolve every existing prefix, failing closed on broken links.
+fn resolve_root(path: &Path) -> Result<PathBuf, String> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() => {
+            let name = path.file_name().ok_or_else(|| e.to_string())?;
+            Ok(resolve_root(path.parent().unwrap())?.join(name))
+        }
+        Err(e) => Err(format!("cannot resolve {}: {e}", path.display())),
+    }
+}
+
+fn validate_roots(
+    workspace: &Path,
+    home: &Path,
+    state: &Path,
+    shadows: &Path,
+) -> Result<PathBuf, String> {
+    let root = workspace
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace {}: {e}", workspace.display()))?;
+    let shadow = resolve_root(shadows)?;
+    if !root.is_dir()
+        || root.parent().is_none()
+        || resolve_root(home)?.starts_with(&root)
+        || resolve_root(state)?.starts_with(&root)
+        || shadow.starts_with(&root)
+        || root.starts_with(shadow)
+    {
+        return Err(format!(
+            "unsafe workspace {}: choose a project folder separate from home, daemon and shadow roots",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn checked_shadow(workspace: &Path) -> Result<PathBuf, String> {
+    let shadow = shadow_dir(workspace);
+    if shadow.is_symlink() {
+        return Err("refusing symlinked shadow repository".into());
+    }
+    Ok(shadow)
+}
+
 const OWNER_FILE: &str = "snippet-workspace";
 
 /// Run a git command against the shadow repo (its own git-dir, work-tree = the
 /// workspace).
 fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(shadow_dir(workspace))
-        .arg("--work-tree")
-        .arg(workspace)
-        .args(args)
-        .current_dir(workspace)
-        .env("GIT_AUTHOR_NAME", "snippet")
-        .env("GIT_AUTHOR_EMAIL", "snippet@local")
-        .env("GIT_COMMITTER_NAME", "snippet")
-        .env("GIT_COMMITTER_EMAIL", "snippet@local")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let workspace = &validate_workspace(workspace)?;
+    let output = process::run(
+        Command::new("git")
+            .args([
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.autoDetach=false",
+            ])
+            .arg("--git-dir")
+            .arg(checked_shadow(workspace)?)
+            .arg("--work-tree")
+            .arg(workspace)
+            .args(args)
+            .current_dir(workspace)
+            .env("GIT_AUTHOR_NAME", "snippet")
+            .env("GIT_AUTHOR_EMAIL", "snippet@local")
+            .env("GIT_COMMITTER_NAME", "snippet")
+            .env("GIT_COMMITTER_EMAIL", "snippet@local"),
+    )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// [git] without trimming the output, for `-z` and diff text.
+fn git_raw(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
+    let output = process::run(
+        Command::new("git")
+            .args([
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.autoDetach=false",
+            ])
+            .arg("--git-dir")
+            .arg(checked_shadow(workspace)?)
+            .arg("--work-tree")
+            .arg(workspace)
+            .args(args)
+            .current_dir(workspace),
+    )?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 fn is_valid_oid(s: &str) -> bool {
@@ -86,27 +171,25 @@ fn set_private(path: &Path) {
 }
 
 pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
+    process::run(Command::new("git").arg("--version"))
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
 /// Create the shadow repo on first use and exclude snippet's own dirs.
 fn ensure_init(workspace: &Path) -> Result<(), String> {
-    let shadow = shadow_dir(workspace);
-    let valid_repo = shadow.exists()
-        && Command::new("git")
-            .arg("--git-dir")
-            .arg(&shadow)
-            .arg("rev-parse")
-            .arg("--git-dir")
-            .current_dir(workspace)
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-    if shadow.exists() && !valid_repo {
+    let shadow = checked_shadow(workspace)?;
+    if shadow.exists()
+        && !process::run(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&shadow)
+                .args(["rev-parse", "--git-dir"])
+                .current_dir(workspace),
+        )?
+        .status
+        .success()
+    {
         // This is private checkpoint state, never the user's repository. Remove a
         // stale/partial shadow so checkpointing can self-heal after corruption.
         std::fs::remove_dir_all(&shadow)
@@ -216,6 +299,7 @@ pub fn sweep_shadows(root: &Path, now: std::time::SystemTime, legacy: bool) -> u
 /// Snapshot with a diagnostic error so callers can record why checkpoint creation
 /// was skipped. Keep `snapshot` as the quiet compatibility wrapper for restores.
 pub fn snapshot_diagnostic(workspace: &Path, label: &str) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
     let lock = shadow_lock(workspace);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     snapshot_unlocked(workspace, label)
@@ -316,6 +400,7 @@ fn write_tree_unlocked(workspace: &Path) -> Result<String, String> {
 
 /// A tree object of the current work-tree, with no commit and no ref, so nothing is left to prune.
 pub fn tree_snapshot(workspace: &Path) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
     if !git_available() {
         return Err("git is not available".to_string());
     }
@@ -342,6 +427,101 @@ pub fn numstat(workspace: &Path, from: &str, to: &str) -> Option<Vec<(String, u6
     )
     .ok()?;
     Some(parse_numstat(&out))
+}
+
+/// One file a turn changed, with renames found: `status` is git's letter (A added,
+/// D deleted, R renamed, M changed…) and `from` the old path of a rename.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnFile {
+    pub path: String,
+    pub add: u64,
+    pub del: u64,
+    pub status: char,
+    pub from: Option<String>,
+}
+
+/// Every file changed between two snapshots, renames paired up.
+pub fn turn_files(workspace: &Path, from: &str, to: &str) -> Option<Vec<TurnFile>> {
+    if !is_valid_oid(from) || !is_valid_oid(to) {
+        return None;
+    }
+    let base = ["-c", "core.quotepath=off", "diff", "-M", "-z"];
+    let numstat = git_raw(workspace, &[&base[..], &["--numstat", from, to]].concat()).ok()?;
+    let status = git_raw(
+        workspace,
+        &[&base[..], &["--name-status", from, to]].concat(),
+    )
+    .ok()?;
+    Some(parse_turn_files(&numstat, &status))
+}
+
+/// `git diff -M -z --numstat` and `--name-status` together. A rename's numstat is
+/// `add\tdel\t` then the old and new paths as their own fields.
+pub fn parse_turn_files(numstat: &str, status: &str) -> Vec<TurnFile> {
+    let mut letters = std::collections::HashMap::new();
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(code) = fields.next() {
+        let letter = code.chars().next().unwrap_or('M');
+        let path = if matches!(letter, 'R' | 'C') {
+            fields.next();
+            fields.next()
+        } else {
+            fields.next()
+        };
+        if let Some(path) = path {
+            letters.insert(path.to_string(), letter);
+        }
+    }
+    let mut out = Vec::new();
+    let mut fields = numstat.split('\0');
+    while let Some(head) = fields.next() {
+        let mut parts = head.splitn(3, '\t');
+        let (Some(add), Some(del), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (path, from) = if rest.is_empty() {
+            let old = fields.next().unwrap_or_default().to_string();
+            let new = fields.next().unwrap_or_default().to_string();
+            (new, Some(old))
+        } else {
+            (rest.to_string(), None)
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let status = letters
+            .get(&path)
+            .copied()
+            .unwrap_or(if from.is_some() { 'R' } else { 'M' });
+        out.push(TurnFile {
+            add: add.parse().unwrap_or(0),
+            del: del.parse().unwrap_or(0),
+            status,
+            from,
+            path,
+        });
+    }
+    out
+}
+
+/// One file's changes between two snapshots, as a unified diff. Fails once the
+/// snapshots have been cleaned away.
+pub fn file_diff(
+    workspace: &Path,
+    from: &str,
+    to: &str,
+    path: &str,
+    old: Option<&str>,
+) -> Result<String, String> {
+    if !is_valid_oid(from) || !is_valid_oid(to) {
+        return Err("not a snapshot".to_string());
+    }
+    let mut args = vec!["-c", "core.quotepath=off", "diff", "-M", from, to, "--"];
+    if let Some(old) = old.filter(|o| !o.is_empty()) {
+        args.push(old);
+    }
+    args.push(path);
+    git_raw(workspace, &args)
 }
 
 /// Parse `git diff --numstat` lines; binary files (`-`) count as a changed file with 0/0.
@@ -385,6 +565,9 @@ pub fn summarize_numstat(
 /// this workspace, so "delete whatever isn't in MY keep list" would destroy the
 /// other sessions' rewind points. Best-effort (never errors).
 pub fn prune(workspace: &Path, keep: &[String], dropped: &[String]) {
+    let Ok(ref workspace) = validate_workspace(workspace) else {
+        return;
+    };
     if !git_available() || !shadow_dir(workspace).exists() {
         return;
     }
@@ -412,6 +595,7 @@ pub fn prune(workspace: &Path, keep: &[String], dropped: &[String]) {
 /// so files created since the checkpoint are tracked and get removed cleanly, then
 /// resets index + work-tree to the target tree.
 pub fn restore(workspace: &Path, commit: &str) -> Result<(), String> {
+    let workspace = &validate_workspace(workspace)?;
     if !git_available() {
         return Err("git is not available — checkpoints need git installed.".to_string());
     }
@@ -421,6 +605,68 @@ pub fn restore(workspace: &Path, commit: &str) -> Result<(), String> {
     let _ = snapshot_unlocked(workspace, "pre-restore safety snapshot");
     git(workspace, &["read-tree", "-u", "--reset", commit])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn reject_broad_and_nested_shadow_roots_but_allow_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = home.join(".snippet");
+        let project = state.join("worktrees/app");
+        let shadows = state.join("shadows");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&shadows).unwrap();
+        let check = |p: &Path| validate_roots(p, &home, &state, &shadows);
+        for p in [tmp.path(), &home, &state, &shadows, &project.join("../..")] {
+            assert!(check(p).is_err(), "{}", p.display());
+        }
+        assert_eq!(check(&project).unwrap(), project.canonicalize().unwrap());
+        assert!(validate_roots(&project, &home, &state, &project.join("not/yet/created")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("state-link");
+            std::os::unix::fs::symlink(&state, &alias).unwrap();
+            assert!(check(&alias).is_err());
+            let redirected = tmp.path().join("redirected");
+            std::os::unix::fs::symlink(&project, &redirected).unwrap();
+            assert!(validate_roots(&project, &home, &state, &redirected.join("shadows")).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_entry_points_reject_state_alias_before_git() {
+        // Isolate HOME and PATH so a regression cannot index the machine or touch live shadows.
+        if std::env::var_os("SNIPPET_CHECKPOINT_TEST_CHILD").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path().join(".snippet");
+            std::fs::create_dir(&state).unwrap();
+            std::os::unix::fs::symlink(&state, tmp.path().join("alias")).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("SNIPPET_CHECKPOINT_TEST_CHILD", "1")
+                .env("HOME", tmp.path())
+                .env("PATH", tmp.path())
+                .env_remove(crate::scratch::SHADOW_DIR_ENV)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!state.join("shadows").exists());
+            return;
+        }
+        let alias = std::env::home_dir().unwrap().join("alias");
+        for result in [
+            snapshot_diagnostic(&alias, "unsafe"),
+            tree_snapshot(&alias),
+            restore(&alias, "abc").map(|_| String::new()),
+        ] {
+            assert!(result.unwrap_err().contains("unsafe workspace"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -599,5 +845,60 @@ mod sweep_tests {
         assert_eq!(sweep_shadows(root.path(), now, true), 0);
         assert_eq!(sweep_shadows(root.path(), now + 2 * HOUR, true), 1);
         assert!(!shadow.exists());
+    }
+}
+
+#[cfg(test)]
+mod turn_files_tests {
+    use super::*;
+
+    #[test]
+    fn renames_pair_up_and_letters_say_added_and_deleted() {
+        let numstat = "3\t1\tsrc/a.rs\x005\t0\tnew.rs\x000\t4\tgone.rs\x001\t1\t\x00old/name.rs\x00new/name.rs\x00-\t-\tlogo.png\x00";
+        let status = "M\x00src/a.rs\x00A\x00new.rs\x00D\x00gone.rs\x00R097\x00old/name.rs\x00new/name.rs\x00A\x00logo.png\x00";
+        let files = parse_turn_files(numstat, status);
+        assert_eq!(files.len(), 5);
+        assert_eq!((files[0].path.as_str(), files[0].status), ("src/a.rs", 'M'));
+        assert_eq!(files[1].status, 'A');
+        assert_eq!(files[2].status, 'D');
+        assert_eq!(files[3].path, "new/name.rs");
+        assert_eq!(files[3].from.as_deref(), Some("old/name.rs"));
+        assert_eq!(files[3].status, 'R');
+        assert_eq!(
+            (files[4].add, files[4].del),
+            (0, 0),
+            "a binary file counts with no lines"
+        );
+    }
+
+    #[test]
+    fn a_turns_files_and_one_files_diff_come_from_the_snapshots() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join("old.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        let start = tree_snapshot(dir.path()).unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "one\ntwo\n").unwrap();
+        std::fs::rename(dir.path().join("old.txt"), dir.path().join("moved.txt")).unwrap();
+        std::fs::write(dir.path().join("added.txt"), "x\n").unwrap();
+        let end = tree_snapshot(dir.path()).unwrap();
+        let mut files = turn_files(dir.path(), &start, &end).unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let summary: Vec<(String, char)> =
+            files.iter().map(|f| (f.path.clone(), f.status)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("added.txt".into(), 'A'),
+                ("keep.txt".into(), 'M'),
+                ("moved.txt".into(), 'R')
+            ]
+        );
+        let diff = file_diff(dir.path(), &start, &end, "keep.txt", None).unwrap();
+        assert!(diff.contains("+two"));
+        assert!(file_diff(dir.path(), "--output=/tmp/x", &end, "keep.txt", None).is_err());
+        let _ = std::fs::remove_dir_all(shadow_dir(dir.path()));
     }
 }

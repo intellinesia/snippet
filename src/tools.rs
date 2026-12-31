@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -12,8 +13,83 @@ use crate::llm::NativeToolDefinition;
 // in `builtins`); lanes.rs imports it via this path.
 pub use crate::builtins::coding_tools;
 
+/// A machine-actionable tool failure. `message` remains the human-readable
+/// text; the surrounding fields are stable enough for a caller to correct and
+/// retry without probing schemas or parsing prose.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActionableError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_next_actions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ActionableError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            field: None,
+            retryable: false,
+            allowed_next_actions: Vec::new(),
+            correlation_id: None,
+            details: None,
+        }
+    }
+
+    pub fn field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub fn allowed_next_actions(mut self, actions: Vec<Value>) -> Self {
+        self.allowed_next_actions = actions;
+        self
+    }
+
+    pub fn correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn error_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| {
+            json!({"code":"tool_execution_error","message":self.message,"retryable":self.retryable})
+        })
+    }
+
+    pub fn into_result(self) -> ToolResult {
+        ToolResult::actionable_error(self)
+    }
+}
+
+impl std::fmt::Display for ActionableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ToolError {
+    #[error("{0}")]
+    Actionable(Box<ActionableError>),
     #[error("{0}")]
     Message(String),
     #[error("io error: {0}")]
@@ -47,6 +123,45 @@ pub enum ToolError {
 impl ToolError {
     pub fn msg(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    pub fn actionable(error: ActionableError) -> Self {
+        Self::Actionable(Box::new(error))
+    }
+
+    /// The canonical wire envelope for this failure. Generic errors keep the
+    /// legacy shape; actionable errors retain their machine-readable fields.
+    pub fn error_value(&self) -> Value {
+        if let Self::Actionable(error) = self {
+            return json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": error.error_json(),
+            });
+        }
+        if let Self::PolicyRejected {
+            message,
+            user_message,
+        } = self
+        {
+            return json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": {
+                    "code": "policy_rejected",
+                    "message": message,
+                    "user_message": user_message,
+                }
+            });
+        }
+        json!({
+            "schema_version": 1,
+            "status": "error",
+            "error": {
+                "code": "tool_execution_error",
+                "message": self.to_string(),
+            }
+        })
     }
 
     pub fn policy(message: impl Into<String>, user_message: impl Into<String>) -> Self {
@@ -100,6 +215,7 @@ impl ToolError {
     pub fn retryable(&self) -> bool {
         match self {
             Self::ModelRequest { retryable, .. } => *retryable,
+            Self::Actionable(error) => error.retryable,
             _ => true,
         }
     }
@@ -411,6 +527,16 @@ impl ToolResult {
             }),
         }
     }
+
+    pub fn actionable_error(error: ActionableError) -> Self {
+        Self {
+            value: json!({
+                "schema_version": 1,
+                "status": "error",
+                "error": error.error_json(),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -601,14 +727,15 @@ fn note_session_activity(ctx: &ToolContext) {
     }
 }
 
-/// Inline ceiling before a tool result is spilled to a scratch file the agent
-/// reads with the shell. Ported from wacht's `apply_output_postprocess`.
+/// Inline ceiling before a tool result is spilled to an immutable output object
+/// the agent pages with `read_output`. Ported from wacht's `apply_output_postprocess`.
 const MAX_INLINE_OUTPUT_CHARS: usize = 96_000;
 
 /// Keep tool output bounded: when a result renders larger than the inline
-/// ceiling, write the full payload to `<workspace>/.snippet/scratch/` and return
-/// a small preview envelope pointing at it. `bash` truncates and saves its own
-/// output and `view_image` carries an image, so they're exempt.
+/// ceiling, write the full payload as an output handle under
+/// `<workspace>/.snippet/scratch/output/` and return a small preview envelope
+/// pointing at it. `bash` truncates and saves its own output and `view_image`
+/// carries an image, so they're exempt.
 fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
     if matches!(name, "view_image" | "canvas_thumbnail" | "bash") {
         return value;
@@ -622,42 +749,61 @@ fn bound_tool_output(ctx: &ToolContext, name: &str, value: Value) -> Value {
     let preview: String = rendered.chars().take(4000).collect();
     let stats = json!({ "char_count": char_count, "size_bytes": rendered.len() });
 
-    let scratch = ctx.workspace_root().join(".snippet").join("scratch");
-    let file_name = format!(
-        "tool_output_{}_{}.json",
-        chrono::Utc::now().format("%Y%m%dT%H%M%S"),
-        &uuid::Uuid::new_v4().to_string()[..8]
+    let readers = crate::output_handles::stored_readers(ctx);
+    let write = crate::output_handles::store_bytes_output(
+        ctx.workspace_root(),
+        readers,
+        "tool_output",
+        "payload",
+        rendered.as_bytes(),
+        json!({ "tool": name }),
     );
-    let saved = scratch.join(&file_name);
-
-    let write = std::fs::create_dir_all(&scratch).and_then(|_| std::fs::write(&saved, &rendered));
     match write {
-        Ok(()) => {
-            let rel = saved
-                .strip_prefix(ctx.workspace_root())
-                .unwrap_or(&saved)
-                .display()
-                .to_string();
+        Ok(saved) => {
+            let rel = saved.relative_path.clone();
+            let preview_bytes = preview.len() as u64;
+            let preview_meta = json!({
+                "payload": {
+                    "truncated": true,
+                    "ranges": [{ "offset": 0, "byte_length": preview_bytes }],
+                    "resume_offset": preview_bytes,
+                },
+                "next_offset": preview_bytes,
+            });
             json!({
                 "truncated": true,
                 "data_omitted": true,
                 "preview": preview,
                 "saved_output_path": rel,
+                "output_handle": saved.summary(Some(preview_meta)),
+                "output_save": {
+                    "status": "saved",
+                    "expires_at": saved.meta.expires_at,
+                    "write_complete": true,
+                },
                 "original_stats": stats,
                 "hint": format!(
-                    "Output exceeded the inline limit; the full result was saved to `{rel}`. \
-                     Read the part you need with `sed -n`, `head` or `rg` in bash, or rerun \
-                     with a narrower command."
+                    "Output exceeded the inline limit; the full immutable result was saved to `{rel}` as output handle `{}` until `{}`. Use `read_output` with stream `payload`, `offset` and `max_bytes` to page exact byte ranges without rerunning, or read `{rel}` directly.\
+                     ",
+                    saved.meta.id, saved.meta.expires_at
                 ),
             })
         }
-        // If the scratch write fails, fall back to an inline preview.
-        Err(_) => json!({
+        // If the object write fails, fall back to an inline preview and say plainly
+        // that no saved output exists rather than advertising a missing file.
+        Err(error) => json!({
             "truncated": true,
             "data_omitted": true,
             "preview": preview,
+            "output_save": {
+                "status": "failed",
+                "write_complete": false,
+                "error": error.to_string(),
+            },
             "original_stats": stats,
-            "hint": "Output exceeded the inline limit; rerun with a narrower command or read a smaller slice.",
+            "hint": format!(
+                "Output exceeded the inline limit, but saving the full result failed: {error}. No saved output path or output handle is available; rerun with a narrower command or read a smaller slice."
+            ),
         }),
     }
 }
@@ -682,7 +828,36 @@ mod tests {
     }
 
     #[test]
-    fn inline_boundary_stays_inline_and_over_spills_to_scratch() {
+    fn actionable_error_envelope_preserves_machine_fields() {
+        let error = ActionableError::new("task_stale_revision", "ledger is at version 2, not 1")
+            .field("expected_version")
+            .retryable(false)
+            .allowed_next_actions(vec![
+                json!({"tool":"task.ledger","arguments":{"task_id":"t1"},"reason":"read current"}),
+            ])
+            .correlation_id("err-test")
+            .details(json!({"expected":1,"actual":2}));
+        let wire = ToolError::actionable(error).error_value();
+        assert_eq!(wire["status"], "error");
+        assert_eq!(wire["error"]["code"], "task_stale_revision");
+        assert_eq!(wire["error"]["field"], "expected_version");
+        assert_eq!(wire["error"]["retryable"], false);
+        assert_eq!(wire["error"]["correlation_id"], "err-test");
+        assert_eq!(wire["error"]["details"]["actual"], 2);
+        assert_eq!(
+            wire["error"]["allowed_next_actions"][0]["tool"],
+            "task.ledger"
+        );
+        assert!(
+            wire["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("version 2")
+        );
+    }
+
+    #[test]
+    fn inline_boundary_stays_inline_and_over_spills_to_an_output_handle() {
         let dir = tempfile::tempdir().expect("temporary workspace");
         let ctx = ToolContext::new(dir.path()).expect("tool context");
 
@@ -703,9 +878,49 @@ mod tests {
         let saved_rel = spilled_output["saved_output_path"]
             .as_str()
             .expect("spilled output path");
-        let saved = std::fs::read_to_string(dir.path().join(saved_rel)).expect("scratch output");
+        let saved = std::fs::read_to_string(dir.path().join(saved_rel)).expect("saved output");
         assert_eq!(saved, spilled_rendered);
-        let recovered: Value = serde_json::from_str(&saved).expect("recover scratch output");
+        let recovered: Value = serde_json::from_str(&saved).expect("recover saved output");
         assert_eq!(recovered, spilled_value);
+        assert_eq!(spilled_output["output_save"]["status"], "saved");
+        let handle = spilled_output["output_handle"]["id"]
+            .as_str()
+            .expect("output handle id");
+        assert!(handle.starts_with("out_"));
+        let preview_len = spilled_output["output_handle"]["preview"]["next_offset"]
+            .as_u64()
+            .expect("preview next offset");
+        assert!(preview_len >= 4000);
+        let read = crate::output_handles::read_range(
+            &ctx,
+            handle,
+            Some("payload"),
+            preview_len,
+            128,
+        )
+        .expect("range read spilled payload");
+        let expected =
+            &spilled_rendered.as_bytes()[preview_len as usize..preview_len as usize + 128];
+        assert_eq!(read.bytes, expected);
+    }
+
+    #[test]
+    fn oversized_output_write_failure_is_honest() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        let ctx = ToolContext::new(dir.path()).expect("tool context");
+        let scratch = dir.path().join(".snippet").join("scratch");
+        std::fs::create_dir_all(&scratch).expect("scratch directory");
+        std::fs::write(scratch.join("output"), b"blocked").expect("block output root");
+
+        let mut value = json!({"items": []});
+        value["items"] = json!(vec!["x".repeat(2048); 60]);
+        let bounded = bound_tool_output(&ctx, "web_search", value);
+        assert_eq!(bounded["truncated"], true);
+        assert!(bounded.get("saved_output_path").is_none(), "{bounded}");
+        assert!(bounded.get("output_handle").is_none(), "{bounded}");
+        assert_eq!(bounded["output_save"]["status"], "failed");
+        assert_eq!(bounded["output_save"]["write_complete"], false);
+        let hint = bounded["hint"].as_str().expect("failure hint");
+        assert!(hint.contains("saving the full result failed"), "{hint}");
     }
 }

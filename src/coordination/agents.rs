@@ -208,6 +208,10 @@ impl Store {
             )?;
             tx.execute("DELETE FROM desk_overflow WHERE agent_id = ?1", params![id])?;
             tx.execute(
+                "DELETE FROM agent_unread_modes WHERE agent_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
                 "DELETE FROM agent_reach_policy WHERE agent_id = ?1",
                 params![id],
             )?;
@@ -309,6 +313,20 @@ impl Store {
         profile: Option<&str>,
     ) -> Result<bool, StoreError> {
         self.set_profile_in("agent_desk_profiles", id, profile)
+    }
+
+    /// Drop every agent's work and desk pin to `profile`.
+    pub fn clear_profile_pins(&self, profile: &str) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for table in ["agent_profiles", "agent_desk_profiles"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE profile = ?1"),
+                    params![profile],
+                )?;
+            }
+            tx.commit()
+        })
     }
 
     fn profiles_in(

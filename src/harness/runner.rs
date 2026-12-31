@@ -8,6 +8,7 @@ impl CodingHarness {
             context,
             written_messages: std::sync::atomic::AtomicUsize::new(0),
             written_events: std::sync::atomic::AtomicUsize::new(0),
+            parking: Default::default(),
             presence: Default::default(),
         }
     }
@@ -52,13 +53,18 @@ impl CodingHarness {
             mpsc::unbounded_channel::<(ApprovalDecision, Option<DecisionSource>)>();
         for iteration in start..=self.config.runtime_backstop_iterations {
             state.iterations = iteration;
-            if let Some(mailbox) = &self.config.lane_mailbox {
-                for text in mailbox.drain() {
-                    state.messages.push(HarnessMessage::user(text.clone()));
-                    state.events.push(HarnessEvent::Steer { text });
+            loop {
+                if let Some(mailbox) = &self.config.lane_mailbox {
+                    for text in mailbox.drain() {
+                        state.messages.push(HarnessMessage::user(text.clone()));
+                        state.events.push(HarnessEvent::Steer { text });
+                    }
+                }
+                self.persist(&mut state, &lanes).await?;
+                if self.parking.rest(|| self.has_steering()).await {
+                    break;
                 }
             }
-            self.persist(&mut state, &lanes).await?;
 
             match self
                 .step(
@@ -208,6 +214,9 @@ impl CodingHarness {
                         continue;
                     };
                     match inner {
+                        LoopInput::DrainQueue { id, item, receipt } => {
+                            self.receive_drain(&mut state, id, item, receipt)
+                        }
                         // Buffered /compact must actually run — `apply_input`
                         // treated it as a no-op, silently swallowing the request.
                         LoopInput::Compact => wants_compact = true,
@@ -246,7 +255,8 @@ impl CodingHarness {
                             self.apply_input(&mut state, other);
                         }
                         LoopInput::SteerQueued(id) => {
-                            if let Some(text) = take_steerable_queued(&mut state, &id) {
+                            if let Some(item) = take_steerable_queued(&mut state, &id) {
+                                let (text, source) = (item.text, item.source.or(source));
                                 had_user_msg = true;
                                 if was_running {
                                     state
@@ -294,6 +304,7 @@ impl CodingHarness {
                                 state.queued_inputs.push(QueuedInput {
                                     id: uuid::Uuid::new_v4().simple().to_string(),
                                     text,
+                                    source: None,
                                 });
                                 needs_persist = true;
                             } else {
@@ -358,14 +369,16 @@ impl CodingHarness {
             {
                 let held = self.take_admitted_queued(&mut state);
                 for (i, item) in held.into_iter().enumerate() {
-                    let text = item.text;
+                    let QueuedInput { text, source, .. } = item;
                     if i == 0 {
-                        self.accept_user_message(&mut state, &mut vars, text).await;
+                        self.accept_user_message_with_source(&mut state, &mut vars, text, source)
+                            .await;
                         consecutive_errors = 0;
                     } else {
-                        state
-                            .messages
-                            .push(HarnessMessage::user(steer_message(&text)));
+                        state.messages.push(HarnessMessage::directed_user(
+                            steer_message(&text),
+                            source.and_then(|source| source.human_direction),
+                        ));
                         Self::note_human_wait(&mut state, &text, true);
                         state.events.push(HarnessEvent::Steer { text });
                         self.bump_activity();
@@ -400,7 +413,8 @@ impl CodingHarness {
                     &mut pending_inputs,
                 );
                 if interrupted {
-                    self.park_interrupted(&mut state, &mut lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                        .await?;
                     continue;
                 }
                 if wants_compact {
@@ -410,6 +424,10 @@ impl CodingHarness {
 
                 state.iterations += 1;
                 self.persist(&mut state, &lanes).await?;
+                self.parking.note_unsaved(false);
+                if !self.parking.rest(|| !input_rx.is_empty()).await {
+                    continue;
+                }
 
                 // Compact before the next model call when the last prompt exceeded the
                 // budget — not just once at startup.
@@ -431,6 +449,7 @@ impl CodingHarness {
                 let (approval_tx, mut approval_rx) =
                     mpsc::unbounded_channel::<(ApprovalDecision, Option<DecisionSource>)>();
                 let mut interrupted_by: Option<DecisionSource> = None;
+                let mut unread_saved = false;
                 let outcome = {
                     let step_fut = self.step(
                         model,
@@ -466,11 +485,18 @@ impl CodingHarness {
                                 }
                                 // Queue/unqueue/drop land after this step — `state`
                                 // is borrowed by the in-flight tool/model call.
-                                Some((other, source)) => pending_inputs.push(match source {
-                                    Some(src) => other.with_decision_source(src),
-                                    None => other,
-                                }),
+                                Some((other, source)) => {
+                                    pending_inputs.push(match source {
+                                        Some(src) => other.with_decision_source(src),
+                                        None => other,
+                                    });
+                                    self.parking.note_unsaved(true);
+                                }
                             },
+                            _ = self.parking.hold_changed(false), if !unread_saved && !pending_inputs.is_empty() => {
+                                self.save_unread(&mut pending_inputs);
+                                unread_saved = true;
+                            }
                             Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
                         }
                     }
@@ -498,7 +524,8 @@ impl CodingHarness {
                     repair_unanswered_tool_calls(&mut state.messages);
                     trim_spoken_calls(&mut state, evt_mark);
                     state.history_rewritten = true;
-                    self.park_interrupted(&mut state, &mut lanes).await?;
+                    self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                        .await?;
                     continue;
                 };
 
@@ -615,7 +642,8 @@ impl CodingHarness {
                                         pending_inputs.push(msg);
                                     }
                                 }
-                                self.park_interrupted(&mut state, &mut lanes).await?;
+                                self.park_interrupted(&mut state, &mut lanes, &mut vars)
+                                    .await?;
                                 continue;
                             }
                             Some(RecoveryAction::Retry) => {
@@ -649,6 +677,7 @@ impl CodingHarness {
                         title: None,
                         reason: None,
                         rule: None,
+                        command: None,
                     });
                     transition(
                         &mut state,
@@ -659,9 +688,17 @@ impl CodingHarness {
                     lane_prompt_shown = true;
                     self.persist(&mut state, &lanes).await?;
                 }
+                self.parking.note_unsaved(false);
+                self.parking.at_boundary(&input_rx, true);
+                self.parking.park(
+                    &input_rx,
+                    state.status.is_parked()
+                        && state.queued_inputs.is_empty()
+                        && state.pending_question.is_none(),
+                );
                 tokio::select! {
                     biased;
-                    input = input_rx.recv() => match input.map(LoopInput::unwrap_source) {
+                    input = input_rx.recv() => { self.parking.wake().await; match input.map(LoopInput::unwrap_source) {
                         Some((LoopInput::UserMessage(text) | LoopInput::Answer(text), source)) => {
                             let text = text.trim().to_string();
                             if text.is_empty() {
@@ -674,6 +711,7 @@ impl CodingHarness {
                                 state.queued_inputs.push(QueuedInput {
                                     id: uuid::Uuid::new_v4().simple().to_string(),
                                     text,
+                                    source: None,
                                 });
                                 self.persist(&mut state, &lanes).await?;
                                 continue;
@@ -750,7 +788,10 @@ impl CodingHarness {
                         // Idle: the only thing to approve is a lane's request.
                         // Lane prompts offer no rule, so approve_rule is a plain approve.
                         Some((decision @ (LoopInput::Approve | LoopInput::ApproveAll | LoopInput::ApproveRule | LoopInput::Deny), source)) => {
-                            if lane_prompt_shown && let Some(request) = lane_approvals.pop_front() {
+                            if lane_prompt_shown
+                                && self.answers_pending_approval(&state, source.as_ref())
+                                && let Some(request) = lane_approvals.pop_front()
+                            {
                                 let (by, via) = super::events::decision_origin(source.as_ref(), "");
                                 let outcome = match decision {
                                     LoopInput::Approve | LoopInput::ApproveRule => "approved",
@@ -767,6 +808,7 @@ impl CodingHarness {
                                 self.persist(&mut state, &lanes).await?;
                             }
                         }
+                        Some((LoopInput::DrainQueue {id,item,receipt}, _)) => self.receive_drain(&mut state,id,item,receipt),
                         Some((LoopInput::Queue(item), _)) => {
                             queue_held(&mut state, item);
                             self.persist(&mut state, &lanes).await?;
@@ -776,7 +818,8 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                         }
                         Some((LoopInput::SteerQueued(id), source)) => {
-                            if let Some(text) = take_steerable_queued(&mut state, &id) {
+                            if let Some(item) = take_steerable_queued(&mut state, &id) {
+                                let (text, source) = (item.text, item.source.or(source));
                                 if lane_prompt_shown {
                                     let (by, via) = super::events::decision_origin(source.as_ref(), &text);
                                     self.record_outdated_approval(&mut state, &by, &via);
@@ -800,7 +843,7 @@ impl CodingHarness {
                                 lane_prompt_shown = false;
                             }
                             self.record_outdated_question(&mut state, &by, &via);
-                            self.park_interrupted(&mut state, &mut lanes).await?;
+                            self.park_interrupted(&mut state, &mut lanes, &mut vars).await?;
                         }
                         Some((LoopInput::SpawnLane(spec), _)) => {
                             self.spawn_requested_lane(&mut state, &mut lanes, spec);
@@ -842,9 +885,10 @@ impl CodingHarness {
                             self.persist(&mut state, &lanes).await?;
                             break;
                         }
-                    },
-                    Some(request) = lane_approval_rx.recv() => lane_approvals.push_back(request),
+                    }},
+                    Some(request) = lane_approval_rx.recv() => {self.parking.wake().await; lane_approvals.push_back(request)},
                     Some(result) = lane_rx.recv() => {
+                    self.parking.wake().await;
                         self.inject_lane_result(&mut state, &mut lanes, &result);
                         // A lane reporting in while idle is new information to act on.
                         if state.status.is_parked() {
@@ -853,6 +897,7 @@ impl CodingHarness {
                         self.persist(&mut state, &lanes).await?;
                     }
                     Some(progress) = progress_rx.recv() => {
+                    self.parking.wake().await;
                         lanes.record_progress(&progress);
                         if progress.kind == "message" {
                             self.inject_lane_message(&mut state, &lanes, &progress);
@@ -863,6 +908,7 @@ impl CodingHarness {
                         self.persist(&mut state, &lanes).await?;
                     }
                     Some(event) = watch_rx.recv() => {
+                    self.parking.wake().await;
                         // A watched file grew (and matched its filter) while idle —
                         // wake the agent with the appended text.
                         self.inject_watch_event(&mut state, &mut watches, &event);
@@ -960,7 +1006,11 @@ impl CodingHarness {
         &self,
         state: &mut HarnessState,
         lanes: &mut LaneManager,
+        vars: &mut LoopVars,
     ) -> Result<(), ToolError> {
+        vars.pending_checkpoint = None;
+        vars.turn_start = None;
+        vars.turn_open = false;
         state.pending_question = None;
         super::events::cancel_lanes_for_interrupt(state, lanes);
         transition(state, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
@@ -1185,7 +1235,7 @@ mod outcome_tests {
         let mut state = HarnessState::default();
 
         harness
-            .park_interrupted(&mut state, &mut lanes)
+            .park_interrupted(&mut state, &mut lanes, &mut LoopVars::default())
             .await
             .unwrap();
 

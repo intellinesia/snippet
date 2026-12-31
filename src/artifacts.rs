@@ -27,6 +27,9 @@ pub struct Version {
     pub entry: String,
     pub hash: String,
     pub source: String,
+    /// What was stored, as opposed to `hash`, which describes the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,7 +187,13 @@ fn load(dir: &Path) -> Option<Artifact> {
 
 fn save(dir: &Path, artifact: &Artifact) -> Result<(), String> {
     let text = serde_json::to_string_pretty(artifact).map_err(|e| e.to_string())?;
-    fs::write(dir.join(MANIFEST), text).map_err(|e| format!("write manifest: {e}"))
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("stage manifest: {e}"))?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes())
+        .map_err(|e| format!("write manifest: {e}"))?;
+    tmp.persist(dir.join(MANIFEST))
+        .map_err(|e| format!("publish manifest: {e}"))?;
+    Ok(())
 }
 
 pub fn list(session: &str) -> Vec<Artifact> {
@@ -219,6 +228,36 @@ pub fn list_all() -> Vec<(String, Artifact)> {
     }
     out.sort_by_key(|(_, a)| std::cmp::Reverse(a.latest().map(|v| v.created_at).unwrap_or(0)));
     out
+}
+
+const FIND_UNIQUE_SESSION_CAP: usize = 2000;
+
+/// Resolve a bare artifact id across sessions only when it matches one document.
+pub fn find_unique_by_id(id: &str) -> Option<(String, Artifact)> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return None;
+    }
+    let Ok(sessions) = fs::read_dir(root()) else {
+        return None;
+    };
+    let mut found = None;
+    for (seen, dir) in sessions.flatten().enumerate() {
+        // Treat cap exhaustion as ambiguous rather than returning a partial match.
+        if seen >= FIND_UNIQUE_SESSION_CAP {
+            return None;
+        }
+        let Some(name) = dir.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(artifact) = load(&dir.path().join(id)) else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((name.replace('~', "/"), artifact));
+    }
+    found
 }
 
 pub fn markdown_link(session: &str, title: &str, id: &str, version: u32) -> String {
@@ -300,7 +339,9 @@ fn hash_path(path: &Path) -> Result<String, String> {
             hasher.update(fs::read(path.join(&rel)).map_err(|e| format!("read {rel}: {e}"))?);
         }
     } else {
-        hasher.update(fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?);
+        fs::File::open(path)
+            .and_then(|mut file| std::io::copy(&mut file, &mut hasher))
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
     }
     Ok(hasher
         .finalize()
@@ -308,6 +349,72 @@ fn hash_path(path: &Path) -> Result<String, String> {
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// Every file in a version folder, with none of the source filters `collect`
+/// applies: bundled page files can sit in folders it skips. None when anything
+/// is unreadable or is not a plain file or folder, such as a symlink.
+fn stored_hash(dir: &Path) -> Option<String> {
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Option<()> {
+        if !fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), files)?;
+            } else if kind.is_file() {
+                files.push(entry.path());
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let name = path.strip_prefix(dir).ok()?.as_os_str().as_encoded_bytes();
+        let mut file = fs::File::open(&path).ok()?;
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name);
+        let size = std::io::copy(&mut file, &mut hasher).ok()?;
+        hasher.update(size.to_le_bytes());
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Whether a version still holds what was presented. None when it was stored
+/// before `stored_hash` existed and its files cannot be checked.
+pub fn version_intact(session: &str, id: &str, version: &Version) -> Option<bool> {
+    let dir = version_dir(&session_dir_name(session), id, version.n)?;
+    match &version.stored_hash {
+        Some(stored) => Some(stored_hash(&dir).as_ref() == Some(stored)),
+        None => {
+            // The legacy source hash can vouch only for a single plain file.
+            if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+                return None;
+            }
+            let mut entries = fs::read_dir(dir).ok()?;
+            let entry = entries.next()?.ok()?;
+            if entry.file_name() != version.entry.as_str()
+                || !entry.file_type().ok()?.is_file()
+                || entries.next().is_some()
+            {
+                return None;
+            }
+            (hash_path(&entry.path()).ok()? == version.hash).then_some(true)
+        }
+    }
 }
 
 fn collect(base: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -335,7 +442,6 @@ fn collect(base: &Path, dir: &Path, out: &mut Vec<String>) {
 }
 
 fn copy_into(source: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
     let mut files = Vec::new();
     collect(source, source, &mut files);
     for rel in files {
@@ -359,6 +465,12 @@ pub fn present(
     caption: Option<String>,
 ) -> Result<Presented, String> {
     let base = session_dir(session);
+    // Serialise name selection and manifest updates across presenters in this session.
+    fs::create_dir_all(&base).map_err(|e| format!("create artifact store: {e}"))?;
+    let store = fs::File::open(&base).map_err(|e| format!("open artifact store: {e}"))?;
+    store
+        .lock()
+        .map_err(|e| format!("lock artifact store: {e}"))?;
     let mut artifact = match id {
         Some(id) => get(session, id).ok_or_else(|| {
             format!("no artifact `{id}` in this session; leave out artifact_id to create a new one")
@@ -424,7 +536,11 @@ pub fn present(
                 .collect()
         }
     };
-    if let Some(last) = artifact.latest().filter(|v| v.hash == hash) {
+    // A damaged or uncheckable copy is stored again, so the caller gets one that holds.
+    if let Some(last) = artifact
+        .latest()
+        .filter(|v| v.hash == hash && version_intact(session, &artifact.id, v) == Some(true))
+    {
         let version = last.n;
         return Ok(Presented {
             artifact,
@@ -435,9 +551,20 @@ pub fn present(
         });
     }
     let mut bundled = Vec::new();
-    let n = artifact.latest().map(|v| v.n + 1).unwrap_or(1);
     let dir = base.join(&artifact.id);
-    let dest = dir.join(format!("v{n}"));
+    if id.is_none() {
+        fs::create_dir(&dir).map_err(|e| format!("create artifact: {e}"))?;
+    }
+    let mut n = artifact.latest().map_or(0, |v| v.n);
+    let dest = loop {
+        n = n.checked_add(1).ok_or("no artifact versions left")?;
+        let dest = dir.join(format!("v{n}"));
+        match fs::create_dir(&dest) {
+            Ok(()) => break dest,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("reserve artifact version: {e}")),
+        }
+    };
     let entry = if source.is_dir() {
         copy_into(source, &dest)?;
         if !dest.join("index.html").is_file() {
@@ -449,7 +576,6 @@ pub fn present(
         }
         "index.html".to_string()
     } else {
-        fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
         let name = source
             .file_name()
             .and_then(|s| s.to_str())
@@ -484,15 +610,22 @@ pub fn present(
     artifact.versions.push(Version {
         n,
         created_at: chrono::Utc::now().timestamp(),
+        stored_hash: Some(stored_hash(&dest).ok_or("could not verify stored artifact files")?),
         entry,
         hash,
         source: source.display().to_string(),
     });
-    while artifact.versions.len() > KEEP_VERSIONS {
-        let old = artifact.versions.remove(0);
+    let excess = artifact.versions.len().saturating_sub(KEEP_VERSIONS);
+    let expired: Vec<_> = artifact.versions.drain(..excess).collect();
+    save(&dir, &artifact)?;
+    for old in expired {
         let _ = fs::remove_dir_all(dir.join(format!("v{}", old.n)));
     }
-    save(&dir, &artifact)?;
+    let kept: Vec<u32> = artifact.versions.iter().map(|v| v.n).collect();
+    crate::page_still::prune(&dir, &kept);
+    if artifact.kind == "html" {
+        crate::page_still::ensure(&dir, &dir.join(format!("v{n}")), &entry_of(&artifact, n), n);
+    }
     Ok(Presented {
         artifact,
         version: n,
@@ -657,6 +790,76 @@ pub fn resolve_signed(secret: &str, exp: i64, sig: &str, rest: &str) -> Option<P
         .then_some(canonical)
 }
 
+fn entry_of(artifact: &Artifact, n: u32) -> String {
+    artifact
+        .versions
+        .iter()
+        .find(|v| v.n == n)
+        .map(|v| v.entry.clone())
+        .unwrap_or_else(|| "index.html".into())
+}
+
+/// A web page version's still, as a signed link, when one has been taken:
+/// `/a-still/<exp>/<sig>/<session dir>/<id>/v<n>`. When there is none yet,
+/// this starts taking it, so a later look finds it.
+pub fn still_link(
+    secret: &str,
+    session: &str,
+    artifact: &Artifact,
+    version: &Version,
+    ttl_secs: i64,
+) -> Option<String> {
+    if artifact.kind != "html" {
+        return None;
+    }
+    let dir = session_dir(session).join(&artifact.id);
+    if crate::page_still::still_path(&dir, version.n).is_none() {
+        crate::page_still::ensure(
+            &dir,
+            &dir.join(format!("v{}", version.n)),
+            &version.entry,
+            version.n,
+        );
+        return None;
+    }
+    let exp = chrono::Utc::now().timestamp() + ttl_secs;
+    let scope = format!(
+        "{}/{}/v{}",
+        session_dir_name(session),
+        artifact.id,
+        version.n
+    );
+    Some(format!(
+        "/a-still/{exp}/{}/{scope}",
+        signature(secret, &format!("still/{scope}"), exp)
+    ))
+}
+
+/// Resolve a signed still link's remainder (`<session dir>/<id>/v<n>`) to
+/// the stored picture, or None when the signature, expiry or path doesn't hold.
+pub fn resolve_still(secret: &str, exp: i64, sig: &str, rest: &str) -> Option<PathBuf> {
+    if exp < chrono::Utc::now().timestamp() {
+        return None;
+    }
+    let mut parts = rest.splitn(3, '/');
+    let session_dir = parts.next()?;
+    let id = parts.next()?;
+    let n: u32 = parts.next()?.strip_prefix('v')?.parse().ok()?;
+    let scope = format!("{session_dir}/{id}/v{n}");
+    let expected = signature(secret, &format!("still/{scope}"), exp);
+    if expected.len() != sig.len()
+        || expected
+            .bytes()
+            .zip(sig.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return None;
+    }
+    let dir = version_dir(session_dir, id, n)?;
+    crate::page_still::still_path(dir.parent()?, n)
+}
+
 pub fn content_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -757,4 +960,96 @@ pub fn zip_to_temp(name: &str, sources: &[PathBuf]) -> Result<PathBuf, String> {
     }
     zip.finish().map_err(|e| format!("finish zip: {e}"))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn legacy_page_requires_only_the_original_plain_entry() {
+        let session = uuid::Uuid::new_v4().to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let page = tmp.path().join("page.html");
+        fs::write(&page, r#"<script src="missing.js"></script>"#).unwrap();
+        let mut artifact = present(&session, &page, None, None, None).unwrap().artifact;
+        let dir = session_dir(&session).join(&artifact.id);
+        artifact.versions[0].stored_hash = None;
+        save(&dir, &artifact).unwrap();
+        let check = || version_intact(&session, &artifact.id, &artifact.versions[0]);
+        let again = || present(&session, &page, None, Some(&artifact.id), None).unwrap();
+        assert_eq!(check(), Some(true));
+        assert!(again().unchanged);
+        let extra = dir.join("v1/missing.js");
+        fs::write(&extra, "added").unwrap();
+        assert_eq!(check(), None);
+        fs::remove_file(extra).unwrap();
+        let entry = dir.join("v1/page.html");
+        fs::remove_file(&entry).unwrap();
+        symlink(&page, &entry).unwrap();
+        assert_eq!(check(), None);
+        assert_eq!(again().version, 2);
+        assert!(again().unchanged);
+        delete_session(&session);
+    }
+
+    #[test]
+    fn concurrent_versions_skip_leftovers_and_publish_distinct_checked_copies() {
+        let session = uuid::Uuid::new_v4().to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("first");
+        fs::write(&source, "first").unwrap();
+        let id = present(&session, &source, None, None, None)
+            .unwrap()
+            .artifact
+            .id;
+        let dir = session_dir(&session).join(&id);
+        fs::create_dir(dir.join("v2")).unwrap();
+        symlink(&source, dir.join("v2/extra")).unwrap();
+        symlink(tmp.path(), dir.join("v3")).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let file = tmp.path().join(i.to_string());
+                fs::write(&file, i.to_string()).unwrap();
+                let (start, session, id) = (&start, &session, &id);
+                scope.spawn(move || {
+                    start.wait();
+                    let made = present(session, &file, None, Some(id), None).unwrap();
+                    assert!(!made.unchanged);
+                    assert_eq!(made.artifact.latest().unwrap().entry, i.to_string());
+                });
+            }
+        });
+        let artifact = get(&session, &id).unwrap();
+        assert_eq!(
+            artifact.versions.iter().map(|v| v.n).collect::<Vec<_>>(),
+            [1, 4, 5, 6, 7]
+        );
+        for v in &artifact.versions {
+            assert!(v.stored_hash.is_some());
+            assert_eq!(version_intact(&session, &id, v), Some(true));
+            let copy = dir.join(format!("v{}", v.n)).join(&v.entry);
+            assert_eq!(fs::read_to_string(copy).unwrap(), v.entry);
+        }
+        assert_eq!(fs::read_dir(dir.join("v2")).unwrap().count(), 1);
+        assert_eq!(fs::read_link(dir.join("v2/extra")).unwrap(), source);
+        assert_eq!(fs::read_link(dir.join("v3")).unwrap(), tmp.path());
+        delete_session(&session);
+    }
+
+    #[test]
+    fn a_still_link_needs_its_own_signature_and_time() {
+        let scope = "sess/page/v2";
+        let exp = chrono::Utc::now().timestamp() + 60;
+        let page_sig = signature("k", scope, exp);
+        let still_sig = signature("k", &format!("still/{scope}"), exp);
+        // A page link's signature doesn't open its still, nor the other way.
+        assert_ne!(page_sig, still_sig);
+        assert!(resolve_still("k", exp, &page_sig, scope).is_none());
+        assert!(resolve_still("k", exp - 120, &still_sig, scope).is_none());
+        assert!(resolve_still("other", exp, &still_sig, scope).is_none());
+        assert!(resolve_still("k", exp, &still_sig, "sess/../v2").is_none());
+    }
 }
