@@ -4601,6 +4601,7 @@ impl CodingHarness {
                                 held_envelopes.push((text, source));
                                 continue;
                             }
+                            self.note_received(source.as_ref());
                             crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
                             if state.pending_question.is_some() {
                                 let mid_turn = state.status == HarnessStatus::Running && process.is_some();
@@ -4638,6 +4639,7 @@ impl CodingHarness {
                             }
                             if state.pending_question.is_none() {
                                 for (held, source) in held_envelopes.drain(..) {
+                                    self.note_received(source.as_ref());
                                     Self::note_human_wait(&mut state, &held, true);
                                     state.events.push(HarnessEvent::Steer { text: held.clone() });
                                     state.messages.push(HarnessMessage::directed_user(held.clone(), source.and_then(|s| s.human_direction)));

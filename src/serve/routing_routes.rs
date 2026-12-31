@@ -334,7 +334,7 @@ mod tests {
             sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             shells: crate::term::SessionTerms::new(std::env::temp_dir()),
             git_write: tokio::sync::Mutex::new(()),
-            seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
+            admission_owner: uuid::Uuid::new_v4().to_string(),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
             drain: crate::serve::DrainControl::default(),

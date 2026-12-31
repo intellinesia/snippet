@@ -14,7 +14,7 @@ use crate::coordination::Store;
 pub(crate) const CANVAS_PLACE: &str = "canvas:";
 
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)\s*<items message="(sm-[0-9a-f-]{36})">.*?</items>"#).expect("valid regex")
+    Regex::new(r#"\s*<items message="(sm-[0-9a-f-]{36})">[^<]*</items>"#).expect("valid regex")
 });
 
 fn unsaved(error: impl std::fmt::Display) -> Refusal {
@@ -52,21 +52,19 @@ pub(crate) fn record_message(
     Ok(())
 }
 
-/// Save the items of one session message. Returns its id and the text to deliver.
-pub(crate) fn save_message(
-    store: &Store,
-    session: &str,
-    body: &str,
-    meta: &Value,
-) -> Result<(String, String), Refusal> {
+// Quote the reserved opening on ingress, including literal copies of the escape itself.
+pub(crate) fn quote_item_blocks(text: &str) -> String {
+    text.replace("<items literal=", "<items literal=literal=")
+        .replace("<items message=", "<items literal=message=")
+}
+
+fn typed_words(text: &str) -> String {
+    text.replace("<items literal=", "<items ")
+}
+
+/// An id for one session message and the text to deliver, which carries it.
+pub(crate) fn address_message(body: &str, meta: &Value) -> (String, String) {
     let id = format!("sm-{}", uuid::Uuid::new_v4());
-    store
-        .with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            record_message(&tx, &id, session, meta)?;
-            tx.commit()
-        })
-        .map_err(unsaved)?;
     let summary = list(&id, true, body, meta).unwrap_or_default();
     let block = crate::envelope::Envelope::new("items")
         .attr("message", &id)
@@ -75,9 +73,43 @@ pub(crate) fn save_message(
     let text = if body.is_empty() {
         block
     } else {
-        format!("{body}\n\n{block}")
+        format!("{}\n\n{block}", quote_item_blocks(body))
     };
-    Ok((id, text))
+    (id, text)
+}
+
+/// Let go of the items of queued texts that were taken away before they were sent.
+/// A text can hold a pasted copy of a live message's block, so what the session still
+/// shows is kept.
+pub(crate) fn release_unsent(store: &Store, session: &str, texts: &[String]) {
+    let session = crate::conversations::canonical_session_id(session);
+    for text in texts {
+        let Some(id) = BLOCK
+            .captures_iter(text)
+            .last()
+            .map(|block| block[1].to_string())
+        else {
+            continue;
+        };
+        let released = store.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if !crate::admission::holds_message(&tx, &session, &id)? {
+                tx.execute(
+                    "DELETE FROM item_message_places WHERE message_id = ?1 AND session_id = ?2",
+                    [&id, &session],
+                )?;
+                tx.execute(
+                    "DELETE FROM item_messages WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM item_message_places WHERE message_id = ?1)",
+                    [&id],
+                )?;
+            }
+            tx.commit()
+        });
+        if let Err(error) = released {
+            eprintln!("[items] `{id}` was not released: {error}");
+        }
+    }
 }
 
 /// Keep the items of a canvas comment, replacing what an interrupted send with this id left.
@@ -125,16 +157,9 @@ pub(crate) fn forget_message(store: &Store, id: &str) {
     }
 }
 
-/// The ids of every message with items that `text` holds.
-fn ids(text: &str) -> impl Iterator<Item = &str> {
-    BLOCK
-        .captures_iter(text)
-        .filter_map(|found| found.get(1).map(|id| id.as_str()))
-}
-
 /// A session text as people read it, without the block or item links.
 pub(crate) fn session_words(text: &str) -> String {
-    visible_words(&BLOCK.replace_all(text, ""))
+    visible_words(&typed_words(&BLOCK.replace_all(text, "")))
 }
 
 /// The items kept for `id` in `session`.
@@ -175,13 +200,18 @@ pub(crate) fn show_items<'a>(
             }
             continue;
         };
-        let Some(id) = ids(text).next().map(str::to_string) else {
-            continue;
-        };
-        if let Some(meta) = meta_in(store, session, &id) {
-            entry["text"] = json!(BLOCK.replace_all(text, ""));
+        // Never fall back to an earlier quoted id when the current message is unavailable.
+        let own = BLOCK.captures_iter(text).last().and_then(|block| {
+            let id = block[1].to_string();
+            Some((block.get(0)?.range(), meta_in(store, session, &id)?, id))
+        });
+        if let Some((block, meta, id)) = own {
+            let words = [&text[..block.start], &text[block.end..]].concat();
+            entry["text"] = json!(typed_words(&words));
             entry["message_id"] = json!(id);
             entry["meta"] = meta;
+        } else if text.contains("<items literal=") {
+            entry["text"] = json!(typed_words(text));
         }
     }
 }
@@ -194,8 +224,9 @@ pub(crate) fn share_with_fork(
     transcript: &str,
     handoffs: &[String],
 ) -> Result<(), crate::store::StoreError> {
-    static ID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"message=\\*"(sm-[0-9a-f-]{36})"#).expect("valid regex"));
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<items message=\\*"(sm-[0-9a-f-]{36})"#).expect("valid regex")
+    });
     let held = ID
         .captures_iter(transcript)
         .filter_map(|found| found.get(1).map(|id| id.as_str()))
@@ -211,6 +242,23 @@ pub(crate) fn share_with_fork(
         }
         tx.commit()
     })
+}
+
+/// Items kept for canvas comments since before a time, as `(message, canvas)`.
+pub(crate) fn canvas_messages(store: &Store, saved_before: &str) -> Vec<(String, String)> {
+    let found = store.with_connection(|conn| {
+        conn.prepare(
+            "SELECT m.id, substr(p.session_id, ?2) FROM item_messages m
+             JOIN item_message_places p ON p.message_id = m.id
+             WHERE substr(p.session_id, 1, ?2 - 1) = ?1 AND m.created_at < ?3",
+        )?
+        .query_map(
+            params![CANVAS_PLACE, CANVAS_PLACE.len() + 1, saved_before],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect()
+    });
+    found.unwrap_or_default()
 }
 
 /// Called with the session row, so a deleted session leaves no claimed files.
@@ -266,6 +314,17 @@ mod tests {
     use crate::harness::{HarnessEvent, HarnessState};
     use crate::llm::HarnessMessage;
 
+    fn save_message(
+        store: &Store,
+        session: &str,
+        body: &str,
+        meta: &Value,
+    ) -> Result<(String, String), Refusal> {
+        let (id, text) = address_message(body, meta);
+        replace_message(store, &id, session, meta)?;
+        Ok((id, text))
+    }
+
     fn note(store: &Store, session: &str, words: &str) -> (String, String) {
         let mut items = vec![serde_json::from_value(json!({"id": "n", "md": words})).unwrap()];
         crate::items::normalize("see", &mut items).unwrap();
@@ -316,6 +375,105 @@ mod tests {
         let before = elsewhere.clone();
         show_items(&store, "s2", elsewhere.as_array_mut().unwrap());
         assert_eq!(elsewhere, before, "a copied block opens nothing elsewhere");
+    }
+
+    #[test]
+    fn each_queued_message_and_a_pasted_block_keep_their_own_items() {
+        let store = Store::open_in_memory().unwrap();
+        let (first, one) = note(&store, "s1", "one");
+        let (second, two) = note(&store, "s1", "two");
+        let mut queued = json!([{"id": "q1", "text": one}, {"id": "q2", "text": two}]);
+        show_items(&store, "s1", queued.as_array_mut().unwrap());
+        for (entry, id) in [(&queued[0], &first), (&queued[1], &second)] {
+            assert_eq!(entry["text"], "see");
+            assert_eq!(entry["message_id"], json!(id));
+            assert_eq!(entry["meta"], meta_in(&store, "s1", id).unwrap());
+        }
+        assert_ne!(queued[0]["meta"], queued[1]["meta"]);
+
+        // Words can hold a copied block. The service adds its own last, and only that one is hidden.
+        let (_, foreign) = note(&store, "s2", "theirs");
+        for pasted in [&foreign, &one, &foreign.replace("</items>", "")] {
+            let (own, text) = save_message(&store, "s1", pasted, &queued[0]["meta"]).unwrap();
+            let mut entry = json!([{"kind": "user_input", "text": text}]);
+            show_items(&store, "s1", entry.as_array_mut().unwrap());
+            assert_eq!(entry[0]["message_id"], json!(own));
+            assert_eq!(entry[0]["text"], json!(pasted.trim_end()));
+        }
+    }
+
+    #[test]
+    fn a_queued_text_taken_away_lets_go_of_its_own_items_only() {
+        let store = Store::open_in_memory().unwrap();
+        let (live, shown) = note(&store, "s1", "live");
+        let (gone, dropped) = note(&store, "s1", "gone");
+        let (held, queued) = note(&store, "s1", "held");
+        let mut state = HarnessState::blank("/tmp", None);
+        state.events = vec![HarnessEvent::UserInput {
+            text: shown.clone(),
+        }];
+        state.queued_inputs = vec![crate::harness::QueuedInput {
+            id: "q".into(),
+            text: queued.clone(),
+            source: None,
+        }];
+        let extras = crate::conversations::SessionExtras::default();
+        store.import_session("s1", "wk", &state, &extras).unwrap();
+        // The first text only quotes a live message, and the last is still queued.
+        release_unsent(&store, "s1", &[shown, dropped, queued, "plain".into()]);
+        assert!(meta_in(&store, "s1", &live).is_some());
+        assert!(meta_in(&store, "s1", &gone).is_none());
+        assert!(meta_in(&store, "s1", &held).is_some());
+        assert_eq!(files(&store), 2);
+    }
+
+    #[test]
+    fn a_new_process_frees_the_items_of_a_message_that_was_never_saved() {
+        let store = Store::open_in_memory().unwrap();
+        let meta = |words: &str| {
+            let (id, _) = note(&store, "s1", words);
+            let meta = meta_in(&store, "s1", &id).unwrap();
+            forget_message(&store, &id);
+            meta
+        };
+        let claim = |nonce: &str, owner: &str| {
+            let (id, text) = address_message("see", &meta(nonce));
+            let request = crate::admission::Request {
+                session: "s1",
+                nonce: Some(nonce),
+                fingerprint: Some("same"),
+                owner,
+            };
+            let admission = store
+                .admit_request(&request, true, Some((&id, &meta(nonce))), 100)
+                .unwrap();
+            (admission, id, text)
+        };
+        let (_, lost, _) = claim("lost", "first");
+        // This one was saved, and the process stopped before it could say so.
+        let (_, saved, text) = claim("saved", "first");
+        let mut state = HarnessState::blank("/tmp", None);
+        state.events = vec![HarnessEvent::UserInput { text }];
+        let (_, partial, text) = claim("partial", "first");
+        state.messages.push(HarnessMessage::user(text));
+        let extras = crate::conversations::SessionExtras::default();
+        store.import_session("s1", "wk", &state, &extras).unwrap();
+        assert_eq!(
+            claim("partial", "new").0,
+            crate::admission::Admission::Replay
+        );
+
+        store.release_lost_items("first").unwrap();
+        assert!(
+            meta_in(&store, "s1", &lost).is_some(),
+            "sent by this process"
+        );
+        store.release_lost_items("new").unwrap();
+        assert!(meta_in(&store, "s1", &lost).is_none());
+        assert!(meta_in(&store, "s1", &saved).is_some());
+        assert!(meta_in(&store, "s1", &partial).is_some());
+        assert_eq!(claim("saved", "new").0, crate::admission::Admission::Replay);
+        assert_eq!(claim("lost", "new").0, crate::admission::Admission::New);
     }
 
     #[test]

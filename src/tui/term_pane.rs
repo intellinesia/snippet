@@ -79,7 +79,7 @@ impl App {
         }
         let id = self.term_panes[self.term_focus].id.clone();
         if let Some(a) = self.sidecar_attach.as_ref() {
-            let _ = a.send_term(serde_json::json!({
+            let _ = a.send_frame(&serde_json::json!({
                 "wire": "term",
                 "op": "close",
                 "id": id,
@@ -100,7 +100,7 @@ impl App {
         }
         let id = self.term_panes[idx].id.clone();
         if let Some(a) = self.sidecar_attach.as_ref() {
-            let _ = a.send_term(serde_json::json!({
+            let _ = a.send_frame(&serde_json::json!({
                 "wire": "term",
                 "op": "close",
                 "id": id,
@@ -145,7 +145,7 @@ impl App {
             return;
         };
         let fresh = pane.fresh;
-        if a.send_term(serde_json::json!({
+        if a.send_frame(&serde_json::json!({
             "wire": "term",
             "op": if fresh { "new" } else { "open" },
             "id": pane.id,
@@ -164,7 +164,7 @@ impl App {
             return;
         };
         if let Some(a) = self.sidecar_attach.as_ref() {
-            let _ = a.send_term(serde_json::json!({
+            let _ = a.send_frame(&serde_json::json!({
                 "wire": "term",
                 "op": "in",
                 "id": pane.id,

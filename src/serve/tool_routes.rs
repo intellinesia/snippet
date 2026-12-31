@@ -577,7 +577,7 @@ mod tests {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             shells: crate::term::SessionTerms::new(dir.to_path_buf()),
             git_write: tokio::sync::Mutex::new(()),
-            seen_nonces: std::sync::Mutex::new(HashMap::new()),
+            admission_owner: uuid::Uuid::new_v4().to_string(),
             queue_hidden: std::sync::Mutex::new(HashMap::new()),
             queue_revision: AtomicU64::new(0),
             drain: crate::serve::DrainControl::default(),
@@ -641,6 +641,7 @@ mod tests {
                 via: "self_review".into(),
                 human_direction: None,
                 request_id: None,
+                receipt: None,
             }),
         );
         let event = d

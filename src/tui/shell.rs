@@ -835,7 +835,7 @@ impl App {
         self.switch_conversation_at(&c.name, crate::config::workspaces_root().join(&c.id));
         self.screen = Screen::Main;
         if self.session_known() {
-            self.spawn_loop(None, true);
+            self.spawn_loop(true);
         }
     }
 

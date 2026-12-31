@@ -18,8 +18,9 @@ use super::*;
 use crate::harness::{HarnessEvent, HarnessState, HarnessStatus, LoopInput};
 
 pub(crate) struct PendingSidecarAttach {
-    pub(crate) initial: Option<String>,
     pub(crate) resume: bool,
+    /// Start the service if it is not running. Off when only reconnecting.
+    pub(crate) start: bool,
 }
 
 /// A session mutation the picker asked for, to be sent to the daemon on the next
@@ -74,19 +75,20 @@ pub(crate) struct App {
     /// Cursor position in `input`, as a CHAR index (0..=char_count).
     pub(crate) input_cursor: usize,
     /// Submitted inputs (oldest first) for Up/Down history recall.
-    pub(crate) input_history: Vec<String>,
+    pub(crate) input_history: Vec<Draft>,
     /// Position while navigating history; None = editing the live draft.
     pub(crate) history_pos: Option<usize>,
     /// The in-progress input saved when history navigation begins.
-    pub(crate) history_draft: String,
+    pub(crate) history_draft: Draft,
     /// Collapsed pastes: (placeholder shown in the input, real content). A big
     /// paste shows as a compact chip and expands back on send.
     pub(crate) pasted_blocks: Vec<(String, String)>,
     pub(crate) shell: ShellState,
-    /// Pending file attachments (images/files) dropped or pasted — kept OUT of the
-    /// input text. Shown as a compact "📎 N attachments" line above the prompt and
-    /// appended to the message on send. Tuple: (is_image, absolute_path, filename).
-    pub(crate) attachments: Vec<(bool, String, String)>,
+    /// Files dropped or pasted, kept out of the input text. Shown as a compact
+    /// "📎 N attachments" line above the prompt and sent as items.
+    pub(crate) attachments: Vec<Attachment>,
+    /// Messages this session has not shown yet, oldest first.
+    pub(crate) outbox: Vec<Outgoing>,
     pub(crate) status: String,
     /// Auto-dismiss bookkeeping for the transient status line: when it changes we
     /// stamp `status_since`, and `tick` clears the message a few seconds later.
@@ -118,6 +120,8 @@ pub(crate) struct App {
     >,
     pub(crate) error: Option<String>,
     pub(crate) state: Option<HarnessState>,
+    /// Older events the server left out of `state`.
+    pub(crate) events_start: usize,
     /// The resident conversation loop. Spawned once, lives across turns.
     pub(crate) agent: Option<JoinHandle<Result<HarnessState, String>>>,
     /// Channel to steer / answer / interrupt the resident loop.
@@ -296,16 +300,18 @@ impl App {
             input_cursor: 0,
             input_history: Vec::new(),
             history_pos: None,
-            history_draft: String::new(),
+            history_draft: Draft::default(),
             pasted_blocks: Vec::new(),
             shell: ShellState::default(),
             attachments: Vec::new(),
+            outbox: Vec::new(),
             status,
             status_shown: String::new(),
             status_since: None,
             tools_expanded: false,
             error: None,
             state: None,
+            events_start: 0,
             agent: None,
             input_tx: None,
             scroll: 0,
@@ -610,10 +616,14 @@ impl App {
 
         // Typing in the box always answers in the user's own words, even on a
         // choice question.
-        let typed = self.message_for_send().trim().to_string();
-        let answer = if !typed.is_empty() {
+        let draft = self.draft();
+        let answer = if !draft.text.trim().is_empty() {
+            let Some(words) = self.answer_words(&draft) else {
+                return;
+            };
             self.input_clear();
-            typed
+            self.attachments = draft.files;
+            words
         } else if opts.is_empty() {
             self.status = "Type an answer, then press Enter.".to_string();
             return;
@@ -681,17 +691,10 @@ impl App {
 
     /// Send a completed answer set into the live loop and reset picker state.
     pub(crate) fn finish_answer(&mut self, text: String) {
-        if self.agent_alive() {
-            if let Err(error) = self.send_loop_input(LoopInput::Answer(text)) {
-                self.error = Some(error);
-            } else {
-                // The answer resumes the turn — treat as busy so a fast follow-up
-                // queues rather than steering (mirrors submit_text).
-                self.sent_turn_pending = true;
-                self.was_busy = true;
-            }
-        }
+        let files = std::mem::take(&mut self.attachments);
         self.input_clear();
+        self.send_answer(text);
+        self.keep_files(files);
         self.scroll = 0;
         self.q_token.clear();
         self.q_index = 0;
@@ -701,19 +704,13 @@ impl App {
 
     // --- Prompt line editing. Cursor is a CHAR index into `self.input`. ---
 
-    pub(crate) fn spawn_loop(&mut self, initial: Option<String>, resume: bool) {
+    pub(crate) fn spawn_loop(&mut self, resume: bool) {
         if self.agent_alive() {
-            // Already attached / running — if we have an initial message, deliver it.
-            if let Some(text) = initial {
-                let _ = self.send_loop_input(LoopInput::UserMessage(text));
-                self.sent_turn_pending = true;
-                self.was_busy = true;
-            }
             return;
         }
         self.error = None;
         self.scroll = 0;
-        // Fresh loop: clear any stale optimistic-busy flag (submit_text re-sets it
+        // Fresh loop: clear any stale optimistic-busy flag (`post` re-sets it
         // when it spawns with a message).
         self.sent_turn_pending = false;
         // Don't announce activity in the footer — the in-transcript spinner is the
@@ -726,7 +723,10 @@ impl App {
         // Daemon owns every session loop. Queue an async attach; tick runs it.
         // If the daemon isn't connected yet, attach will surface the error — there
         // is no in-process agent fallback.
-        self.pending_sidecar_attach = Some(PendingSidecarAttach { initial, resume });
+        self.pending_sidecar_attach = Some(PendingSidecarAttach {
+            resume,
+            start: true,
+        });
     }
 
     pub(crate) fn interrupt_or_quit(&mut self) {
@@ -744,6 +744,16 @@ impl App {
 
     pub(crate) async fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        // A message is still unconfirmed after a drop: connect again and resend it.
+        if self.sidecar_attach.is_none()
+            && self.pending_sidecar_attach.is_none()
+            && !self.outbox.is_empty()
+        {
+            self.pending_sidecar_attach = Some(PendingSidecarAttach {
+                resume: true,
+                start: false,
+            });
+        }
         self.ensure_sidecar_attached().await;
         // Keep the daemon's session catalog current. Without this the picker
         // falls back to the disk walk, which cannot see a migrated conversation.
@@ -758,6 +768,7 @@ impl App {
         if pending_question_text(self).is_some() {
             ensure_q_init(self);
         }
+        self.take_refusals();
         // If the sidecar dropped, clear attachment so the next spawn can recover.
         if self
             .sidecar_attach
@@ -869,8 +880,8 @@ impl App {
                 Ok(Ok(())) => {
                     self.sidecar_attach = None;
                     self.pending_sidecar_attach = Some(PendingSidecarAttach {
-                        initial: None,
                         resume: true,
+                        start: true,
                     });
                     self.refresh_effective_model();
                     self.status = "✓ current chat model changed".to_string();
@@ -1020,7 +1031,7 @@ impl App {
             .as_ref()
             .map(|attach| (attach.stream.clone(), attach.state_rx.borrow().clone()));
         if let Some((stream, maybe_state)) = sidecar_update {
-            if let Some(state) = maybe_state {
+            if let Some((start, state)) = maybe_state {
                 // A newer committed state clears optimistic-busy and the live
                 // stream is already managed by wire frames (snapshot clears it).
                 if self.state.as_ref().map(|s| s.events.len()) != Some(state.events.len())
@@ -1029,7 +1040,8 @@ impl App {
                     self.sent_turn_pending = false;
                 }
                 self.state = Some(state);
-                self.prune_pending_steers();
+                self.events_start = start;
+                self.state_arrived();
             }
             // Keep the TUI's stream handle pointing at the attach's buffer so
             // the renderer (which reads `app.stream`) stays live.
@@ -1067,7 +1079,14 @@ impl App {
         // committed copy doesn't render twice.
         crate::llm::StreamBuffer::clear(&self.stream);
         self.state = Some(state);
+        self.events_start = 0;
+        self.state_arrived();
+    }
+
+    fn state_arrived(&mut self) {
         self.prune_pending_steers();
+        self.confirm_sent();
+        self.show_queued();
     }
 
     /// If a session attach is pending, open/attach it via the local serve daemon.
@@ -1076,6 +1095,13 @@ impl App {
             return;
         };
         // No daemon info (startup failed or prior attach cleared it) → enable/start.
+        if self.sidecar.is_none() && !pending.start {
+            self.sidecar = crate::serve::sidecar::discover().await;
+            if self.sidecar.is_none() {
+                self.pending_sidecar_attach = Some(pending);
+                return;
+            }
+        }
         if self.sidecar.is_none() {
             match crate::serve::sidecar::discover_or_start(&self.options.config_path).await {
                 Ok(info) => {
@@ -1140,15 +1166,7 @@ impl App {
 
         match crate::serve::sidecar::attach(&info, &self.active_state_path).await {
             Ok(attach) => {
-                if let Some(text) = pending.initial {
-                    let _ = attach.send(LoopInput::UserMessage(text));
-                    self.sent_turn_pending = true;
-                    self.was_busy = true;
-                }
-                self.stream = attach.stream.clone();
-                self.sidecar_attach = Some(attach);
-                self.input_tx = None;
-                self.agent = None;
+                self.attached(attach);
             }
             Err(error) => {
                 // The session exists but the daemon can't resolve it yet — open
@@ -1166,15 +1184,7 @@ impl App {
                     if let Ok(attach) =
                         crate::serve::sidecar::attach(&info, &self.active_state_path).await
                     {
-                        if let Some(text) = pending.initial {
-                            let _ = attach.send(LoopInput::UserMessage(text));
-                            self.sent_turn_pending = true;
-                            self.was_busy = true;
-                        }
-                        self.stream = attach.stream.clone();
-                        self.sidecar_attach = Some(attach);
-                        self.input_tx = None;
-                        self.agent = None;
+                        self.attached(attach);
                         return;
                     }
                 }
@@ -1184,6 +1194,21 @@ impl App {
                 self.pending_sidecar_attach = Some(pending);
             }
         }
+    }
+
+    pub(crate) fn attached(&mut self, attach: crate::serve::sidecar::SidecarAttach) {
+        self.stream = attach.stream.clone();
+        self.sidecar_attach = Some(attach);
+        self.input_tx = None;
+        self.agent = None;
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("sidecar attach failed"))
+        {
+            self.error = None;
+        }
+        self.resend_outbox();
     }
 }
 
@@ -1217,7 +1242,7 @@ pub(crate) async fn run_app(
     terminal.draw(|frame| render(frame, &mut app))?;
     app.refresh_state().await;
     // Always attach through the daemon when we have one (or will retry).
-    app.spawn_loop(None, true);
+    app.spawn_loop(true);
     app.ensure_sidecar_attached().await;
     app.connecting_phase = None;
 

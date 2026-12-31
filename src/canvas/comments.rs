@@ -217,6 +217,28 @@ pub fn send(
     Ok(saved?)
 }
 
+/// Let go of items whose comment never reached the canvas log. A retry stores them again.
+pub(crate) fn release_unsaved(db: &Store, canvas: &CanvasService, saved_before: &str) {
+    for (id, canvas_id) in crate::items::canvas_messages(db, saved_before) {
+        if !canvas.exists(&canvas_id) {
+            continue;
+        }
+        let Ok(store) = canvas.store(&canvas_id) else {
+            continue;
+        };
+        // Held across the removal, so a retry cannot save the comment in between.
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = store
+            .pins(None, None)
+            .iter()
+            .flat_map(|pin| &pin.comments)
+            .any(|comment| comment.message_id.as_deref() == Some(&id));
+        if !shown {
+            crate::items::forget_message(db, &id);
+        }
+    }
+}
+
 /// A comment thread for signed-in readers: `meta` beside each comment with items.
 pub fn with_items(db: &Store, canvas_id: &str, pin: &mut Value) {
     each_item_list(db, canvas_id, pin, |comment, meta| comment["meta"] = meta);

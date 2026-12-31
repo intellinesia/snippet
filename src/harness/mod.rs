@@ -523,6 +523,9 @@ pub struct HarnessState {
     pub why: Option<StatusWhy>,
     #[serde(skip)]
     pub transitions: Vec<StatusChange>,
+    /// Queued texts taken away unsent, whose items the next save releases.
+    #[serde(skip)]
+    pub(crate) unsent: Vec<String>,
 }
 
 impl HarnessState {
@@ -539,6 +542,11 @@ impl HarnessState {
             title,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn drop_queued(&mut self) {
+        let dropped = self.queued_inputs.drain(..).map(|item| item.text);
+        self.unsent.extend(dropped);
     }
 
     /// Truncate events/messages/checkpoints to a checkpoint boundary.
@@ -583,7 +591,7 @@ impl HarnessState {
         self.compacting = false;
         self.compacting_started_at = None;
         self.turn_started_at = None;
-        self.queued_inputs.clear();
+        self.drop_queued();
         transition(self, HarnessStatus::Idle, Some(StatusWhy::Interrupted));
         Ok(cp.label)
     }
@@ -720,6 +728,7 @@ pub enum LoopInput {
         via: String,
         human_direction: Option<String>,
         request_id: Option<String>,
+        receipt: Option<crate::admission::Receipt>,
     },
 }
 
@@ -743,7 +752,7 @@ pub(crate) fn pending_approval_index(events: &[HarnessEvent]) -> Option<usize> {
 }
 
 /// Who resolved an approval or question, and from which surface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionSource {
     pub by: String,
     pub via: String,
@@ -752,6 +761,9 @@ pub struct DecisionSource {
     /// The approval this decision was made for; `None` answers whichever is waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_id: Option<String>,
+    /// The client's claim on this input, settled once the input is saved.
+    #[serde(skip)]
+    pub(crate) receipt: Option<crate::admission::Receipt>,
 }
 
 impl LoopInput {
@@ -764,8 +776,38 @@ impl LoopInput {
                 via: via.into(),
                 human_direction: None,
                 request_id: None,
+                receipt: None,
             },
         }
+    }
+
+    /// Pasted `<items>` blocks as literal words, so they cannot pass for the message's own.
+    pub(crate) fn with_item_blocks_quoted(mut self) -> Self {
+        let mut input = &mut self;
+        while let LoopInput::Sourced { input: inner, .. } = input {
+            input = inner;
+        }
+        let text = match input {
+            LoopInput::UserMessage(text)
+            | LoopInput::Answer(text)
+            | LoopInput::Notice(HarnessEvent::UserInput { text } | HarnessEvent::Steer { text }) => {
+                text
+            }
+            LoopInput::Queue(item) => &mut item.text,
+            _ => return self,
+        };
+        if text.contains("<items ") {
+            *text = crate::items::quote_item_blocks(text);
+        }
+        self
+    }
+
+    pub(crate) fn with_receipt(self, receipt: crate::admission::Receipt) -> Self {
+        let (input, source) = self.unwrap_source();
+        input.with_decision_source(DecisionSource {
+            receipt: Some(receipt),
+            ..source.unwrap_or_default()
+        })
     }
 
     pub(crate) fn with_request_id(self, id: Option<String>) -> Self {
@@ -786,6 +828,7 @@ impl LoopInput {
             via: via.into(),
             human_direction: Some(text),
             request_id: None,
+            receipt: None,
         })
     }
 
@@ -797,6 +840,7 @@ impl LoopInput {
             via: String::new(),
             human_direction: Some(text),
             request_id: None,
+            receipt: None,
         })
     }
 
@@ -809,6 +853,7 @@ impl LoopInput {
                 via: source.via,
                 human_direction: source.human_direction,
                 request_id: source.request_id,
+                receipt: source.receipt,
             },
         }
     }
@@ -821,6 +866,7 @@ impl LoopInput {
                 via,
                 human_direction,
                 request_id,
+                receipt,
             } => {
                 let (inner, nested) = input.unwrap_source();
                 (
@@ -830,6 +876,7 @@ impl LoopInput {
                         via,
                         human_direction,
                         request_id,
+                        receipt,
                     })),
                 )
             }
@@ -1012,6 +1059,8 @@ pub struct CodingHarness {
     pub(super) written_messages: std::sync::atomic::AtomicUsize,
     pub(super) written_events: std::sync::atomic::AtomicUsize,
     presence: std::sync::Mutex<presence::Presence>,
+    /// Client messages now in the state, whose claims the next save settles.
+    received: std::sync::Mutex<Vec<crate::admission::Receipt>>,
 }
 
 pub mod allow_rules;

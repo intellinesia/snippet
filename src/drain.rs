@@ -39,12 +39,21 @@ pub(crate) struct HeldInput {
     pub(crate) input: LoopInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<crate::harness::DecisionSource>,
+    #[serde(skip)]
+    pub(crate) receipt: Option<crate::admission::Receipt>,
 }
 
 impl HeldInput {
     pub(crate) fn of(input: &LoopInput) -> Self {
-        let (input, source) = input.clone().unwrap_source();
-        Self { input, source }
+        let (input, mut source) = input.clone().unwrap_source();
+        let receipt = source.as_mut().and_then(|source| source.receipt.take());
+        // A bare receipt names no one.
+        let source = source.filter(|source| *source != Default::default());
+        Self {
+            input,
+            source,
+            receipt,
+        }
     }
 }
 
@@ -80,13 +89,17 @@ impl Store {
         let payload_json = serde_json::to_string(payload)
             .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
         self.with_connection(|conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO drain_starts
                    (id, session_id, payload_json, state, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
                 params![id, session_id, payload_json, now],
             )?;
-            Ok(())
+            if let Some(receipt) = &payload.receipt {
+                crate::admission::settle(&tx, receipt)?;
+            }
+            tx.commit()
         })?;
         Ok(id)
     }

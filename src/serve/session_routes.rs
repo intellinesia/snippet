@@ -225,6 +225,7 @@ pub(crate) async fn rewind_session(
             format!("failed to write state: {error}"),
         );
     }
+    crate::items::release_unsent(&d.store, &req.session, &state.unsent);
     // Keep a live loop in sync (it may overwrite disk on its next persist otherwise).
     if let Some(s) = sessions.get(&req.session)
         && !s.join.is_finished()

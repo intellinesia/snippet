@@ -572,7 +572,7 @@ impl App {
         // config watch; drop our attach and re-open so we pick up the new loop.
         self.sidecar_attach = None;
         self.pending_sidecar_attach = None;
-        self.spawn_loop(None, true);
+        self.spawn_loop(true);
         true
     }
 

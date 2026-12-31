@@ -1069,6 +1069,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .map_err(Into::into);
             }
+            let ownership = serve::acquire_daemon_ownership(restart)?;
             let token = serve::resolve_token(token);
             // Always run foreground. Background via `nohup snippet serve &` or
             // `snippet serve --enable` (systemd/launchd). Settings from serve.toml
@@ -1086,12 +1087,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             serve::write_own_pidfile();
             let supervised = true; // treat all foreground as supervised
-            runtime()?.block_on(async {
+            let result = runtime()?.block_on(async {
                 let config = SnippetConfig::load(&config_path).await?;
-                serve::run_serve(config, config_path, &host, port, token, tunnel, supervised)
+                serve::run_serve(&ownership, config, config_path, &host, port, token, tunnel, supervised)
                     .await
                     .map_err::<Box<dyn std::error::Error>, _>(Into::into)
-            })
+            });
+            drop(ownership);
+            result
         }
         None => runtime()?.block_on(async {
             let config = SnippetConfig::load(&config_path).await?;

@@ -875,7 +875,7 @@ pub(super) async fn post_message(
     Path(thread_id): Path<String>,
     Json(mut req): Json<CoordinationMessageReq>,
 ) -> Response {
-    if let Err(refused) = super::check_items(&req.body, &mut req.meta, &req.attachments, false) {
+    if let Err(refused) = super::check_items(&req.body, &mut req.meta, false) {
         return refused;
     }
     let key = req
@@ -890,9 +890,7 @@ pub(super) async fn post_message(
         Sha256::digest(serde_json::to_vec(&req).expect("a note request serializes"))
     );
     let replay = |saved: CoordinationEvent| {
-        let changed = saved.payload["request_fingerprint"]
-            .as_str()
-            .is_some_and(|original| original != fingerprint);
+        let changed = !super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
         if saved.actor_kind != "human" || saved.event_type != "message.posted" || changed {
             return super::idempotency_conflict();
         }
@@ -910,7 +908,15 @@ pub(super) async fn post_message(
     }
     let has_items = !req.meta.is_empty();
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(&d, ("human", "human"), &req.body, meta).await {
+    let (body, meta) = match super::prepare_body(
+        &d,
+        ("human", "human"),
+        &req.body,
+        &req.attachments,
+        meta,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };

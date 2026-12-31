@@ -205,6 +205,7 @@ mod tests {
             via: "self_review".into(),
             human_direction: None,
             request_id: None,
+            receipt: None,
         };
         accept(&ctx, text, Some(&source));
         let mut tools = crate::session::coordination_tool_registry(None);
@@ -307,6 +308,7 @@ mod tests {
             via: "self_review".into(),
             human_direction: None,
             request_id: None,
+            receipt: None,
         };
         accept(&ctx, r#"<review review_id="100"/>"#, Some(&source));
         let tools = crate::session::coordination_tool_registry(None);

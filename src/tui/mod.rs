@@ -33,6 +33,7 @@ mod chrome;
 mod commands;
 mod input;
 mod keybindings;
+mod outbox;
 mod panels;
 mod render;
 mod settings;
@@ -44,6 +45,7 @@ mod views;
 
 pub(crate) use app::*;
 use cards::*;
+pub(crate) use outbox::*;
 pub(crate) use render::*;
 pub(crate) use shell::*;
 pub(crate) use term_pane::*;
