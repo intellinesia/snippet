@@ -229,7 +229,6 @@ async fn a_refused_send_names_the_item_and_saves_nothing() {
             "circular_items",
             "x",
         ),
-        (json!([{"id": "h", "md": "hidden"}]), "nothing_visible", ""),
     ];
     for (n, (meta, code, item)) in cases.into_iter().enumerate() {
         let (status, body) = send(&d, dm(&format!("bad-{n}"), "words", meta)).await;
@@ -238,6 +237,10 @@ async fn a_refused_send_names_the_item_and_saves_nothing() {
         assert_eq!(body["item"].as_str().unwrap_or_default(), item, "{body}");
         assert!(!body["message"].as_str().unwrap().is_empty());
     }
+    let hidden = json!([{"id": "h", "md": "hidden"}]);
+    let (status, body) = send(&d, dm("blank", " \n", hidden)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "nothing_visible");
     let unknown = json!([{"id": "f", "ref": reference, "attach": true, "path": "/etc/passwd"}]);
     assert_eq!(
         send(&d, dm("unknown", "words", unknown)).await.0,
@@ -250,6 +253,17 @@ async fn a_refused_send_names_the_item_and_saves_nothing() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn words_with_a_hidden_note_send_and_the_note_opens() {
+    let d = daemon(&["a"]);
+    let (status, sent) = send(&d, dm("h", "Done.", json!([{"id": "how", "md": "why"}]))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+    assert_eq!(sent["payload"]["body"], "Done.");
+    assert_eq!(sent["payload"]["meta"][0]["attach"], false);
+    assert!(sent["payload"].get("attachments").is_none());
+    assert_eq!(open(&d, &sent, "how").await.1["md"], "why");
 }
 
 #[tokio::test]

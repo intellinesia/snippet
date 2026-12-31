@@ -336,17 +336,14 @@ fn normalize_impl(body: &str, items: &mut [Input], lines: Option<&[usize]>) -> R
         ));
     }
 
-    if !items.is_empty() {
-        let visible = items.iter().any(|item| item.attach)
-            || body_links
-                .iter()
-                .any(|(target, _)| ids.contains_key(target));
-        if !visible {
-            return Err(Refusal::new(
-                "nothing_visible",
-                "no item is attached or linked from the words",
-            ));
-        }
+    if !items.is_empty()
+        && !items.iter().any(|item| item.attach)
+        && visible_words(body).trim().is_empty()
+    {
+        return Err(Refusal::new(
+            "nothing_visible",
+            "write some words or attach an item",
+        ));
     }
     Ok(())
 }
@@ -1182,14 +1179,13 @@ mod tests {
     }
 
     #[test]
-    fn normalize_refuses_hidden_items_only() {
+    fn a_hidden_item_needs_words_beside_it() {
         let mut hidden = vec![ref_item(
             "file",
             "upload:00000000000000000000000000000001.png",
         )];
-        let error = normalize("words with no reference", &mut hidden)
-            .unwrap_err()
-            .to_string();
+        normalize("words with no reference", &mut hidden).unwrap();
+        let error = normalize(" \n", &mut hidden).unwrap_err().to_string();
         assert!(error.starts_with("nothing_visible"), "{error}");
     }
 
@@ -1521,7 +1517,7 @@ mod tests {
         assert!(missing.contains("missing_item"), "{missing}");
 
         let hidden =
-            parse_tags("words\n<meta id=a ref=upload:00000000000000000000000000000001.png>")
+            parse_tags("\n<meta id=a ref=upload:00000000000000000000000000000001.png>")
                 .unwrap_err()
                 .to_string();
         assert!(hidden.starts_with("nothing_visible"), "{hidden}");
