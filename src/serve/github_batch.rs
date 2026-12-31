@@ -229,12 +229,17 @@ pub(crate) async fn batch(Json(req): Json<BatchReq>) -> Response {
 
     let mut entries: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // Folders of a repo already asked for: they get that repo's status, and
+    // its rows once, under the first folder.
+    let mut also: Vec<(String, String)> = Vec::new();
     let mut by_host: HashMap<String, Vec<Wanted>> = HashMap::new();
     for f in found {
         match f {
             Ok(w) => {
                 if seen.insert(w.repo.to_ascii_lowercase()) {
                     by_host.entry(host_of(&w.url)).or_default().push(w);
+                } else {
+                    also.push((w.session, w.repo.to_ascii_lowercase()));
                 }
             }
             Err((session, reason)) => entries.push(
@@ -256,6 +261,17 @@ pub(crate) async fn batch(Json(req): Json<BatchReq>) -> Response {
     for (answered, part_cost) in futures_util::future::join_all(parts).await {
         cost += part_cost;
         entries.extend(answered);
+    }
+    for (session, repo) in also {
+        let status = entries
+            .iter()
+            .find(|e| {
+                e.pointer("/status/repo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.to_ascii_lowercase() == repo)
+            })
+            .and_then(|e| e.get("status").cloned());
+        entries.push(json!({ "session": session, "status": status, "same_repo": true }));
     }
     Json(json!({ "repos": entries, "requests": requests, "cost": cost })).into_response()
 }
