@@ -9,7 +9,7 @@ pub(super) fn test_daemon() -> Daemon {
         sessions: Mutex::new(HashMap::new()),
         shells: crate::term::SessionTerms::new(global_shell_cwd()),
         git_write: Mutex::new(()),
-        seen_nonces: std::sync::Mutex::new(HashMap::new()),
+        admission_owner: uuid::Uuid::new_v4().to_string(),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
         drain: DrainControl::default(),
@@ -148,6 +148,23 @@ fn a_restart_takes_over_only_a_message_the_session_never_saved() {
     assert_eq!(admit(&restarted, "lost", "b", true), Admission::Conflict);
     assert_eq!(admit(&restarted, "lost", "a", true), Admission::New);
     assert_eq!(admit(&restarted, "lost", "a", true), Admission::Replay);
+}
+
+#[test]
+fn pending_claims_outlive_the_replay_window() {
+    use crate::admission::Admission;
+    let mut d = test_daemon();
+    d.store = crate::store::Store::open_in_memory().unwrap();
+    let admit = |nonce: &str, words: &str, pending| {
+        d.admit_request("session", Some(nonce), Some(words), pending, None)
+            .unwrap()
+    };
+    assert_eq!(admit("pending", "first", true), Admission::New);
+    for n in 0..513 {
+        assert_eq!(admit(&n.to_string(), "saved", false), Admission::New);
+    }
+    assert_eq!(admit("pending", "changed", true), Admission::Conflict);
+    assert_eq!(admit("pending", "first", true), Admission::Replay);
 }
 
 // -- Coordination route handlers -----------------------------------------

@@ -31,7 +31,7 @@ pub(crate) struct Request<'a> {
     pub(crate) nonce: Option<&'a str>,
     pub(crate) fingerprint: Option<&'a str>,
     /// Claimed by this process, so the message may still be on its way.
-    pub(crate) ours: bool,
+    pub(crate) owner: &'a str,
 }
 
 /// What an earlier claim makes of this request; `None` means it may be claimed.
@@ -39,22 +39,22 @@ fn earlier(conn: &Connection, request: &Request<'_>) -> rusqlite::Result<Option<
     let Some(nonce) = request.nonce else {
         return Ok(None);
     };
-    let row: Option<(Option<String>, bool, Option<String>)> = conn
+    let row: Option<(Option<String>, bool, Option<String>, bool)> = conn
         .query_row(
-            "SELECT fingerprint, pending, message_id FROM request_nonces
+            "SELECT fingerprint, pending, message_id, owner IS ?3 FROM request_nonces
              WHERE session_id = ?1 AND nonce = ?2",
-            params![request.session, nonce],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![request.session, nonce, request.owner],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((fingerprint, pending, message)) = row else {
-        return Ok(request.ours.then_some(Admission::Replay));
+    let Some((fingerprint, pending, message, ours)) = row else {
+        return Ok(None);
     };
     if fingerprint.is_some() && fingerprint.as_deref() != request.fingerprint {
         return Ok(Some(Admission::Conflict));
     }
     let lost = pending
-        && !request.ours
+        && !ours
         && match message {
             Some(id) => !holds_message(conn, request.session, &id)?,
             None => true,
@@ -78,7 +78,7 @@ pub(crate) fn holds_message(conn: &Connection, session: &str, id: &str) -> rusql
 /// The message is saved, so its claim can no longer be taken over.
 pub(crate) fn settle(conn: &Connection, receipt: &Receipt) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE request_nonces SET pending = 0, message_id = NULL
+        "UPDATE request_nonces SET pending = 0, message_id = NULL, owner = NULL
          WHERE session_id = ?1 AND nonce = ?2",
         params![receipt.session, receipt.nonce],
     )?;
@@ -118,9 +118,14 @@ impl Store {
                 )?;
                 if recoverable {
                     tx.execute(
-                        "UPDATE request_nonces SET pending = 1, message_id = ?3
+                        "UPDATE request_nonces SET pending = 1, message_id = ?3, owner = ?4
                          WHERE session_id = ?1 AND nonce = ?2",
-                        params![request.session, nonce, items.map(|(id, _)| id)],
+                        params![
+                            request.session,
+                            nonce,
+                            items.map(|(id, _)| id),
+                            request.owner
+                        ],
                     )?;
                 }
             }

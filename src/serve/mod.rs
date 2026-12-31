@@ -202,10 +202,8 @@ pub(crate) struct Daemon {
     /// Serializes git WRITE operations daemon-wide so a user's git action can't
     /// race the agent's edits (or another git write) on the same index.
     git_write: Mutex<()>,
-    /// Recent idempotency nonces for inbound client inputs: `"session:nonce"` →
-    /// first-seen time. Prevents duplicate user messages and decision retries when
-    /// the mobile client resends after a reconnect.
-    seen_nonces: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// A pending send from this daemon may still be in flight.
+    admission_owner: String,
     /// Queue entries removed/steered while an in-flight step still owns the
     /// harness state. The attach stream applies this shared overlay immediately
     /// for every connected client; the harness later persists the real removal.
@@ -305,15 +303,6 @@ impl Daemon {
             .is_some_and(|t| token_matches(t, &self.token))
     }
 
-    /// Whether this process claimed the nonce. A claim it did not make, and that is
-    /// still pending, belongs to a message a crash lost.
-    fn claimed_here(&self, session: &str, nonce: Option<&str>) -> bool {
-        nonce.is_some_and(|nonce| {
-            let seen = self.seen_nonces.lock().unwrap();
-            seen.contains_key(&format!("{session}:{nonce}"))
-        })
-    }
-
     fn admit_request(
         &self,
         session: &str,
@@ -322,29 +311,17 @@ impl Daemon {
         recoverable: bool,
         items: Option<(&str, &serde_json::Value)>,
     ) -> Result<crate::admission::Admission, crate::store::StoreError> {
-        let mut seen = self.seen_nonces.lock().unwrap();
-        let key = nonce.map(|nonce| format!("{session}:{nonce}"));
         let request = crate::admission::Request {
             session,
             nonce,
             fingerprint,
-            ours: key.as_ref().is_some_and(|key| seen.contains_key(key)),
+            owner: &self.admission_owner,
         };
         let now = chrono::Utc::now().timestamp();
-        let admission = self
-            .store
-            .admit_request(&request, recoverable, items, now)?;
-        if admission == crate::admission::Admission::New
-            && let Some(key) = key
-        {
-            seen.insert(key, std::time::Instant::now());
-        }
-        Ok(admission)
+        self.store.admit_request(&request, recoverable, items, now)
     }
 
     fn release_request(&self, session: &str, nonce: &str) {
-        let mut seen = self.seen_nonces.lock().unwrap();
-        seen.remove(&format!("{session}:{nonce}"));
         if let Err(error) = self.store.release_request(session, nonce) {
             eprintln!("[nonce] `{session}` cannot resend a refused input: {error}");
         }
@@ -1662,7 +1639,7 @@ pub async fn run_serve(
         sessions: Mutex::new(HashMap::new()),
         shells: crate::term::SessionTerms::new(global_shell_cwd()),
         git_write: Mutex::new(()),
-        seen_nonces: std::sync::Mutex::new(HashMap::new()),
+        admission_owner: uuid::Uuid::new_v4().to_string(),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
         drain: DrainControl::default(),

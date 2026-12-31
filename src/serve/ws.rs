@@ -2184,7 +2184,7 @@ async fn admit(
         session,
         nonce,
         fingerprint: fingerprint.as_deref(),
-        ours: daemon.claimed_here(session, nonce),
+        owner: &daemon.admission_owner,
     };
     match daemon.store.earlier_request(&request).map_err(unsaved)? {
         Some(Admission::Conflict) => return Err(changed_retry()),

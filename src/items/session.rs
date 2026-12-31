@@ -430,7 +430,7 @@ mod tests {
                 session: "s1",
                 nonce: Some(nonce),
                 fingerprint: Some("same"),
-                ours: false,
+                owner: &uuid::Uuid::new_v4().to_string(),
             };
             let admission = store
                 .admit_request(&request, true, Some((&id, &meta(nonce))), 100)

@@ -159,6 +159,7 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              -- retry look like a repeat. `message_id` is its items until then.
              pending INTEGER NOT NULL DEFAULT 0,
              message_id TEXT,
+             owner TEXT,
              PRIMARY KEY (session_id, nonce)
          );
 
@@ -1861,14 +1862,14 @@ pub(crate) fn claim_nonce(
     if inserted {
         conn.execute(
             "DELETE FROM request_nonces
-             WHERE session_id = ?1
+             WHERE session_id = ?1 AND pending = 0 AND nonce != ?2
                AND nonce NOT IN (
                    SELECT nonce FROM request_nonces
-                   WHERE session_id = ?1
+                   WHERE session_id = ?1 AND pending = 0
                    ORDER BY accepted_at DESC, rowid DESC
                    LIMIT 512
                )",
-            params![session_id],
+            params![session_id, nonce],
         )?;
     }
     Ok(inserted)
@@ -2001,7 +2002,7 @@ mod tests {
                 session: "s1",
                 nonce: Some(nonce),
                 fingerprint: None,
-                ours: false,
+                owner: &uuid::Uuid::new_v4().to_string(),
             };
             db.admit_request(&request, false, None, at).unwrap() == crate::admission::Admission::New
         };

@@ -23,7 +23,7 @@ async fn a_client_message_is_settled_by_the_save_that_holds_it() {
             session: "s1",
             nonce: Some(nonce),
             fingerprint: None,
-            ours: false,
+            owner: &uuid::Uuid::new_v4().to_string(),
         };
         store.admit_request(&request, true, None, 1).unwrap()
     };
