@@ -78,6 +78,14 @@ fn spawn_quick_wake(daemon: Shared, w: crate::ambient::QuickWake) {
     });
 }
 
+pub(super) async fn deliver_answer(
+    daemon: &Shared,
+    queued: &mission_autonomy::QueuedAnswer,
+) -> Result<(), String> {
+    let input = LoopInput::Answer(queued.answer.clone()).with_source(queued.by.clone(), "agent");
+    daemon.deliver(&queued.session_id, input).await.map(|_| ())
+}
+
 pub async fn autonomy_loop(daemon: Shared) {
     let mut last_round = std::time::Instant::now();
     loop {
@@ -90,9 +98,7 @@ pub async fn autonomy_loop(daemon: Shared) {
             spawn_quick_wake(daemon.clone(), w);
         }
         for queued in mission_autonomy::take_answers() {
-            let input =
-                LoopInput::Answer(queued.answer.clone()).with_source(queued.by.clone(), "agent");
-            if let Err(error) = daemon.deliver(&queued.session_id, input).await {
+            if let Err(error) = deliver_answer(&daemon, &queued).await {
                 eprintln!("[autonomy] answer for `{}`: {error}", queued.session_id);
                 let still_asked = daemon
                     .store

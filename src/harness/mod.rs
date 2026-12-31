@@ -766,6 +766,27 @@ impl LoopInput {
         }
     }
 
+    /// Pasted `<items>` blocks as literal words, so they cannot pass for the message's own.
+    pub(crate) fn with_item_blocks_quoted(mut self) -> Self {
+        let mut input = &mut self;
+        while let LoopInput::Sourced { input: inner, .. } = input {
+            input = inner;
+        }
+        let text = match input {
+            LoopInput::UserMessage(text)
+            | LoopInput::Answer(text)
+            | LoopInput::Notice(HarnessEvent::UserInput { text } | HarnessEvent::Steer { text }) => {
+                text
+            }
+            LoopInput::Queue(item) => &mut item.text,
+            _ => return self,
+        };
+        if text.contains("<items ") {
+            *text = crate::items::quote_item_blocks(text);
+        }
+        self
+    }
+
     pub(crate) fn with_receipt(self, receipt: crate::admission::Receipt) -> Self {
         let (input, source) = self.unwrap_source();
         input.with_decision_source(DecisionSource {

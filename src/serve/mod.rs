@@ -1188,6 +1188,18 @@ impl Daemon {
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
     ) -> Result<DeliveryOutcome, String> {
+        self.deliver_addressed(id, input.with_item_blocks_quoted(), guard)
+            .await
+    }
+
+    /// `deliver` for text that ends with its own `<items>` block from `address_message`.
+    /// Every other caller's blocks are pasted words, which `deliver` quotes.
+    async fn deliver_addressed(
+        &self,
+        id: &str,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+    ) -> Result<DeliveryOutcome, String> {
         let hide = match input.inner() {
             LoopInput::Unqueue(queued) | LoopInput::SteerQueued(queued) => Some(queued.clone()),
             _ => None,

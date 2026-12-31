@@ -832,7 +832,12 @@ async fn handle_ws(
                         Some(receipt) => input.with_receipt(receipt),
                         None => input,
                     };
-                    if let Err(error) = daemon.deliver(&session, input).await {
+                    let delivered = if items.is_some() {
+                        daemon.deliver_addressed(&session, input, None).await
+                    } else {
+                        daemon.deliver(&session, input).await
+                    };
+                    if let Err(error) = delivered {
                         let field = |key| parsed_val.as_ref().and_then(|v| v.get(key));
                         if let Some(nonce) = claimed {
                             daemon.release_request(&session, &nonce);
@@ -1525,7 +1530,7 @@ mod tests {
                     json!({"kind":"queue", "value":{"id":"q", "text":words}}),
                 ] {
                     let sent = admit(&d, session, &frame, false).await.unwrap().unwrap();
-                    let mut view = match sent.input {
+                    let mut view = match sent.input.with_item_blocks_quoted() {
                         LoopInput::UserMessage(text) => json!([{"kind":"user_input", "text":text}]),
                         LoopInput::Queue(q) => json!([q]),
                         _ => unreachable!(),
@@ -2276,21 +2281,6 @@ async fn admit(
         Admission::New => {}
         Admission::Replay => return Ok(None),
         Admission::Conflict => return Err(changed_retry()),
-    }
-    let mut input = input;
-    if !has_items {
-        let text = match &mut input {
-            LoopInput::UserMessage(text)
-            | LoopInput::Answer(text)
-            | LoopInput::Notice(HarnessEvent::UserInput { text } | HarnessEvent::Steer { text }) => {
-                Some(text)
-            }
-            LoopInput::Queue(item) => Some(&mut item.text),
-            _ => None,
-        };
-        if let Some(text) = text.filter(|text| text.contains("<items ")) {
-            *text = crate::items::quote_item_blocks(text);
-        }
     }
     Ok(Some(Admitted {
         input,
