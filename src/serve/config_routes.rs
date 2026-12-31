@@ -464,6 +464,8 @@ pub(crate) struct VoiceView {
     max_seconds: u32,
     min_seconds: u32,
     max_seconds_limit: u32,
+    /// Whether a transcription key is saved. The key itself is never returned.
+    transcription_key_set: bool,
 }
 
 impl VoiceView {
@@ -473,6 +475,10 @@ impl VoiceView {
             max_seconds: c.voice.max_seconds,
             min_seconds: crate::config::VOICE_MIN_SECONDS,
             max_seconds_limit: crate::config::VOICE_MAX_SECONDS,
+            transcription_key_set: c
+                .assemblyai_api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty()),
         }
     }
 }
@@ -481,9 +487,26 @@ impl VoiceView {
 pub(crate) struct VoiceReq {
     enabled: Option<bool>,
     max_seconds: Option<u32>,
+    /// The AssemblyAI key voice notes are transcribed with. Omitted leaves the
+    /// saved key alone; blank clears it.
+    transcription_api_key: Option<String>,
 }
 
-pub(crate) async fn set_voice(State(d): State<Shared>, Json(req): Json<VoiceReq>) -> Response {
+pub(crate) async fn set_voice(
+    State(d): State<Shared>,
+    payload: Result<Json<VoiceReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(req)) = payload else {
+        // JSON rejection diagnostics may include a submitted key. Never echo them.
+        return api_error(StatusCode::BAD_REQUEST, "Invalid voice settings.");
+    };
+    let key = req.transcription_api_key.as_deref().map(str::trim);
+    if key.is_some_and(|k| {
+        !k.is_empty()
+            && !((8..=1024).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic()))
+    }) {
+        return api_error(StatusCode::BAD_REQUEST, "That key doesn't look right.");
+    }
     d.reload_config().await;
     let result = {
         let mut c = d.config.lock().unwrap();
@@ -497,9 +520,16 @@ pub(crate) async fn set_voice(State(d): State<Shared>, Json(req): Json<VoiceReq>
         match voice.normalized() {
             Err(e) => Err((StatusCode::BAD_REQUEST, e)),
             Ok(voice) => {
-                c.voice = voice;
-                save_config(&c, &d.config_path)
-                    .map(|_| VoiceView::of(&c))
+                let mut next = c.clone();
+                next.voice = voice;
+                if let Some(key) = key {
+                    next.assemblyai_api_key = (!key.is_empty()).then(|| key.to_owned());
+                }
+                save_config(&next, &d.config_path)
+                    .map(|_| {
+                        *c = next;
+                        VoiceView::of(&c)
+                    })
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
             }
         }
@@ -689,4 +719,67 @@ pub(crate) async fn get_session_tool_mode(
     };
     let (mode, from) = crate::code_mode::mode::resolve(Some(&row.id), row.agent_id.as_deref());
     Json(serde_json::json!({"session": row.id, "tool_mode": crate::code_mode::mode::label(mode), "set_by": from})).into_response()
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn the_transcription_key_is_saved_cleared_and_never_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = super::super::tests::test_daemon();
+        daemon.config_path = dir.path().join("config.toml");
+        save_config(&daemon.config.lock().unwrap(), &daemon.config_path).unwrap();
+        let d = std::sync::Arc::new(daemon);
+        let app = axum::Router::new()
+            .route("/config/voice", axum::routing::post(set_voice))
+            .with_state(d.clone());
+        let call = |body: &str| {
+            let app = app.clone();
+            let body = body.to_owned();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::post("/config/voice")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+        let saved = || d.config.lock().unwrap().assemblyai_api_key.clone();
+
+        let (status, body) = call(r#"{"transcription_api_key":" synthetic-key "}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""transcription_key_set":true"#), "{body}");
+        assert!(!body.contains("synthetic-key"));
+        assert_eq!(saved().as_deref(), Some("synthetic-key"));
+
+        // An older app sends no key, which leaves the saved one alone.
+        let (_, body) = call(r#"{"max_seconds":120}"#).await;
+        assert!(body.contains(r#""transcription_key_set":true"#), "{body}");
+
+        for bad in [
+            r#"{"transcription_api_key":"has space"}"#,
+            r#"{"transcription_api_key":["synthetic-list"]}"#,
+        ] {
+            let (status, body) = call(bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!body.contains("synthetic-list"), "{body}");
+        }
+        assert_eq!(saved().as_deref(), Some("synthetic-key"));
+
+        let (_, body) = call(r#"{"transcription_api_key":""}"#).await;
+        assert!(body.contains(r#""transcription_key_set":false"#), "{body}");
+        assert_eq!(saved(), None);
+    }
 }

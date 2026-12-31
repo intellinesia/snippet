@@ -110,7 +110,7 @@ async fn transcribe_audio_file(d: &Daemon, path: &Path) -> Result<String, String
         .clone()
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| {
-            "set assemblyai_api_key in the server config to transcribe voice notes".to_string()
+            "add a transcription key in Settings → Voice".to_string()
         })?;
     let duration = audio_duration_seconds(path).await?;
     let limit = voice.max_seconds.max(crate::config::VOICE_MIN_SECONDS);

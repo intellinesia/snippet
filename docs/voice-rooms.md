@@ -54,7 +54,8 @@ Google does not document a Duplex generation-off setting for passive listening.
    daemon environment using a secret manager. Do not put the key in Flutter,
    chat, the command history, or the repository. Restart the daemon after
    changing the startup environment. `passive_input_ready` advertises this
-   explicit opt-in; global `media_ready` stays false. Only an open Passive
+   explicit opt-in, and `passive_input_reason` says why it is off (`off`: the
+   flags are not set; `needs_key`: no Gemini key at startup); global `media_ready` stays false. Only an open Passive
    Ambient room can accept the authenticated microphone socket. The capture
    lease is exclusive. Closing the room revokes it and the app must stop its
    local capture on socket end. No provider model audio, raw transcripts,
@@ -97,6 +98,10 @@ The archive and manual voice notes are separate: keep existing recorded files an
 historical rows, allow authorized archive reads/deletion and retention changes,
 and keep transcription for deliberately attached voice notes. This change does
 not delete those records or migrate them into new desk conversations.
+
+Voice notes still need a transcription key. It used to be saved through
+`POST /ambient/settings`, which is gone, so `POST /config/voice` now takes
+`transcription_api_key` and reports only `transcription_key_set`.
 
 The semantic classifier is still part of the replacement design, but it is not
 the old microphone pipeline. Feed it transient Duplex observations to decide

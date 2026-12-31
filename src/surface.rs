@@ -656,26 +656,10 @@ const SESSIONS: Surface = Surface {
 
 const AMBIENT: Surface = Surface {
     name: "ambient",
-    intro: "Control ambient listening, room state, expectations, tuning, and recordings.",
+    intro: "Look up what the older listening feature heard and recorded. Nothing listens now.",
     acts: &[
-        act("mode", "ambient_mode", "switch ambient listening mode."),
-        op("room", "ambient_room", "room state."),
         act("search", "ambient_search", "search what was heard."),
-        act(
-            "expect",
-            "ambient_expect",
-            "tell the listener what to expect next.",
-        ),
-        act(
-            "feedback",
-            "ambient_feedback",
-            "record feedback on an ambient reply.",
-        ),
-        op("tune", "ambient_tune", "tune listener settings."),
-        act("on_call", "user_on_call", "whether the user is on a call."),
-        act("wait", "wait_for_user", "wait for the user to speak."),
         op("recordings", "recordings", "list or manage recordings."),
-        op("policy", "recording_policy", "recording policy."),
     ],
 };
 

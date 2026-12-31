@@ -97,6 +97,8 @@ struct Registry {
 #[derive(Clone)]
 struct Control {
     enabled: bool,
+    /// Passive input was asked for at startup, whether or not a key was found.
+    passive_input: bool,
     passive_api_key: Option<Arc<str>>,
     passive_proposals: bool,
     registry: Arc<Mutex<Registry>>,
@@ -108,6 +110,8 @@ struct Capabilities {
     media_ready: bool,
     passive_input_ready: bool,
     passive_proposals_ready: bool,
+    /// Why passive input is off, for a client that has to say so.
+    passive_input_reason: Option<&'static str>,
     modes: [Mode; 3],
     providers: [Provider; 1],
     gemini_model: &'static str,
@@ -117,26 +121,25 @@ type Failure = (StatusCode, &'static str);
 
 pub(super) fn router() -> Router<Shared> {
     let enabled = std::env::var("SNIPPET_VOICE_ROOMS").as_deref() == Ok("1");
-    let passive_api_key =
-        if enabled && std::env::var("SNIPPET_VOICE_PASSIVE_INPUT").as_deref() == Ok("1") {
-            std::env::var("SNIPPET_GEMINI_API_KEY")
-                .ok()
-                .filter(|key| !key.trim().is_empty())
-                .map(|key| Arc::<str>::from(key.trim()))
-        } else {
-            None
-        };
+    let passive_input =
+        enabled && std::env::var("SNIPPET_VOICE_PASSIVE_INPUT").as_deref() == Ok("1");
+    let passive_api_key = passive_input
+        .then(|| std::env::var("SNIPPET_GEMINI_API_KEY").ok())
+        .flatten()
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| Arc::<str>::from(key.trim()));
     let passive_proposals = std::env::var("SNIPPET_VOICE_PASSIVE_PROPOSALS").as_deref() == Ok("1");
-    router_with_config(enabled, passive_api_key, passive_proposals)
+    router_with_config(enabled, passive_input, passive_api_key, passive_proposals)
 }
 
 #[cfg(test)]
 fn router_with_flag(enabled: bool) -> Router<Shared> {
-    router_with_config(enabled, None, false)
+    router_with_config(enabled, false, None, false)
 }
 
 fn router_with_config(
     enabled: bool,
+    passive_input: bool,
     passive_api_key: Option<Arc<str>>,
     passive_proposals: bool,
 ) -> Router<Shared> {
@@ -148,6 +151,7 @@ fn router_with_config(
         .route("/voice/v1/rooms/{id}/passive-audio", get(passive_audio))
         .layer(Extension(Control {
             enabled,
+            passive_input,
             passive_api_key,
             passive_proposals,
             registry: Default::default(),
@@ -162,6 +166,13 @@ async fn capabilities(Extension(control): Extension<Control>) -> Json<Capabiliti
         passive_proposals_ready: control.enabled
             && control.passive_api_key.is_some()
             && control.passive_proposals,
+        passive_input_reason: if !control.enabled || !control.passive_input {
+            Some("off")
+        } else if control.passive_api_key.is_none() {
+            Some("needs_key")
+        } else {
+            None
+        },
         modes: [Mode::Direct, Mode::Group, Mode::Ambient],
         providers: [Provider::GeminiLive],
         gemini_model: super::voice_duplex_wire::MODEL,
@@ -615,20 +626,23 @@ mod tests {
     #[tokio::test]
     async fn proposal_capability_requires_usable_passive_configuration_and_separate_opt_in() {
         let daemon = Arc::new(super::super::tests::test_daemon());
-        for (enabled, key, proposals, expected) in [
-            (false, true, true, false),
-            (true, false, true, false),
-            (true, true, false, false),
-            (true, true, true, true),
+        for (enabled, input, key, proposals, expected, reason) in [
+            (false, true, true, true, false, Some("off")),
+            (true, false, false, true, false, Some("off")),
+            (true, true, false, true, false, Some("needs_key")),
+            (true, true, true, false, false, None),
+            (true, true, true, true, true, None),
         ] {
             let app = router_with_config(
                 enabled,
+                input,
                 key.then(|| Arc::from("not-a-provider-key")),
                 proposals,
             )
             .with_state(daemon.clone());
             let (_, caps) = request(&app, "GET", "/voice/v1/capabilities", "").await;
             assert_eq!(caps["passive_proposals_ready"], expected);
+            assert_eq!(caps["passive_input_reason"].as_str(), reason);
         }
     }
 
@@ -666,7 +680,7 @@ mod tests {
         let mut daemon = super::super::tests::test_daemon();
         daemon.token = "fixture-token".into();
         let daemon = Arc::new(daemon);
-        let app = router_with_config(true, Some(Arc::from("not-a-provider-key")), false)
+        let app = router_with_config(true, true, Some(Arc::from("not-a-provider-key")), false)
             .layer(axum::middleware::from_fn_with_state(
                 daemon.clone(),
                 super::super::require_token,
