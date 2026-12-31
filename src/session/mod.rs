@@ -1457,8 +1457,9 @@ pub(crate) fn request_label(request: &str) -> String {
     {
         return format!("Scheduled: {}", job.trim());
     }
-    if crate::envelope::kind(text).is_none() {
-        return text.lines().next().unwrap_or("").trim().to_string();
+    if crate::envelope::kind(text).is_none_or(|tag| tag == "items") {
+        let words = crate::items::session_words(text);
+        return words.lines().next().unwrap_or("").trim().to_string();
     }
     let field = |name: &str| {
         crate::envelope::attr(text, name)

@@ -800,6 +800,7 @@ fn audio_block_lines(name: &str, body: &str, width: usize) -> Vec<Line<'static>>
 }
 
 pub(super) fn user_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let text = &crate::items::session_words(text);
     let cleaned = strip_attachment_markers(&strip_pasted_blocks(text));
     let (prose, audio) = split_audio_sections(&cleaned);
     let body = Style::default()
@@ -824,6 +825,7 @@ pub(super) fn user_lines(text: &str, width: usize) -> Vec<Line<'static>> {
 
 /// Mid-run steer: same column as user text, quiet label, no enter-arrow glyph.
 fn steer_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let text = &crate::items::session_words(text);
     let cleaned = strip_attachment_markers(&strip_pasted_blocks(text));
     let (prose, audio) = split_audio_sections(&cleaned);
     let mut lines = Vec::new();

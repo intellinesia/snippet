@@ -299,6 +299,9 @@ pub enum HarnessEvent {
     },
     /// Session ownership passed from one agent to another.
     SessionHandoff {
+        /// Stays the same from request to switch; empty on older events.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
         from: String,
         to: String,
         note: String,
@@ -1055,5 +1058,5 @@ pub(crate) fn is_daemon_envelope(text: &str) -> bool {
     {
         return true;
     }
-    crate::envelope::kind(first).is_some_and(|tag| tag != "ambient_turn")
+    crate::envelope::kind(first).is_some_and(|tag| !matches!(tag, "ambient_turn" | "items"))
 }

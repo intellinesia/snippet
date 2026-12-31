@@ -178,7 +178,8 @@ fn artifact_ref_text(reference: &ArtifactRef, version: u32) -> String {
     )
 }
 
-fn can_read_artifact(store: &Store, reader: (&str, &str), session: &str) -> bool {
+/// Whoever can read a session can read its artifacts and the items sent to it.
+pub(super) fn can_read_session(store: &Store, reader: (&str, &str), session: &str) -> bool {
     if reader == ("human", crate::coordination::LOCAL_HUMAN_ID) {
         return true;
     }
@@ -190,7 +191,7 @@ fn can_read_artifact(store: &Store, reader: (&str, &str), session: &str) -> bool
                     .ok()
                     .flatten()
                     .and_then(|row| row.agent_id)
-                    .is_some_and(|agent| can_read_artifact(store, ("agent", &agent), session))
+                    .is_some_and(|agent| can_read_session(store, ("agent", &agent), session))
         }
         "agent" => {
             let owns = store
@@ -248,7 +249,7 @@ fn pin_artifact(
     let reference = parse_artifact_ref(raw).map_err(malformed)?;
     // Access first, so a refusal never tells an outsider which versions exist.
     ensure_audience(audience, "artifact", |kind, id| {
-        can_read_artifact(store, (kind, id), &reference.session)
+        can_read_session(store, (kind, id), &reference.session)
     })?;
     let (artifact, version) = artifact_version(&reference).map_err(unavailable)?;
     let (dir, _) = artifact_entry_path(&reference, &version).map_err(unavailable)?;
@@ -338,7 +339,7 @@ pub fn pin(
 fn open_artifact(store: &Store, reader: (&str, &str), pinned: &str) -> Option<Value> {
     let parsed = parse_artifact_ref(pinned).ok()?;
     let requested = parsed.version?;
-    if !can_read_artifact(store, reader, &parsed.session) {
+    if !can_read_session(store, reader, &parsed.session) {
         return None;
     }
     let (artifact, version) = artifact_version(&parsed).ok()?;

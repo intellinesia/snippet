@@ -121,13 +121,13 @@ fn nonce_is_rejected_after_daemon_state_is_recreated() {
     first.store = crate::store::Store::open_in_memory().unwrap();
     let store = first.store.clone();
 
-    assert!(first.accept_nonce("session", "nonce-1"));
-    assert!(!first.accept_nonce("session", "nonce-1"));
+    assert!(first.accept_nonce("session", "nonce-1", None));
+    assert!(!first.accept_nonce("session", "nonce-1", None));
 
     let mut restarted = test_daemon();
     restarted.store = store;
-    assert!(!restarted.accept_nonce("session", "nonce-1"));
-    assert!(restarted.accept_nonce("session", "nonce-2"));
+    assert!(!restarted.accept_nonce("session", "nonce-1", None));
+    assert!(restarted.accept_nonce("session", "nonce-2", None));
 }
 
 // -- Coordination route handlers -----------------------------------------

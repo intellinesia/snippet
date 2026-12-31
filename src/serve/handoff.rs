@@ -187,6 +187,7 @@ pub(crate) fn queue_pending_handoff_in_store(
         .set_pending_handoff(&row.id, Some(&encoded))
         .map_err(|e| HandoffError::Internal(e.to_string()))?;
     let event = HarnessEvent::SessionHandoff {
+        id: String::new(),
         from: from.clone(),
         to: to.clone(),
         note: note.to_string(),
@@ -412,6 +413,7 @@ pub(crate) async fn apply_handoff_now(
     let profile = d.resume_profile(session, &sp);
     let at = crate::session::now_unix_secs();
     let event = HarnessEvent::SessionHandoff {
+        id: String::new(),
         from: from.to_string(),
         to: to_agent.to_string(),
         note: note.to_string(),

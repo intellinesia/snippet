@@ -314,7 +314,7 @@ impl Daemon {
     /// the files held nothing the store did not, the entries were provably
     /// older than every stored one, and a missing file read returning `None`
     /// meant the fallback could rot silently without failing a single test.
-    fn accept_nonce(&self, session_id: &str, nonce: &str) -> bool {
+    fn accept_nonce(&self, session_id: &str, nonce: &str, fingerprint: Option<&str>) -> bool {
         let key = format!("{session_id}:{nonce}");
         let mut map = self.seen_nonces.lock().unwrap();
         if map.contains_key(&key) {
@@ -324,7 +324,10 @@ impl Daemon {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
-        let Ok(inserted) = self.store.claim_request_nonce(session_id, nonce, now) else {
+        let Ok(inserted) = self
+            .store
+            .claim_request_nonce(session_id, nonce, now, fingerprint)
+        else {
             return false;
         };
         if !inserted {
