@@ -1024,8 +1024,16 @@ fn a_post_never_wakes_the_session_it_came_from() {
         serde_json::json!({"body": "progress", "origin_session": "work-1"}),
     );
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["lead", "inbox-reviewer"]);
 }
 
@@ -1039,16 +1047,32 @@ fn an_agents_desk_reaches_its_own_work_session_but_the_session_never_wakes_itsel
         ("agent", "snippet"),
         serde_json::json!({"body": "the user found a crash", "origin_session": "inbox-snippet"}),
     );
-    let targets =
-        coordination::wake_targets(&from_desk, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &from_desk,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["work-1"]);
     let from_work = board_event(
         "message.posted",
         ("agent", "snippet"),
         serde_json::json!({"body": "progress", "origin_session": "work-1"}),
     );
-    let targets =
-        coordination::wake_targets(&from_work, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &from_work,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert!(!sessions(&targets).contains(&"work-1"));
 }
 
@@ -1078,6 +1102,7 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
             None
         )
         .is_empty()
@@ -1096,6 +1121,7 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
             None
         )
         .is_empty(),
@@ -1115,6 +1141,7 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
             None
         )
         .is_empty(),
@@ -1151,6 +1178,7 @@ fn only_this_rooms_human_post_rearms_the_chain_guard() {
             Some("work-1"),
             &[],
             human_at,
+            None,
         )
     };
     assert!(wakes(None).is_empty());
@@ -1172,9 +1200,299 @@ fn a_lease_transfer_wakes_only_the_incoming_agent() {
         serde_json::json!({"body": "yours", "to_agent_id": "reviewer"}),
     );
     let roster = [member("snippet", "waiting"), member("reviewer", "active")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["work-1"]);
+}
+
+/// A blocker posted by `work-1` in the room of a task `owner` owns.
+fn blocker_post(
+    d: &Daemon,
+    owner: &str,
+    body: &str,
+) -> crate::coordination::types::CoordinationEvent {
+    if d.store.get_task("t1").unwrap().is_none() {
+        let mut task = queued_task("t1", &[]);
+        task.created_by_id = owner.into();
+        task.status = crate::coordination::TaskStatus::InProgress;
+        task.thread_id = "task:t1".into();
+        d.store.create_task(&task).unwrap();
+    }
+    let mut event = board_event(
+        "message.posted",
+        ("agent", "snippet"),
+        serde_json::json!({"body": body, "kind": "blocker", "origin_session": "work-1"}),
+    );
+    event.created_at = chrono::Utc::now().to_rfc3339();
+    event.sequence = 0;
+    d.store.append_event(&event).unwrap()
+}
+
+fn owner_daemon(status: crate::coordination::types::AgentStatus) -> Shared {
+    let d = Arc::new(test_daemon());
+    for id in ["snippet", "rook"] {
+        d.store
+            .create_agent(&crate::coordination::types::Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: status.clone(),
+                capabilities: vec![],
+            })
+            .unwrap();
+    }
+    d
+}
+
+/// Task notices as `(kind, target, still to deliver)`.
+fn notices(d: &Daemon) -> Vec<(String, String, bool)> {
+    let task = d.store.get_task("t1").unwrap().unwrap();
+    task.notifications
+        .into_iter()
+        .map(|n| (n.kind, n.target, !n.delivered))
+        .collect()
+}
+
+fn waking_rows(d: &Daemon, agent: &str) -> Vec<crate::coordination::desk_inbox::DeskEvent> {
+    d.store
+        .due_desk_batches(&chrono::Utc::now().to_rfc3339())
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.agent_id == agent)
+        .flat_map(|b| b.events)
+        .collect()
+}
+
+#[test]
+fn a_room_blocker_leaves_lead_alone_unless_named() {
+    let mut worker = member("snippet", "active");
+    worker.work_session_id = Some("work-1".into());
+    let mut reviewer = member("reviewer", "waiting");
+    reviewer.work_session_id = Some("review-1".into());
+    let roster = [worker, reviewer];
+    let wakes = |participants: &[(String, String)], to: &[&str], owner: &str| {
+        let event = board_event(
+            "message.posted",
+            ("agent", "snippet"),
+            serde_json::json!({"body": "stuck", "kind": "blocker", "to": to, "origin_session": "work-1"}),
+        );
+        let targets = coordination::wake_targets(
+            &event,
+            &[],
+            participants,
+            &roster,
+            Some("work-1"),
+            &[],
+            None,
+            Some(owner),
+        );
+        targets.into_iter().map(|t| t.session).collect::<Vec<_>>()
+    };
+    let system = [("daemon".to_string(), "system".to_string())];
+    for participants in [&room()[..], &system, &[]] {
+        assert!(wakes(participants, &[], "snippet").is_empty());
+        assert_eq!(wakes(participants, &["lead"], "snippet"), ["lead"]);
+        assert!(
+            wakes(participants, &["lead"], "lead").is_empty(),
+            "its task notice reaches it"
+        );
+    }
+    assert_eq!(wakes(&room(), &["reviewer"], "snippet"), ["review-1"]);
+}
+
+#[tokio::test]
+async fn a_blocker_wakes_the_owning_desk_once_even_when_it_is_the_workers_own() {
+    use crate::coordination::types::AgentStatus;
+    for owner in ["snippet", "rook"] {
+        let d = owner_daemon(AgentStatus::Active);
+        let post = blocker_post(&d, owner, "need the device");
+        d.store
+            .queue_room_wake(&post.event_id, &post.thread_id, &post.created_at)
+            .unwrap();
+        coordination::drain_room_wakes(&d).await;
+        for _ in 0..2 {
+            coordination::tell_owner_of_blocker(&d, &post)
+                .await
+                .unwrap();
+            lead::deliver_lead_reports(&d).await;
+        }
+        assert_eq!(notices(&d), [("blocker".into(), owner.into(), false)]);
+        let rows = waking_rows(&d, owner);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].summary.contains("need the device"),
+            "{}",
+            rows[0].summary
+        );
+        assert_eq!(
+            rows[0].payload["message_id"],
+            serde_json::json!(post.event_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_desk_is_not_told_its_own_blocker() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let mut post = blocker_post(&d, "snippet", "waiting on the user");
+    post.payload["origin_session"] = "inbox-snippet".into();
+    coordination::tell_owner_of_blocker(&d, &post)
+        .await
+        .unwrap();
+    assert!(notices(&d).is_empty());
+}
+
+#[tokio::test]
+async fn one_blocker_sent_as_a_post_and_a_report_wakes_its_owner_once() {
+    use crate::coordination::types::AgentStatus;
+    let report = |d: &Daemon, words: &str| {
+        let now = chrono::Utc::now().to_rfc3339();
+        d.store
+            .block_reported_task("t1", &now, None, words.into())
+            .unwrap();
+    };
+    for report_first in [false, true] {
+        let d = owner_daemon(AgentStatus::Active);
+        let post = blocker_post(&d, "snippet", "no signing key");
+        if report_first {
+            report(&d, "no signing key");
+        }
+        coordination::tell_owner_of_blocker(&d, &post)
+            .await
+            .unwrap();
+        if !report_first {
+            report(&d, "no signing key");
+        }
+        lead::deliver_lead_reports(&d).await;
+        assert_eq!(
+            waking_rows(&d, "snippet").len(),
+            1,
+            "report first: {report_first}"
+        );
+        let other = blocker_post(&d, "snippet", "and the profile expired");
+        coordination::tell_owner_of_blocker(&d, &other)
+            .await
+            .unwrap();
+        lead::deliver_lead_reports(&d).await;
+        assert_eq!(
+            waking_rows(&d, "snippet").len(),
+            2,
+            "a new blocker is never dropped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_owner_that_cannot_act_hands_the_blocker_to_lead_once() {
+    use crate::coordination::types::AgentStatus;
+    for (status, owner) in [
+        (AgentStatus::Paused, "rook"),
+        (AgentStatus::Draining, "rook"),
+        (AgentStatus::Disabled, "rook"),
+        (AgentStatus::Active, "gone"),
+    ] {
+        let d = owner_daemon(status);
+        let post = blocker_post(&d, owner, "stuck");
+        coordination::tell_owner_of_blocker(&d, &post)
+            .await
+            .unwrap();
+        coordination::tell_owner_of_blocker(&d, &post)
+            .await
+            .unwrap();
+        assert_eq!(
+            notices(&d),
+            [("blocker_escalated".into(), "lead".into(), true)]
+        );
+    }
+
+    let d = owner_daemon(AgentStatus::Active);
+    let profile = "blocker-owner-limited";
+    crate::routing::mark_limited(profile, chrono::Utc::now().timestamp() + 600);
+    let desk = crate::session::inbox_session_id("rook");
+    insert_test_session(
+        &d,
+        &desk,
+        &d.lead_root,
+        "idle",
+        "standard",
+        "conversation",
+        None,
+    );
+    d.store.set_session_profile(&desk, Some(profile)).unwrap();
+    let post = blocker_post(&d, "rook", "stuck");
+    coordination::tell_owner_of_blocker(&d, &post)
+        .await
+        .unwrap();
+    assert_eq!(
+        notices(&d),
+        [
+            ("blocker".into(), "rook".into(), true),
+            ("blocker_escalated".into(), "lead".into(), true)
+        ],
+        "a limited desk still hears it when its usage resets"
+    );
+}
+
+#[tokio::test]
+async fn an_ignored_blocker_reaches_lead_once_and_a_settled_one_never() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "which region?");
+    coordination::tell_owner_of_blocker(&d, &post)
+        .await
+        .unwrap();
+    lead::deliver_lead_reports(&d).await;
+    let now = chrono::Utc::now();
+    let later = |minutes| now + chrono::Duration::minutes(minutes);
+    assert!(stall::ignored_blocker_sweep(&d.store, later(10)).is_empty());
+    let row = waking_rows(&d, "rook").remove(0).id;
+    d.store
+        .defer_desk_event("rook", &row, &later(30).to_rfc3339(), &now.to_rfc3339())
+        .unwrap();
+    assert!(
+        stall::ignored_blocker_sweep(&d.store, later(25)).is_empty(),
+        "deferring is acting"
+    );
+    assert_eq!(
+        stall::ignored_blocker_sweep(&d.store, later(55)),
+        [post.event_id.clone()]
+    );
+    assert!(stall::ignored_blocker_sweep(&d.store, later(80)).is_empty());
+
+    let settled = blocker_post(&d, "rook", "and which account?");
+    coordination::tell_owner_of_blocker(&d, &settled)
+        .await
+        .unwrap();
+    lead::deliver_lead_reports(&d).await;
+    let ids: Vec<String> = waking_rows(&d, "rook").into_iter().map(|e| e.id).collect();
+    d.store
+        .ack_desk_events("rook", &ids, &now.to_rfc3339())
+        .unwrap();
+    assert!(stall::ignored_blocker_sweep(&d.store, later(80)).is_empty());
+}
+
+#[tokio::test]
+async fn lead_still_hears_blockers_on_tasks_it_or_the_user_filed() {
+    for (kind, id) in [("agent", "lead"), ("human", "local")] {
+        let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+        let mut task = queued_task("t1", &[]);
+        (task.created_by_kind, task.created_by_id) = (kind.into(), id.into());
+        task.thread_id = "task:t1".into();
+        d.store.create_task(&task).unwrap();
+        let post = blocker_post(&d, id, "stuck");
+        coordination::tell_owner_of_blocker(&d, &post)
+            .await
+            .unwrap();
+        assert_eq!(notices(&d), [("blocker".into(), "lead".into(), true)]);
+    }
 }
 
 /// Reports and worker messages reach Lead as task notifications,
@@ -1187,8 +1505,16 @@ fn notified_events_do_not_wake_lead_twice() {
         serde_json::json!({"body": "done"}),
     );
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["inbox-reviewer"]);
 }
 
@@ -1202,8 +1528,16 @@ fn removed_members_and_quiet_events_wake_no_one() {
     let mut gone = member("reviewer", "waiting");
     gone.removed_at = Some("2026-01-02T00:00:00Z".into());
     let roster = [member("snippet", "active"), gone];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["lead"]);
 
     let assigned = board_event(
@@ -1212,8 +1546,17 @@ fn removed_members_and_quiet_events_wake_no_one() {
         serde_json::json!({}),
     );
     assert!(
-        coordination::wake_targets(&assigned, &[], &room(), &roster, Some("work-1"), &[], None)
-            .is_empty()
+        coordination::wake_targets(
+            &assigned,
+            &[],
+            &room(),
+            &roster,
+            Some("work-1"),
+            &[],
+            None,
+            None
+        )
+        .is_empty()
     );
 }
 

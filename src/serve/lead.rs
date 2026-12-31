@@ -1356,11 +1356,18 @@ fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) ->
 
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
 fn desk_report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+    // A desk row is clipped, which would cut a long post without saying so.
+    const ROW_CHARS: usize = 500;
+    let mut message = marker.message.clone();
+    if marker.kind == crate::coordination::BLOCKER && message.chars().count() > ROW_CHARS {
+        message = message.chars().take(ROW_CHARS).collect();
+        message.push_str("… (the task room has the full post)");
+    }
     crate::envelope::Envelope::new("task_report")
         .attr("task_id", &task.id)
         .attr("title", &task.title)
         .attr("status", &marker.kind)
-        .text(&marker.message)
+        .text(&message)
         .render()
 }
 
@@ -1372,13 +1379,15 @@ fn is_outcome_report(kind: &str) -> bool {
             | "failed"
             | "stalled"
             | "blocked"
+            | crate::coordination::BLOCKER
+            | crate::coordination::BLOCKER_ESCALATED
             | "review_escalated"
             | "member_stopped"
             | "room_limit"
     )
 }
 
-async fn deliver_lead_reports(daemon: &Shared) {
+pub(super) async fn deliver_lead_reports(daemon: &Shared) {
     // Undelivered markers are the queue; leave them there through a restart seal.
     let Some(_pass) = daemon.queue_pass().await else {
         return;
@@ -1451,6 +1460,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
                         "task_id": task.id,
                         "kind": marker.kind,
                         "session_id": task.session_id,
+                        "message_id": crate::coordination::blocker_event_id(&marker.message),
                     })),
                     deadline_at: None,
                     wake: true,

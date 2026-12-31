@@ -556,6 +556,18 @@ pub(super) fn invisible_ask_sweep(store: &Store, now: DateTime<Utc>) -> Vec<Stri
 
 const OWED_AFTER_MINUTES: i64 = 20;
 
+/// Hand Lead, once each, the room blockers their owner has not acted on. Returns
+/// the posts handed over.
+pub(super) fn ignored_blocker_sweep(store: &Store, now: DateTime<Utc>) -> Vec<String> {
+    let cutoff = now - chrono::Duration::minutes(OWED_AFTER_MINUTES);
+    store
+        .escalate_ignored_blockers(&cutoff.to_rfc3339(), &now.to_rfc3339())
+        .unwrap_or_else(|error| {
+            eprintln!("[coordination] ignored blockers not escalated: {error}");
+            Vec::new()
+        })
+}
+
 /// Notices for questions and blockers that have waited past the threshold with no
 /// reply on their thread: (recipient session, text). Each is marked as sent, so a
 /// message is nagged at most twice, 20 minutes apart.

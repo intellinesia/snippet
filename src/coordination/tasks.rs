@@ -500,6 +500,32 @@ pub struct NotificationMarker {
     pub origin_reported: bool,
 }
 
+/// Marker for a task-room blocker told to the task's owner.
+pub const BLOCKER: &str = "blocker";
+/// Marker for a blocker handed to Lead because its owner could not act or did not.
+pub const BLOCKER_ESCALATED: &str = "blocker_escalated";
+
+/// A room blocker and a blocked report with the same words this close together
+/// are one blocker.
+const SAME_BLOCKER_SECS: i64 = 120;
+
+/// Why a task's owner cannot act on a blocker now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerUnable {
+    /// Its desk takes no messages, so only Lead is told.
+    Away(&'static str),
+    /// Its desk gets the blocker when its usage limit resets.
+    Limited,
+}
+
+/// The board message a blocker marker carries.
+pub fn blocker_event_id(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("[msg:")?
+        .split_once(']')
+        .map(|(id, _)| id)
+}
+
 /// Why an open task is where it is, derived for the board so a reader does not
 /// have to piece it together from notifications.
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq, Eq)]
@@ -658,6 +684,30 @@ impl Task {
         } else {
             "lead".to_string()
         }
+    }
+
+    /// Hand one blocker to Lead, once however often it is retried.
+    fn escalate_blocker(&mut self, event_id: &str, why: &str, body: &str) -> bool {
+        if self.blocker_escalated(event_id) {
+            return false;
+        }
+        let owner = self.notification_target();
+        self.notifications.push(NotificationMarker {
+            target: crate::lead::SESSION_ID.into(),
+            kind: BLOCKER_ESCALATED.into(),
+            message: format!(
+                "[msg:{event_id}] You have this blocker only because its owner, {owner}, {why}. The task is still {owner}'s.\n{body}"
+            ),
+            delivered: false,
+            origin_reported: false,
+        });
+        true
+    }
+
+    pub(crate) fn blocker_escalated(&self, event_id: &str) -> bool {
+        self.notifications
+            .iter()
+            .any(|n| n.kind == BLOCKER_ESCALATED && blocker_event_id(&n.message) == Some(event_id))
     }
 
     /// Queue a notice for the task's owner unless the same one is already on the
@@ -1813,6 +1863,117 @@ impl Store {
         )
     }
 
+    /// Queue a task-room blocker for the task's owner, and for Lead when the owner
+    /// cannot act. Keyed by the post, so a replay queues nothing. Returns whether
+    /// the owner has something new to hear.
+    pub(crate) fn queue_blocker(
+        &self,
+        id: &str,
+        event: &super::types::CoordinationEvent,
+        unable: Option<OwnerUnable>,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let body = event.payload["body"].as_str().unwrap_or_default().trim();
+        let mut queued = false;
+        self.update_task_in(id, now, |task| {
+            let reported = task.status == TaskStatus::Blocked
+                && task
+                    .notifications
+                    .iter()
+                    .rev()
+                    .find(|n| n.kind == "blocked")
+                    .is_some_and(|n| n.message.trim() == body);
+            if !reported && !matches!(unable, Some(OwnerUnable::Away(_))) {
+                let before = task.notifications.len();
+                task.notify_once(BLOCKER, &format!("[msg:{}] {body}", event.event_id));
+                queued = task.notifications.len() > before;
+            }
+            let why = match unable {
+                Some(OwnerUnable::Away(why)) => why,
+                Some(OwnerUnable::Limited) => "is out of usage for now",
+                None => return,
+            };
+            task.escalate_blocker(&event.event_id, why, body);
+        })?;
+        Ok(queued)
+    }
+
+    /// Give Lead each room blocker its owner has left unsettled since `cutoff`,
+    /// once. A deferred one counts from when it was due back.
+    pub(crate) fn escalate_ignored_blockers(
+        &self,
+        cutoff: &str,
+        now: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let cutoff = super::desk_inbox::normalize_ts(cutoff)?;
+        let ignored = self.with_connection(|conn| {
+            conn.prepare(
+                "SELECT json_extract(payload_json, '$.task_id'), json_extract(payload_json, '$.message_id')
+                 FROM desk_inbox
+                 WHERE kind = 'task_report' AND resolved_at IS NULL
+                   AND json_extract(payload_json, '$.kind') = ?1
+                   AND json_extract(payload_json, '$.message_id') IS NOT NULL
+                   AND COALESCE(deadline_at, created_at) <= ?2",
+            )?
+            .query_map(params![BLOCKER, cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let mut escalated = Vec::new();
+        for (task_id, event_id) in ignored {
+            // Read before writing: an unsettled row comes up on every sweep.
+            let due = self
+                .get_task(&task_id)?
+                .is_some_and(|t| !t.status.is_terminal() && !t.blocker_escalated(&event_id));
+            let Some(event) = self.event_by_id(&event_id)?.filter(|_| due) else {
+                continue;
+            };
+            let body = event.payload["body"].as_str().unwrap_or_default().trim();
+            self.update_task_in(&task_id, now, |t| {
+                if t.escalate_blocker(&event_id, "has not acted on it", body) {
+                    escalated.push(event_id.clone());
+                }
+            })?;
+        }
+        Ok(escalated)
+    }
+
+    /// The room post that already carried this report's words, if one just did.
+    fn recent_blocker_post(
+        &self,
+        id: &str,
+        summary: &str,
+        now: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let posts = self.with_connection(|conn| {
+            conn.prepare(
+                "SELECT e.event_id, e.created_at, json_extract(e.payload_json, '$.body')
+                 FROM board_events e JOIN tasks t ON t.thread_id = e.thread_id
+                 WHERE t.id = ?1 AND json_extract(e.payload_json, '$.kind') = 'blocker'
+                 ORDER BY e.sequence DESC LIMIT 4",
+            )?
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let at = |ts: &str| chrono::DateTime::parse_from_rfc3339(ts).ok();
+        Ok(posts
+            .into_iter()
+            .find(|(_, posted, body)| {
+                body.as_deref().map(str::trim) == Some(summary.trim())
+                    && at(now)
+                        .zip(at(posted))
+                        .is_some_and(|(now, at)| (now - at).num_seconds() <= SAME_BLOCKER_SECS)
+            })
+            .map(|(event_id, ..)| event_id))
+    }
+
     pub(crate) fn block_reported_task(
         &self,
         id: &str,
@@ -1820,6 +1981,7 @@ impl Store {
         session: Option<&str>,
         summary: String,
     ) -> Result<Task, StoreError> {
+        let post = self.recent_blocker_post(id, &summary, now)?;
         self.update_task_by_inner(
             id,
             now,
@@ -1833,11 +1995,16 @@ impl Store {
             |task| {
                 task.status = TaskStatus::Blocked;
                 task.blocked_reason = Some(BlockedReason::WorkerReport);
+                let told = post.is_some_and(|post| {
+                    task.notifications.iter().any(|n| {
+                        n.kind == BLOCKER && blocker_event_id(&n.message) == Some(post.as_str())
+                    })
+                });
                 task.notifications.push(NotificationMarker {
                     target: task.notification_target(),
                     kind: "blocked".into(),
                     message: summary,
-                    delivered: false,
+                    delivered: told,
                     origin_reported: false,
                 });
             },
