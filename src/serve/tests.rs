@@ -431,6 +431,34 @@ fn persist_running_session(session: &str, workspace: &Path) -> PathBuf {
     state_path
 }
 
+#[tokio::test]
+async fn lead_emergency_stop_does_not_require_or_take_task_ownership() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let mut task = queued_task(&uuid::Uuid::new_v4().to_string(), &[]);
+    task.created_by_id = "rook".into();
+    task.status = crate::coordination::TaskStatus::InProgress;
+    task.reporting_session = Some(task.session_id.clone());
+    d.store.create_task(&task).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let path = persist_running_session(&task.session_id, workspace.path());
+    let (live, mut rx) = dummy_live_session(path.clone());
+    d.sessions.lock().await.insert(task.session_id.clone(), live);
+    let outcome = session_routes::interrupt_existing_session(
+        &d,
+        &task.session_id,
+        &path,
+        Some("unsafe operation"),
+        Some("lead"),
+        None,
+    )
+    .await;
+    assert_eq!(outcome["stopped"], true);
+    assert!(matches!(rx.try_recv(), Ok(LoopInput::Interrupt)));
+    let after = d.store.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(after.status, task.status);
+    assert_eq!(after.notification_target(), "rook");
+}
+
 fn scoped_task_event(
     task: &crate::coordination::Task,
     scope_changed: bool,

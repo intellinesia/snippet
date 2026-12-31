@@ -3457,6 +3457,7 @@ async fn create_task_inner(
 
 #[derive(Deserialize)]
 struct DeliverArgs {
+    takeover_reason: Option<String>,
     session: String,
     brief: String,
     #[serde(default)]
@@ -3476,7 +3477,7 @@ impl Tool for DeliverToSession {
         NativeToolDefinition {
             name: "deliver_to_session".into(),
             description: "Send a brief straight into an existing session: it starts a turn there now, with no offer step, and that session is bound to report the task. Pass task_id to hand over a queued task; otherwise a task is filed for the brief. With no verify_mode the session checks its own work.".into(),
-            input_schema: schema(
+            input_schema: mutation_schema(
                 json!({
                     "session": {"type": "string", "description": "Session id, title fragment or workspace path; `latest` selects the most recent match."},
                     "brief": {"type": "string", "description": crate::prompts::HANDOFF_TEXT},
@@ -3538,12 +3539,13 @@ impl Tool for DeliverToSession {
             require_working_agent(&store, id)?;
         }
         let now = now_rfc3339();
+        let queued = args.task_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if let Some(id) = queued {
+            guard_task_change(ctx, &store, id, "deliver", args.takeover_reason.as_deref())?;
+        }
         let (task, attempt) = bind_direct_delivery(
             &store,
-            args.task_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty()),
+            queued,
             &session_id,
             &agent_id,
             args.title
@@ -3820,6 +3822,7 @@ impl Tool for FileFollowUpTask {
 
 #[derive(Deserialize)]
 struct UpdateMissionTaskArgs {
+    takeover_reason: Option<String>,
     task_id: String,
     #[serde(default)]
     title: Option<String>,
@@ -3908,6 +3911,54 @@ pub(crate) async fn check_profile(name: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn mutation_schema(mut properties: Value, required: &[&str]) -> Value {
+    properties["takeover_reason"] = json!({
+        "type": "string",
+        "description": "Other desk's task only: user:, handoff: or escalation: followed by the explicit instruction. A blocker relay never authorises a change."
+    });
+    schema(properties, required)
+}
+
+fn guard_task_change(
+    ctx: &ToolContext,
+    store: &Store,
+    id: &str,
+    action: &str,
+    reason: Option<&str>,
+) -> Result<(), ToolError> {
+    // Desk retry and cancel already check the caller in SettleBlockedTask.
+    if !ctx.is_lead() && ctx.agent_id() != Some(lead::SESSION_ID) {
+        return Ok(());
+    }
+    let task = store
+        .get_task(id)
+        .map_err(|e| ToolError::msg(format!("lookup task owner: {e}")))?
+        .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
+    let owner = if task.created_by_kind == "human" {
+        store.blocked_task_owner(&task)
+            .map_err(|e| ToolError::msg(format!("lookup task desk: {e}")))?
+            .unwrap_or_default()
+    } else {
+        task.notification_target()
+    };
+    if owner == lead::SESSION_ID {
+        return Ok(());
+    }
+    let reason = reason.unwrap_or_default().trim();
+    if !matches!(reason.split_once(':'), Some(("user" | "handoff" | "escalation", detail)) if !detail.trim().is_empty()) {
+        let route = if owner.is_empty() {
+            "was filed by the user and has no desk".to_string()
+        } else {
+            format!("belongs to {owner}'s desk. Message {owner} instead")
+        };
+        return Err(ToolError::msg(format!(
+            "Task `{id}` {route}. Only with explicit direction, set takeover_reason to user:, handoff: or escalation: followed by the instruction. A relay is not permission."
+        )));
+    }
+    store.record_task_takeover(&task, &owner, action, reason, &now_rfc3339())
+        .map_err(|e| ToolError::msg(format!("record takeover: {e}")))
+}
+
 pub struct UpdateMissionTask;
 #[async_trait]
 impl Tool for UpdateMissionTask {
@@ -3915,7 +3966,7 @@ impl Tool for UpdateMissionTask {
         NativeToolDefinition {
             name: "update_mission_task".into(),
             description: "Update an existing task on the board (title, description, plan, status, or inference profile). Status `todo` re-queues the task for dispatch; `blocked` parks it; `done` completes it. Work starts only through dispatch. An empty profile clears it. Changing the description of active work interrupts it for scope revalidation.".into(),
-            input_schema: schema(
+            input_schema: mutation_schema(
                 json!({
                     "task_id": {"type": "string"},
                     "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
@@ -3955,6 +4006,7 @@ impl Tool for UpdateMissionTask {
             check_profile(name).await?;
         }
         let store = db(ctx)?;
+        guard_task_change(ctx, &store, task_id, "update", args.takeover_reason.as_deref())?;
         let now = now_rfc3339();
         if let Some(revise) = args.revise.as_ref() {
             let reopened = crate::review_tools::revise_task(
@@ -4129,6 +4181,7 @@ impl Tool for UpdateMissionTask {
 
 #[derive(Deserialize)]
 struct AssignTaskAgentArgs {
+    takeover_reason: Option<String>,
     task_id: String,
     agent_id: String,
     #[serde(default)]
@@ -4146,7 +4199,7 @@ impl Tool for AssignTaskAgent {
         NativeToolDefinition {
             name: "assign_task_agent".into(),
             description: "Assign an agent to a task's roster or update their role/scope. Multiple agents can collaborate on a task. Exactly one agent has 'active' status (holding the session lease); other assigned agents are 'waiting'.".into(),
-            input_schema: schema(
+            input_schema: mutation_schema(
                 json!({
                     "task_id": {"type": "string"},
                     "agent_id": {"type": "string"},
@@ -4167,6 +4220,7 @@ impl Tool for AssignTaskAgent {
             return Err(ToolError::msg("task_id and agent_id must not be empty"));
         }
         let store = db(ctx)?;
+        guard_task_change(ctx, &store, task_id, "assign", args.takeover_reason.as_deref())?;
         let task = store
             .get_task(task_id)
             .map_err(|e| ToolError::msg(format!("lookup task: {e}")))?
@@ -4376,6 +4430,7 @@ impl Tool for InviteTaskAgent {
 
 #[derive(Deserialize)]
 struct TransferMissionTaskLeaseArgs {
+    takeover_reason: Option<String>,
     task_id: String,
     to_agent_id: String,
     #[serde(default)]
@@ -4389,7 +4444,7 @@ impl Tool for TransferMissionTaskLease {
         NativeToolDefinition {
             name: "transfer_mission_task_lease".into(),
             description: "Hand a running task's session from the agent working it to another agent, as a handover between colleagues. Exactly one agent works in the session at a time; the others wait. Not for starting work: an offered task starts when its agent claims it.".into(),
-            input_schema: schema(
+            input_schema: mutation_schema(
                 json!({
                     "task_id": {"type": "string"},
                     "to_agent_id": {"type": "string"},
@@ -4405,6 +4460,7 @@ impl Tool for TransferMissionTaskLease {
         let task_id = args.task_id.trim();
         let to_agent = args.to_agent_id.trim();
         let store = db(ctx)?;
+        guard_task_change(ctx, &store, task_id, "transfer", args.takeover_reason.as_deref())?;
         let task = store
             .get_task(task_id)
             .map_err(|e| ToolError::msg(format!("lookup task: {e}")))?
@@ -4488,6 +4544,7 @@ impl Tool for TransferMissionTaskLease {
 
 #[derive(Deserialize)]
 struct RetryTaskArgs {
+    takeover_reason: Option<String>,
     task_id: String,
     #[serde(default)]
     profile: Option<String>,
@@ -4499,7 +4556,7 @@ impl Tool for RetryMissionTask {
         NativeToolDefinition {
             name: "retry_mission_task".into(),
             description: "Re-queue a blocked, failed, or stuck in-progress Lead task (rate limit, dispatch error, a worker that stopped without reporting). The task is delivered to its session again. Does not create a new task. Refuses done/cancelled work. profile moves the worker onto another model.".into(),
-            input_schema: schema(json!({"task_id":{"type":"string"}, "profile":{"type":"string","description":"optional; an inference profile named exactly as snippet tool list_profiles returns it. The worker session restarts on that model."}}), &["task_id"]),
+            input_schema: mutation_schema(json!({"task_id":{"type":"string"}, "profile":{"type":"string","description":"optional; an inference profile named exactly as snippet tool list_profiles returns it. The worker session restarts on that model."}}), &["task_id"]),
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
@@ -4519,6 +4576,7 @@ impl Tool for RetryMissionTask {
         let store = db(ctx)?;
         let now = now_rfc3339();
         let task_id = args.task_id.trim();
+        guard_task_change(ctx, &store, task_id, "retry", args.takeover_reason.as_deref())?;
         let mut task = store.retry_task(task_id, &now).map_err(|error| {
             ToolError::actionable(crate::actionable::store_error(
                 error,
@@ -4546,6 +4604,7 @@ impl Tool for RetryMissionTask {
 
 #[derive(Deserialize)]
 struct CancelTaskArgs {
+    takeover_reason: Option<String>,
     task_id: String,
     #[serde(default)]
     reason: String,
@@ -4561,7 +4620,7 @@ impl Tool for CancelMissionTask {
         NativeToolDefinition {
             name: "cancel_mission_task".into(),
             description: "Cancel an open or failed Lead task with a reason. A session working it is stopped and told why; tasks waiting on it start, told it was cancelled. When refiling, pass the new task's id as superseded_by. Refuses done work.".into(),
-            input_schema: schema(json!({"task_id":{"type":"string"}, "reason":{"type":"string","description":"why; stored as the task's result"}, "superseded_by":{"type":"string","description":"optional; id of the task that replaces this one"}}), &["task_id", "reason"]),
+            input_schema: mutation_schema(json!({"task_id":{"type":"string"}, "reason":{"type":"string","description":"why; stored as the task's result"}, "superseded_by":{"type":"string","description":"optional; id of the task that replaces this one"}}), &["task_id", "reason"]),
         }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
@@ -4605,10 +4664,12 @@ impl Tool for CancelMissionTask {
                         .correlation_id(crate::actionable::new_correlation_id()),
                 )
             })?;
+        guard_task_change(ctx, &store, task_id, "cancel", args.takeover_reason.as_deref())?;
         let now = now_rfc3339();
         let actor = match args
             .actor
             .as_deref()
+            .filter(|_| !ctx.is_lead() && ctx.agent_id() != Some(lead::SESSION_ID))
             .map(str::trim)
             .filter(|a| !a.is_empty())
         {
@@ -5683,6 +5744,103 @@ mod tests {
         assert!(inspect_event_row(&event).is_none());
     }
     use crate::coordination::types::{Agent, AgentKind, AgentStatus};
+
+    fn ownership_fixture() -> (tempfile::TempDir, Store, ToolContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("snippet.db");
+        let db = Store::open(&db_path).unwrap();
+        let ctx = ToolContext::lead(dir.path()).unwrap().with_store_path(db_path);
+        (dir, db, ctx)
+    }
+
+    fn mission_task(id: &str, creator: &str, session_id: &str) -> Task {
+        Task::dispatched_to(
+            id.into(), session_id.into(), format!("task {id}"), "brief".into(), vec![],
+            HandoffMode::Resume, "agent", creator, "2026-01-01T00:00:00Z".into(),
+        )
+    }
+
+    fn seed_desk_task(db: &Store) {
+        db.create_agent(&worker("desk-agent")).unwrap();
+        db.create_agent(&worker("snippet")).unwrap();
+        db.create_agent(&worker("reviewer")).unwrap();
+        db.create_task(&mission_task("t-desk", "desk-agent", "")).unwrap();
+    }
+
+    async fn run(tool: &dyn Tool, ctx: &ToolContext, args: Value) {
+        tool.execute(ctx, args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lead_can_operate_its_own_task() {
+        let (dir, db, ctx) = ownership_fixture();
+        db.create_agent(&worker("snippet")).unwrap();
+        db.create_agent(&worker("reviewer")).unwrap();
+        let session = crate::session::create_blank_session_in(
+            &db, dir.path(), "Lead work", true, crate::session::WorkspaceMode::Folder,
+        ).unwrap();
+        db.create_task(&mission_task("t-lead", crate::lead::SESSION_ID, &session.id)).unwrap();
+
+        run(&UpdateMissionTask, &ctx, json!({"task_id":"t-lead","title":"Updated title"})).await;
+        run(&AssignTaskAgent, &ctx, json!({"task_id":"t-lead","agent_id":"snippet","role":"implementer","status":"active"})).await;
+        db.add_task_agent_full("t-lead", "snippet", "implementer", None, "", "active", &now_rfc3339()).unwrap();
+        db.update_task_in("t-lead", &now_rfc3339(), |t| t.status = TaskStatus::InProgress).unwrap();
+        run(&TransferMissionTaskLease, &ctx, json!({"task_id":"t-lead","to_agent_id":"reviewer"})).await;
+        run(&RetryMissionTask, &ctx, json!({"task_id":"t-lead"})).await;
+        run(&CancelMissionTask, &ctx, json!({"task_id":"t-lead","reason":"work abandoned"})).await;
+        assert_eq!(db.get_task("t-lead").unwrap().unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn lead_is_denied_each_action_on_a_desk_owned_task() {
+        let (dir, db, ctx) = ownership_fixture();
+        seed_desk_task(&db);
+        let session = crate::session::create_blank_session_in(
+            &Store::open(crate::store::default_db_path()).unwrap(), dir.path(), "Other work", true, crate::session::WorkspaceMode::Folder,
+        ).unwrap();
+        let calls: Vec<(&dyn Tool, Value)> = vec![
+            (&UpdateMissionTask, json!({"task_id":"t-desk","title":"Lead edit"})),
+            (&AssignTaskAgent, json!({"task_id":"t-desk","agent_id":"snippet","status":"waiting"})),
+            (&TransferMissionTaskLease, json!({"task_id":"t-desk","to_agent_id":"reviewer"})),
+            (&RetryMissionTask, json!({"task_id":"t-desk"})),
+            (&CancelMissionTask, json!({"task_id":"t-desk","reason":"stop"})),
+            (&DeliverToSession, json!({"task_id":"t-desk","session":session.id,"brief":"Do it here"})),
+            (&CancelMissionTask, json!({"task_id":"t-desk","reason":"stop","actor":"desk-agent"})),
+            (&UpdateMissionTask, json!({"task_id":"t-desk","title":"Lead edit","takeover_reason":"relay: owner has not acted"})),
+            (&UpdateMissionTask, json!({"task_id":"t-desk","title":"Lead edit","takeover_reason":"user: "})),
+        ];
+        for (tool, args) in calls {
+            let err = tool.execute(&ctx, args).await.expect_err("desk-owned task refuses Lead");
+            assert!(
+                err.error_value().to_string().contains("desk-agent"),
+                "{}: {err}", tool.definition().name
+            );
+        }
+        let task = db.get_task("t-desk").unwrap().unwrap();
+        assert_eq!((task.title.as_str(), task.status), ("task t-desk", TaskStatus::Todo));
+        assert!(db.list_task_agents("t-desk").unwrap().is_empty());
+        assert!(db.list_open_desk_events("desk-agent", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn takeover_reason_overrides_denial_and_notifies_the_owner() {
+        let (_dir, db, ctx) = ownership_fixture();
+        seed_desk_task(&db);
+        run(&UpdateMissionTask, &ctx, json!({
+            "task_id":"t-desk", "title":"Corrected title", "takeover_reason":"user: asked to fix title"
+        })).await;
+        assert_eq!(db.get_task("t-desk").unwrap().unwrap().title, "Corrected title");
+
+        let notices = db.list_open_desk_events("desk-agent", 10).unwrap();
+        let notice = notices.iter()
+            .find(|event| event.kind == "task_takeover")
+            .expect("owner receives a task_takeover inbox row");
+        assert_eq!(notice.payload["task_id"], "t-desk");
+        assert_eq!(notice.payload["takeover_reason"], "user: asked to fix title");
+        assert_eq!(notice.payload["action"], "update");
+        assert!(db.recent_events_for_thread("task:t-desk", 10).unwrap().iter()
+            .any(|event| event.event_type == "task.takeover"));
+    }
 
     fn worker(id: &str) -> Agent {
         Agent {
