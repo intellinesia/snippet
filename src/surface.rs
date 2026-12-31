@@ -1025,6 +1025,19 @@ pub fn advertise(
     out
 }
 
+/// `group_thread` serves both reading and posting; each surface shows only what its actions use.
+fn unused_group_field(surface: &str, act: &Act, field: &str) -> bool {
+    if act.tool != "group_thread" {
+        return false;
+    }
+    match (surface, act.fixed) {
+        ("message", _) => matches!(field, "after_sequence" | "limit" | "detail"),
+        (_, Some("list")) => true,
+        (_, Some("read")) => !matches!(field, "thread_id" | "after_sequence" | "limit" | "detail"),
+        _ => false,
+    }
+}
+
 fn build_surface_definition(
     surface: &Surface,
     active: &[(&Act, &NativeToolDefinition)],
@@ -1035,7 +1048,7 @@ fn build_surface_definition(
         .collect();
     let mut props: BTreeMap<String, Value> = BTreeMap::new();
     let mut any_op = false;
-    let mut listed: Vec<&str> = Vec::new();
+    let mut listed: Vec<(&str, Vec<String>)> = Vec::new();
     let mut lines = Vec::with_capacity(active.len() + 1);
     lines.push(surface.intro.to_string());
 
@@ -1057,7 +1070,7 @@ fn build_surface_definition(
         let mut field_names: Vec<String> = Vec::new();
         if let Some(map) = internal_props {
             for (k, v) in map {
-                if k == "action" || k == "op" {
+                if k == "action" || k == "op" || unused_group_field(surface.name, act, k) {
                     continue;
                 }
                 let mut prop_def = v.clone();
@@ -1093,14 +1106,16 @@ fn build_surface_definition(
         } else {
             String::new()
         };
-        let repeat = listed.contains(&act.tool);
-        listed.push(act.tool);
+        let fields = (act.tool, field_names);
+        let repeat = listed.contains(&fields);
+        let field_names = &fields.1;
         let fields_note = if field_names.is_empty() || repeat {
             String::new()
         } else {
             format!(" Fields: {}.", field_names.join(", "))
         };
         lines.push(format!("- {}: {summary}{op_note}{fields_note}", act.action));
+        listed.push(fields);
     }
 
     let mut schema_props = Map::new();

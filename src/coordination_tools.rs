@@ -2466,6 +2466,8 @@ struct PostTaskCoordinationArgs {
     kind: Option<String>,
     #[serde(default)]
     urgency: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 pub struct PostTaskCoordination;
@@ -2481,7 +2483,8 @@ impl Tool for PostTaskCoordination {
                     "body": {"type": "string", "description": format!("Task-room chat: name the next action or decision and link evidence when useful. {POST_BODY}")},
                     "to": {"type": "array", "items": {"type": "string"}, "description": "Only these agents wake; all members can read. Omit for the turn holder."},
                     "kind": {"type": "string", "enum": ["note","question","status","handoff_note","blocker","result","interrupt"], "description": "optional"},
-                    "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"}
+                    "urgency": {"type": "string", "enum": ["normal","urgent"], "description": "optional, default normal"},
+                    "idempotency_key": {"type": "string"}
                 }),
                 &["task_id", "body"],
             ),
@@ -2506,17 +2509,51 @@ impl Tool for PostTaskCoordination {
         let (kind, urgency) =
             crate::coordination::typed::parse(args.kind.as_deref(), args.urgency.as_deref())
                 .map_err(ToolError::msg)?;
-        let (body, meta) = pin_items(&db, ctx, body, items).await?;
-        let mut payload = json!({"body": body, "task_id": task_id});
-        if let Some(meta) = meta {
-            payload["meta"] = meta;
-        }
         let to: Vec<String> = args
             .to
             .iter()
             .map(|a| bare_address(a).to_string())
             .filter(|a| !a.is_empty())
             .collect();
+        // Compared before any source is opened, so a retry survives a source that has gone.
+        let request = args
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                use sha2::{Digest, Sha256};
+                let sent = json!([args.body.trim(), to, args.kind, args.urgency]);
+                (
+                    // Kept apart from the keys of internal task events.
+                    format!("task-post:{key}"),
+                    format!("{:x}", Sha256::digest(sent.to_string())),
+                )
+            });
+        let same = |event: &CoordinationEvent| match &request {
+            Some((_, print)) if event.payload["request_fingerprint"] != json!(print) => {
+                Err(ToolError::msg(
+                    "idempotency_conflict: this key already sent a different message. Nothing was sent.",
+                ))
+            }
+            _ => Ok(()),
+        };
+        if let Some((key, _)) = &request
+            && let Some(saved) = db
+                .message_for_key(&task.thread_id, &actor_id, key)
+                .map_err(|e| ToolError::msg(format!("look up message: {e}")))?
+        {
+            same(&saved)?;
+            return Ok(ToolResult::success(json!({"event": saved})));
+        }
+        let (body, meta) = pin_items(&db, ctx, body, items).await?;
+        let mut payload = json!({"body": body, "task_id": task_id});
+        if let Some(meta) = meta {
+            payload["meta"] = meta;
+        }
+        if let Some((_, print)) = &request {
+            payload["request_fingerprint"] = json!(print);
+        }
         if !to.is_empty() {
             let roster = db.list_task_agents(task_id).unwrap_or_default();
             if let Some(stranger) = to.iter().find(|a| {
@@ -2566,12 +2603,18 @@ impl Tool for PostTaskCoordination {
             payload: stamp_origin(ctx, payload),
             causation_id: None,
             correlation_id: Some(task_id.to_string()),
-            idempotency_key: Uuid::new_v4().to_string(),
+            idempotency_key: request
+                .as_ref()
+                .map_or_else(|| Uuid::new_v4().to_string(), |(key, _)| key.clone()),
             created_at: now,
         };
         let saved = db
             .append_event(&event)
             .map_err(|e| ToolError::msg(format!("post message: {e}")))?;
+        if saved.event_id != event.event_id {
+            same(&saved)?;
+            return Ok(ToolResult::success(json!({"event": saved})));
+        }
         crate::session::emit_device_event(json!({
             "kind": "coordination_event",
             "event": saved.clone(),
@@ -9491,6 +9534,82 @@ mod tests {
         let two = agent_send(&ctx, &GroupThread, plain).await.unwrap();
         assert_eq!(one["event_id"], two["event_id"]);
         assert_eq!(db.events_for_thread(&group, 0, 9).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_task_note_is_saved_once_even_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrate(dir.path());
+        for id in ["maker", "peer"] {
+            db.create_agent(&chat_agent(id)).unwrap();
+        }
+        let mut task = crate::coordination::Task::filed_by_human(
+            "t1".into(),
+            "Rows".into(),
+            "count".into(),
+            "retry-task".into(),
+            0,
+            CHAT_T0.into(),
+        );
+        task.status = TaskStatus::InProgress;
+        db.create_task(&task).unwrap();
+        for (id, session, status) in [
+            ("maker", "retry-task", "active"),
+            ("peer", "peer-seat", "waiting"),
+        ] {
+            db.add_task_agent_full("t1", id, id, Some(session), "", status, CHAT_T0)
+                .unwrap();
+        }
+        let ctx = context(dir.path(), "retry-task").with_agent_id("maker");
+        let stored = crate::scratch::store_upload(b"id\n1\n", "csv").unwrap();
+        let reference = crate::scratch::upload_ref(&stored).unwrap();
+        let note = json!({"task_id": "t1", "to": ["peer"], "kind": "status",
+            "idempotency_key": "k",
+            "body": format!("The rows.\n<meta id=f ref={reference} attach>")});
+        let notes = |db: &crate::store::Store| {
+            db.events_for_thread(&task.thread_id, 0, 50)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.event_type == "message.posted")
+                .count()
+        };
+        let first = agent_send(&ctx, &PostTaskCoordination, note.clone())
+            .await
+            .unwrap();
+        std::fs::remove_file(stored).unwrap();
+        drop(db);
+        let db = migrate(dir.path());
+        let progress = db.get_task("t1").unwrap().unwrap().updated_at;
+        let again = agent_send(&ctx, &PostTaskCoordination, note.clone())
+            .await
+            .unwrap();
+        assert_eq!(again["event"]["event_id"], first["event"]["event_id"]);
+        for (field, value) in [
+            ("body", json!("Other rows.")),
+            ("to", json!([])),
+            ("kind", json!("question")),
+            ("urgency", json!("urgent")),
+        ] {
+            let mut changed = note.clone();
+            changed[field] = value;
+            let refused = agent_send(&ctx, &PostTaskCoordination, changed)
+                .await
+                .unwrap_err();
+            assert!(
+                refused.contains("idempotency_conflict"),
+                "{field}: {refused}"
+            );
+        }
+        assert_eq!(notes(&db), 1);
+        assert_eq!(db.get_task("t1").unwrap().unwrap().updated_at, progress);
+
+        let plain = json!({"task_id": "t1", "body": "Only words."});
+        for _ in 0..2 {
+            agent_send(&ctx, &PostTaskCoordination, plain.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(notes(&db), 3, "without a key every post is new");
     }
 
     #[tokio::test]
