@@ -287,6 +287,17 @@ pub(crate) fn receipt_tx(
     write_markers(conn, &task_id, &markers, now)
 }
 
+fn lead_invited(conn: &Connection, task: &Task) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_events e
+         WHERE e.thread_id = ?1 AND e.event_type IN ('message.posted', 'task.message')
+           AND e.actor_kind = 'human' AND json_type(e.payload_json, '$.to') = 'array'
+           AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.to') WHERE value = ?2))",
+        params![task.thread_id, LEAD],
+        |r| r.get(0),
+    )
+}
+
 impl Store {
     /// Queue a room blocker for the task's owner. Keyed by the post, so a replay
     /// queues nothing. Returns whether the owner has something new to hear.
@@ -329,16 +340,7 @@ impl Store {
 
     /// Only a human invitation grants a role. Lead's own posts cannot do that.
     pub(crate) fn lead_invited(&self, task: &Task) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM board_events e
-                 WHERE e.thread_id = ?1 AND e.event_type IN ('message.posted', 'task.message')
-                   AND e.actor_kind = 'human' AND json_type(e.payload_json, '$.to') = 'array'
-                   AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.to') WHERE value = ?2))",
-                params![task.thread_id, LEAD],
-                |r| r.get(0),
-            )
-        })
+        self.with_connection(|conn| lead_invited(conn, task))
     }
 
     pub(crate) fn open_blockers(&self, now: &str) -> Result<Vec<OpenBlocker>, StoreError> {
@@ -424,18 +426,10 @@ impl Store {
             else {
                 return Ok(false);
             };
-            // A named post in a room the user invited Lead into is already routed there.
-            let named_and_invited: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM board_events p, board_events h
-                 WHERE p.event_id = ?1 AND h.thread_id = p.thread_id AND h.actor_kind = 'human'
-                   AND h.sequence <= p.sequence AND h.event_type IN ('message.posted','task.message')
-                   AND ?2 IN (SELECT value FROM json_each(h.payload_json, '$.to'))
-                   AND ?2 IN (SELECT value FROM json_each(p.payload_json, '$.to')))",
-                params![raised.post.as_ref().unwrap_or(&raised.blocker), LEAD], |r| r.get(0),
-            )?;
-            if named_and_invited || task.status.is_terminal()
+            if task.status.is_terminal()
                 || task.status == TaskStatus::InReview
                 || (raised.reported && task.status != TaskStatus::Blocked)
+                || lead_invited(&tx, &task)?
                 || acted_since(&tx, &task, &open.owner, &raised)?
             {
                 return Ok(false);

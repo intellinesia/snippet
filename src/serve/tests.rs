@@ -1809,6 +1809,46 @@ async fn naming_lead_reaches_the_owner_until_the_user_brings_lead_in() {
 }
 
 #[tokio::test]
+async fn an_invited_task_keeps_fallback_blockers_with_the_owner() {
+    use crate::coordination::types::AgentStatus;
+    for invited in [false, true] {
+        for (status, shown, minutes) in [
+            (AgentStatus::Paused, false, 0),
+            (AgentStatus::Active, true, 25),
+        ] {
+            let d = owner_daemon(status.clone());
+            let post = blocker_post(&d, "rook", "stuck");
+            if invited {
+                room_post(
+                    &d,
+                    ("human", "human"),
+                    serde_json::json!({"body": "help", "to": ["lead"]}),
+                    -1,
+                );
+            }
+            route(&d, &post).await;
+            if shown {
+                show_rows(&d, "rook", chrono::Utc::now());
+            }
+            let case = format!("invited {invited}, owner {status:?}");
+            let relayed = relays(&d, minutes).await;
+            if invited {
+                assert!(relayed.is_empty(), "{case}");
+            } else {
+                assert_eq!(relayed, [post.event_id.clone()], "{case}");
+            }
+            let rows = d.store.list_open_desk_events("rook", 9).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(
+                rows[0].payload["blocker"],
+                serde_json::json!(post.event_id),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn lead_still_hears_blockers_on_tasks_it_or_the_user_filed() {
     for (kind, id) in [("agent", "lead"), ("human", "local")] {
         let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
