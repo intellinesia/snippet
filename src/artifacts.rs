@@ -621,6 +621,11 @@ pub fn present(
     for old in expired {
         let _ = fs::remove_dir_all(dir.join(format!("v{}", old.n)));
     }
+    let kept: Vec<u32> = artifact.versions.iter().map(|v| v.n).collect();
+    crate::page_still::prune(&dir, &kept);
+    if artifact.kind == "html" {
+        crate::page_still::ensure(&dir, &dir.join(format!("v{n}")), &entry_of(&artifact, n), n);
+    }
     Ok(Presented {
         artifact,
         version: n,
@@ -783,6 +788,76 @@ pub fn resolve_signed(secret: &str, exp: i64, sig: &str, rest: &str) -> Option<P
     canonical
         .starts_with(dir.canonicalize().ok()?)
         .then_some(canonical)
+}
+
+fn entry_of(artifact: &Artifact, n: u32) -> String {
+    artifact
+        .versions
+        .iter()
+        .find(|v| v.n == n)
+        .map(|v| v.entry.clone())
+        .unwrap_or_else(|| "index.html".into())
+}
+
+/// A web page version's still, as a signed link, when one has been taken:
+/// `/a-still/<exp>/<sig>/<session dir>/<id>/v<n>`. When there is none yet,
+/// this starts taking it, so a later look finds it.
+pub fn still_link(
+    secret: &str,
+    session: &str,
+    artifact: &Artifact,
+    version: &Version,
+    ttl_secs: i64,
+) -> Option<String> {
+    if artifact.kind != "html" {
+        return None;
+    }
+    let dir = session_dir(session).join(&artifact.id);
+    if crate::page_still::still_path(&dir, version.n).is_none() {
+        crate::page_still::ensure(
+            &dir,
+            &dir.join(format!("v{}", version.n)),
+            &version.entry,
+            version.n,
+        );
+        return None;
+    }
+    let exp = chrono::Utc::now().timestamp() + ttl_secs;
+    let scope = format!(
+        "{}/{}/v{}",
+        session_dir_name(session),
+        artifact.id,
+        version.n
+    );
+    Some(format!(
+        "/a-still/{exp}/{}/{scope}",
+        signature(secret, &format!("still/{scope}"), exp)
+    ))
+}
+
+/// Resolve a signed still link's remainder (`<session dir>/<id>/v<n>`) to
+/// the stored picture, or None when the signature, expiry or path doesn't hold.
+pub fn resolve_still(secret: &str, exp: i64, sig: &str, rest: &str) -> Option<PathBuf> {
+    if exp < chrono::Utc::now().timestamp() {
+        return None;
+    }
+    let mut parts = rest.splitn(3, '/');
+    let session_dir = parts.next()?;
+    let id = parts.next()?;
+    let n: u32 = parts.next()?.strip_prefix('v')?.parse().ok()?;
+    let scope = format!("{session_dir}/{id}/v{n}");
+    let expected = signature(secret, &format!("still/{scope}"), exp);
+    if expected.len() != sig.len()
+        || expected
+            .bytes()
+            .zip(sig.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return None;
+    }
+    let dir = version_dir(session_dir, id, n)?;
+    crate::page_still::still_path(dir.parent()?, n)
 }
 
 pub fn content_type(path: &Path) -> &'static str {
@@ -962,5 +1037,19 @@ mod tests {
         assert_eq!(fs::read_link(dir.join("v2/extra")).unwrap(), source);
         assert_eq!(fs::read_link(dir.join("v3")).unwrap(), tmp.path());
         delete_session(&session);
+    }
+
+    #[test]
+    fn a_still_link_needs_its_own_signature_and_time() {
+        let scope = "sess/page/v2";
+        let exp = chrono::Utc::now().timestamp() + 60;
+        let page_sig = signature("k", scope, exp);
+        let still_sig = signature("k", &format!("still/{scope}"), exp);
+        // A page link's signature doesn't open its still, nor the other way.
+        assert_ne!(page_sig, still_sig);
+        assert!(resolve_still("k", exp, &page_sig, scope).is_none());
+        assert!(resolve_still("k", exp - 120, &still_sig, scope).is_none());
+        assert!(resolve_still("other", exp, &still_sig, scope).is_none());
+        assert!(resolve_still("k", exp, &still_sig, "sess/../v2").is_none());
     }
 }

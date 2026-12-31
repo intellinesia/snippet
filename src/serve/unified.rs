@@ -86,9 +86,17 @@ fn document_kind(subkind: &str) -> &'static str {
 
 pub fn document_card(secret: &str, session: &str, a: &Artifact) -> Card {
     let latest = a.latest();
-    let thumb_url = latest
-        .filter(|_| a.kind == "image")
-        .map(|v| crate::artifacts::signed_path(secret, session, &a.id, v, LINK_TTL_SECS));
+    let thumb_url = latest.and_then(|v| match a.kind.as_str() {
+        "image" => Some(crate::artifacts::signed_path(
+            secret,
+            session,
+            &a.id,
+            v,
+            LINK_TTL_SECS,
+        )),
+        "html" => crate::artifacts::still_link(secret, session, a, v, LINK_TTL_SECS),
+        _ => None,
+    });
     Card {
         id: format!("{session}/{}", a.id),
         kind: document_kind(&a.kind),
