@@ -286,6 +286,22 @@ pub fn write_forked_conversation_in(
             &extras,
         )
         .map_err(|e| format!("write fork: {e}"))?;
+    let handoffs: Vec<String> = forked
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            crate::harness::HarnessEvent::SessionHandoff { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::items::share_with_fork(
+        store,
+        &crate::session::session_id_for_state_path(source_state_path),
+        &id,
+        &serde_json::to_string(&forked).unwrap_or_default(),
+        &handoffs,
+    )
+    .map_err(|e| format!("share items with the fork: {e}"))?;
 
     Ok(ForkedConversation {
         id,

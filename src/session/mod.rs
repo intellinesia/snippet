@@ -1457,8 +1457,9 @@ pub(crate) fn request_label(request: &str) -> String {
     {
         return format!("Scheduled: {}", job.trim());
     }
-    if crate::envelope::kind(text).is_none() {
-        return text.lines().next().unwrap_or("").trim().to_string();
+    if crate::envelope::kind(text).is_none_or(|tag| tag == "items") {
+        let words = crate::items::session_words(text);
+        return words.lines().next().unwrap_or("").trim().to_string();
     }
     let field = |name: &str| {
         crate::envelope::attr(text, name)
@@ -1919,7 +1920,7 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
         value = serde_json::json!({
             "kind": "group_mention",
             "title": format!("{} mentioned you", payload["from_id"].as_str().unwrap_or("An agent")),
-            "body": payload["body"].as_str().unwrap_or_default(),
+            "body": crate::items::visible_words(payload["body"].as_str().unwrap_or_default()),
             "destination": {"type": "conversation", "id": thread},
             "thread_id": thread,
             "source_key": source["event_id"],
@@ -1943,7 +1944,9 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
             }
             _ => return None,
         };
-        let body = source["payload"]["body"].as_str().unwrap_or_default();
+        let body = crate::items::visible_words(
+            source["payload"]["body"].as_str().unwrap_or_default(),
+        );
         value = serde_json::json!({
             "kind": event_type,
             "title": "Message",
@@ -1959,6 +1962,10 @@ fn notification_candidate(event: &serde_json::Value) -> Option<serde_json::Value
         return None;
     }
     value.as_object_mut()?.remove("notify");
+    if let Some(payload) = value.get_mut("payload").and_then(|p| p.as_object_mut()) {
+        // An alert shows words; its items are opened from the message.
+        payload.remove("meta");
+    }
     Some(value)
 }
 

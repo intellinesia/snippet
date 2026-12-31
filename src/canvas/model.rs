@@ -154,6 +154,9 @@ pub struct Comment {
     pub edited_ts: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_share: Option<String>,
+    /// Opens the items sent with this comment. Never shown through a share link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,11 +211,15 @@ pub enum CommentEvent {
         dx: f32,
         dy: f32,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     Reply {
         thread_id: String,
         comment_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     Edit {
         thread_id: String,
@@ -234,6 +241,26 @@ pub enum CommentEvent {
     },
 }
 
+impl CommentEvent {
+    pub(crate) fn thread_id(&self) -> &str {
+        match self {
+            Self::Open { thread_id, .. }
+            | Self::Reply { thread_id, .. }
+            | Self::Edit { thread_id, .. }
+            | Self::Resolve { thread_id }
+            | Self::Reopen { thread_id }
+            | Self::Promote { thread_id, .. } => thread_id,
+        }
+    }
+}
+
+/// The client's key for one send and a hash of what it sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommentRequest {
+    pub key: String,
+    pub fingerprint: String,
+}
+
 /// One line of the append-only `comments.jsonl` log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommentRecord {
@@ -243,6 +270,8 @@ pub struct CommentRecord {
     pub author: Author,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_share: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<CommentRequest>,
     #[serde(flatten)]
     pub event: CommentEvent,
 }

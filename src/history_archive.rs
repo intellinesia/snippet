@@ -423,6 +423,62 @@ const SEARCHABLE_KINDS: [&str; 5] = [
     "system_decision",
 ];
 
+fn tag_end(text: &str, from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, c) in text[from..].char_indices() {
+        match c {
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            c if Some(c) == quote => quote = None,
+            '>' if quote.is_none() => return Some(from + offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn without_items_envelope(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(relative) = text[cursor..].find("<items") {
+        let start = cursor + relative;
+        let after_name = start + "<items".len();
+        let valid = match text[after_name..].chars().next() {
+            None => true,
+            Some(c) => c == '>' || c == '/' || c.is_whitespace(),
+        };
+        if !valid {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        let Some(end) = tag_end(text, after_name) else {
+            return out;
+        };
+        if text[start..end].trim_end().ends_with('/') {
+            cursor = end + 1;
+        } else if let Some(close) = text[end + 1..].find("</items>") {
+            cursor = end + 1 + close + "</items>".len();
+        } else {
+            return out;
+        }
+        if out.ends_with('\n') && text[cursor..].starts_with('\n') {
+            cursor += 1;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn visible_index_words(text: &str) -> String {
+    static DESK_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\[msg:[^\]]+\]) \(items [a-z0-9_,-]+; read\.item opens one\)")
+            .expect("valid regex")
+    });
+    let text = without_items_envelope(text);
+    crate::items::visible_words(&DESK_TAG.replace_all(&text, "$1"))
+}
+
 fn event_text(kind: &str, payload: &Value) -> String {
     let field = |k: &str| {
         payload
@@ -431,7 +487,7 @@ fn event_text(kind: &str, payload: &Value) -> String {
             .unwrap_or("")
             .to_string()
     };
-    match kind {
+    let raw = match kind {
         "tool_call" => format!(
             "{} {}",
             field("tool_name"),
@@ -450,7 +506,8 @@ fn event_text(kind: &str, payload: &Value) -> String {
         ),
         "system_decision" => format!("{}: {}", field("step"), field("reasoning")),
         _ => field("text"),
-    }
+    };
+    visible_index_words(&raw)
 }
 
 fn clip_text(text: &str, max: usize) -> String {
@@ -668,7 +725,8 @@ fn extract_message_metadata(
 ) -> (String, Option<String>, String, String, String, String) {
     match msg {
         HarnessMessage::User { content, .. } => {
-            let first_line = content.lines().next().unwrap_or("").trim();
+            let visible = visible_index_words(content);
+            let first_line = visible.lines().next().unwrap_or("").trim();
             let summary = if first_line.chars().count() > 80 {
                 first_line.chars().take(80).collect::<String>() + "…"
             } else {
@@ -680,7 +738,7 @@ fn extract_message_metadata(
                 summary,
                 String::new(),
                 "ok".to_string(),
-                content.clone(),
+                visible,
             )
         }
         HarnessMessage::Assistant {
@@ -688,7 +746,8 @@ fn extract_message_metadata(
             tool_calls,
         } => {
             if tool_calls.is_empty() {
-                let first_line = content.lines().next().unwrap_or("").trim();
+                let visible = visible_index_words(content);
+                let first_line = visible.lines().next().unwrap_or("").trim();
                 let summary = if first_line.chars().count() > 80 {
                     first_line.chars().take(80).collect::<String>() + "…"
                 } else {
@@ -700,7 +759,7 @@ fn extract_message_metadata(
                     summary,
                     String::new(),
                     "ok".to_string(),
-                    content.clone(),
+                    visible,
                 )
             } else {
                 let tool_names = tool_calls
@@ -776,6 +835,7 @@ fn extract_message_metadata(
                 } else {
                     "assistant tool calls".to_string()
                 };
+                let summary = visible_index_words(&summary);
                 let mut searchable = content.clone();
                 for tc in tool_calls {
                     searchable.push(' ');
@@ -789,7 +849,7 @@ fn extract_message_metadata(
                     summary,
                     paths,
                     "ok".to_string(),
-                    searchable,
+                    visible_index_words(&searchable),
                 )
             }
         }
@@ -858,7 +918,8 @@ fn extract_message_metadata(
                 }
             };
 
-            let searchable = content.to_string();
+            let summary = visible_index_words(&summary);
+            let searchable = visible_index_words(&content.to_string());
             (
                 "tool".to_string(),
                 Some(tool_name.clone()),
@@ -994,5 +1055,112 @@ mod tests {
         assert_eq!(range[0].archive_id, summaries[0].archive_id);
         assert_eq!(range[1].archive_id, summaries[1].archive_id);
         assert_eq!(range[2].archive_id, summaries[2].archive_id);
+    }
+
+    #[test]
+    fn history_fts_indexes_visible_words_without_item_metadata() {
+        let store = Store::open_in_memory().expect("open store");
+        let incoming = crate::envelope::Envelope::new("direct_message")
+            .child(
+                "items",
+                "read.item event_id=e1 id=<id>\nrows \"Rows\" file 10B hiddenitem",
+            )
+            .child("body", "See [the rows](meta:rows) before merging.")
+            .render();
+        let messages = vec![HarnessMessage::user(incoming.clone())];
+        let summaries =
+            archive_messages(&store, "session-items", &messages, "2026-01-01T00:00:00Z")
+                .expect("archive messages");
+
+        assert!(
+            search_history(&store, "session-items", "hiddenitem", 5)
+                .expect("search hidden")
+                .is_empty()
+        );
+        assert!(
+            search_history(&store, "session-items", "meta:rows", 5)
+                .expect("search meta ref")
+                .is_empty()
+        );
+        let hits =
+            search_history(&store, "session-items", "rows merging", 5).expect("search visible");
+        assert_eq!(hits.len(), 1);
+        assert!(
+            !hits[0].snippet.contains("meta:rows"),
+            "{}",
+            hits[0].snippet
+        );
+        assert!(
+            !hits[0].snippet.contains("hiddenitem"),
+            "{}",
+            hits[0].snippet
+        );
+
+        let recalled = recall_turn(&store, "session-items", summaries[0].archive_id)
+            .expect("recall")
+            .expect("archived turn");
+        let stored = recalled.payload["content"].as_str().unwrap();
+        assert!(stored.contains("meta:rows"), "{stored}");
+        assert!(stored.contains("<items>"), "{stored}");
+    }
+
+    #[test]
+    fn event_search_matches_visible_words_without_item_metadata() {
+        let store = Store::open_in_memory().expect("open store");
+        let session = "session-event-items";
+        store
+            .import_session(
+                session,
+                "wk",
+                &crate::harness::HarnessState::blank("/tmp", None),
+                &crate::conversations::SessionExtras::default(),
+            )
+            .expect("import session");
+        let incoming = crate::envelope::Envelope::new("direct_message")
+            .child(
+                "items",
+                "read.item event_id=e1 id=<id>\nrows \"Rows\" file 10B hiddenitem",
+            )
+            .child("body", "See [the rows](meta:rows) before merging.")
+            .render();
+        store
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO session_events(session_id,ordinal,payload_json,created_at) VALUES(?1,1,?2,?3)",
+                    rusqlite::params![
+                        session,
+                        json!({"kind":"user_input","text":incoming}).to_string(),
+                        "2026-01-01T00:00:00Z"
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO session_events(session_id,ordinal,payload_json,created_at) VALUES(?1,2,?2,?3)",
+                    rusqlite::params![
+                        session,
+                        json!({"kind":"assistant_text","text":"Done. See [the rows](meta:rows)."}).to_string(),
+                        "2026-01-01T00:01:00Z"
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("insert events");
+
+        assert!(
+            search_events(&store, session, "hiddenitem", 5)
+                .expect("search hidden")
+                .is_empty()
+        );
+        assert!(
+            search_events(&store, session, "meta:rows", 5)
+                .expect("search meta ref")
+                .is_empty()
+        );
+        let hits = search_events(&store, session, "rows", 5).expect("search visible");
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter()
+                .all(|hit| !hit.text.contains("meta:rows") && !hit.text.contains("hiddenitem")),
+            "{hits:?}"
+        );
     }
 }

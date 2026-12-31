@@ -278,6 +278,10 @@ pub fn ensure(connection: &Connection) -> Result<(), rusqlite::Error> {
          -- board thread with scope 'direct'; this table is what makes delivery
          -- durable, so a message accepted before a restart is still delivered
          -- after it, and a reconnect cannot deliver the same message twice.
+         CREATE TABLE IF NOT EXISTS item_files (
+             event_id TEXT NOT NULL REFERENCES board_events(event_id) ON DELETE CASCADE,
+             item_id TEXT NOT NULL, filename TEXT NOT NULL, PRIMARY KEY(event_id,item_id));
+         CREATE INDEX IF NOT EXISTS item_files_filename ON item_files(filename);
          CREATE TABLE IF NOT EXISTS message_deliveries (
              event_id TEXT NOT NULL,
              recipient_kind TEXT NOT NULL,

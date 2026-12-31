@@ -121,13 +121,13 @@ fn nonce_is_rejected_after_daemon_state_is_recreated() {
     first.store = crate::store::Store::open_in_memory().unwrap();
     let store = first.store.clone();
 
-    assert!(first.accept_nonce("session", "nonce-1"));
-    assert!(!first.accept_nonce("session", "nonce-1"));
+    assert!(first.accept_nonce("session", "nonce-1", None));
+    assert!(!first.accept_nonce("session", "nonce-1", None));
 
     let mut restarted = test_daemon();
     restarted.store = store;
-    assert!(!restarted.accept_nonce("session", "nonce-1"));
-    assert!(restarted.accept_nonce("session", "nonce-2"));
+    assert!(!restarted.accept_nonce("session", "nonce-1", None));
+    assert!(restarted.accept_nonce("session", "nonce-2", None));
 }
 
 // -- Coordination route handlers -----------------------------------------
@@ -226,10 +226,11 @@ async fn message_route_requires_a_body() {
         State(d),
         axum::extract::Path("t1".to_string()),
         Json(coordination::CoordinationMessageReq {
+            attachments: Default::default(),
+            meta: Vec::new(),
             to: Vec::new(),
             body: "   ".into(),
             idempotency_key: None,
-            attachments: Vec::new(),
         }),
     )
     .await;
@@ -759,10 +760,11 @@ async fn message_route_publishes_to_the_live_event_feed() {
         State(d.clone()),
         axum::extract::Path("live".to_string()),
         Json(coordination::CoordinationMessageReq {
+            attachments: Default::default(),
+            meta: Vec::new(),
             to: Vec::new(),
             body: "hello live".into(),
             idempotency_key: None,
-            attachments: Vec::new(),
         }),
     )
     .await;
@@ -776,168 +778,6 @@ async fn message_route_publishes_to_the_live_event_feed() {
 }
 
 #[tokio::test]
-async fn message_route_round_trips_multiple_attachments() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let report = dir.path().join("report.pdf");
-    let image = dir.path().join("screen.png");
-    std::fs::write(&report, b"%PDF").unwrap();
-    std::fs::write(&image, b"png").unwrap();
-    let report_path = report.to_string_lossy().into_owned();
-    let image_path = image.to_string_lossy().into_owned();
-    let posted = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            to: Vec::new(),
-            body: String::new(),
-            idempotency_key: None,
-            attachments: vec![
-                crate::attachments::AttachmentInput {
-                    voice_note: false,
-                    path: report_path.clone(),
-                    name: Some("Q3 report.pdf".into()),
-                },
-                crate::attachments::AttachmentInput {
-                    voice_note: false,
-                    path: image_path.clone(),
-                    name: None,
-                },
-            ],
-        }),
-    )
-    .await;
-    assert!(posted.status().is_success());
-    let events = d.store.events_for_thread("attach", 0, 10).unwrap();
-    let payload = &events[0].payload;
-    let body = payload["body"].as_str().unwrap();
-    assert!(
-        body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
-        "{body}"
-    );
-    assert!(body.contains("[attached file — Q3 report.pdf;"), "{body}");
-    assert!(body.contains("[attached image — call view_image"), "{body}");
-    assert_eq!(
-        payload["attachments"],
-        serde_json::json!([
-            {
-                "path": report_path,
-                "name": "Q3 report.pdf",
-                "kind": "file",
-                "mime": "application/pdf",
-                "size": 4
-            },
-            {
-                "path": image_path,
-                "name": "screen.png",
-                "kind": "image",
-                "mime": "image/png",
-                "size": 3
-            }
-        ])
-    );
-}
-
-#[tokio::test]
-async fn message_route_rejects_invalid_attachments_without_posting() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("valid.pdf");
-    std::fs::write(&file, b"%PDF").unwrap();
-    let input = |path: String| crate::attachments::AttachmentInput {
-        voice_note: false,
-        path,
-        name: None,
-    };
-
-    let missing = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach-invalid".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            to: Vec::new(),
-            body: "look".into(),
-            idempotency_key: None,
-            attachments: vec![input(
-                dir.path()
-                    .join("missing.pdf")
-                    .to_string_lossy()
-                    .into_owned(),
-            )],
-        }),
-    )
-    .await;
-    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
-
-    let too_many = coordination::post_message(
-        State(d.clone()),
-        axum::extract::Path("attach-invalid".to_string()),
-        Json(coordination::CoordinationMessageReq {
-            to: Vec::new(),
-            body: "look".into(),
-            idempotency_key: None,
-            attachments: vec![
-                input(file.to_string_lossy().into_owned());
-                crate::attachments::MAX_PER_MESSAGE + 1
-            ],
-        }),
-    )
-    .await;
-    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        d.store
-            .events_for_thread("attach-invalid", 0, 10)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn message_route_preserves_recorded_identity_without_relabeling_uploads() {
-    let d = authed_daemon();
-    let dir = tempfile::tempdir().unwrap();
-    let audio = dir.path().join("same.m4a");
-    std::fs::write(&audio, b"synthetic fixture, no audio decoding").unwrap();
-    for voice_note in [true, false] {
-        let attachments = if voice_note {
-            serde_json::json!([{"path":audio,"name":"Take","voice_note":true}])
-        } else {
-            serde_json::json!([{"path":audio,"name":"Take"}])
-        };
-        let req = serde_json::from_value(
-            serde_json::json!({"body":"","to":[],"attachments":attachments}),
-        )
-        .unwrap();
-        let posted = coordination::post_message(
-            State(d.clone()),
-            axum::extract::Path("recorded-attach".to_string()),
-            Json(req),
-        )
-        .await;
-        assert!(posted.status().is_success());
-    }
-    let events = d.store.events_for_thread("recorded-attach", 0, 10).unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].payload["attachments"][0]["voice_note"], true);
-    assert!(
-        events[0].payload["body"]
-            .as_str()
-            .unwrap()
-            .contains("Take; recorded voice note: ")
-    );
-    assert!(
-        events[1].payload["attachments"][0]
-            .get("voice_note")
-            .is_none()
-    );
-    assert!(
-        events[1].payload["body"]
-            .as_str()
-            .unwrap()
-            .contains("Take; read it at this exact path: ")
-    );
-}
-
-#[tokio::test]
 async fn message_route_posts_and_replays_by_cursor() {
     let d = authed_daemon();
     for body in ["first", "second"] {
@@ -945,10 +785,11 @@ async fn message_route_posts_and_replays_by_cursor() {
             State(d.clone()),
             axum::extract::Path("t1".to_string()),
             Json(coordination::CoordinationMessageReq {
+                attachments: Default::default(),
+                meta: Vec::new(),
                 to: Vec::new(),
                 body: body.into(),
                 idempotency_key: None,
-                attachments: Vec::new(),
             }),
         )
         .await;
@@ -2424,9 +2265,11 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     let body: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16384).await.unwrap())
             .unwrap();
+    assert!(body["id"].as_str().unwrap().starts_with("ho-"));
     assert_eq!(
         body,
         serde_json::json!({
+            "id": body["id"],
             "session": "s-hand",
             "from": "snippet",
             "to": "rook",
@@ -2472,7 +2315,7 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     d.store
         .set_session_profile("s-hand", Some("p_pin"))
         .unwrap();
-    let out = handoff::hand_off_session(&d, "s-hand", "sage", "review", "human")
+    let out = handoff::hand_off_session(&d, "s-hand", "sage", "review", "human", Default::default())
         .await
         .unwrap();
     assert!(!out.pending);
@@ -2491,7 +2334,7 @@ async fn handoff_applies_keeps_pin_clears_back_to_snippet_and_persists_event() {
     );
 
     // Handing back to "snippet" writes agent_id = None.
-    handoff::hand_off_session(&d, "s-hand", "snippet", "", "human")
+    handoff::hand_off_session(&d, "s-hand", "snippet", "", "human", Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -2546,7 +2389,7 @@ async fn handoff_refuses_invalid_targets_and_oversized_notes() {
     // Refuses MC, desk, coordination session.
     for target in [crate::lead::SESSION_ID, "inbox-rook", "coord-1"] {
         assert!(
-            handoff::hand_off_session(&d, target, "sage", "hi", "human")
+            handoff::hand_off_session(&d, target, "sage", "hi", "human", Default::default())
                 .await
                 .is_err(),
             "{target} must be refused"
@@ -2554,28 +2397,28 @@ async fn handoff_refuses_invalid_targets_and_oversized_notes() {
     }
     // Refuses unknown, inactive, non-worker, same-owner, and >4000-char notes.
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "ghost", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "ghost", "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "paused", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "paused", "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", crate::lead::SESSION_ID, "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", crate::lead::SESSION_ID, "hi", "human", Default::default())
             .await
             .is_err()
     );
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "snippet", "hi", "human")
+        handoff::hand_off_session(&d, "s-ref", "snippet", "hi", "human", Default::default())
             .await
             .is_err()
     );
     let long_note = "a".repeat(4001);
     assert!(
-        handoff::hand_off_session(&d, "s-ref", "rook", &long_note, "human")
+        handoff::hand_off_session(&d, "s-ref", "rook", &long_note, "human", Default::default())
             .await
             .is_err()
     );
@@ -2595,11 +2438,11 @@ async fn handoff_goes_pending_while_busy_replaces_and_applies_at_idle() {
         None,
     );
 
-    let first = handoff::hand_off_session(&d, "s-pend", "rook", "first", "human")
+    let first = handoff::hand_off_session(&d, "s-pend", "rook", "first", "human", Default::default())
         .await
         .unwrap();
     assert!(first.pending);
-    let second = handoff::hand_off_session(&d, "s-pend", "sage", "newer", "human")
+    let second = handoff::hand_off_session(&d, "s-pend", "sage", "newer", "human", Default::default())
         .await
         .unwrap();
     assert!(second.pending);
@@ -2889,4 +2732,118 @@ async fn task_detail_api_tracks_the_assigned_sessions_checklist() {
     );
     assert_eq!(updated["checklist"]["items"][1]["status"], "pending");
     assert_eq!(updated["status"], "in_progress");
+}
+
+#[tokio::test]
+async fn a_handoff_keeps_its_items_through_retry_replacement_and_switch() {
+    use crate::harness::HarnessEvent;
+    let (d, ws) = handoff_test_daemon();
+    insert_test_session(
+        &d,
+        "s-items",
+        ws.path(),
+        "running",
+        "standard",
+        "conversation",
+        None,
+    );
+    let extras = |key: &str, items: serde_json::Value| handoff::HandoffExtras {
+        items: serde_json::from_value(items).unwrap(),
+        key: Some(key.into()),
+    };
+    let hand = async |to: &str, note: &str, extras| {
+        handoff::hand_off_session(&d, "s-items", to, note, "human", extras).await
+    };
+    let how = |words: &str| serde_json::json!([{"id": "how", "md": words}]);
+    let first = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    let again = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    assert!(matches!(
+        hand("rook", "see [it](meta:how)", extras("k1", how("changed"))).await,
+        Err(handoff::HandoffError::Conflict)
+    ));
+    assert!(matches!(
+        hand("rook", "", extras("k2", how("hidden alone"))).await,
+        Err(handoff::HandoffError::Items(_))
+    ));
+
+    let source = format!("s{}", uuid::Uuid::new_v4().simple());
+    let file = ws.path().join("report.txt");
+    std::fs::write(&file, "first").unwrap();
+    crate::artifacts::present(&source, &file, None, None, None).unwrap();
+    let two = serde_json::json!([
+        {"id": "how", "md": "two"},
+        {"id": "src", "ref": format!("artifact:{source}/report"), "attach": true},
+    ]);
+    let refused = handoff::hand_off_session(
+        &d,
+        "s-items",
+        "sage",
+        "newer",
+        "rook",
+        extras("k4", two.clone()),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(handoff::HandoffError::Items(r)) if r.code == "source_not_shared"),
+        "{refused:?}"
+    );
+    let second = hand("sage", "newer", extras("k3", two.clone())).await.unwrap();
+    assert_ne!(second.id, first.id);
+    let late = hand("rook", "see [it](meta:how)", extras("k1", how("one")))
+        .await
+        .unwrap();
+    assert!(!late.pending, "a late retry cannot undo the replacement");
+    let md = |reader, id: &str| {
+        crate::items::read(&d.store, reader, id, "how").map(|item| item["md"].clone())
+    };
+    let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+    assert_eq!(md(human, &first.id), Some("one".into()));
+    assert_eq!(md(("agent", "sage"), &second.id), None);
+
+    let idle = crate::harness::HarnessState::blank(ws.path().display().to_string(), None);
+    d.store
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE sessions SET status = 'idle', state_json = ?1 WHERE id = 's-items'",
+                [crate::harness::scalar_json(&idle).unwrap()],
+            )
+        })
+        .unwrap();
+    handoff::apply_pending_handoff(&d, "s-items", None).await;
+    assert_eq!(md(("agent", "sage"), &second.id), Some("two".into()));
+    let opens = |agent| crate::items::read(&d.store, ("agent", agent), &second.id, "src").is_some();
+    assert!(opens("sage"), "the new owner opens an artifact from elsewhere");
+    assert!(!opens("rook"));
+    let after = hand("sage", "newer", extras("k3", two)).await.unwrap();
+    assert!(!after.pending);
+
+    let events = d.store.load_conversation_events("s-items").unwrap();
+    let ids: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::SessionHandoff { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [&first.id, &second.id, &second.id]);
+    let mut page = session_routes::wire_events(&events);
+    crate::items::show_items(&d.store, "s-items", page.as_array_mut().unwrap());
+    let shown: Vec<_> = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "session_handoff")
+        .map(|entry| entry["message_id"].clone())
+        .collect();
+    assert_eq!(shown, ids);
+    let told = handoff::listed_items(&d.store, "s-items", &second.id, "human", "newer").unwrap();
+    assert!(told.starts_with(&format!("read.item event_id={}", second.id)));
+    if let Some(live) = d.sessions.lock().await.remove("s-items") {
+        live.join.abort();
+    }
 }

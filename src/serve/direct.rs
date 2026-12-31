@@ -225,6 +225,7 @@ fn direct_message_envelope(
         }
     }
     with_history_quoted(envelope, history, quoted_audio)
+        .child_opt("items", crate::items::summary(event))
         .child("body", crate::attachments::model_audio(body))
         .render()
 }
@@ -457,7 +458,10 @@ fn dm_quote_text(body: &str) -> Option<(String, bool)> {
         }
         Some((excerpt, true))
     } else {
-        Some((crate::attachments::clip(body, 160, ""), false))
+        Some((
+            crate::attachments::clip(&crate::items::visible_words(body), 160, ""),
+            false,
+        ))
     }
 }
 
@@ -2838,7 +2842,11 @@ fn enqueue_direct_for_desk(
         (
             "dm",
             prio,
-            format!("{sender} [msg:{}]: {text}", event.event_id),
+            format!(
+                "{sender} [msg:{}]{}: {text}",
+                event.event_id,
+                crate::items::desk_tag(&event.payload)
+            ),
         )
     };
     let mut payload = serde_json::json!({
@@ -3166,7 +3174,7 @@ pub(super) async fn direct_dispatch_loop(d: Shared) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(super) struct DirectSendReq {
     /// `human` or `agent`. A session may only send as itself, so an agent sender
     /// is validated against the directory and the human sender id is fixed.
@@ -3192,8 +3200,11 @@ pub(super) struct DirectSendReq {
     remove: bool,
     #[serde(default)]
     kind: Option<String>,
+    /// Files the way older apps send them. Only refused, never read.
+    #[serde(default, skip_serializing)]
+    attachments: serde_json::Value,
     #[serde(default)]
-    attachments: Vec<crate::attachments::AttachmentInput>,
+    meta: Vec<crate::items::Input>,
 }
 
 /// POST /coordination/direct/messages — send one direct message.
@@ -3202,8 +3213,50 @@ pub(super) struct DirectSendReq {
 /// recipient is woken by the delivery loop, not by this request.
 pub(super) async fn direct_send_message(
     State(d): State<Shared>,
-    Json(req): Json<DirectSendReq>,
+    Json(mut req): Json<DirectSendReq>,
 ) -> Response {
+    let reaction = req.reaction.is_some();
+    if let Err(refused) =
+        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
+    {
+        return refused;
+    }
+    let from = (req.from_kind.trim(), req.from_id.trim());
+    let to = (req.to_kind.trim(), req.to_id.trim());
+    if from.1.is_empty() || to.1.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "from_id and to_id are required");
+    }
+    let key = if req.idempotency_key.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        req.idempotency_key.trim().to_string()
+    };
+    use sha2::{Digest, Sha256};
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&req).expect("a send request serializes"))
+    );
+    let replay = |saved: crate::coordination::types::CoordinationEvent| {
+        // A message saved before fingerprints has nothing to compare, so its retry returns it.
+        let changed = saved.payload["request_fingerprint"]
+            .as_str()
+            .is_some_and(|original| original != fingerprint);
+        if saved.actor_kind != from.0 || saved.event_type != "direct_message.sent" || changed {
+            return super::idempotency_conflict();
+        }
+        (StatusCode::ACCEPTED, Json(saved)).into_response()
+    };
+    let thread = crate::coordination::direct::direct_thread_id(from, to);
+    match d.store.message_for_key(&thread, from.1, &key) {
+        Ok(Some(saved)) => return replay(saved),
+        Ok(None) => {}
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("look up send: {error}"),
+            );
+        }
+    }
     let (reply_to, reaction) = match crate::coordination::typed::parse_reply_and_reaction(
         req.reply_to.as_deref(),
         req.reaction.as_deref(),
@@ -3211,11 +3264,6 @@ pub(super) async fn direct_send_message(
         Ok(parsed) => parsed,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    let attachments = match crate::attachments::resolve(&req.attachments) {
-        Ok(found) => found,
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
-    };
-    let body = crate::attachments::with_markers(&req.body, &attachments);
     let mut extra = serde_json::Map::new();
     if let Some(reaction_name) = reaction.as_ref() {
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty())
@@ -3235,9 +3283,6 @@ pub(super) async fn direct_send_message(
         if req.remove {
             return api_error(StatusCode::BAD_REQUEST, "remove needs a reaction");
         }
-        if body.is_empty() {
-            return api_error(StatusCode::BAD_REQUEST, "body is required");
-        }
         if let Some(k) = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
             let (parsed_kind, _) = match crate::coordination::typed::parse(Some(k), None) {
                 Ok(parsed) => parsed,
@@ -3248,11 +3293,6 @@ pub(super) async fn direct_send_message(
             }
         }
         crate::coordination::typed::apply_reply_and_reaction(&mut extra, reply_to.as_deref(), None);
-    }
-    let from = (req.from_kind.trim(), req.from_id.trim());
-    let to = (req.to_kind.trim(), req.to_id.trim());
-    if from.1.is_empty() || to.1.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "from_id and to_id are required");
     }
     // A caller may not send as just any identity. The local human is the only
     // human; an agent sender must be a real directory entry. This is what stops
@@ -3316,12 +3356,19 @@ pub(super) async fn direct_send_message(
         },
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
-    let key = if req.idempotency_key.trim().is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        req.idempotency_key.trim().to_string()
+    let has_items = !req.meta.is_empty();
+    let meta = std::mem::take(&mut req.meta);
+    let (body, meta) = match super::prepare_body(&d, from, &req.body, meta).await {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
     };
+    if let Some(meta) = meta {
+        extra.insert("meta".into(), meta);
+    }
+    if body.is_empty() && reaction.is_none() && !has_items {
+        return api_error(StatusCode::BAD_REQUEST, "body is required");
+    }
+    let now = chrono::Utc::now().to_rfc3339();
     // The session a message was ASKED FROM, when the caller names one. Recorded
     // so the exchange is traceable and a reply knows where to go.
     let origin = req
@@ -3348,7 +3395,8 @@ pub(super) async fn direct_send_message(
             );
         }
     }
-    match d.store.send_direct_message_typed(
+    extra.insert("request_fingerprint".into(), json!(fingerprint));
+    match d.store.send_direct_with_payload(
         from,
         to,
         &prepared_body,
@@ -3359,7 +3407,8 @@ pub(super) async fn direct_send_message(
         None,
         extra,
     ) {
-        Ok(saved) => {
+        Ok((saved, false)) => replay(saved),
+        Ok((saved, true)) => {
             let _ = d.coordination_events.send(saved.clone());
             crate::session::emit_device_event(serde_json::json!({
                 "kind": "coordination_event",
@@ -3375,6 +3424,11 @@ pub(super) async fn direct_send_message(
             }
             (StatusCode::ACCEPTED, Json(saved)).into_response()
         }
+        Err(crate::store::StoreError::Refused(refusal)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": refusal.code, "message": refusal.message})),
+        )
+            .into_response(),
         Err(error) => api_error(
             StatusCode::CONFLICT,
             format!("send direct message: {error}"),
@@ -4083,6 +4137,7 @@ mod tests {
             super::direct_send_message(
                 State(daemon.clone()),
                 Json(super::DirectSendReq {
+                    attachments: Default::default(),
                     from_kind: "human".into(),
                     from_id: human.1.into(),
                     to_kind: "agent".into(),
@@ -4094,7 +4149,7 @@ mod tests {
                     reaction: None,
                     remove: false,
                     kind: kind.map(str::to_string),
-                    attachments: Vec::new(),
+                    meta: vec![],
                 }),
             )
         };
@@ -4158,6 +4213,7 @@ mod tests {
         let bad_plain = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),
@@ -4169,7 +4225,7 @@ mod tests {
                 reaction: None,
                 remove: false,
                 kind: None,
-                attachments: Vec::new(),
+                meta: vec![],
             }),
         )
         .await;
@@ -4178,6 +4234,7 @@ mod tests {
         let bad_react = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),
@@ -4189,7 +4246,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
-                attachments: Vec::new(),
+                meta: vec![],
             }),
         )
         .await;
@@ -4198,6 +4255,7 @@ mod tests {
         let ok_react = super::direct_send_message(
             State(d.clone()),
             Json(super::DirectSendReq {
+                attachments: Default::default(),
                 from_kind: "human".into(),
                 from_id: "local".into(),
                 to_kind: "agent".into(),
@@ -4209,7 +4267,7 @@ mod tests {
                 reaction: Some("check".into()),
                 remove: false,
                 kind: Some("reaction".into()),
-                attachments: Vec::new(),
+                meta: vec![],
             }),
         )
         .await;
@@ -4327,104 +4385,6 @@ mod tests {
                 crate::test_dirs::fixture_dir(),
             )),
         })
-    }
-
-    #[tokio::test]
-    async fn direct_send_round_trips_multiple_attachments() {
-        let d = test_daemon();
-        d.store.create_agent(&agent("a")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.pdf");
-        let image = dir.path().join("screen.png");
-        std::fs::write(&report, b"%PDF").unwrap();
-        std::fs::write(&image, b"png").unwrap();
-        let report_path = report.to_string_lossy().into_owned();
-        let image_path = image.to_string_lossy().into_owned();
-
-        let response = super::direct_send_message(
-            State(d.clone()),
-            Json(super::DirectSendReq {
-                from_kind: "human".into(),
-                from_id: crate::coordination::LOCAL_HUMAN_ID.into(),
-                to_kind: "agent".into(),
-                to_id: "a".into(),
-                body: String::new(),
-                origin_session: None,
-                idempotency_key: "multi-attach".into(),
-                reply_to: None,
-                reaction: None,
-                remove: false,
-                kind: None,
-                attachments: vec![
-                    crate::attachments::AttachmentInput {
-                        path: report_path.clone(),
-                        name: Some("Q3 report.pdf".into()),
-                        voice_note: false,
-                    },
-                    crate::attachments::AttachmentInput {
-                        path: image_path.clone(),
-                        name: None,
-                        voice_note: false,
-                    },
-                ],
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let body = saved["payload"]["body"].as_str().unwrap();
-        assert!(
-            body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
-            "{body}"
-        );
-        let attachments = saved["payload"]["attachments"].as_array().unwrap();
-        assert_eq!(attachments.len(), 2, "{saved}");
-        assert_eq!(attachments[0]["name"], "Q3 report.pdf");
-        assert_eq!(attachments[0]["mime"], "application/pdf");
-        assert_eq!(attachments[1]["name"], "screen.png");
-        assert_eq!(attachments[1]["kind"], "image");
-
-        let invalid = super::direct_send_message(
-            State(d.clone()),
-            Json(super::DirectSendReq {
-                from_kind: "human".into(),
-                from_id: crate::coordination::LOCAL_HUMAN_ID.into(),
-                to_kind: "agent".into(),
-                to_id: "a".into(),
-                body: "look".into(),
-                origin_session: None,
-                idempotency_key: "bad-attach".into(),
-                reply_to: None,
-                reaction: None,
-                remove: false,
-                kind: None,
-                attachments: vec![crate::attachments::AttachmentInput {
-                    path: dir
-                        .path()
-                        .join("missing.pdf")
-                        .to_string_lossy()
-                        .into_owned(),
-                    name: None,
-                    voice_note: false,
-                }],
-            }),
-        )
-        .await;
-        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-        let thread = crate::coordination::direct_thread_id(
-            ("human", crate::coordination::LOCAL_HUMAN_ID),
-            ("agent", "a"),
-        );
-        assert_eq!(
-            d.store
-                .recent_direct_thread_events(&thread, 10)
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[tokio::test]

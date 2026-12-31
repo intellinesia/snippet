@@ -64,7 +64,7 @@ fn thread_mut<'a>(threads: &'a mut [Pin], id: &str) -> Result<&'a mut Pin, Canva
         .ok_or_else(|| CanvasError::PinNotFound(id.to_string()))
 }
 
-fn refresh_reply(pin: &mut Pin) {
+pub(crate) fn refresh_reply(pin: &mut Pin) {
     pin.reply = pin.comments.iter().skip(1).last().map(|c| c.text.clone());
     if let Some(root) = pin.comments.first() {
         pin.text = root.text.clone();
@@ -85,6 +85,7 @@ pub(crate) fn apply_comment(
             dx,
             dy,
             text,
+            message_id,
         } => {
             if threads.iter().any(|p| &p.id == thread_id) {
                 return Err(CanvasError::InvalidArgument(format!(
@@ -111,6 +112,7 @@ pub(crate) fn apply_comment(
                     ts: rec.ts,
                     edited_ts: None,
                     via_share: rec.via_share.clone(),
+                    message_id: message_id.clone(),
                 }],
                 resolved_by: None,
                 resolved_ts: None,
@@ -121,6 +123,7 @@ pub(crate) fn apply_comment(
             thread_id,
             comment_id,
             text,
+            message_id,
         } => {
             let pin = thread_mut(threads, thread_id)?;
             if pin.comments.len() >= MAX_COMMENTS_PER_THREAD {
@@ -135,6 +138,7 @@ pub(crate) fn apply_comment(
                 ts: rec.ts,
                 edited_ts: None,
                 via_share: rec.via_share.clone(),
+                message_id: message_id.clone(),
             });
             pin.updated_ts = rec.ts;
             refresh_reply(pin);

@@ -73,6 +73,8 @@ pub(crate) fn append_event_tx(
             event.created_at,
         ],
     )?;
+    crate::items::record(tx, &event)?;
+    super::loose_ends::settle_shown_file_tx(tx, &event)?;
     if event.actor_kind == "agent" {
         tx.execute(
             "UPDATE tasks SET last_progress_at = ?2 WHERE thread_id = ?1 AND status = 'in_progress'",
@@ -320,7 +322,9 @@ impl Store {
     }
 }
 
-fn event_from_row(row: &rusqlite::Row<'_>) -> Result<CoordinationEvent, rusqlite::Error> {
+pub(super) fn event_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<CoordinationEvent, rusqlite::Error> {
     let payload_json: String = row.get(8)?;
     let payload: Value = serde_json::from_str(&payload_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))

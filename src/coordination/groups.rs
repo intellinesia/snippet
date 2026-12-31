@@ -352,7 +352,7 @@ fn group_from_row(
                 Ok(GroupLastMessage {
                     from_kind: r.get(0)?,
                     from_id: r.get(1)?,
-                    body,
+                    body: crate::items::visible_words(&body),
                     at: r.get(3)?,
                 })
             },

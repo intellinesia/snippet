@@ -2067,7 +2067,7 @@ fn routed_action_guide(def: &NativeToolDefinition) -> Vec<String> {
         .filter(|a| matches!(a.tool, "send_agent_message" | "post_task_coordination" | "group_thread" |
             "report_mission_task" | "start_task" | "create_mission_task" | "claim_and_dispatch_task" |
             "desk_session_create" | "create_mission_session" | "deliver_to_session" | "present_file" |
-            "share_artifact" | "progress_report" | "delegate_task" | "pass_turn" | "submit_review" | "settle_blocked_task"))
+            "share_artifact" | "upload_file" | "progress_report" | "delegate_task" | "pass_turn" | "submit_review" | "settle_blocked_task"))
         .map(|a| format!("  {}: {}", a.action, a.about)).collect()
 }
 
@@ -7337,13 +7337,15 @@ mod devinrel_tests {
     fn acp_guide_preserves_scoped_actions_across_direct_and_code_modes() {
         use crate::{surface::SeatRole, config::ToolMode, tools::Tool};
         let tools = vec![crate::coordination_tools::SendAgentMessage.definition(),
-            crate::coordination_tools::PostTaskCoordination.definition()];
+            crate::coordination_tools::PostTaskCoordination.definition(),
+            crate::coordination_tools::UploadFileTool.definition()];
         for kind in [CliKind::Devin, CliKind::Antigravity] {
             for mode in [ToolMode::Direct, ToolMode::Code] {
                 let (direct, scripts) = crate::code_mode::runner::seat_tools(SeatRole::Work, tools.clone(), mode);
                 let guide = tool_guide(kind, &direct, &scripts);
                 assert!(guide.contains("incoming reply_to as to") && guide.contains("exact message event id"));
                 assert!(guide.contains("named task room"));
+                assert!(guide.contains("ref for a message item"));
                 assert!(!guide.contains("in_reply_to targets the message")); // no group tool
                 if mode == ToolMode::Code {
                     assert!(guide.contains("ONLY inside") && guide.contains("message.send:"));

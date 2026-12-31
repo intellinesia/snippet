@@ -1,5 +1,6 @@
 //! Agent-first canvas backend: store, append-only op and comment logs, snapshots, share links, and renderer trait.
 
+pub mod comments;
 pub mod html;
 pub mod links;
 pub mod model;
@@ -15,12 +16,13 @@ pub use links::{
 };
 pub use model::{
     Author, AuthorKind, Batch, BatchCommit, CANVAS_FORMAT_VERSION, CanvasError, CanvasSnapshot,
-    Comment, CommentEvent, CommentRecord, DEFAULT_FRAME_H, DEFAULT_FRAME_W, Frame, Instruction, Op,
+    Comment, CommentEvent, CommentRecord, CommentRequest, DEFAULT_FRAME_H, DEFAULT_FRAME_W, Frame, Instruction, Op,
     Pin, PinStatus, PinsFile, Share, ShareEvent, ShareRecord, ShareScope,
 };
 pub use render::{BlitzRenderer, ElementRect, FrameRenderer, RenderError, Rendered, StubRenderer};
 pub use store::{
-    CachedLayout, CanvasMeta, CanvasService, CanvasStore, CanvasSummary, HIT_TEST_TIMEOUT, NewPin,
+    CachedLayout, CanvasMeta, CanvasService, CanvasStore, CanvasSummary, CommentExtras,
+    HIT_TEST_TIMEOUT, NewPin,
     RENDER_QUEUE_TIMEOUT, RENDER_TIMEOUT, SNAPSHOT_INTERVAL, THUMB_LINK_TTL_SECS,
     canvas_id_for_workspace, canvases_root, emit_canvas_rev_event, normalize_scale,
     signed_thumb_path, verify_signed_thumb,

@@ -73,8 +73,11 @@ struct GroupPostReq {
     remove: bool,
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// Files the way older apps send them. Only refused, never read.
     #[serde(default)]
-    attachments: Vec<crate::attachments::AttachmentInput>,
+    attachments: serde_json::Value,
+    #[serde(default)]
+    meta: Vec<crate::items::Input>,
 }
 
 fn store_error(status: StatusCode, error: crate::store::StoreError) -> Response {
@@ -393,8 +396,14 @@ async fn group_events(
 async fn post_group(
     State(d): State<Shared>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Json(req): Json<GroupPostReq>,
+    Json(mut req): Json<GroupPostReq>,
 ) -> Response {
+    let reaction = req.reaction.is_some();
+    if let Err(refused) =
+        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
+    {
+        return refused;
+    }
     let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
         if key.is_empty()
             || key.len() > 128
@@ -404,8 +413,8 @@ async fn post_group(
         {
             return api_error(StatusCode::BAD_REQUEST, "invalid idempotency_key");
         }
-        // Compare the original request, not the derived body (attachments
-        // might disappear or be transcribed differently between attempts).
+        // Compare the original request, not the derived body (a file might
+        // disappear or be transcribed differently between attempts).
         use sha2::{Digest, Sha256};
         let signature = serde_json::json!([
             req.body,
@@ -413,9 +422,7 @@ async fn post_group(
             req.in_reply_to,
             req.reaction,
             req.remove,
-            req.attachments.iter()
-                .map(|file| (&file.path, &file.name, file.voice_note))
-                .collect::<Vec<_>>(),
+            req.meta,
         ]);
         let fingerprint = format!("{:x}", Sha256::digest(signature.to_string()));
         // Keep HTTP request keys distinct from internal group event keys.
@@ -428,10 +435,22 @@ async fn post_group(
     } else {
         (uuid::Uuid::new_v4().to_string(), None)
     };
-    let body = match crate::attachments::resolve(&req.attachments) {
-        Ok(found) => crate::attachments::with_markers(&req.body, &found),
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    let mut extra = serde_json::Map::new();
+    if let Some(hash) = &fingerprint {
+        extra.insert("request_fingerprint".into(), serde_json::json!(hash));
+    }
+    let has_items = !req.meta.is_empty();
+    if has_items && !matches!(d.store.get_group(&id), Ok(Some(_))) {
+        return api_error(StatusCode::NOT_FOUND, "group unavailable");
+    }
+    let meta = std::mem::take(&mut req.meta);
+    let (body, meta) = match super::prepare_body(&d, ("human", "human"), &req.body, meta).await {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
     };
+    if let Some(meta) = meta {
+        extra.insert("meta".into(), meta);
+    }
     let body = body.as_str();
     let now = chrono::Utc::now().to_rfc3339();
     let in_reply_to = req
@@ -459,7 +478,7 @@ async fn post_group(
             fingerprint.as_deref(),
         )
     } else {
-        if body.is_empty() {
+        if body.is_empty() && !has_items {
             return api_error(StatusCode::BAD_REQUEST, "body is required");
         }
         let mentions: Vec<String> = req
@@ -480,9 +499,7 @@ async fn post_group(
             in_reply_to,
             &key,
             &now,
-            fingerprint
-                .as_ref()
-                .map(|hash| serde_json::json!({"request_fingerprint": hash})),
+            Some(serde_json::Value::Object(extra)),
         )
     };
     match posted {
@@ -505,12 +522,11 @@ fn group_post_response(
     fingerprint: Option<&str>,
 ) -> Response {
     if let Some(fingerprint) = fingerprint
-        && saved.payload["request_fingerprint"].as_str() != Some(fingerprint)
+        && saved.payload["request_fingerprint"]
+            .as_str()
+            .is_some_and(|original| original != fingerprint)
     {
-        return api_error(
-            StatusCode::CONFLICT,
-            "this idempotency key already belongs to a different group send",
-        );
+        return super::idempotency_conflict();
     }
     Json(saved).into_response()
 }
@@ -609,6 +625,7 @@ fn group_message_envelope(
         envelope = envelope.child("reply_style", crate::prompts::CHAT_REPLY);
     }
     envelope = super::direct::with_history(envelope, history)
+        .child_opt("items", crate::items::summary(event))
         .child("body", crate::attachments::model_audio(body));
     let mut answered = String::new();
     for reply in replies {
@@ -790,7 +807,7 @@ fn prior_group_post(
     {
         return None;
     }
-    let body = prior.payload.get("body")?.as_str()?.trim();
+    let body = crate::items::visible_words(prior.payload.get("body")?.as_str()?.trim());
     if body.is_empty() {
         return None;
     }
@@ -1004,8 +1021,9 @@ async fn deliver_group(
             )
         } else {
             format!(
-                "[{title}] {sender} [msg:{}]{lead_tag}: {body}",
-                event.event_id
+                "[{title}] {sender} [msg:{}]{}{lead_tag}: {body}",
+                event.event_id,
+                crate::items::desk_tag(&event.payload)
             )
         };
         let mut payload = serde_json::json!({
@@ -1490,106 +1508,6 @@ mod tests {
         (db, group.id)
     }
 
-    #[tokio::test]
-    async fn group_post_round_trips_multiple_attachments() {
-        let d = std::sync::Arc::new(crate::serve::tests::test_daemon());
-        let group = d
-            .store
-            .create_group("build", ("human", "human"), &["a".into()], None, T0)
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.pdf");
-        let image = dir.path().join("screen.png");
-        std::fs::write(&report, b"%PDF").unwrap();
-        std::fs::write(&image, b"png").unwrap();
-        let report_path = report.to_string_lossy().into_owned();
-        let image_path = image.to_string_lossy().into_owned();
-
-        let response = super::post_group(
-            State(d.clone()),
-            axum::extract::Path(group.id.clone()),
-            Json(super::GroupPostReq {
-                body: String::new(),
-                mentions: Vec::new(),
-                in_reply_to: None,
-                reaction: None,
-                remove: false,
-                idempotency_key: None,
-                attachments: vec![
-                    crate::attachments::AttachmentInput {
-                        path: report_path.clone(),
-                        name: Some("Q3 report.pdf".into()),
-                        voice_note: false,
-                    },
-                    crate::attachments::AttachmentInput {
-                        path: image_path.clone(),
-                        name: None,
-                        voice_note: false,
-                    },
-                ],
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let body = saved["payload"]["body"].as_str().unwrap();
-        assert!(
-            body.find(&report_path).unwrap() < body.find(&image_path).unwrap(),
-            "{body}"
-        );
-        let attachments = saved["payload"]["attachments"].as_array().unwrap();
-        assert_eq!(attachments.len(), 2, "{saved}");
-        assert_eq!(attachments[0]["mime"], "application/pdf");
-        assert_eq!(attachments[1]["mime"], "image/png");
-
-        let invalid = super::post_group(
-            State(d.clone()),
-            axum::extract::Path(group.id.clone()),
-            Json(super::GroupPostReq {
-                body: "look".into(),
-                mentions: Vec::new(),
-                in_reply_to: None,
-                reaction: None,
-                remove: false,
-                idempotency_key: None,
-                attachments: vec![crate::attachments::AttachmentInput {
-                    path: dir
-                        .path()
-                        .join("missing.pdf")
-                        .to_string_lossy()
-                        .into_owned(),
-                    name: None,
-                    voice_note: false,
-                }],
-            }),
-        )
-        .await;
-        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-
-        let bad_target = super::post_group(
-            State(d.clone()),
-            axum::extract::Path(group.id.clone()),
-            Json(super::GroupPostReq {
-                body: "look".into(),
-                mentions: Vec::new(),
-                in_reply_to: Some("nope".into()),
-                reaction: None,
-                remove: false,
-                idempotency_key: None,
-                attachments: Vec::new(),
-            }),
-        )
-        .await;
-        assert_eq!(bad_target.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            d.store.events_for_thread(&group.id, 0, 10).unwrap().len(),
-            1
-        );
-    }
-
     async fn saved_post(response: Response) -> crate::coordination::types::CoordinationEvent {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
@@ -1635,12 +1553,9 @@ mod tests {
             .create_group("build", ("human", "human"), &["a".into()], None, T0)
             .unwrap().id;
         let mut broadcasts = d.coordination_events.subscribe();
-        let dir = tempfile::tempdir().unwrap();
-        let attachment = dir.path().join("notes.txt");
-        std::fs::write(&attachment, "the notes").unwrap();
         let payload = serde_json::json!({
             "body": "Read this",
-            "attachments": [{"path": attachment.to_str().unwrap()}],
+            "meta": [{"id": "notes", "md": "the notes", "attach": true}],
             "idempotency_key": "client-send-1",
         });
         let concurrent_send = |barrier: std::sync::Arc<tokio::sync::Barrier>| {
@@ -1661,7 +1576,6 @@ mod tests {
         assert_eq!(broadcasts.try_recv().unwrap().event_id, recovered.event_id);
         assert!(broadcasts.try_recv().is_err());
 
-        std::fs::remove_file(attachment).unwrap();
         let send = |id: String, value: serde_json::Value| {
             super::post_group(
                 State(d.clone()),

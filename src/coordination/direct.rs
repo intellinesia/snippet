@@ -667,6 +667,7 @@ impl Store {
             None,
             extra,
         )
+        .map(|(event, _)| event)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -692,6 +693,7 @@ impl Store {
             about_task,
             serde_json::Map::new(),
         )
+        .map(|(event, _)| event)
     }
 
     /// A direct message carrying a kind, an urgency and optionally its task.
@@ -719,10 +721,52 @@ impl Store {
             about_task,
             extra,
         )
+        .map(|(event, _)| event)
+    }
+
+    pub(crate) fn message_for_key(
+        &self,
+        thread_id: &str,
+        actor_id: &str,
+        key: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS} FROM board_events
+                     WHERE thread_id = ?1 AND actor_id = ?2 AND idempotency_key = ?3"
+                ),
+                params![thread_id, actor_id, key],
+                event_from_row,
+            )
+            .optional()
+        })
+    }
+
+    /// A send this actor already made with `key`, in whichever direct thread it was routed to.
+    pub(crate) fn sent_direct_for_key(
+        &self,
+        sender: (&str, &str),
+        key: &str,
+    ) -> Result<Option<CoordinationEvent>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS_QUALIFIED} FROM board_participants p
+                     JOIN board_events e ON e.thread_id = p.thread_id
+                      AND e.actor_id = p.actor_id AND e.idempotency_key = ?3
+                     WHERE p.actor_kind = ?1 AND p.actor_id = ?2 AND e.actor_kind = ?1
+                       AND e.event_type = 'direct_message.sent' LIMIT 1"
+                ),
+                params![sender.0, sender.1, key],
+                event_from_row,
+            )
+            .optional()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_direct_with_payload(
+    pub(crate) fn send_direct_with_payload(
         &self,
         sender: (&str, &str),
         recipient: (&str, &str),
@@ -733,7 +777,7 @@ impl Store {
         origin_lane: Option<&str>,
         about_task: Option<&str>,
         mut extra: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<CoordinationEvent, StoreError> {
+    ) -> Result<(CoordinationEvent, bool), StoreError> {
         let thread_id = extra
             .remove("target_thread")
             .and_then(|v| v.as_str().map(str::to_string))
@@ -743,7 +787,8 @@ impl Store {
         let sender_ref = actor_ref(sender.0, sender.1);
         let recipient_ref = actor_ref(recipient.0, recipient.1);
 
-        self.with_connection(|conn| {
+        let (saved, created) = self.with_connection(|db| {
+            let conn = db.unchecked_transaction()?;
             conn.execute(
                 "INSERT OR IGNORE INTO board_threads (id, scope, subject_id, title, created_at)
                  VALUES (?1, 'direct', ?2, ?3, ?4)",
@@ -756,76 +801,62 @@ impl Store {
                     params![thread_id, id, kind],
                 )?;
             }
-            Ok(())
-        })?;
-
-        let event = CoordinationEvent {
-            event_id: uuid::Uuid::new_v4().to_string(),
-            thread_id: thread_id.clone(),
-            partition_key: format!("thread:{thread_id}"),
-            sequence: 0,
-            event_type: "direct_message.sent".into(),
-            actor_kind: sender.0.to_string(),
-            actor_id: sender.1.to_string(),
-            payload_version: 1,
-            payload: {
-                let mut payload = serde_json::json!({
-                    "body": body,
-                    "recipient": recipient_ref,
-                });
-                if let Some(session) = origin_session.filter(|s| !s.trim().is_empty()) {
-                    payload["origin_session"] = serde_json::json!(session);
-                }
-                if let Some(lane) = origin_lane.filter(|l| !l.trim().is_empty()) {
-                    payload["origin_lane"] = serde_json::json!(lane);
-                }
-                if let Some(task) = about_task.filter(|t| !t.trim().is_empty()) {
-                    payload["about_task"] = serde_json::json!(task);
-                }
-                for (key, value) in extra {
-                    payload[key] = value;
-                }
-                payload
-            },
-            causation_id: None,
-            correlation_id: None,
-            idempotency_key: idempotency_key.to_string(),
-            created_at: created_at.to_string(),
-        };
-        let saved = self.append_event(&event)?;
-
-        let is_system = saved
-            .payload
-            .get("system")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let preview = if is_system {
-            None
-        } else {
-            match (sender.0, recipient.0) {
-                ("human", "agent") => Some((recipient.1, "user")),
-                ("agent", "human") => Some((sender.1, "agent")),
-                _ => None,
+            let event = CoordinationEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                thread_id: thread_id.clone(),
+                partition_key: format!("thread:{thread_id}"),
+                sequence: 0,
+                event_type: "direct_message.sent".into(),
+                actor_kind: sender.0.to_string(),
+                actor_id: sender.1.to_string(),
+                payload_version: 1,
+                payload: {
+                    let mut payload = serde_json::json!({
+                        "body": body,
+                        "recipient": recipient_ref,
+                    });
+                    if let Some(session) = origin_session.filter(|s| !s.trim().is_empty()) {
+                        payload["origin_session"] = serde_json::json!(session);
+                    }
+                    if let Some(lane) = origin_lane.filter(|l| !l.trim().is_empty()) {
+                        payload["origin_lane"] = serde_json::json!(lane);
+                    }
+                    if let Some(task) = about_task.filter(|t| !t.trim().is_empty()) {
+                        payload["about_task"] = serde_json::json!(task);
+                    }
+                    for (key, value) in extra {
+                        payload[key] = value;
+                    }
+                    payload
+                },
+                causation_id: None,
+                correlation_id: None,
+                idempotency_key: idempotency_key.to_string(),
+                created_at: created_at.to_string(),
+            };
+            let saved = super::events::append_event_tx(&conn, &event)?;
+            if saved.event_id != event.event_id {
+                return Ok((saved, false));
             }
-        };
-        if let Some((agent, from)) = preview {
-            let _ = self.note_agent_last_message(agent, &envelope_text(body), created_at, from);
-        }
 
-        let reaction = saved.payload.get("reaction").and_then(|v| v.as_str());
-        let is_reaction = reaction.is_some()
-            || saved.payload.get("kind").and_then(|k| k.as_str()) == Some("reaction");
-        let owes_reply = (!is_reaction
-            && !is_system
-            && matches!(
-                saved.payload.get("kind").and_then(|k| k.as_str()),
-                Some("question" | "blocker")
-            ))
-        .then_some(created_at);
-        let recipient_read_at = (recipient.0 == "human" && is_reaction).then_some(created_at);
-        // The sender has by definition already seen this message; the recipient
-        // has not, so its `read_at` stays NULL until it reads the thread.
-        self.with_connection(|conn| {
+            let is_system = saved
+                .payload
+                .get("system")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reaction = saved.payload.get("reaction").and_then(|v| v.as_str());
+            let is_reaction = reaction.is_some()
+                || saved.payload.get("kind").and_then(|k| k.as_str()) == Some("reaction");
+            let owes_reply = (!is_reaction
+                && !is_system
+                && matches!(
+                    saved.payload.get("kind").and_then(|k| k.as_str()),
+                    Some("question" | "blocker")
+                ))
+            .then_some(created_at);
+            let recipient_read_at = (recipient.0 == "human" && is_reaction).then_some(created_at);
+            // The sender has by definition already seen this message; the recipient
+            // has not, so its `read_at` stays NULL until it reads the thread.
             conn.execute(
                 "INSERT OR IGNORE INTO message_deliveries
                  (event_id, recipient_kind, recipient_id, recipient, queued_at, read_at, awaiting_reply)
@@ -894,10 +925,25 @@ impl Store {
                     created_at
                 ],
             )?;
-            Ok(())
+            conn.commit()?;
+            Ok((saved, true))
         })?;
-
-        Ok(saved)
+        if created {
+            let is_system = saved.payload["system"].as_bool().unwrap_or(false);
+            let preview = if is_system {
+                None
+            } else {
+                match (sender.0, recipient.0) {
+                    ("human", "agent") => Some((recipient.1, "user")),
+                    ("agent", "human") => Some((sender.1, "agent")),
+                    _ => None,
+                }
+            };
+            if let Some((agent, from)) = preview {
+                let _ = self.note_agent_last_message(agent, &envelope_text(body), created_at, from);
+            }
+        }
+        Ok((saved, created))
     }
 
     /// Quietly withdraw one of the calling desk's own questions. The original
