@@ -3937,13 +3937,10 @@ pub(crate) fn guard_task_change(
         .get_task(id)
         .map_err(|e| ToolError::msg(format!("lookup task owner: {e}")))?
         .ok_or_else(|| ToolError::msg(format!("no task `{id}`")))?;
-    let owner = if task.created_by_kind == "human" {
-        store.blocked_task_owner(&task)
-            .map_err(|e| ToolError::msg(format!("lookup task desk: {e}")))?
-            .unwrap_or_default()
-    } else {
-        task.notification_target()
-    };
+    let owner = store
+        .task_desk(&task)
+        .map_err(|e| ToolError::msg(format!("lookup task desk: {e}")))?
+        .unwrap_or_default();
     if owner == lead::SESSION_ID {
         return Ok(());
     }

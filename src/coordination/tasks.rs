@@ -2184,6 +2184,16 @@ impl Store {
         }))
     }
 
+    /// The desk that answers for a task and gets its notices: its creator, or for
+    /// one the user filed, the desk seated on it. `None`: only the user can answer.
+    pub fn task_desk(&self, task: &Task) -> Result<Option<String>, StoreError> {
+        if task.created_by_kind == "human" {
+            self.blocked_task_owner(task)
+        } else {
+            Ok(Some(task.notification_target()))
+        }
+    }
+
     /// Other in-progress tasks that already own any of `candidate_paths`.
     ///
     /// Only `InProgress` counts as ownership: a blocked or finished task has

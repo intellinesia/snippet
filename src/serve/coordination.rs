@@ -1459,11 +1459,7 @@ fn redirect_from_lead(
 /// The task's owner, when Lead has no part in the task: the user did not bring
 /// Lead in. An empty owner means the task has no desk yet.
 fn lead_out_of(d: &super::Daemon, task: &Task, _event: &CoordinationEvent) -> Option<String> {
-    let owner = if task.created_by_kind == "human" {
-        d.store.blocked_task_owner(task).ok().flatten().unwrap_or_default()
-    } else {
-        task.notification_target()
-    };
+    let owner = d.store.task_desk(task).ok().flatten().unwrap_or_default();
     if owner == crate::lead::SESSION_ID {
         return None;
     }

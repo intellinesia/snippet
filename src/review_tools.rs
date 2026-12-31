@@ -588,17 +588,19 @@ impl Tool for SubmitReview {
         state
             .check_reviewed_revision(args.checklist_revision)
             .map_err(|e| ToolError::msg(e.to_string()))?;
+        let owner = store
+            .task_desk(&task)
+            .map_err(|e| ToolError::msg(format!("lookup task desk: {e}")))?;
         let desk_holds = ctx.lane_origin().is_none()
             && ctx
                 .durable_session_id()
                 .and_then(|s| s.strip_prefix("inbox-"))
-                .is_some_and(|desk| desk == task.notification_target());
+                .is_some_and(|desk| owner.as_deref() == Some(desk));
         let holds_lead_review = (is_mc || desk_holds) && mode == VerifyMode::Lead;
-        // A review escalated to "Lead" is the owner's; Lead holds only its own.
+        // An owner's verdict is Lead's only on Lead's own task.
         if holds_lead_review
             && !desk_holds
             && (approve || task.status == TaskStatus::InReview)
-            && task.notification_target() != crate::lead::SESSION_ID
         {
             crate::mission_tools::guard_task_change(
                 ctx,
@@ -621,11 +623,12 @@ impl Tool for SubmitReview {
                     &store,
                     &task,
                     &state,
-                    VerdictBy::Agent(if desk_holds {
-                        task.created_by_id.as_str()
-                    } else {
-                        crate::lead::SESSION_ID
-                    }),
+                    VerdictBy::Agent(
+                        owner
+                            .as_deref()
+                            .filter(|_| desk_holds)
+                            .unwrap_or(crate::lead::SESSION_ID),
+                    ),
                     &format!("approved by the review owner.{note}"),
                     now,
                 )?;
@@ -642,16 +645,15 @@ impl Tool for SubmitReview {
             .as_ref()
             .filter(|m| m.task_id == task.id && m.status != "active");
         let reviewer = if holds_lead_review {
-            if desk_holds {
-                task.created_by_id.clone()
-            } else {
-                crate::lead::SESSION_ID.to_string()
-            }
+            owner
+                .clone()
+                .filter(|_| desk_holds)
+                .unwrap_or_else(|| crate::lead::SESSION_ID.to_string())
         } else if let Some(member) = seated_here {
             if review_route(&store, &task, &state) != VerifyMode::Reviewer {
                 return Err(ToolError::msg(format!(
                     "this review has used its rounds and is with the task's owner, {}, now",
-                    task.notification_target()
+                    owner.as_deref().unwrap_or("the user")
                 )));
             }
             member.agent_id.clone()
@@ -1350,7 +1352,7 @@ How: re-ran everything"
             None,
         )
         .unwrap();
-        let args = json!({"task_id":"rv1","verdict":"approve"});
+        let args = json!({"task_id":"rv1","verdict":"approve","takeover_reason":"user: settle this review"});
         assert!(SubmitReview.execute(&lead, args.clone()).await.is_err());
         escalate(&store, "rv1", "Reviewer unavailable", "t");
         SubmitReview.execute(&lead, args).await.unwrap();
@@ -1362,6 +1364,8 @@ How: re-ran everything"
 
     #[tokio::test]
     async fn only_the_owning_desk_gives_an_owner_verdict_unless_lead_records_a_takeover() {
+        // Filed by the desk, or by the user with the desk seated on it, or with no desk.
+        for (filed_by, seated) in [("agent", false), ("human", true), ("human", false)] {
         for escalated in [false, true] {
             for verdict in ["approve", "changes"] {
                 for (caller, reason, allowed) in [
@@ -1371,17 +1375,36 @@ How: re-ran everything"
                     ("inbox-rook", None, true),
                     ("inbox-other", None, false),
                 ] {
-                    let case = format!("{escalated} {verdict} {caller} {reason:?}");
+                    let desk = filed_by == "agent" || seated;
+                    let allowed = allowed && (desk || caller == "lead");
+                    let case = format!("{filed_by} {seated} {escalated} {verdict} {caller} {reason:?}");
                     let dir = tempfile::tempdir().unwrap();
                     let (store, _) = seed(dir.path(), "s1");
                     store
                         .with_connection(|c| {
                             c.execute(
-                                "UPDATE tasks SET created_by_kind = 'agent', created_by_id = 'rook'",
-                                [],
+                                "UPDATE tasks SET created_by_id = 'rook', created_by_kind = ?1",
+                                [filed_by],
                             )
                         })
                         .unwrap();
+                    if seated {
+                        store
+                            .create_agent(&crate::coordination::types::Agent {
+                                id: "rook".into(),
+                                display_name: "rook".into(),
+                                handle: "rook".into(),
+                                kind: crate::coordination::types::AgentKind::Worker,
+                                status: crate::coordination::types::AgentStatus::Active,
+                                capabilities: vec![],
+                            })
+                            .unwrap();
+                        store
+                            .add_task_agent_full(
+                                "rv1", "rook", "implementer", None, "", "active", "t",
+                            )
+                            .unwrap();
+                    }
                     let task = store.get_task("rv1").unwrap().unwrap();
                     let ctx = ToolContext::new(dir.path())
                         .unwrap()
@@ -1404,7 +1427,8 @@ How: re-ran everything"
                     let given = SubmitReview.execute(&ctx, args).await;
                     assert_eq!(given.is_ok(), allowed, "{case}");
                     if caller == "lead" && !allowed {
-                        assert!(given.unwrap_err().to_string().contains("rook"), "{case}");
+                        let named = if desk { "rook" } else { "filed by the user" };
+                        assert!(given.unwrap_err().to_string().contains(named), "{case}");
                     }
                     let status = store.get_task("rv1").unwrap().unwrap().status;
                     let expected = match (allowed, verdict) {
@@ -1419,9 +1443,10 @@ How: re-ran everything"
                         .iter()
                         .filter(|e| e.kind == "task_takeover" && e.payload["action"] == "review")
                         .count();
-                    assert_eq!(told, usize::from(caller == "lead" && allowed), "{case}");
+                    assert_eq!(told, usize::from(desk && caller == "lead" && allowed), "{case}");
                 }
             }
+        }
         }
     }
 
@@ -1587,7 +1612,7 @@ How: re-ran everything"
             .with_agent_id(crate::lead::SESSION_ID)
             .with_store_path(dir.path().join("snippet.db"));
         SubmitReview
-            .execute(&mc, json!({"task_id": "rv1", "verdict": "approve"}))
+            .execute(&mc, json!({"task_id": "rv1", "verdict": "approve", "takeover_reason": "user: settle this review"}))
             .await
             .unwrap();
         let done = store.get_task("rv1").unwrap().unwrap();

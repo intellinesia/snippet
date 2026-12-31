@@ -1497,7 +1497,10 @@ pub(super) async fn deliver_lead_reports(daemon: &Shared) {
                     Ok(Some(desk)) => target = desk,
                     Ok(None) if marker.blocker.is_some() => (),
                     Ok(None) => {
-                        // The board itself is the human requester's delivery surface.
+                        // The board is the requester's surface, but a verdict only they can give needs asking.
+                        if matches!(marker.kind.as_str(), "in_review" | "review_escalated") {
+                            super::review::ask_user_for_verdict(daemon, &task, "asked");
+                        }
                         mark_delivered(&task.id, marker);
                         continue;
                     }
