@@ -856,6 +856,34 @@ pub(crate) struct AttachQuery {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct TurnDiffQuery {
+    session: String,
+    from: String,
+    to: String,
+    path: String,
+    /// A renamed file's old path.
+    old: Option<String>,
+}
+
+/// GET /session/turn-diff: one file's changes over a turn, between the snapshots
+/// its `turn_changes` event names. Gone once those snapshots are cleaned away.
+pub(crate) async fn turn_diff(Query(q): Query<TurnDiffQuery>) -> Response {
+    let dir = match resolve_session_dir(&q.session) {
+        Ok(dir) => dir,
+        Err(r) => return r,
+    };
+    let session = q.session.clone();
+    let diff = crate::checkpoint::spawn(Some(session), move || {
+        crate::checkpoint::file_diff(&dir, &q.from, &q.to, &q.path, q.old.as_deref())
+    })
+    .await;
+    match diff {
+        Ok(Ok(diff)) => Json(serde_json::json!({ "diff": diff })).into_response(),
+        _ => api_error(StatusCode::NOT_FOUND, "These changes are no longer kept"),
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct CheckpointStatsReq {
     session: String,
     ids: Vec<String>,
@@ -1290,7 +1318,9 @@ mod redaction_tests {
         }))
         .await;
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
     }
 
@@ -1331,7 +1361,10 @@ mod redaction_tests {
         assert_eq!(body["log"], format!("one\nkey={SECRET}\nthree"));
         assert_eq!(body["truncated"], false);
         let raw = read("base64").await.unwrap().value;
-        assert_eq!(decode(&raw), [b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat());
+        assert_eq!(
+            decode(&raw),
+            [b"\xff\x00", SECRET.as_bytes(), b"\xfe"].concat()
+        );
         assert!(raw["data"].get("redacted").is_none());
 
         let mut vault = crate::vault::Vault::load();

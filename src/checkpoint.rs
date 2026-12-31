@@ -110,6 +110,30 @@ fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// [git] without trimming the output, for `-z` and diff text.
+fn git_raw(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let workspace = &validate_workspace(workspace)?;
+    let output = process::run(
+        Command::new("git")
+            .args([
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.autoDetach=false",
+            ])
+            .arg("--git-dir")
+            .arg(checked_shadow(workspace)?)
+            .arg("--work-tree")
+            .arg(workspace)
+            .args(args)
+            .current_dir(workspace),
+    )?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 fn is_valid_oid(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -403,6 +427,101 @@ pub fn numstat(workspace: &Path, from: &str, to: &str) -> Option<Vec<(String, u6
     )
     .ok()?;
     Some(parse_numstat(&out))
+}
+
+/// One file a turn changed, with renames found: `status` is git's letter (A added,
+/// D deleted, R renamed, M changed…) and `from` the old path of a rename.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnFile {
+    pub path: String,
+    pub add: u64,
+    pub del: u64,
+    pub status: char,
+    pub from: Option<String>,
+}
+
+/// Every file changed between two snapshots, renames paired up.
+pub fn turn_files(workspace: &Path, from: &str, to: &str) -> Option<Vec<TurnFile>> {
+    if !is_valid_oid(from) || !is_valid_oid(to) {
+        return None;
+    }
+    let base = ["-c", "core.quotepath=off", "diff", "-M", "-z"];
+    let numstat = git_raw(workspace, &[&base[..], &["--numstat", from, to]].concat()).ok()?;
+    let status = git_raw(
+        workspace,
+        &[&base[..], &["--name-status", from, to]].concat(),
+    )
+    .ok()?;
+    Some(parse_turn_files(&numstat, &status))
+}
+
+/// `git diff -M -z --numstat` and `--name-status` together. A rename's numstat is
+/// `add\tdel\t` then the old and new paths as their own fields.
+pub fn parse_turn_files(numstat: &str, status: &str) -> Vec<TurnFile> {
+    let mut letters = std::collections::HashMap::new();
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(code) = fields.next() {
+        let letter = code.chars().next().unwrap_or('M');
+        let path = if matches!(letter, 'R' | 'C') {
+            fields.next();
+            fields.next()
+        } else {
+            fields.next()
+        };
+        if let Some(path) = path {
+            letters.insert(path.to_string(), letter);
+        }
+    }
+    let mut out = Vec::new();
+    let mut fields = numstat.split('\0');
+    while let Some(head) = fields.next() {
+        let mut parts = head.splitn(3, '\t');
+        let (Some(add), Some(del), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (path, from) = if rest.is_empty() {
+            let old = fields.next().unwrap_or_default().to_string();
+            let new = fields.next().unwrap_or_default().to_string();
+            (new, Some(old))
+        } else {
+            (rest.to_string(), None)
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let status = letters
+            .get(&path)
+            .copied()
+            .unwrap_or(if from.is_some() { 'R' } else { 'M' });
+        out.push(TurnFile {
+            add: add.parse().unwrap_or(0),
+            del: del.parse().unwrap_or(0),
+            status,
+            from,
+            path,
+        });
+    }
+    out
+}
+
+/// One file's changes between two snapshots, as a unified diff. Fails once the
+/// snapshots have been cleaned away.
+pub fn file_diff(
+    workspace: &Path,
+    from: &str,
+    to: &str,
+    path: &str,
+    old: Option<&str>,
+) -> Result<String, String> {
+    if !is_valid_oid(from) || !is_valid_oid(to) {
+        return Err("not a snapshot".to_string());
+    }
+    let mut args = vec!["-c", "core.quotepath=off", "diff", "-M", from, to, "--"];
+    if let Some(old) = old.filter(|o| !o.is_empty()) {
+        args.push(old);
+    }
+    args.push(path);
+    git_raw(workspace, &args)
 }
 
 /// Parse `git diff --numstat` lines; binary files (`-`) count as a changed file with 0/0.
@@ -726,5 +845,60 @@ mod sweep_tests {
         assert_eq!(sweep_shadows(root.path(), now, true), 0);
         assert_eq!(sweep_shadows(root.path(), now + 2 * HOUR, true), 1);
         assert!(!shadow.exists());
+    }
+}
+
+#[cfg(test)]
+mod turn_files_tests {
+    use super::*;
+
+    #[test]
+    fn renames_pair_up_and_letters_say_added_and_deleted() {
+        let numstat = "3\t1\tsrc/a.rs\x005\t0\tnew.rs\x000\t4\tgone.rs\x001\t1\t\x00old/name.rs\x00new/name.rs\x00-\t-\tlogo.png\x00";
+        let status = "M\x00src/a.rs\x00A\x00new.rs\x00D\x00gone.rs\x00R097\x00old/name.rs\x00new/name.rs\x00A\x00logo.png\x00";
+        let files = parse_turn_files(numstat, status);
+        assert_eq!(files.len(), 5);
+        assert_eq!((files[0].path.as_str(), files[0].status), ("src/a.rs", 'M'));
+        assert_eq!(files[1].status, 'A');
+        assert_eq!(files[2].status, 'D');
+        assert_eq!(files[3].path, "new/name.rs");
+        assert_eq!(files[3].from.as_deref(), Some("old/name.rs"));
+        assert_eq!(files[3].status, 'R');
+        assert_eq!(
+            (files[4].add, files[4].del),
+            (0, 0),
+            "a binary file counts with no lines"
+        );
+    }
+
+    #[test]
+    fn a_turns_files_and_one_files_diff_come_from_the_snapshots() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join("old.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        let start = tree_snapshot(dir.path()).unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "one\ntwo\n").unwrap();
+        std::fs::rename(dir.path().join("old.txt"), dir.path().join("moved.txt")).unwrap();
+        std::fs::write(dir.path().join("added.txt"), "x\n").unwrap();
+        let end = tree_snapshot(dir.path()).unwrap();
+        let mut files = turn_files(dir.path(), &start, &end).unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let summary: Vec<(String, char)> =
+            files.iter().map(|f| (f.path.clone(), f.status)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("added.txt".into(), 'A'),
+                ("keep.txt".into(), 'M'),
+                ("moved.txt".into(), 'R')
+            ]
+        );
+        let diff = file_diff(dir.path(), &start, &end, "keep.txt", None).unwrap();
+        assert!(diff.contains("+two"));
+        assert!(file_diff(dir.path(), "--output=/tmp/x", &end, "keep.txt", None).is_err());
+        let _ = std::fs::remove_dir_all(shadow_dir(dir.path()));
     }
 }

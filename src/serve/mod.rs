@@ -1612,6 +1612,7 @@ fn daemon_router(daemon: &Shared) -> Router {
         .route("/git/stash", post(git_stash))
         .route("/git/discard", post(git_discard))
         .route("/session/checkpoint-stats", post(checkpoint_stats))
+        .route("/session/turn-diff", get(session_routes::turn_diff))
         .route("/session/lane", get(session_routes::lane_detail))
         .route("/session/lane/cancel", post(session_routes::cancel_lane))
         .route("/session/lane/retry", post(session_routes::retry_lane))
