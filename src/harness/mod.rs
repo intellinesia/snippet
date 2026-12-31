@@ -128,6 +128,12 @@ pub struct FileChange {
     pub path: String,
     pub add: u64,
     pub del: u64,
+    /// added, deleted or renamed; absent for a changed file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// A renamed file's old path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +145,15 @@ pub enum HarnessEvent {
         total_files: usize,
         add: u64,
         del: u64,
+        /// The rest of the files, past the first few in `files`, so the app can
+        /// list them all. Older apps read `files` only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<FileChange>,
+        /// The snapshots the turn is counted between, for one file's diff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
     UserInput {
         text: String,
