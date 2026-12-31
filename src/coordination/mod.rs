@@ -9,20 +9,22 @@
 mod agents;
 mod asks;
 pub mod attention;
+pub(crate) mod blockers;
 pub mod board;
 pub mod checklist;
-mod consumed;
 pub(crate) mod checklist_notice;
+mod consumed;
 pub mod direct;
 mod events;
 pub mod groups;
 pub mod handoffs;
 pub mod last_message;
+pub(crate) mod lead_digest;
 pub mod typed;
 pub use last_message::LastMessage;
 pub mod desk_fallbacks;
-pub mod due;
 pub mod desk_inbox;
+pub mod due;
 pub mod followups;
 pub mod loose_ends;
 pub mod turns;
@@ -43,6 +45,7 @@ pub mod unsend;
 
 pub use crate::store::{Store, StoreError};
 pub use agents::AgentRemoval;
+pub use blockers::{BLOCKER, BLOCKER_ESCALATED};
 pub use board::{
     ALL_AGENTS, BoardEntry, BoardEntryKind, BoardGroup, BoardGrouping, BoardQuery, NewBoardEntry,
 };

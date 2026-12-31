@@ -366,6 +366,17 @@ impl Store {
         messages: &[HarnessMessage],
         now: &str,
     ) -> Result<Vec<i64>, StoreError> {
+        self.append_messages_showing(session_id, messages, &[], now)
+    }
+
+    /// Append messages and receipt the held updates they show Lead, or neither.
+    pub(crate) fn append_messages_showing(
+        &self,
+        session_id: &str,
+        messages: &[HarnessMessage],
+        shown: &[String],
+        now: &str,
+    ) -> Result<Vec<i64>, StoreError> {
         let _signal = SessionChangeSignal;
         if messages.is_empty() {
             return Ok(Vec::new());
@@ -373,6 +384,7 @@ impl Store {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             let written = append_conversation_messages(&tx, session_id, messages, now)?;
+            crate::coordination::lead_digest::receipt_shown(&tx, session_id, shown, now)?;
             tx.commit()?;
             Ok(written)
         })
@@ -1449,10 +1461,21 @@ impl Store {
         messages: &[HarnessMessage],
         now: &str,
     ) -> Result<(), StoreError> {
+        self.replace_messages_showing(session_id, messages, &[], now)
+    }
+
+    pub(crate) fn replace_messages_showing(
+        &self,
+        session_id: &str,
+        messages: &[HarnessMessage],
+        shown: &[String],
+        now: &str,
+    ) -> Result<(), StoreError> {
         let _signal = SessionChangeSignal;
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             replace_conversation_messages(&tx, session_id, messages, now)?;
+            crate::coordination::lead_digest::receipt_shown(&tx, session_id, shown, now)?;
             tx.commit()?;
             Ok(())
         })
@@ -1997,6 +2020,7 @@ impl Store {
                 }
                 _ => {}
             }
+            crate::coordination::lead_digest::receipt_shown(&tx, id, &state.unsaved_updates, now)?;
             for receipt in receipts {
                 crate::admission::settle(&tx, receipt)?;
             }
@@ -2022,6 +2046,7 @@ fn insert_event(
     if let HarnessEvent::UserInput { text } | HarnessEvent::Steer { text } = event {
         crate::coordination::followups::receipt_tx(conn, session_id, text, now)?;
         crate::coordination::checklist_notice::receipt_tx(conn, session_id, text, now)?;
+        crate::coordination::blockers::receipt_tx(conn, session_id, text, now)?;
     }
     Ok(())
 }

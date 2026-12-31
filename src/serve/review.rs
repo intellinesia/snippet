@@ -196,7 +196,24 @@ async fn review_due(
     let age_minutes = chrono::DateTime::parse_from_rfc3339(&state.review_started_at)
         .map(|at| (now - at.with_timezone(&chrono::Utc)).num_minutes())
         .unwrap_or(0);
-    let owner = task.notification_target();
+    let owner = match d.store.task_desk(task) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => {
+            // Its notice already asked the user. Remind them once, at the end of the clock.
+            if action == ReviewDue::Escalate {
+                ask_user_for_verdict(d, task, "reminder");
+            }
+            let _ = d.store.modify_task_state(&task.id, &stamp, |s| match action {
+                ReviewDue::Nudge => s.review_nudges = state.review_nudges + 1,
+                ReviewDue::Escalate => s.review_escalated = true,
+            });
+            return;
+        }
+        Err(error) => {
+            eprintln!("[review] desk of {} unread: {error}", task.id);
+            return;
+        }
+    };
     let desk_owned = owner != crate::lead::SESSION_ID;
     if mode == VerifyMode::User {
         // Same bounded clock. The timeout changes only reminder state, never the verifier.
@@ -291,22 +308,37 @@ async fn review_due(
             let _ = d
                 .store
                 .modify_task_state(&task.id, &stamp, |s| s.review_escalated = true);
-            let body = format!(
-                "“{}” is still waiting for review. [Open task](task:{}) to approve it or request changes.",
-                task.title, task.id
-            );
-            crate::coordination::reach::reach(
-                &d.store,
-                crate::lead::SESSION_ID,
-                crate::coordination::reach::Kind::Question,
-                &task.title,
-                &body,
-                false,
-                None,
-                Some(&task.id),
-            );
+            ask_user_for_verdict(d, task, "reminder");
         }
     }
+}
+
+/// Put a verdict to the user. `step` and the review round key the message, so a
+/// replay asks nothing twice.
+pub(super) fn ask_user_for_verdict(d: &Daemon, task: &Task, step: &str) {
+    let round = d
+        .store
+        .task_state(&task.id)
+        .ok()
+        .flatten()
+        .map(|s| s.review_rounds)
+        .unwrap_or_default();
+    let body = format!(
+        "“{}” is waiting for your review. [Open task](task:{}) to approve it or request changes.",
+        task.title, task.id
+    );
+    crate::coordination::reach::reach_with_key(
+        &d.store,
+        crate::lead::SESSION_ID,
+        crate::coordination::reach::Kind::Question,
+        &task.title,
+        &body,
+        false,
+        None,
+        Some(&task.id),
+        Some(&format!("review-verdict:{}:{round}:{step}", task.id)),
+        serde_json::Map::new(),
+    );
 }
 
 /// A desk-owned task's review clock reaches its desk, never the user directly.
@@ -625,6 +657,100 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn an_owner_verdict_on_a_user_filed_task_goes_to_its_desk_or_else_the_user() {
+        use crate::coordination::LOCAL_HUMAN_ID;
+        for (kind, seated, escalated) in [
+            ("human", true, false),
+            ("human", true, true),
+            ("human", false, false),
+            ("human", false, true),
+            ("agent", false, false),
+        ] {
+            let case = format!("{kind}, seated {seated}, escalated {escalated}");
+            let d = std::sync::Arc::new(super::super::tests::test_daemon());
+            let mut lead =
+                super::super::direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+            let now = chrono::Utc::now();
+            let start = (now - chrono::Duration::hours(1)).to_rfc3339();
+            let mut task = Task::filed_by_human(
+                "uf1".into(),
+                "Check it".into(),
+                "d".into(),
+                "work-1".into(),
+                0,
+                start.clone(),
+            );
+            if kind == "agent" {
+                task.created_by_kind = "agent".into();
+                task.created_by_id = "rook".into();
+            }
+            task.status = TaskStatus::InReview;
+            d.store.create_task(&task).unwrap();
+            d.store
+                .create_agent(&crate::coordination::types::Agent {
+                    id: "rook".into(),
+                    display_name: "rook".into(),
+                    handle: "rook".into(),
+                    kind: crate::coordination::types::AgentKind::Worker,
+                    status: crate::coordination::types::AgentStatus::Active,
+                    capabilities: vec![],
+                })
+                .unwrap();
+            if seated {
+                d.store
+                    .add_task_agent_full("uf1", "rook", "implementer", None, "", "active", &start)
+                    .unwrap();
+            }
+            let mode = if escalated { VerifyMode::Reviewer } else { VerifyMode::Lead };
+            d.store
+                .modify_task_state("uf1", &start, |s| {
+                    s.verify_mode = Some(mode);
+                    s.review_started_at = start.clone();
+                })
+                .unwrap();
+            if escalated {
+                crate::review_tools::escalate(&d.store, "uf1", "no verdict in time", &start);
+            } else {
+                d.store
+                    .update_task_in("uf1", &start, |t| t.notify_once("in_review", "Ready"))
+                    .unwrap();
+            }
+            let asked = || {
+                let thread = crate::coordination::direct_thread_id(
+                    ("agent", crate::lead::SESSION_ID),
+                    ("human", LOCAL_HUMAN_ID),
+                );
+                d.store.events_for_thread(&thread, 0, 20).unwrap().len()
+            };
+            let desk = seated || kind == "agent";
+            super::super::lead::deliver_lead_reports(&d).await;
+            super::super::lead::deliver_lead_reports(&d).await;
+            let rows = d.store.list_open_desk_events("rook", 9).unwrap().len();
+            assert_eq!((rows, asked()), (usize::from(desk), usize::from(!desk)), "{case}");
+
+            let task = d.store.get_task("uf1").unwrap().unwrap();
+            let state = d.store.task_state("uf1").unwrap().unwrap();
+            review_due(&d, &task, &state, VerifyMode::Lead, now).await;
+            let nudged = crate::coordination::direct_thread_id(
+                ("session", "work-1"),
+                ("agent", "rook"),
+            );
+            let nudges = d.store.events_for_thread(&nudged, 0, 9).unwrap().len();
+            assert_eq!(nudges, usize::from(desk && !escalated), "{case}");
+            assert_eq!(asked(), usize::from(!desk), "{case}");
+            if !desk && !escalated {
+                let late = now + chrono::Duration::hours(24);
+                for _ in 0..4 {
+                    let state = d.store.task_state("uf1").unwrap().unwrap();
+                    review_due(&d, &task, &state, VerifyMode::Lead, late).await;
+                }
+                assert_eq!(asked(), 2, "one reminder at the end: {case}");
+            }
+            assert!(lead.try_recv().is_err(), "Lead is not brought in: {case}");
+        }
     }
 
     #[test]

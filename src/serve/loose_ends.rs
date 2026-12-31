@@ -357,6 +357,7 @@ mod tests {
             message: "Waiting for the test phone".into(),
             delivered: true,
             origin_reported: false,
+            blocker: None,
         });
         store.create_task(&task).unwrap();
         let item = store

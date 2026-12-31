@@ -43,7 +43,7 @@ pub async fn coordination_wake_loop(d: Shared) {
     }
 }
 
-async fn drain_room_wakes(d: &Shared) {
+pub(super) async fn drain_room_wakes(d: &Shared) {
     let now = chrono::Utc::now();
     let pending = match d.store.list_pending_room_wakes(50, &now.to_rfc3339()) {
         Ok(pending) => pending,
@@ -59,6 +59,14 @@ async fn drain_room_wakes(d: &Shared) {
         let stale = chrono::DateTime::parse_from_rfc3339(&event.created_at).is_ok_and(|t| {
             (now - t.with_timezone(&chrono::Utc)).num_seconds() > ROOM_WAKE_MAX_AGE_SECS
         });
+        // Left pending on a store error, so the blocker is tried again.
+        if let Err(error) = tell_owner_of_blocker(d, &event).await {
+            eprintln!(
+                "[coordination] blocker {} not routed: {error}",
+                event.event_id
+            );
+            continue;
+        }
         if !stale {
             wake_coordination_thread_participants(d, &event).await;
         }
@@ -1207,11 +1215,129 @@ fn agent_chain_exhausted(
     tail.len() >= MAX_AGENT_CHAIN && actors.len() >= 2
 }
 
+fn is_blocker_post(event: &CoordinationEvent) -> bool {
+    CHATTER_EVENTS.contains(&event.event_type.as_str())
+        && event.payload.get("kind").and_then(|v| v.as_str()) == Some("blocker")
+}
+
+/// Why an agent's desk takes nothing now, if it doesn't. A draining desk still
+/// finishes the work it has.
+pub(super) fn owner_away(
+    store: &crate::store::Store,
+    owner: &str,
+) -> Result<Option<&'static str>, crate::store::StoreError> {
+    use crate::coordination::types::AgentStatus;
+    Ok(match store.get_agent(owner)?.map(|agent| agent.status) {
+        Some(AgentStatus::Active | AgentStatus::Draining) => None,
+        Some(AgentStatus::Paused) => Some("is paused"),
+        Some(AgentStatus::Disabled) => Some("is disabled"),
+        None => Some("no longer exists"),
+    })
+}
+
+/// Why Lead should relay this blocker now, or `None` while its owner still has
+/// it. Time before `up_since` doesn't count: nobody could be shown anything.
+async fn relay_reason(
+    d: &super::Daemon,
+    open: &crate::coordination::blockers::OpenBlocker,
+    up_since: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<&'static str>, crate::store::StoreError> {
+    let waited = |ts: &str| {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .map(|t| (now - t.with_timezone(&chrono::Utc).max(up_since)).num_minutes())
+            .unwrap_or(0)
+    };
+    if let Some(shown) = open.presented_at.as_deref() {
+        return Ok((waited(shown) >= super::stall::OWED_AFTER_MINUTES)
+            .then_some("was shown this and has not acted on it"));
+    }
+    if let Some(away) = owner_away(&d.store, &open.owner)? {
+        return Ok(Some(away));
+    }
+    // A reset sooner than the wait an owner gets anyway is not worth a relay.
+    if let Some(until) = super::routing_routes::desk_limited_until(d, &open.owner).await
+        && until - now.timestamp() > super::stall::OWED_AFTER_MINUTES * 60
+    {
+        return Ok(Some("is out of usage for now"));
+    }
+    Ok(None)
+}
+
+/// Relay to Lead, once each, the blockers whose owner cannot act or was shown
+/// them and did not. Returns the blockers relayed.
+pub(super) async fn relay_stuck_blockers(
+    d: &super::Daemon,
+    up_since: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let at = now.to_rfc3339();
+    let open = d.store.open_blockers(&at).unwrap_or_else(|error| {
+        eprintln!("[coordination] open blockers unreadable: {error}");
+        Vec::new()
+    });
+    let mut relayed = Vec::new();
+    for blocker in open {
+        let sent = match relay_reason(d, &blocker, up_since, now).await {
+            Ok(Some(why)) => d.store.relay_blocker(&blocker, why, &at),
+            Ok(None) => continue,
+            Err(error) => Err(error),
+        };
+        match sent {
+            Ok(true) => relayed.push(blocker.blocker),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "[coordination] blocker {} not relayed: {error}",
+                blocker.blocker
+            ),
+        }
+    }
+    relayed
+}
+
+/// Queue a task-room blocker for the task's owner. Worker and owning desk are
+/// usually one agent, so participant routing cannot be relied on to reach it.
+pub(super) async fn tell_owner_of_blocker(
+    d: &Shared,
+    event: &CoordinationEvent,
+) -> Result<(), crate::store::StoreError> {
+    if !is_blocker_post(event) {
+        return Ok(());
+    }
+    let Some(task) = d.store.get_task_by_thread(&event.thread_id)? else {
+        return Ok(());
+    };
+    let owner = task.notification_target();
+    let desk = direct::recipient_session_id(&owner);
+    let origin = event.payload.get("origin_session").and_then(|v| v.as_str());
+    if origin == Some(desk.as_str())
+        || (owner == crate::lead::SESSION_ID && event.actor_id == owner)
+    {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let queued = d.store.queue_blocker(&task.id, event, &now)?;
+    if queued
+        && crate::coordination::typed::urgency_of(&event.payload)
+            == crate::coordination::typed::Urgency::Urgent
+        && direct::session_busy(d, &desk)
+    {
+        d.deliver_or_log(&desk, LoopInput::Interrupt).await;
+    }
+    Ok(())
+}
+
 /// The sessions a board event wakes. Pure, so the routing rules are testable.
 /// `idle_agents` are the paused, draining and disabled ones, which are not woken.
 ///
 /// Never the session the event came from: a worker posting to its own task
 /// room used to be handed its own message back as a new turn.
+///
+/// `blocker_owner` is set when the event is a blocker on that agent's task.
+/// `tell_owner_of_blocker` reaches the owner, so the room does not wake it again.
+///
+/// `lead_out` names the owner of a task Lead has no part in. A post there never
+/// wakes Lead; one that names Lead, or asks the room, goes to that owner.
 pub(super) fn wake_targets(
     event: &CoordinationEvent,
     history: &[CoordinationEvent],
@@ -1220,6 +1346,8 @@ pub(super) fn wake_targets(
     task_session: Option<&str>,
     idle_agents: &[String],
     human_at: Option<&str>,
+    blocker_owner: Option<&str>,
+    lead_out: Option<&str>,
 ) -> Vec<WakeTarget> {
     let mc = crate::lead::SESSION_ID;
     let seats = roster.iter().any(|m| {
@@ -1231,13 +1359,14 @@ pub(super) fn wake_targets(
         return Vec::new();
     }
     let mut targets: Vec<WakeTarget> = Vec::new();
-    if participants.is_empty() {
+    if participants.is_empty() && blocker_owner.is_none() {
         if should_wake_lead(&event.actor_id) {
             targets.push(WakeTarget {
                 session: mc.to_string(),
                 inbox_agent: None,
             });
         }
+        redirect_from_lead(&mut targets, event, lead_out);
         return targets;
     }
     let lease_to = (event.event_type == "task.lease_transferred")
@@ -1257,7 +1386,6 @@ pub(super) fn wake_targets(
         .find(|m| m.status == "active")
         .map(|m| m.agent_id.as_str());
     let chatter = CHATTER_EVENTS.contains(&event.event_type.as_str());
-    let blocker = event.payload.get("kind").and_then(|v| v.as_str()) == Some("blocker");
     // An agent's desk posting about its own task must still reach its work session.
     let from_own_desk = event.payload.get("origin_session").and_then(|v| v.as_str())
         == Some(crate::session::inbox_session_id(&event.actor_id).as_str());
@@ -1274,16 +1402,16 @@ pub(super) fn wake_targets(
             let wanted = if !chatter {
                 is_mc
             } else if addressed.is_empty() {
-                holder == Some(actor_id.as_str()) || (is_mc && blocker)
+                holder == Some(actor_id.as_str())
             } else {
-                addressed.contains(&actor_id.as_str()) || (is_mc && blocker)
+                addressed.contains(&actor_id.as_str())
             };
             if !wanted {
                 continue;
             }
         }
         if actor_id == mc || actor_kind == "system" {
-            if !NOTIFIED_EVENTS.contains(&event.event_type.as_str()) {
+            if blocker_owner.is_none() && !NOTIFIED_EVENTS.contains(&event.event_type.as_str()) {
                 targets.push(WakeTarget {
                     session: mc.to_string(),
                     inbox_agent: None,
@@ -1321,21 +1449,73 @@ pub(super) fn wake_targets(
             },
         });
     }
-    if seated && chatter && blocker && event.actor_id != mc {
+    if blocker_owner.is_some_and(|owner| owner != mc)
+        && addressed.contains(&mc)
+        && event.actor_id != mc
+    {
         targets.push(WakeTarget {
             session: mc.to_string(),
             inbox_agent: None,
         });
     }
+    if blocker_owner.is_some() && lead_out.is_some() {
+        targets.retain(|t| t.session != mc);
+    } else {
+        redirect_from_lead(&mut targets, event, lead_out);
+    }
     let origin = event.payload.get("origin_session").and_then(|v| v.as_str());
     let from_session = (event.actor_kind == "session").then_some(event.actor_id.as_str());
+    let told = blocker_owner.map(direct::recipient_session_id);
     let mut seen = std::collections::HashSet::new();
     targets.retain(|t| {
         Some(t.session.as_str()) != origin
+            && Some(t.session.as_str()) != told.as_deref()
             && Some(t.session.as_str()) != from_session
             && seen.insert(t.session.clone())
     });
     targets
+}
+
+/// Take Lead out of a post's targets on a task it has no part in, passing on to
+/// the owner what was meant for Lead to answer.
+fn redirect_from_lead(
+    targets: &mut Vec<WakeTarget>,
+    event: &CoordinationEvent,
+    lead_out: Option<&str>,
+) {
+    let mc = crate::lead::SESSION_ID;
+    let Some(owner) = lead_out
+    else {
+        return;
+    };
+    let before = targets.len();
+    targets.retain(|t| t.session != mc);
+    if owner.is_empty() || !CHATTER_EVENTS.contains(&event.event_type.as_str()) { return; }
+    let named = event.payload["to"]
+        .as_array()
+        .is_some_and(|to| to.iter().any(|v| v.as_str() == Some(mc)));
+    let asked = before > targets.len() && event.payload["kind"].as_str() == Some("question");
+    let desk = crate::session::inbox_session_id(owner);
+    if (named || asked) && event.payload["origin_session"].as_str() != Some(desk.as_str()) {
+        targets.push(WakeTarget {
+            session: desk,
+            inbox_agent: Some(owner.to_string()),
+        });
+    }
+}
+
+/// The task's owner, when Lead has no part in the task: the user did not bring
+/// Lead in. An empty owner means the task has no desk yet.
+fn lead_out_of(d: &super::Daemon, task: &Task, _event: &CoordinationEvent) -> Option<String> {
+    let owner = d.store.task_desk(task).ok().flatten().unwrap_or_default();
+    if owner == crate::lead::SESSION_ID {
+        return None;
+    }
+    let invited = d.store.lead_invited(task).unwrap_or_else(|error| {
+        eprintln!("[coordination] Lead's part in {} unread: {error}", task.id);
+        false
+    });
+    (!invited).then_some(owner)
 }
 
 /// The identity an agent brings into a session it does not own.
@@ -1539,6 +1719,11 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         .map(|agent| agent.id)
         .collect();
     let human_at = d.store.last_human_event_at(&saved.thread_id).ok().flatten();
+    let blocker_owner = task
+        .as_ref()
+        .filter(|_| is_blocker_post(saved))
+        .map(|t| t.notification_target());
+    let lead_out = task.as_ref().and_then(|t| lead_out_of(d, t, saved));
     let mut targets = wake_targets(
         saved,
         &history,
@@ -1547,6 +1732,8 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
         task.as_ref().map(|t| t.session_id.as_str()),
         &idle_agents,
         human_at.as_deref(),
+        blocker_owner.as_deref(),
+        lead_out.as_deref(),
     );
     if let Some(worker) = scope_worker.as_deref() {
         targets.retain(|target| target.session != worker);
@@ -1571,7 +1758,27 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
     let incoming = (saved.event_type == "task.lease_transferred")
         .then(|| saved.payload.get("to_agent_id").and_then(|v| v.as_str()))
         .flatten();
+    // Marked before the send so the fallback sweep cannot repeat it meanwhile.
+    let told_blocker = task
+        .as_ref()
+        .filter(|_| {
+            blocker_owner.is_some()
+                && targets.iter().any(|t| t.session == crate::lead::SESSION_ID)
+        })
+        .map(|t| (t.id.clone(), saved.event_id.clone()));
+    let mark_told = |store: &crate::store::Store, (task, event): &(String, String), told| {
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(error) = store.set_blocker_lead_told(task, event, told, &now) {
+            eprintln!("[coordination] blocker {event} delivery to Lead not recorded: {error}");
+        }
+    };
+    if let Some(blocker) = &told_blocker {
+        mark_told(&d.store, blocker, true);
+    }
     for target in targets {
+        let told_blocker = told_blocker
+            .clone()
+            .filter(|_| target.session == crate::lead::SESSION_ID);
         let daemon = d.clone();
         let payload = saved.payload.clone();
         let urgent = crate::coordination::typed::urgency_of(&payload)
@@ -1609,6 +1816,9 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
                     "[coordination] room wake undeliverable to `{}`: {error}",
                     target.session
                 );
+                if let Some(blocker) = &told_blocker {
+                    mark_told(&daemon.store, blocker, false);
+                }
             }
         });
     }

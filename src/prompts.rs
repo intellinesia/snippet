@@ -353,6 +353,7 @@ mod seat_layer_tests {
     const DESK_LAYER_MAX_BYTES: usize = 7_250;
     const WORK_SESSION_LAYER_MAX_BYTES: usize = 4_400;
     const LANE_LAYER_MAX_BYTES: usize = 1_900;
+    const LEAD_LAYER_MAX_BYTES: usize = 7_000;
 
     #[test]
     fn live_identity_preview_points_to_its_actual_agent_home() {
@@ -454,6 +455,7 @@ mod seat_layer_tests {
                 WORK_SESSION_LAYER_MAX_BYTES,
             ),
             ("LANE_LAYER", LANE_LAYER, LANE_LAYER_MAX_BYTES),
+            ("LEAD_LAYER", LEAD_LAYER, LEAD_LAYER_MAX_BYTES),
         ] {
             assert!(
                 body.len() < limit,

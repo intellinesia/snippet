@@ -526,6 +526,9 @@ pub struct HarnessState {
     /// Queued texts taken away unsent, whose items the next save releases.
     #[serde(skip)]
     pub(crate) unsent: Vec<String>,
+    /// Held updates shown by messages not yet saved; receipted when they are.
+    #[serde(skip)]
+    pub unsaved_updates: Vec<String>,
 }
 
 impl HarnessState {

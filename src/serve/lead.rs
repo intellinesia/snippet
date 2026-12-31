@@ -487,7 +487,7 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
             .child("collaborators", roster_line)
             .child_with("inputs", &[("note", "tasks this one waited on, with their reports")], inputs_line)
             .child("scope", scope)
-            .child("note", format!("This task is yours, in this session. message.send to lead reaches Lead. {report_tool} (task_id {}) reports it done, blocked or failed, with what was done, files changed, how it was verified and what is left open.", task.id))
+            .child("note", format!("This task is yours, in this session. Its owner is {owner}: take questions and blockers there with message.send. {report_tool} (task_id {}) reports it done, blocked or failed, with what was done, files changed, how it was verified and what is left open.", task.id, owner = if task.created_by_kind == "human" { "human".to_string() } else { task.notification_target() }))
             .render();
     let rendered = if ledger.trim().is_empty() {
         rendered
@@ -741,6 +741,7 @@ fn await_claim(d: &Daemon, task_id: &str, now: &str) -> Result<Option<Task>, Str
                         message: now.to_string(),
                         delivered: true,
                         origin_reported: false,
+                        blocker: None,
                     });
             })
             .map(Some)
@@ -775,6 +776,7 @@ fn await_claim(d: &Daemon, task_id: &str, now: &str) -> Result<Option<Task>, Str
                     message: now.to_string(),
                     delivered: true,
                     origin_reported: false,
+                    blocker: None,
                 })
         })
         .map(Some)
@@ -934,6 +936,7 @@ fn release_failed_claim(d: &Daemon, task: &Task, attempt: i64, error: &str) -> R
                     message: format!("dispatch failed {} times: {error}", t.dispatch_failures),
                     delivered: false,
                     origin_reported: false,
+                    blocker: None,
                 });
             } else {
                 t.status = TaskStatus::Todo;
@@ -1339,7 +1342,27 @@ fn task_artifacts_block(session_id: &str, created_at: &str) -> String {
     }
 }
 
-fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+/// The room post a blocker notice is about, while it is still there to open.
+fn blocker_post(
+    store: &crate::store::Store,
+    marker: &crate::coordination::NotificationMarker,
+) -> Option<crate::coordination::types::CoordinationEvent> {
+    let blocker = marker.blocker.as_ref()?;
+    store
+        .event_by_id(blocker.post.as_ref().unwrap_or(&blocker.blocker))
+        .ok()
+        .flatten()
+        .filter(|event| !crate::coordination::unsend::is_unsent(&event.payload))
+}
+
+fn report_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    items: Option<String>,
+) -> String {
+    if marker.kind == crate::coordination::BLOCKER_ESCALATED || task.created_by_kind == "human" {
+        return relay_text(task, marker, items);
+    }
     crate::envelope::Envelope::new("mission_task_report")
         .attr("task_id", &task.id)
         .attr("title", &task.title)
@@ -1354,13 +1377,68 @@ fn report_text(task: &Task, marker: &crate::coordination::NotificationMarker) ->
         .render()
 }
 
+const NOTICE_CHARS: usize = 500;
+
+fn notice_text(message: &str) -> String {
+    clip_notice(message, NOTICE_CHARS)
+}
+
+fn clip_notice(message: &str, max: usize) -> String {
+    if message.chars().count() <= max {
+        return message.to_string();
+    }
+    let mut text: String = message.chars().take(max).collect();
+    text.push_str("… (the task room has the full post)");
+    text
+}
+
+/// A relay names the blocker and its owner and nothing else: Lead is passing it
+/// on, not picking the task up.
+fn relay_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    items: Option<String>,
+) -> String {
+    crate::envelope::Envelope::new(crate::coordination::blockers::RELAY_TAG)
+        .attr("task_id", &task.id)
+        .attr("title", &task.title)
+        .attr("owner", if task.created_by_kind == "human" { "human".into() } else { task.notification_target() })
+        .attr_opt("notice_id", marker.blocker.as_ref().map(|b| &b.notice))
+        .child(
+            "note",
+            "Relay only. Get this to someone who can settle it, or tell the user. The task stays with its owner.",
+        )
+        .child_opt("items", items)
+        .child("blocker", notice_text(&marker.message))
+        .render()
+}
+
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
-fn desk_report_text(task: &Task, marker: &crate::coordination::NotificationMarker) -> String {
+fn desk_report_text(
+    task: &Task,
+    marker: &crate::coordination::NotificationMarker,
+    post: Option<&crate::coordination::types::CoordinationEvent>,
+) -> String {
+    let tag = post
+        .map(|post| (post, crate::items::desk_tag(&post.payload)))
+        .filter(|(_, tag)| !tag.is_empty());
+    // A desk row is clipped, which would cut a long post without saying so.
+    let message = if let Some((post, tag)) = tag {
+        // The items go first and take from the words' room, so the row keeps both.
+        let head = format!("[msg:{}]", post.event_id);
+        let words = marker.message.strip_prefix(&head).unwrap_or(&marker.message);
+        let room = NOTICE_CHARS.saturating_sub(tag.chars().count());
+        format!("{head}{tag}: {}", clip_notice(words.trim_start(), room))
+    } else if marker.kind == crate::coordination::BLOCKER {
+        notice_text(&marker.message)
+    } else {
+        marker.message.clone()
+    };
     crate::envelope::Envelope::new("task_report")
         .attr("task_id", &task.id)
         .attr("title", &task.title)
         .attr("status", &marker.kind)
-        .text(&marker.message)
+        .text(&message)
         .render()
 }
 
@@ -1372,13 +1450,53 @@ fn is_outcome_report(kind: &str) -> bool {
             | "failed"
             | "stalled"
             | "blocked"
+            | crate::coordination::BLOCKER
+            | crate::coordination::BLOCKER_ESCALATED
             | "review_escalated"
             | "member_stopped"
             | "room_limit"
     )
 }
 
-async fn deliver_lead_reports(daemon: &Shared) {
+/// Relays handed to a Lead loop that has not saved them yet. Saving settles the
+/// marker, so one lost with its loop is sent to the next.
+static RELAYS_SENT: std::sync::Mutex<
+    Vec<(
+        String,
+        tokio::sync::mpsc::WeakUnboundedSender<LoopInput>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+
+async fn relay_in_flight(daemon: &Shared, notice: &str) -> bool {
+    let live = daemon
+        .sessions
+        .lock()
+        .await
+        .get(lead::SESSION_ID)
+        .filter(|s| !s.join.is_finished())
+        .map(|s| s.input_tx.clone());
+    let mut sent = RELAYS_SENT.lock().unwrap();
+    sent.retain(|(_, tx)| tx.strong_count() > 0);
+    sent.iter().any(|(id, tx)| {
+        id == notice
+            && live
+                .as_ref()
+                .zip(tx.upgrade())
+                .is_some_and(|(live, tx)| live.same_channel(&tx))
+    })
+}
+
+async fn note_relay_sent(daemon: &Shared, notice: &str) {
+    if let Some(live) = daemon.sessions.lock().await.get(lead::SESSION_ID) {
+        RELAYS_SENT.lock().unwrap().push((
+            notice.to_string(),
+            live.input_tx.downgrade(),
+        ));
+    }
+}
+
+pub(super) async fn deliver_lead_reports(daemon: &Shared) {
     // Undelivered markers are the queue; leave them there through a restart seal.
     let Some(_pass) = daemon.queue_pass().await else {
         return;
@@ -1410,13 +1528,52 @@ async fn deliver_lead_reports(daemon: &Shared) {
             if marker.delivered || marker.target.starts_with("offer:") {
                 continue;
             }
-            let mut enqueued = true;
-            if marker.target == lead::SESSION_ID {
+            let mut target = marker.target.clone();
+            if task.created_by_kind == "human" && target == lead::SESSION_ID
+                && marker.kind != crate::coordination::BLOCKER_ESCALATED
+            {
+                match daemon.store.blocked_task_owner(&task) {
+                    Ok(Some(desk)) => target = desk,
+                    Ok(None) if marker.blocker.is_some() => (),
+                    Ok(None) => {
+                        // The board is the requester's surface, but a verdict only they can give needs asking.
+                        if matches!(marker.kind.as_str(), "in_review" | "review_escalated") {
+                            super::review::ask_user_for_verdict(daemon, &task, "asked");
+                        }
+                        mark_delivered(&task.id, marker);
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if target == lead::SESSION_ID {
+                let relay = marker
+                    .blocker
+                    .as_ref()
+                    .filter(|_| marker.kind == crate::coordination::BLOCKER_ESCALATED || task.created_by_kind == "human");
+                if let Some(relay) = relay
+                    && relay_in_flight(daemon, &relay.notice).await
+                {
+                    continue;
+                }
                 if awaiting && !is_outcome_report(&marker.kind) {
                     continue;
                 }
-                let text = report_text(&task, marker);
-                if awaiting {
+                let items = blocker_post(&daemon.store, marker)
+                    .and_then(|post| crate::items::summary(&post));
+                let text = report_text(&task, marker, items);
+                if let Some(relay) = relay.filter(|_| awaiting) {
+                    // Keep the relay separate so its own saved input receipts it.
+                    let item = crate::harness::QueuedInput {
+                        id: format!("relay:{}", relay.notice),
+                        text,
+                        source: None,
+                    };
+                    if let Err(error) = daemon.deliver(lead::SESSION_ID, LoopInput::Queue(item)).await {
+                        eprintln!("[lead] relay not queued: {error}");
+                        continue;
+                    }
+                } else if awaiting {
                     digest.push(text);
                     digested.push((task.id.clone(), marker.clone()));
                     continue;
@@ -1428,8 +1585,13 @@ async fn deliver_lead_reports(daemon: &Shared) {
                     continue;
                 }
                 delivered_any = true;
+                match relay {
+                    Some(relay) => note_relay_sent(daemon, &relay.notice).await,
+                    None => mark_delivered(&task.id, marker),
+                }
             } else {
-                let text = desk_report_text(&task, marker);
+                let post = blocker_post(&daemon.store, marker);
+                let text = desk_report_text(&task, marker, post.as_ref());
                 let now = chrono::Utc::now().to_rfc3339();
                 let reply_thread = daemon
                     .store
@@ -1439,7 +1601,7 @@ async fn deliver_lead_reports(daemon: &Shared) {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "human".to_string());
                 let event = crate::coordination::desk_inbox::NewDeskEvent {
-                    agent_id: marker.target.clone(),
+                    agent_id: target,
                     kind: "task_report".to_string(),
                     thread_id: Some(task.thread_id.clone()),
                     reply_thread: Some(reply_thread),
@@ -1451,20 +1613,20 @@ async fn deliver_lead_reports(daemon: &Shared) {
                         "task_id": task.id,
                         "kind": marker.kind,
                         "session_id": task.session_id,
+                        "blocker": marker.blocker.as_ref().map(|b| &b.blocker),
                     })),
                     deadline_at: None,
                     wake: true,
                 };
-                if let Err(error) = daemon.store.enqueue_desk_event(&event, &now) {
+                if let Err(error) = daemon
+                    .store
+                    .deliver_desk_notice(&task.id, marker, &event, &now)
+                {
                     eprintln!(
                         "[lead] enqueue task_report for {} on {}: {error}",
                         marker.target, task.id
                     );
-                    enqueued = false;
                 }
-            }
-            if enqueued {
-                mark_delivered(&task.id, marker);
             }
         }
     }

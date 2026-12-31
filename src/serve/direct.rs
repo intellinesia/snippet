@@ -1329,6 +1329,18 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
         if super::routing_routes::is_desk_profile_limited(d, &batch.agent_id).await {
             continue;
         }
+        // An absent desk keeps its blockers unseen, so they reach it when it is back.
+        match super::coordination::owner_away(&d.store, &batch.agent_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => batch.events.retain(|e| e.payload["blocker"].is_null()),
+            Err(error) => {
+                eprintln!("[desk events] status of {}: {error}", batch.agent_id);
+                continue;
+            }
+        }
+        if !batch.events.iter().any(|e| e.wake) {
+            continue;
+        }
         let mid_turn = desk_mid_turn(d, &crate::session::inbox_session_id(&batch.agent_id));
         let mut held_findings = Vec::new();
         if mid_turn {
@@ -2207,10 +2219,10 @@ pub(super) async fn ensure_agent_inbox(d: &Shared, agent_id: &str) -> Result<(),
     let identity = format!(
         "# {name}\n\nYou are {name}, a durable agent in this device's coordination \
          directory. Direct messages from the human and from peer agents arrive in this \
-         inbox. Answer each one where it came from: the envelope's `reply_to` names that \n\
-         session, and that is where the sender is reading, not this inbox. Your shell \n\
-         is read-only: answer and look things up yourself, and send anything that changes \n\
-         files, has side effects or takes long to `lead` as a task request.\n",
+         inbox. Answer each one where it came from: the envelope's `reply_to` names that \
+         session, and that is where the sender is reading, not this inbox. Your shell \
+         is read-only: answer and look things up yourself, and start anything that changes \
+         files, has side effects or takes long as a task in one of your work sessions.\n",
         name = agent.display_name,
     );
     home.ensure_layout(&identity)
@@ -2717,7 +2729,18 @@ async fn deliver_direct(
         return deliver_by_urgency(d, &session_id, envelope, &event.payload, false).await;
     }
     // Exclude the message being delivered: the envelope carries it as `body`.
-    let history = prior_dm_history(&d.store, event);
+    let mut history = prior_dm_history(&d.store, event);
+    if agent_id == crate::lead::SESSION_ID {
+        // Lead's next turn shows these in its digest. If that can't be read, send no
+        // history rather than show an update twice.
+        match d.store.held_for_lead(&event.thread_id) {
+            Ok(held) => history.retain(|prior| !held.contains(&prior.event_id)),
+            Err(error) => {
+                eprintln!("[coordination] held updates unread: {error}");
+                history.clear();
+            }
+        }
+    }
     let envelope = with_aliases(
         &d.store,
         agent_id,
@@ -2800,7 +2823,9 @@ fn enqueue_direct_for_desk(
                 field("text"),
             )
         }
-        None if private_worker_suggestion(event) => format!("Private worker update (not delivered): {body}"),
+        None if private_worker_suggestion(event) => {
+            format!("Private worker update (not delivered): {body}")
+        }
         None => body.to_string(),
     };
     let mut awaits_reply = false;
@@ -3616,7 +3641,11 @@ pub(super) async fn direct_mark_read_through(
     State(d): State<Shared>,
     Json(req): Json<DirectReadThroughReq>,
 ) -> Response {
-    acknowledge_direct(&d, req.reader, Some((req.through_sequence, &req.through_event_id)))
+    acknowledge_direct(
+        &d,
+        req.reader,
+        Some((req.through_sequence, &req.through_event_id)),
+    )
 }
 
 fn acknowledge_direct(d: &Shared, req: DirectReadReq, boundary: Option<(u64, &str)>) -> Response {
@@ -3626,14 +3655,23 @@ fn acknowledge_direct(d: &Shared, req: DirectReadReq, boundary: Option<(u64, &st
     );
     let at = chrono::Utc::now().to_rfc3339();
     let result = match boundary {
-        None => d.store.mark_direct_read(&req.actor_kind, &req.actor_id, &thread_id, &at),
+        None => d
+            .store
+            .mark_direct_read(&req.actor_kind, &req.actor_id, &thread_id, &at),
         Some((sequence, event_id)) => d.store.mark_direct_read_through(
-            &req.actor_kind, &req.actor_id, &thread_id, sequence, event_id, &at,
+            &req.actor_kind,
+            &req.actor_id,
+            &thread_id,
+            sequence,
+            event_id,
+            &at,
         ),
     };
     match result {
         Ok(()) => Json(json!({"thread_id": thread_id, "read_at": at})).into_response(),
-        Err(crate::store::StoreError::InvalidInput(message)) => api_error(StatusCode::BAD_REQUEST, message),
+        Err(crate::store::StoreError::InvalidInput(message)) => {
+            api_error(StatusCode::BAD_REQUEST, message)
+        }
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("mark read: {error}"),
@@ -3724,48 +3762,98 @@ pub(super) async fn direct_answer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[tokio::test]
     async fn direct_read_route_marks_only_the_confirmed_page_boundary() {
-        use axum::{Router, body::Body, http::{Request, StatusCode}, routing::{get, post}};
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+            routing::{get, post},
+        };
         use serde_json::{Value, json};
         use tower::ServiceExt;
         let d = test_daemon();
         let app = Router::new()
-            .route("/coordination/direct/messages", get(super::direct_list_messages))
+            .route(
+                "/coordination/direct/messages",
+                get(super::direct_list_messages),
+            )
             .route("/coordination/direct/read", post(super::direct_mark_read))
-            .route("/coordination/direct/read-through", post(super::direct_mark_read_through))
+            .route(
+                "/coordination/direct/read-through",
+                post(super::direct_mark_read_through),
+            )
             .with_state(d.clone());
-        let send = |key| d.store.send_direct_message(
-            ("agent","review-worker"), ("human", "local"), key, key, "2026-12-20T10:00:00Z"
-        ).unwrap();
+        let send = |key| {
+            d.store
+                .send_direct_message(
+                    ("agent", "review-worker"),
+                    ("human", "local"),
+                    key,
+                    key,
+                    "2026-12-20T10:00:00Z",
+                )
+                .unwrap()
+        };
         let first = send("visible");
         let page = app.clone().oneshot(Request::get(
             "/coordination/direct/messages?actor_kind=human&actor_id=local&peer_kind=agent&peer_id=review-worker&latest=true"
         ).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(page.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(page.into_body(), 64*1024).await.unwrap();
+        let body = axum::body::to_bytes(page.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["read_through_supported"], true);
         let second = send("arrived-between-fetch-and-ack");
         let mark = |path: &'static str, boundary: Value| {
             let app = app.clone();
             let mut body = json!({"actor_kind":"human","actor_id":"local","peer_kind":"agent","peer_id":"review-worker"});
-            body.as_object_mut().unwrap().extend(boundary.as_object().unwrap().clone());
+            body.as_object_mut()
+                .unwrap()
+                .extend(boundary.as_object().unwrap().clone());
             async move {
-                app.oneshot(Request::post(path).header("content-type", "application/json")
-                    .body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+                app.oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
             }
         };
         let bounded = "/coordination/direct/read-through";
-        assert_eq!(mark(bounded,json!({"through_event_id": first.event_id})).await, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(mark(bounded,json!({"through_sequence": second.sequence, "through_event_id":first.event_id})).await, StatusCode::BAD_REQUEST);
-        let unread = || d.store.list_direct_threads("human","local").unwrap()[0].unread;
-        assert_eq!(unread(),2);
-        assert_eq!(mark(bounded,json!({"through_sequence":first.sequence,"through_event_id":first.event_id})).await,StatusCode::OK);
-        assert_eq!(unread(),1);
-        assert_eq!(mark("/coordination/direct/read",json!({})).await,StatusCode::OK);
-        assert_eq!(unread(),0);
+        assert_eq!(
+            mark(bounded, json!({"through_event_id": first.event_id})).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            mark(
+                bounded,
+                json!({"through_sequence": second.sequence, "through_event_id":first.event_id})
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        let unread = || d.store.list_direct_threads("human", "local").unwrap()[0].unread;
+        assert_eq!(unread(), 2);
+        assert_eq!(
+            mark(
+                bounded,
+                json!({"through_sequence":first.sequence,"through_event_id":first.event_id})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(unread(), 1);
+        assert_eq!(
+            mark("/coordination/direct/read", json!({})).await,
+            StatusCode::OK
+        );
+        assert_eq!(unread(), 0);
     }
 
     #[test]
@@ -4585,7 +4673,7 @@ mod tests {
         }
     }
 
-    async fn fake_session(
+    pub(in crate::serve) async fn fake_session(
         d: &super::Shared,
         id: &str,
     ) -> tokio::sync::mpsc::UnboundedReceiver<LoopInput> {
@@ -4643,6 +4731,72 @@ mod tests {
             !history.contains("build the matching preview") && !history.contains("later message"),
             "{history}"
         );
+    }
+
+    #[tokio::test]
+    async fn held_updates_never_reach_lead_idle_or_busy_but_questions_and_the_user_do() {
+        for busy in [false, true] {
+            let d = test_daemon();
+            let lead = crate::lead::SESSION_ID;
+            let mut inbox = if busy {
+                fake_busy_session(&d, lead).await
+            } else {
+                fake_session(&d, lead).await
+            };
+            let send = |from: (&str, &str), kind: &str| {
+                let extra = serde_json::Map::from_iter([("kind".to_string(), json!(kind))]);
+                d.store
+                    .send_direct_message_typed(
+                        from,
+                        ("agent", lead),
+                        &format!("the {kind}"),
+                        kind,
+                        "2026-01-01T00:00:00Z",
+                        None,
+                        None,
+                        None,
+                        extra,
+                    )
+                    .unwrap();
+            };
+            for kind in [
+                "status",
+                "note",
+                "result",
+                "question",
+                "blocker",
+                "handoff_note",
+            ] {
+                send(("agent", "a"), kind);
+            }
+            send(("human", "local"), "note");
+            for delivery in d.store.list_pending_direct_deliveries(50, "9999").unwrap() {
+                super::deliver_direct(&d, &delivery).await.unwrap();
+            }
+            let mut heard = Vec::new();
+            while let Ok(input) = inbox.try_recv() {
+                let LoopInput::UserMessage(text) = input.unwrap_source().0 else {
+                    panic!("expected a message")
+                };
+                assert!(
+                    !text.contains("the status") && !text.contains("the result"),
+                    "{text}"
+                );
+                heard.push(crate::envelope::child(&text, "body").unwrap());
+            }
+            heard.sort();
+            assert_eq!(
+                heard,
+                [
+                    "the blocker",
+                    "the handoff_note",
+                    "the note",
+                    "the question"
+                ],
+                "busy {busy}"
+            );
+            assert_eq!(d.store.held_lead_updates(50).unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]
@@ -5040,8 +5194,7 @@ mod tests {
             .with_durable_session_id(worker)
             .with_store_path(path);
         // The internal evidence remains available for follow-up questions, not implicitly posted.
-        let evidence =
-            "Healthy after restart. Build unchanged. PID 42. APK not tested on a phone.";
+        let evidence = "Healthy after restart. Build unchanged. PID 42. APK not tested on a phone.";
         crate::coordination_tools::SendAgentMessage
             .execute(
                 &ctx,
@@ -5825,14 +5978,17 @@ mod tests {
             &reaction_ev.payload,
             true,
         )
-        .await.unwrap();
+        .await
+        .unwrap();
         assert!(
             idle_rx.try_recv().is_err(),
             "reaction must not wake an idle session"
         );
 
         let mut busy_rx = fake_busy_session(&d, "busy-react").await;
-        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true).await.unwrap();
+        super::deliver_by_urgency(&d, "busy-react", reaction_env, &reaction_ev.payload, true)
+            .await
+            .unwrap();
         assert!(
             matches!(busy_rx.try_recv(), Ok(LoopInput::Queue(_))),
             "reaction to busy session still queues"
@@ -5969,7 +6125,9 @@ mod tests {
 
         let human_ev = event(1, "local", "use sqlite instead", "agent:a");
         let human_env = direct_message_envelope(&human_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true).await.unwrap();
+        super::deliver_by_urgency(&d, "busy-s", human_env, &human_ev.payload, true)
+            .await
+            .unwrap();
         let (input, source) = rx
             .try_recv()
             .expect("human normal message delivered")
@@ -5994,7 +6152,9 @@ mod tests {
         let mut agent_ev = event(2, "peer", "status update", "agent:a");
         agent_ev.actor_kind = "agent".into();
         let agent_env = direct_message_envelope(&agent_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false).await.unwrap();
+        super::deliver_by_urgency(&d, "busy-s", agent_env, &agent_ev.payload, false)
+            .await
+            .unwrap();
         match rx.try_recv().expect("agent normal message steers") {
             LoopInput::UserMessage(text) => {
                 assert!(text.contains("<body>status update</body>"), "{text}");
@@ -6009,7 +6169,9 @@ mod tests {
 
         let design = event(3, "local", "Stop button color looks wrong", "agent:a");
         let env = direct_message_envelope(&design, &[]);
-        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true).await.unwrap();
+        super::deliver_by_urgency(&d, "busy-s", env, &design.payload, true)
+            .await
+            .unwrap();
         let (input, _) = rx.try_recv().expect("ordinary steer").unwrap_source();
         assert!(
             matches!(input, LoopInput::UserMessage(text) if text.contains("Stop button color looks wrong") && text.contains("steer:"))
@@ -6021,7 +6183,9 @@ mod tests {
 
         let stop_ev = event(4, "local", "stop now", "agent:a");
         let stop_env = direct_message_envelope(&stop_ev, &[]);
-        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true).await.unwrap();
+        super::deliver_by_urgency(&d, "busy-s", stop_env, &stop_ev.payload, true)
+            .await
+            .unwrap();
         assert!(matches!(
             rx.try_recv().expect("interrupt first"),
             LoopInput::Interrupt

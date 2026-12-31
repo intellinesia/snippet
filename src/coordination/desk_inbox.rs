@@ -283,6 +283,64 @@ fn emit_bound_open_threads(changes: &[(String, i64, i64)]) {
     }
 }
 
+/// Insert a row that neither coalesces nor binds a reply, on the caller's transaction.
+pub(super) fn insert_row(
+    tx: &rusqlite::Transaction<'_>,
+    event: &NewDeskEvent,
+    now: &str,
+) -> rusqlite::Result<String> {
+    let payload = match &event.payload {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let part = clip(&event.summary, SUMMARY_PART_CHARS, "…");
+    insert_row_with(tx, event, &part, payload, event.deadline_at.as_deref(), now)
+}
+
+fn insert_row_with(
+    tx: &rusqlite::Transaction<'_>,
+    event: &NewDeskEvent,
+    part: &str,
+    payload: serde_json::Map<String, Value>,
+    deadline: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<String> {
+    if event.kind == "task_report"
+        && event
+            .source_ref
+            .as_deref()
+            .is_some_and(|s| s.ends_with(":stalled"))
+    {
+        tx.execute(
+            "UPDATE desk_inbox SET resolved_at = ?3, resolution = 'superseded', updated_at = ?3
+             WHERE agent_id = ?1 AND source_ref = ?2 AND resolved_at IS NULL",
+            params![event.agent_id, event.source_ref, now],
+        )?;
+    }
+    let id = new_id();
+    tx.execute(
+        &format!(
+            "INSERT INTO desk_inbox ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, NULL, NULL, NULL, 0)"
+        ),
+        params![
+            id,
+            event.agent_id,
+            event.kind,
+            event.thread_id,
+            event.reply_thread,
+            event.source_ref,
+            event.priority,
+            event.is_mention as i64,
+            part,
+            Value::Object(payload).to_string(),
+            deadline,
+            event.wake as i64,
+            now
+        ],
+    )?;
+    Ok(id)
+}
+
 pub(crate) const PLAN_FINDING: &str = "plan_finding";
 
 /// One pending wake per work session/task, with a short latest finding and a
@@ -569,42 +627,16 @@ impl Store {
             payload.insert("count".into(), json!(1));
             payload.insert("recent".into(), json!([part.clone()]));
         }
-        let id = new_id();
         let mut bound_changes = Vec::new();
-        self.with_connection(|conn| {
+        let id = self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             bound_changes = bind_reply_if_eligible(&tx, agent, &mut payload, &now)?;
-            if event.kind == "task_report" && event.source_ref.as_deref().is_some_and(|s| s.ends_with(":stalled")) {
-                tx.execute(
-                    "UPDATE desk_inbox SET resolved_at = ?3, resolution = 'superseded', updated_at = ?3
-                     WHERE agent_id = ?1 AND source_ref = ?2 AND resolved_at IS NULL",
-                    params![agent, event.source_ref, now],
-                )?;
-            }
-            tx.execute(
-                &format!(
-                    "INSERT INTO desk_inbox ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, NULL, NULL, NULL, 0)"
-                ),
-                params![
-                    id,
-                    agent,
-                    event.kind,
-                    event.thread_id,
-                    event.reply_thread,
-                    event.source_ref,
-                    event.priority,
-                    event.is_mention as i64,
-                    part,
-                    Value::Object(payload).to_string(),
-                    deadline,
-                    event.wake as i64,
-                    now
-                ],
-            )?;
+            let id = insert_row_with(&tx, event, &part, payload, deadline.as_deref(), &now)?;
             if let Some(origin) = event.payload.as_ref().and_then(|p| p.get("origin_message_id")).and_then(Value::as_str) {
                 tx.execute("INSERT OR IGNORE INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible) VALUES(?1,?2,?3,?4,?5)", params![id,origin,agent,event.thread_id,event.payload.as_ref().and_then(|p|p.get("open_thread_eligible")).and_then(Value::as_bool).unwrap_or(false) as i64])?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(id)
         })?;
         emit_bound_open_threads(&bound_changes);
         self.get_desk_event(agent, &id)?

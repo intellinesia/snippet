@@ -70,7 +70,8 @@ impl CodingHarness {
             transition(&mut state, HarnessStatus::Running, None);
             state.final_text = None;
             state.pending_question = None;
-            state.messages.push(HarnessMessage::user(request.clone()));
+            let content = self.with_lead_digest(&mut state.unsaved_updates, &request);
+            state.messages.push(HarnessMessage::user(content));
             state.events.push(HarnessEvent::UserInput { text: request });
             self.bump_activity();
             self.persist_state(&mut state).await?;
@@ -111,9 +112,12 @@ impl CodingHarness {
             content: seeded_system,
         }];
         let mut events = Vec::new();
+        let mut unsaved_updates = Vec::new();
         let (running, title) = match request.as_ref() {
             Some(text) => {
-                messages.push(HarnessMessage::user(text.clone()));
+                messages.push(HarnessMessage::user(
+                    self.with_lead_digest(&mut unsaved_updates, text),
+                ));
                 events.push(HarnessEvent::UserInput { text: text.clone() });
                 (true, Some(text.clone()))
             }
@@ -161,6 +165,7 @@ impl CodingHarness {
             why: None,
             transitions: Vec::new(),
             unsent: Vec::new(),
+            unsaved_updates,
         };
         if running {
             transition(&mut state, HarnessStatus::Running, None);
@@ -170,6 +175,28 @@ impl CodingHarness {
             self.bump_activity();
         }
         Ok(state)
+    }
+
+    /// `text` as it starts a turn. For Lead, the updates held since its last turn
+    /// follow it, and `unsaved` records them until the message is saved.
+    pub(super) fn with_lead_digest(&self, unsaved: &mut Vec<String>, text: &str) -> String {
+        if self.config.state_path.is_none()
+            || self.context.lane_origin().is_some()
+            || self.session_id().as_deref() != Some(crate::lead::SESSION_ID)
+        {
+            return text.to_string();
+        }
+        match self.store().map(|store| store.lead_digest(unsaved)) {
+            Some(Ok(Some(digest))) => {
+                unsaved.extend(digest.shown);
+                format!("{text}\n\n{}", digest.text)
+            }
+            Some(Err(error)) => {
+                eprintln!("[coordination] held updates stay for Lead's next turn: {error}");
+                text.to_string()
+            }
+            _ => text.to_string(),
+        }
     }
 
     pub(super) async fn persist(
@@ -378,6 +405,9 @@ impl CodingHarness {
             state.transitions.clear();
             state.history_rewritten = false;
             state.events_rewritten = false;
+            crate::coordination::lead_digest::announce_shown(&std::mem::take(
+                &mut state.unsaved_updates,
+            ));
             crate::items::release_unsent(&store, &id, &std::mem::take(&mut state.unsent));
             let messages = messages_from.map_or(&[][..], |n| &state.messages[n..]);
             let events = events_from.map_or(&[][..], |n| &state.events[n..]);

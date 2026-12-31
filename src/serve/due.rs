@@ -43,6 +43,7 @@ pub(crate) async fn due_loop(d: Shared) {
         }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
+            super::coordination::relay_stuck_blockers(&d, started, at).await;
         }
         if sweeps % 60 == 0
             && !crate::mission_autonomy::in_quiet_hours(&crate::mission_autonomy::load().settings)

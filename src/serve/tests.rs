@@ -469,6 +469,34 @@ fn persist_running_session(session: &str, workspace: &Path) -> PathBuf {
     state_path
 }
 
+#[tokio::test]
+async fn lead_emergency_stop_does_not_require_or_take_task_ownership() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let mut task = queued_task(&uuid::Uuid::new_v4().to_string(), &[]);
+    task.created_by_id = "rook".into();
+    task.status = crate::coordination::TaskStatus::InProgress;
+    task.reporting_session = Some(task.session_id.clone());
+    d.store.create_task(&task).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let path = persist_running_session(&task.session_id, workspace.path());
+    let (live, mut rx) = dummy_live_session(path.clone());
+    d.sessions.lock().await.insert(task.session_id.clone(), live);
+    let outcome = session_routes::interrupt_existing_session(
+        &d,
+        &task.session_id,
+        &path,
+        Some("unsafe operation"),
+        Some("lead"),
+        None,
+    )
+    .await;
+    assert_eq!(outcome["stopped"], true);
+    assert!(matches!(rx.try_recv(), Ok(LoopInput::Interrupt)));
+    let after = d.store.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(after.status, task.status);
+    assert_eq!(after.notification_target(), "rook");
+}
+
 fn scoped_task_event(
     task: &crate::coordination::Task,
     scope_changed: bool,
@@ -902,8 +930,17 @@ fn a_post_never_wakes_the_session_it_came_from() {
         serde_json::json!({"body": "progress", "origin_session": "work-1"}),
     );
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["lead", "inbox-reviewer"]);
 }
 
@@ -917,16 +954,34 @@ fn an_agents_desk_reaches_its_own_work_session_but_the_session_never_wakes_itsel
         ("agent", "snippet"),
         serde_json::json!({"body": "the user found a crash", "origin_session": "inbox-snippet"}),
     );
-    let targets =
-        coordination::wake_targets(&from_desk, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &from_desk,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["work-1"]);
     let from_work = board_event(
         "message.posted",
         ("agent", "snippet"),
         serde_json::json!({"body": "progress", "origin_session": "work-1"}),
     );
-    let targets =
-        coordination::wake_targets(&from_work, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &from_work,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert!(!sessions(&targets).contains(&"work-1"));
 }
 
@@ -956,6 +1011,8 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
+            None,
             None
         )
         .is_empty()
@@ -974,6 +1031,8 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
+            None,
             None
         )
         .is_empty(),
@@ -993,6 +1052,8 @@ fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
             &roster,
             Some("work-1"),
             &[],
+            None,
+            None,
             None
         )
         .is_empty(),
@@ -1029,6 +1090,8 @@ fn only_this_rooms_human_post_rearms_the_chain_guard() {
             Some("work-1"),
             &[],
             human_at,
+            None,
+            None,
         )
     };
     assert!(wakes(None).is_empty());
@@ -1050,9 +1113,761 @@ fn a_lease_transfer_wakes_only_the_incoming_agent() {
         serde_json::json!({"body": "yours", "to_agent_id": "reviewer"}),
     );
     let roster = [member("snippet", "waiting"), member("reviewer", "active")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["work-1"]);
+}
+
+/// A blocker posted by `work-1` in the room of a task `owner` owns.
+fn blocker_post(
+    d: &Daemon,
+    owner: &str,
+    body: &str,
+) -> crate::coordination::types::CoordinationEvent {
+    if d.store.get_task("t1").unwrap().is_none() {
+        let mut task = queued_task("t1", &[]);
+        task.created_by_id = owner.into();
+        task.status = crate::coordination::TaskStatus::InProgress;
+        task.thread_id = "task:t1".into();
+        d.store.create_task(&task).unwrap();
+    }
+    let mut event = board_event(
+        "message.posted",
+        ("agent", "snippet"),
+        serde_json::json!({"body": body, "kind": "blocker", "origin_session": "work-1"}),
+    );
+    event.created_at = chrono::Utc::now().to_rfc3339();
+    event.sequence = 0;
+    d.store.append_event(&event).unwrap()
+}
+
+fn owner_daemon(status: crate::coordination::types::AgentStatus) -> Shared {
+    let d = Arc::new(test_daemon());
+    for id in ["snippet", "rook"] {
+        d.store
+            .create_agent(&crate::coordination::types::Agent {
+                id: id.into(),
+                display_name: id.into(),
+                handle: id.into(),
+                kind: crate::coordination::types::AgentKind::Worker,
+                status: status.clone(),
+                capabilities: vec![],
+            })
+            .unwrap();
+    }
+    d
+}
+
+/// Task notices as `(kind, target, still to deliver)`.
+fn notices(d: &Daemon) -> Vec<(String, String, bool)> {
+    let task = d.store.get_task("t1").unwrap().unwrap();
+    task.notifications
+        .into_iter()
+        .map(|n| (n.kind, n.target, !n.delivered))
+        .collect()
+}
+
+fn waking_rows(d: &Daemon, agent: &str) -> Vec<crate::coordination::desk_inbox::DeskEvent> {
+    d.store
+        .due_desk_batches(&chrono::Utc::now().to_rfc3339())
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.agent_id == agent)
+        .flat_map(|b| b.events)
+        .collect()
+}
+
+#[test]
+fn a_room_blocker_naming_lead_reaches_it_only_where_the_user_brought_it_in() {
+    let mut worker = member("snippet", "active");
+    worker.work_session_id = Some("work-1".into());
+    let mut reviewer = member("reviewer", "waiting");
+    reviewer.work_session_id = Some("review-1".into());
+    let roster = [worker, reviewer];
+    let wakes = |participants: &[(String, String)], to: &[&str], owner: &str, invited: bool| {
+        let event = board_event(
+            "message.posted",
+            ("agent", "snippet"),
+            serde_json::json!({"body": "stuck", "kind": "blocker", "to": to, "origin_session": "work-1"}),
+        );
+        let targets = coordination::wake_targets(
+            &event,
+            &[],
+            participants,
+            &roster,
+            Some("work-1"),
+            &[],
+            None,
+            Some(owner),
+            Some(owner).filter(|o| *o != "lead" && !invited),
+        );
+        targets.into_iter().map(|t| t.session).collect::<Vec<_>>()
+    };
+    let system = [("daemon".to_string(), "system".to_string())];
+    for participants in [&room()[..], &system, &[]] {
+        assert!(wakes(participants, &[], "snippet", false).is_empty());
+        assert!(wakes(participants, &["lead"], "snippet", false).is_empty());
+        assert_eq!(wakes(participants, &["lead"], "snippet", true), ["lead"]);
+        assert!(
+            wakes(participants, &["lead"], "lead", true).is_empty(),
+            "its task notice reaches it"
+        );
+    }
+    assert_eq!(
+        wakes(&room(), &["reviewer"], "snippet", false),
+        ["review-1"]
+    );
+}
+
+#[tokio::test]
+async fn a_blocker_wakes_the_owning_desk_once_even_when_it_is_the_workers_own() {
+    use crate::coordination::types::AgentStatus;
+    for owner in ["snippet", "rook"] {
+        let d = owner_daemon(AgentStatus::Active);
+        let post = blocker_post(&d, owner, "need the device");
+        d.store
+            .queue_room_wake(&post.event_id, &post.thread_id, &post.created_at)
+            .unwrap();
+        coordination::drain_room_wakes(&d).await;
+        for _ in 0..2 {
+            coordination::tell_owner_of_blocker(&d, &post)
+                .await
+                .unwrap();
+            lead::deliver_lead_reports(&d).await;
+        }
+        assert_eq!(notices(&d), [("blocker".into(), owner.into(), false)]);
+        let rows = waking_rows(&d, owner);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].summary.contains("need the device"),
+            "{}",
+            rows[0].summary
+        );
+        assert_eq!(rows[0].payload["blocker"], serde_json::json!(post.event_id));
+    }
+}
+
+#[tokio::test]
+async fn a_desk_is_not_told_its_own_blocker() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let mut post = blocker_post(&d, "snippet", "waiting on the user");
+    post.payload["origin_session"] = "inbox-snippet".into();
+    coordination::tell_owner_of_blocker(&d, &post)
+        .await
+        .unwrap();
+    assert!(notices(&d).is_empty());
+}
+
+fn report_blocked(d: &Daemon, session: &str, words: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    d.store
+        .update_task_in("t1", &now, |t| t.reporting_session = Some(session.into()))
+        .unwrap();
+    d.store
+        .block_reported_task("t1", &now, Some(session), words.into())
+        .unwrap();
+}
+
+/// A post in t1's room, `minutes` from now.
+fn room_post(d: &Daemon, actor: (&str, &str), payload: serde_json::Value, minutes: i64) {
+    let mut event = board_event("message.posted", actor, payload);
+    event.event_id = uuid::Uuid::new_v4().to_string();
+    event.idempotency_key = event.event_id.clone();
+    event.thread_id = "task:t1".into();
+    event.partition_key = "thread:task:t1".into();
+    event.sequence = 0;
+    event.created_at = (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339();
+    d.store.append_event(&event).unwrap();
+}
+
+async fn route(d: &Shared, post: &crate::coordination::types::CoordinationEvent) {
+    coordination::tell_owner_of_blocker(d, post).await.unwrap();
+    lead::deliver_lead_reports(d).await;
+}
+
+fn show_rows(d: &Daemon, owner: &str, at: chrono::DateTime<chrono::Utc>) {
+    let ids: Vec<String> = d
+        .store
+        .list_open_desk_events(owner, 50)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    d.store
+        .mark_desk_events_presented(&ids, &at.to_rfc3339())
+        .unwrap();
+}
+
+/// Relays made `minutes` from now by a daemon that has been up for a day.
+async fn relays(d: &Daemon, minutes: i64) -> Vec<String> {
+    let now = chrono::Utc::now();
+    let at = now + chrono::Duration::minutes(minutes);
+    coordination::relay_stuck_blockers(d, now - chrono::Duration::days(1), at).await
+}
+
+#[tokio::test]
+async fn a_post_and_its_report_share_one_row_and_timer_in_either_order() {
+    use crate::coordination::types::AgentStatus;
+    for report_first in [false, true] {
+        for delivered_between in [false, true] {
+            let d = owner_daemon(AgentStatus::Active);
+            let post = blocker_post(&d, "rook", "no signing key");
+            if report_first {
+                report_blocked(&d, "work-1", "no signing key");
+            } else {
+                coordination::tell_owner_of_blocker(&d, &post)
+                    .await
+                    .unwrap();
+            }
+            if delivered_between {
+                lead::deliver_lead_reports(&d).await;
+            }
+            if report_first {
+                coordination::tell_owner_of_blocker(&d, &post)
+                    .await
+                    .unwrap();
+            } else {
+                report_blocked(&d, "work-1", "no signing key");
+            }
+            route(&d, &post).await;
+            let case = format!("report first {report_first}, between {delivered_between}");
+            assert_eq!(waking_rows(&d, "rook").len(), 1, "{case}");
+            show_rows(&d, "rook", chrono::Utc::now());
+            assert_eq!(relays(&d, 25).await.len(), 1, "{case}");
+            assert!(relays(&d, 60).await.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn blockers_with_the_same_words_stay_apart() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let first = blocker_post(&d, "rook", "no access");
+    let again = blocker_post(&d, "rook", "no access");
+    route(&d, &first).await;
+    route(&d, &again).await;
+    assert_eq!(
+        waking_rows(&d, "rook").len(),
+        2,
+        "two posts are two blockers"
+    );
+    report_blocked(&d, "work-2", "no access");
+    lead::deliver_lead_reports(&d).await;
+    assert_eq!(waking_rows(&d, "rook").len(), 3, "another session's report");
+
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let mut old = blocker_post(&d, "rook", "no access");
+    old.created_at = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    route(&d, &old).await;
+    report_blocked(&d, "work-1", "no access");
+    lead::deliver_lead_reports(&d).await;
+    assert_eq!(waking_rows(&d, "rook").len(), 2, "said again later");
+}
+
+#[tokio::test]
+async fn an_absent_owner_has_its_blocker_relayed_and_still_gets_it_back() {
+    use crate::coordination::types::AgentStatus;
+    for (status, owner) in [
+        (AgentStatus::Paused, "rook"),
+        (AgentStatus::Disabled, "rook"),
+        (AgentStatus::Active, "gone"),
+    ] {
+        let d = owner_daemon(status);
+        let post = blocker_post(&d, owner, "stuck");
+        route(&d, &post).await;
+        direct::present_desk_batches(&d, &chrono::Utc::now().to_rfc3339()).await;
+        assert_eq!(relays(&d, 0).await, [post.event_id.clone()]);
+        assert!(relays(&d, 60).await.is_empty());
+        let rows = d.store.list_open_desk_events(owner, 9).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].presented_at, None, "still due when it is back");
+    }
+    let d = owner_daemon(AgentStatus::Draining);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    assert!(
+        relays(&d, 10).await.is_empty(),
+        "a draining desk still works"
+    );
+}
+
+#[tokio::test]
+async fn only_a_long_usage_limit_is_relayed() {
+    for (minutes, relayed) in [(10, 0), (90, 1)] {
+        let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+        let profile = format!("blocker-owner-limited-{minutes}");
+        crate::routing::mark_limited(&profile, chrono::Utc::now().timestamp() + minutes * 60);
+        let desk = crate::session::inbox_session_id("rook");
+        insert_test_session(
+            &d,
+            &desk,
+            &d.lead_root,
+            "idle",
+            "standard",
+            "conversation",
+            None,
+        );
+        d.store.set_session_profile(&desk, Some(&profile)).unwrap();
+        let post = blocker_post(&d, "rook", "stuck");
+        route(&d, &post).await;
+        assert_eq!(relays(&d, 0).await.len(), relayed, "{minutes}");
+    }
+}
+
+#[tokio::test]
+async fn the_wait_counts_from_when_the_owner_is_shown_it() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "which region?");
+    route(&d, &post).await;
+    let now = chrono::Utc::now();
+    let later = |minutes| now + chrono::Duration::minutes(minutes);
+    assert!(relays(&d, 45).await.is_empty(), "not shown yet");
+    assert!(
+        coordination::relay_stuck_blockers(&d, later(600), later(601))
+            .await
+            .is_empty(),
+        "nobody was shown anything while the daemon was down"
+    );
+    show_rows(&d, "rook", later(50));
+    assert!(relays(&d, 65).await.is_empty());
+    assert!(
+        coordination::relay_stuck_blockers(&d, later(600), later(601))
+            .await
+            .is_empty(),
+        "shown just before the downtime"
+    );
+    let row = d.store.list_open_desk_events("rook", 9).unwrap().remove(0);
+    d.store
+        .defer_desk_event(
+            "rook",
+            &row.id,
+            &later(120).to_rfc3339(),
+            &later(66).to_rfc3339(),
+        )
+        .unwrap();
+    assert!(relays(&d, 119).await.is_empty(), "deferring is acting");
+    show_rows(&d, "rook", later(121));
+    assert!(relays(&d, 139).await.is_empty());
+    assert_eq!(relays(&d, 142).await, [post.event_id]);
+}
+
+#[tokio::test]
+async fn age_alone_cannot_escalate_an_unseen_blocker() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    assert!(relays(&d, 1440).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_owner_that_acted_is_never_relayed() {
+    use crate::coordination::TaskStatus;
+    let desk = serde_json::json!({"body": "use eu-west", "origin_session": "inbox-snippet"});
+    let own = serde_json::json!({"body": "still stuck", "origin_session": "work-1"});
+    for (case, relayed) in [
+        ("desk posts", 0),
+        ("user posts", 0),
+        ("worker posts", 1),
+        ("worker reacts as desk", 1),
+        ("acked", 0),
+        ("done", 0),
+        ("in review", 0),
+        ("retried", 0),
+    ] {
+        let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+        let post = blocker_post(&d, "snippet", "which region?");
+        route(&d, &post).await;
+        show_rows(&d, "snippet", chrono::Utc::now());
+        let now = chrono::Utc::now().to_rfc3339();
+        match case {
+            "desk posts" => room_post(&d, ("agent", "snippet"), desk.clone(), 5),
+            "user posts" => room_post(&d, ("human", "human"), serde_json::json!({"body": "eu"}), 5),
+            "worker posts" => room_post(&d, ("agent", "snippet"), own.clone(), 5),
+            "worker reacts as desk" => {
+                let mut eyes = desk.clone();
+                eyes["reaction"] = "eyes".into();
+                room_post(&d, ("agent", "snippet"), eyes, 5)
+            }
+            "acked" => {
+                let row = d
+                    .store
+                    .list_open_desk_events("snippet", 9)
+                    .unwrap()
+                    .remove(0);
+                d.store.ack_desk_events("snippet", &[row.id], &now).unwrap();
+            }
+            "done" | "in review" => {
+                let to = if case == "done" {
+                    TaskStatus::Done
+                } else {
+                    TaskStatus::InReview
+                };
+                let raw = d.store.with_connection(|c| {
+                    c.execute(
+                        "UPDATE tasks SET status = ?1 WHERE id = 't1'",
+                        [to.to_string()],
+                    )
+                });
+                assert_eq!(raw.unwrap(), 1);
+            }
+            _ => {
+                report_blocked(&d, "work-1", "which region?");
+                d.store.retry_task("t1", &now).unwrap();
+            }
+        }
+        assert_eq!(relays(&d, 25).await.len(), relayed, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_blocker_settled_after_the_sweep_read_it_is_not_relayed() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    show_rows(&d, "rook", chrono::Utc::now());
+    let now = chrono::Utc::now().to_rfc3339();
+    let open = d.store.open_blockers(&now).unwrap().remove(0);
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    d.store
+        .defer_desk_event("rook", &open.row, &later, &now)
+        .unwrap();
+    assert!(!d.store.relay_blocker(&open, "is late", &now).unwrap());
+    d.store
+        .ack_desk_events("rook", &[open.row.clone()], &now)
+        .unwrap();
+    assert!(!d.store.relay_blocker(&open, "is late", &now).unwrap());
+}
+
+#[tokio::test]
+async fn a_desk_returning_before_relay_commit_keeps_its_blocker_local() {
+    use crate::coordination::types::AgentStatus;
+    let d = owner_daemon(AgentStatus::Paused);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    let now = chrono::Utc::now().to_rfc3339();
+    let open = d.store.open_blockers(&now).unwrap().remove(0);
+    d.store.set_agent_status("rook", &AgentStatus::Active).unwrap();
+    assert!(!d.store.relay_blocker(&open, "is paused", &now).unwrap());
+    assert_eq!(waking_rows(&d, "rook").len(), 1);
+}
+
+#[tokio::test]
+async fn a_replayed_notice_adds_no_row_and_reopens_nothing() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    coordination::tell_owner_of_blocker(&d, &post)
+        .await
+        .unwrap();
+    let stale = d.store.get_task("t1").unwrap().unwrap();
+    lead::deliver_lead_reports(&d).await;
+    show_rows(&d, "rook", chrono::Utc::now());
+    let now = chrono::Utc::now().to_rfc3339();
+    let row = d.store.list_open_desk_events("rook", 9).unwrap().remove(0);
+    d.store.ack_desk_events("rook", &[row.id], &now).unwrap();
+
+    // A pass that read the task before the first one committed.
+    let event = crate::coordination::desk_inbox::NewDeskEvent {
+        agent_id: "rook".into(),
+        kind: "task_report".into(),
+        summary: "stuck".into(),
+        wake: true,
+        ..Default::default()
+    };
+    assert!(
+        !d.store
+            .deliver_desk_notice("t1", &stale.notifications[0], &event, &now)
+            .unwrap()
+    );
+    route(&d, &post).await;
+    assert!(d.store.list_open_desk_events("rook", 9).unwrap().is_empty());
+    assert!(relays(&d, 120).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_relay_is_minimal_and_survives_a_lead_loop_that_never_saved_it() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Paused);
+    let post = blocker_post(&d, "rook", "stuck on <signing>");
+    route(&d, &post).await;
+    assert_eq!(relays(&d, 0).await.len(), 1);
+    let taken = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<LoopInput>| {
+        let mut texts = Vec::new();
+        while let Ok(input) = rx.try_recv() {
+            if let LoopInput::UserMessage(text) = input.unwrap_source().0 {
+                texts.push(text);
+            }
+        }
+        texts
+    };
+    let mut first = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+    lead::deliver_lead_reports(&d).await;
+    lead::deliver_lead_reports(&d).await;
+    let sent = taken(&mut first);
+    assert_eq!(sent.len(), 1, "in flight, so not sent twice");
+    let text = &sent[0];
+    assert!(text.starts_with("<blocker_relay "), "{text}");
+    assert!(text.contains("rook is paused") && text.contains("&lt;signing&gt;"));
+    assert!(
+        !text.contains("<artifacts") && !text.contains("tasks.update"),
+        "{text}"
+    );
+
+    let mut second = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+    lead::deliver_lead_reports(&d).await;
+    assert_eq!(
+        taken(&mut second),
+        sent,
+        "lost with its loop, sent to the next"
+    );
+    let undelivered = |d: &Daemon| notices(d).iter().filter(|n| n.2).count();
+    assert_eq!(undelivered(&d), 1);
+    let saved = |session: &str| {
+        d.store
+            .with_connection(|c| {
+                crate::coordination::blockers::receipt_tx(c, session, text, "2026-01-01T00:00:00Z")
+            })
+            .unwrap()
+    };
+    saved("work-1");
+    assert_eq!(undelivered(&d), 1, "only Lead's own session settles it");
+    saved(crate::lead::SESSION_ID);
+    assert_eq!(undelivered(&d), 0);
+    let mut third = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+    lead::deliver_lead_reports(&d).await;
+    assert!(taken(&mut third).is_empty());
+}
+
+#[tokio::test]
+async fn a_report_alone_has_the_same_fallback_as_a_post() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    blocker_post(&d, "rook", "unrouted");
+    report_blocked(&d, "work-1", "no device");
+    lead::deliver_lead_reports(&d).await;
+    assert_eq!(waking_rows(&d, "rook").len(), 1);
+    show_rows(&d, "rook", chrono::Utc::now());
+    assert!(relays(&d, 15).await.is_empty());
+    assert_eq!(relays(&d, 25).await.len(), 1);
+}
+
+#[tokio::test]
+async fn naming_lead_reaches_the_owner_until_the_user_brings_lead_in() {
+    let mut worker = member("snippet", "active");
+    worker.work_session_id = Some("work-1".into());
+    let ask = board_event(
+        "message.posted",
+        ("agent", "snippet"),
+        serde_json::json!({"body": "which?", "kind": "question", "to": ["lead"], "origin_session": "work-1"}),
+    );
+    let targets = |out| {
+        coordination::wake_targets(
+            &ask,
+            &[],
+            &room(),
+            &[worker.clone()],
+            Some("work-1"),
+            &[],
+            None,
+            None,
+            out,
+        )
+    };
+    assert_eq!(sessions(&targets(Some("rook"))), ["inbox-rook"]);
+    assert_eq!(sessions(&targets(None)), ["lead"]);
+
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    let invited = |d: &Daemon| {
+        let task = d.store.get_task("t1").unwrap().unwrap();
+        d.store.lead_invited(&task).unwrap()
+    };
+    room_post(
+        &d,
+        ("agent", "snippet"),
+        serde_json::json!({"body": "x", "to": ["lead"]}),
+        0,
+    );
+    assert!(!invited(&d), "an agent can't bring Lead in");
+    route(&d, &post).await;
+    show_rows(&d, "rook", chrono::Utc::now());
+    assert_eq!(relays(&d, 61).await.len(), 1);
+    room_post(
+        &d,
+        ("agent", "lead"),
+        serde_json::json!({"body": "passing on"}),
+        90,
+    );
+    assert!(!invited(&d), "a relay is not an invitation");
+    room_post(
+        &d,
+        ("human", "human"),
+        serde_json::json!({"body": "help", "to": ["lead"]}),
+        95,
+    );
+    assert!(invited(&d));
+}
+
+#[tokio::test]
+async fn a_stuck_blocker_is_relayed_unless_its_own_post_went_to_lead() {
+    use crate::coordination::types::AgentStatus;
+    for invited in [false, true] {
+        for named in [false, true] {
+            for (status, shown, minutes) in [
+                (AgentStatus::Paused, false, 0),
+                (AgentStatus::Active, true, 25),
+            ] {
+                let d = owner_daemon(status.clone());
+                let mut lead_rx = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+                let setup = blocker_post(&d, "rook", "setup");
+                if invited {
+                    room_post(
+                        &d,
+                        ("human", "human"),
+                        serde_json::json!({"body": "help", "to": ["lead"]}),
+                        -1,
+                    );
+                }
+                let mut post = setup.clone();
+                post.event_id = uuid::Uuid::new_v4().to_string();
+                post.idempotency_key = post.event_id.clone();
+                post.sequence = 0;
+                post.payload["body"] = "stuck".into();
+                if named {
+                    post.payload["to"] = serde_json::json!(["lead"]);
+                }
+                let post = d.store.append_event(&post).unwrap();
+                route(&d, &post).await;
+                coordination::wake_coordination_thread_participants(&d, &post).await;
+                let case = format!("invited {invited}, named {named}, owner {status:?}");
+                let direct = invited && named;
+                if direct {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), lead_rx.recv())
+                        .await
+                        .expect(&case);
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    assert!(lead_rx.try_recv().is_err(), "{case}");
+                }
+                if shown {
+                    assert!(relays(&d, 0).await.is_empty(), "owner still has it: {case}");
+                    show_rows(&d, "rook", chrono::Utc::now());
+                }
+                let expected: &[String] = if direct { &[] } else { &[post.event_id.clone()] };
+                assert_eq!(relays(&d, minutes).await, expected, "{case}");
+                assert!(relays(&d, 60).await.is_empty(), "once only: {case}");
+                let rows = d.store.list_open_desk_events("rook", 9).unwrap();
+                assert_eq!(rows.len(), 1, "{case}");
+                assert_eq!(rows[0].payload["blocker"], serde_json::json!(post.event_id), "{case}");
+            }
+        }
+    }
+}
+
+/// A blocker in t1's room carrying `count` readable notes.
+fn blocker_with_items(d: &Daemon, body: &str, count: usize) -> crate::coordination::types::CoordinationEvent {
+    let mut post = blocker_post(d, "rook", "setup");
+    let notes: Vec<_> = (0..count)
+        .map(|n| crate::items::Input {
+            id: format!("{:a<30}{n}", "note"),
+            md: Some(format!("log {n}")),
+            title: Some(format!("Build log {n}")),
+            ..Default::default()
+        })
+        .collect();
+    let (_, meta) = crate::items::prepare(&d.store, &[], body, &notes).unwrap();
+    post.event_id = uuid::Uuid::new_v4().to_string();
+    post.idempotency_key = post.event_id.clone();
+    post.sequence = 0;
+    post.payload["body"] = body.into();
+    post.payload["meta"] = meta;
+    d.store.append_event(&post).unwrap()
+}
+
+#[tokio::test]
+async fn blocker_notices_and_relays_list_the_items_a_post_carries() {
+    use crate::coordination::types::AgentStatus;
+    for report_first in [false, true] {
+        for words in ["no signing key".to_string(), "long ".repeat(400).trim().to_string()] {
+            let d = owner_daemon(AgentStatus::Active);
+            let mut lead_rx = direct::tests::fake_session(&d, crate::lead::SESSION_ID).await;
+            let post = blocker_with_items(&d, &words, 8);
+            if report_first {
+                report_blocked(&d, "work-1", &words);
+                route(&d, &post).await;
+            } else {
+                route(&d, &post).await;
+                report_blocked(&d, "work-1", &words);
+                lead::deliver_lead_reports(&d).await;
+            }
+            let case = format!("report first {report_first}, {} chars", words.len());
+            let rows = waking_rows(&d, "rook");
+            assert_eq!(rows.len(), 1, "items do not split a post from its report: {case}");
+            let row = &rows[0].summary;
+            assert!(row.contains(&format!("[msg:{}]", post.event_id)), "{case}: {row}");
+            assert!(row.contains("7; read.item opens one)"), "{case}: {row}");
+            assert!(row.contains(&words[..14]) && row.contains("</task_report>"), "{case}: {row}");
+
+            show_rows(&d, "rook", chrono::Utc::now());
+            assert_eq!(relays(&d, 25).await.len(), 1, "{case}");
+            lead::deliver_lead_reports(&d).await;
+            let relay = match lead_rx.try_recv().expect(&case) {
+                LoopInput::UserMessage(text) => text,
+                LoopInput::Queue(item) => item.text,
+                _ => panic!("{case}"),
+            };
+            assert!(relay.contains(&format!("read.item event_id={} ", post.event_id)), "{relay}");
+            assert!(relay.contains("Build log 0") && relay.contains("Build log 7"), "{relay}");
+
+            let id = post.payload["meta"][0]["id"].as_str().unwrap();
+            let opens = |agent| crate::items::read(&d.store, ("agent", agent), &post.event_id, id);
+            assert!(opens("rook").is_some(), "the owning desk can open what it is told of");
+            assert!(opens("lead").is_some());
+            assert!(opens("outsider").is_none(), "nobody else gains access");
+        }
+    }
+    let d = owner_daemon(AgentStatus::Active);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    assert!(!waking_rows(&d, "rook")[0].summary.contains("read.item"));
+}
+
+#[tokio::test]
+async fn a_named_blocker_lead_could_not_be_sent_is_still_relayed() {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Paused);
+    let post = blocker_post(&d, "rook", "stuck");
+    route(&d, &post).await;
+    let told = |told| {
+        d.store
+            .set_blocker_lead_told("t1", &post.event_id, told, &post.created_at)
+            .unwrap()
+    };
+    told(true);
+    assert!(relays(&d, 0).await.is_empty());
+    told(false);
+    assert_eq!(relays(&d, 0).await, [post.event_id.clone()]);
+}
+
+#[tokio::test]
+async fn lead_still_hears_blockers_on_tasks_it_or_the_user_filed() {
+    for (kind, id) in [("agent", "lead"), ("human", "local")] {
+        let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+        let mut task = queued_task("t1", &[]);
+        (task.created_by_kind, task.created_by_id) = (kind.into(), id.into());
+        task.thread_id = "task:t1".into();
+        d.store.create_task(&task).unwrap();
+        let post = blocker_post(&d, id, "stuck");
+        coordination::tell_owner_of_blocker(&d, &post)
+            .await
+            .unwrap();
+        assert_eq!(notices(&d), [("blocker".into(), "lead".into(), true)]);
+    }
 }
 
 /// Reports and worker messages reach Lead as task notifications,
@@ -1065,8 +1880,17 @@ fn notified_events_do_not_wake_lead_twice() {
         serde_json::json!({"body": "done"}),
     );
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["inbox-reviewer"]);
 }
 
@@ -1080,8 +1904,17 @@ fn removed_members_and_quiet_events_wake_no_one() {
     let mut gone = member("reviewer", "waiting");
     gone.removed_at = Some("2026-01-02T00:00:00Z".into());
     let roster = [member("snippet", "active"), gone];
-    let targets =
-        coordination::wake_targets(&event, &[], &room(), &roster, Some("work-1"), &[], None);
+    let targets = coordination::wake_targets(
+        &event,
+        &[],
+        &room(),
+        &roster,
+        Some("work-1"),
+        &[],
+        None,
+        None,
+        None,
+    );
     assert_eq!(sessions(&targets), ["lead"]);
 
     let assigned = board_event(
@@ -1090,8 +1923,18 @@ fn removed_members_and_quiet_events_wake_no_one() {
         serde_json::json!({}),
     );
     assert!(
-        coordination::wake_targets(&assigned, &[], &room(), &roster, Some("work-1"), &[], None)
-            .is_empty()
+        coordination::wake_targets(
+            &assigned,
+            &[],
+            &room(),
+            &roster,
+            Some("work-1"),
+            &[],
+            None,
+            None,
+            None
+        )
+        .is_empty()
     );
 }
 

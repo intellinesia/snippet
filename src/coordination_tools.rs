@@ -2457,11 +2457,11 @@ impl Tool for MessageLead {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "message_lead".into(),
-            description: "Message Lead using the active task board item you are working on. This posts to the task thread, notifies Lead, and records the update on the task board so your progress or question is linked to the task.".into(),
+            description: "Message the owner of the task board item you are working on. This posts to the task thread, notifies whoever owns the task (Lead only when it does), and records the update on the task board so your progress or question is linked to the task.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID you are working on"},
-                    "message": {"type": "string", "description": "Message, question, or status update for Lead"}
+                    "message": {"type": "string", "description": "Message, question, or status update for the task's owner"}
                 }),
                 &["task_id", "message"],
             ),
@@ -2516,6 +2516,7 @@ impl Tool for MessageLead {
                 message: format!("{actor_id}: {message}"),
                 delivered: false,
                 origin_reported: false,
+                blocker: None,
             });
         });
         crate::session::emit_device_event(json!({
@@ -2552,7 +2553,7 @@ impl Tool for PostTaskCoordination {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "post_task_coordination".into(),
-            description: "Post context, a plan proposal or status to the task thread of a task board item. Everyone on the task and Lead see it. The task room is the task's one channel, in task order. Optional `kind` types the post; `urgency: urgent` stops the other sessions' runs and wakes them now, while normal posts wait for their next turn.".into(),
+            description: "Post context, a plan proposal or status to the task thread of a task board item. Everyone on the task sees it. The task room is the task's one channel, in task order. Optional `kind` types the post; `urgency: urgent` stops the other sessions' runs and wakes them now, while normal posts wait for their next turn.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID on the task board"},
@@ -3073,7 +3074,7 @@ impl Tool for DeclineTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "decline_task".into(),
-            description: "Turn down a task you were offered, with a reason. You leave the roster, the task waits as blocked, and Lead is told the reason.".into(),
+            description: "Turn down a task you were offered, with a reason. You leave the roster, the task waits as blocked, and its owner is told the reason.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The full task id from the offer."},
@@ -3159,7 +3160,7 @@ impl Tool for DeclineTask {
         Ok(ToolResult::success(json!({
             "declined": true,
             "task_id": task_id,
-            "note": "Lead has been told why; the task waits as blocked until it is reassigned or reshaped.",
+            "note": "The task's owner has been told why; the task waits as blocked until it is reassigned or reshaped.",
         })))
     }
 }
@@ -4354,7 +4355,9 @@ impl Tool for ShareArtifactTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "share_artifact".into(),
-            description: "Share a file, artifact or canvas once in the requested chat. The card is delivery.".into(),
+            description:
+                "Share a file, artifact or canvas once in the requested chat. The card is delivery."
+                    .into(),
             input_schema: schema(
                 json!({
                     "artifact_id": {"type": "string"},
@@ -8002,10 +8005,12 @@ mod tests {
         let apk = dir.path().join("test.apk");
         std::fs::write(&apk, "test fixture, not an actual build").unwrap();
         let source_title = "Snippet Android main@abc1234 arm64";
-        let built = crate::artifacts::present(&worker, &apk, Some(source_title), None, None).unwrap();
+        let built =
+            crate::artifacts::present(&worker, &apk, Some(source_title), None, None).unwrap();
         mirror_origin_artifact(&context(dir.path(), &worker), &worker, &built.artifact);
         // The worker notice is private. An actual share in the original group is still owed.
-        let internal = crate::coordination::direct_thread_id(("session", &worker), ("agent", &owner));
+        let internal =
+            crate::coordination::direct_thread_id(("session", &worker), ("agent", &owner));
         let notice = db.direct_thread_events(&internal, 0, 10).unwrap();
         assert_eq!(notice.len(), 1);
         assert_eq!(notice[0].payload["artifact"]["title"], source_title);
