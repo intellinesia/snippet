@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::llm::NativeToolDefinition;
 use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
 
+use super::comments::{self, CommentAction};
 use super::links::{CanvasLink, format_markdown_link};
 use super::model::{Author, Op, PinStatus};
 use super::store::{CanvasService, RENDER_TIMEOUT, canvas_id_for_workspace, emit_canvas_rev_event};
@@ -566,18 +567,52 @@ impl Tool for CanvasPinsTool {
         let pin_id = args.pin_id;
         let reply = args.reply;
         let author = Author::agent(ctx.agent_id().unwrap_or(ctx.owner()));
+        let reader = ctx
+            .agent_id()
+            .map(|id| ("agent".to_string(), id.to_string()))
+            .or_else(|| {
+                ctx.durable_session_id()
+                    .map(|id| ("session".to_string(), id.to_string()))
+            });
+        let db = ctx
+            .store()
+            .map_err(|e| ToolError::msg(format!("open store: {e}")))?;
         let payload = tokio::task::spawn_blocking(move || {
-            let store = svc
-                .store(&cid)
-                .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
-            let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+            let send = |pin_id: &str, status, reply: Option<String>| {
+                let (reply, items) = match reply.filter(|r| !r.trim().is_empty()) {
+                    Some(reply) => crate::items::parse_tags(&reply)
+                        .map(|(words, items)| (Some(words), items))
+                        .map_err(|e| ToolError::msg(format!("{e}. Nothing was sent.")))?,
+                    None => (None, Vec::new()),
+                };
+                let action = CommentAction::Update {
+                    pin_id: pin_id.to_string(),
+                    status,
+                    reply,
+                    text: None,
+                };
+                let pin = comments::send(&db, &svc, &cid, action, author, reader, None, items)
+                    .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
+                let mut view = pin_view(&cid, &pin);
+                comments::with_item_lists(&db, &cid, &mut view);
+                Ok(json!({ "pin": view }))
+            };
             match op.as_str() {
                 "list" => {
-                    let canvas_id = s.canvas_id().to_string();
-                    let all_pins: Vec<Value> = s
-                        .pins(frame_id.as_deref(), status)
+                    let pins = {
+                        let store = svc
+                            .store(&cid)
+                            .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
+                        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+                        s.pins(frame_id.as_deref(), status)
+                    };
+                    let all_pins: Vec<Value> = pins
                         .iter()
-                        .map(|p| pin_view(&canvas_id, p))
+                        .map(|p| {
+                            let mut view = pin_view(&cid, p);
+                            comments::with_item_lists(&db, &cid, &mut view);
+                            view
+                        })
                         .collect();
                     let total = all_pins.len();
                     let mut kept = Vec::new();
@@ -593,7 +628,7 @@ impl Tool for CanvasPinsTool {
                         kept.push(p);
                     }
                     let mut out = json!({
-                        "canvas_id": s.canvas_id(),
+                        "canvas_id": cid,
                         "total_pins": total,
                         "pins": kept,
                         "truncated": truncated,
@@ -615,10 +650,7 @@ impl Tool for CanvasPinsTool {
                         .ok_or_else(|| {
                             ToolError::msg("canvas_pins reply requires non-empty `reply`")
                         })?;
-                    let pin = s
-                        .reply_pin(pin_id, &reply, author, None)
-                        .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
-                    Ok(json!({ "pin": pin_view(s.canvas_id(), &pin) }))
+                    send(pin_id, None, Some(reply))
                 }
                 "resolve" | "reopen" => {
                     let pin_id = pin_id.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
@@ -629,10 +661,7 @@ impl Tool for CanvasPinsTool {
                     } else {
                         PinStatus::Open
                     };
-                    let pin = s
-                        .update_pin(pin_id, Some(status), reply, None, author, None)
-                        .map_err(|e| ToolError::msg(format!("canvas_pins: {e}")))?;
-                    Ok(json!({ "pin": pin_view(s.canvas_id(), &pin) }))
+                    send(pin_id, Some(status), reply)
                 }
                 other => Err(ToolError::msg(format!(
                     "canvas_pins action must be list, reply, resolve or reopen (got `{other}`)"
@@ -701,5 +730,73 @@ impl Tool for CanvasListTool {
             .map_err(|e| ToolError::msg(format!("canvas_list join: {e}")))?
             .map_err(|e| ToolError::msg(format!("canvas_list: {e}")))?;
         Ok(ToolResult::success(json!({ "canvases": list })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_agent_reply_carries_items_and_pins_the_canvas_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("snippet.db"))
+            .with_agent_id("a");
+        let cid = format!("c-{}", uuid::Uuid::new_v4().simple());
+        let draw = |op: Value| {
+            let store = CanvasService::default_instance().store(&cid).unwrap();
+            let ops = vec![serde_json::from_value::<Op>(op).unwrap()];
+            store
+                .lock()
+                .unwrap()
+                .apply_batch("f".into(), ops, Author::user("user"), None)
+                .unwrap();
+            store
+        };
+        let frame = json!({"op": "create_frame", "id": "hero", "title": "Hero", "html": "<div>first</div>"});
+        let pin = draw(frame)
+            .lock()
+            .unwrap()
+            .add_pin(
+                super::super::store::NewPin {
+                    frame_id: "hero".into(),
+                    el_id: None,
+                    rev: None,
+                    dx: 0.5,
+                    dy: 0.5,
+                    text: "Why?".into(),
+                },
+                Author::user("user"),
+                None,
+            )
+            .unwrap();
+
+        let reply = |text: String| {
+            CanvasPinsTool.execute(
+                &ctx,
+                json!({"action": "reply", "canvas_id": cid, "pin_id": pin.id, "reply": text}),
+            )
+        };
+        let sent = reply(format!(
+            "See [how](meta:how).\n<meta id=how>By hand.</meta>\n<meta id=look ref=canvas:{cid}/hero attach>"
+        ))
+        .await
+        .unwrap();
+        let said = &sent.value["data"]["pin"]["comments"][1];
+        assert_eq!(said["text"], "See [how](meta:how).", "{}", sent.value);
+        assert!(said["items"].to_string().contains("look"), "{said}");
+        let id = said["message_id"].as_str().unwrap();
+        draw(json!({"op": "set_html", "frame_id": "hero", "html": "<div>second</div>"}));
+        let db = ctx.store().unwrap();
+        let opens = |reader, item| crate::items::read(&db, reader, id, item).map(|v| v.to_string());
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        assert!(opens(human, "how").unwrap().contains("By hand."));
+        assert!(opens(human, "look").unwrap().contains("first"));
+        assert!(opens(("agent", "a"), "look").unwrap().contains("first"));
+
+        let refused = reply("See [it](meta:gone).".into()).await.unwrap_err();
+        assert!(refused.to_string().contains("missing_item"), "{refused}");
     }
 }

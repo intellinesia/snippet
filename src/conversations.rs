@@ -153,8 +153,33 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              session_id TEXT NOT NULL,
              nonce TEXT NOT NULL,
              accepted_at INTEGER NOT NULL,
+             -- What a send with items held, so a changed retry is refused.
+             fingerprint TEXT,
              PRIMARY KEY (session_id, nonce)
-         );"#,
+         );
+
+         -- Items sent into a session or with a hand-off. A fork adds a place, and
+         -- a message goes with its last place.
+         CREATE TABLE IF NOT EXISTS item_messages (
+             id TEXT PRIMARY KEY,
+             meta TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS item_message_places (
+             message_id TEXT NOT NULL REFERENCES item_messages(id) ON DELETE CASCADE,
+             session_id TEXT NOT NULL,
+             PRIMARY KEY (message_id, session_id)
+         );
+         CREATE INDEX IF NOT EXISTS item_message_places_session
+             ON item_message_places(session_id);
+         CREATE TABLE IF NOT EXISTS item_message_files (
+             message_id TEXT NOT NULL REFERENCES item_messages(id) ON DELETE CASCADE,
+             item_id TEXT NOT NULL,
+             filename TEXT NOT NULL,
+             PRIMARY KEY (message_id, item_id)
+         );
+         CREATE INDEX IF NOT EXISTS item_message_files_filename
+             ON item_message_files(filename);"#,
     )?;
     connection.execute_batch(
         r#"CREATE TRIGGER IF NOT EXISTS session_stop_insert AFTER INSERT ON sessions
@@ -662,6 +687,7 @@ impl Store {
                 "DELETE FROM session_progress WHERE session_id = ?1",
                 params![id],
             )?;
+            crate::items::drop_session(&tx, id)?;
             let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])? == 1;
             tx.commit()?;
             Ok(deleted)
@@ -932,6 +958,43 @@ impl Store {
     }
 
     /// Idle sessions with a hand-off still to apply: `(session, pending_json)`.
+    /// Queue a hand-off, its transcript entry and its items together. `false` means
+    /// the request id was already used, and nothing changed.
+    pub(crate) fn queue_handoff(
+        &self,
+        session: &str,
+        pending_json: &str,
+        event: &HarnessEvent,
+        claim: Option<(&str, &str)>,
+        items: Option<(&str, &serde_json::Value)>,
+    ) -> Result<bool, StoreError> {
+        let _signal = SessionChangeSignal;
+        let now = chrono::Utc::now();
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some((nonce, fingerprint)) = claim
+                && !claim_nonce(&tx, session, nonce, now.timestamp(), Some(fingerprint))?
+            {
+                return Ok(false);
+            }
+            if let Some((id, meta)) = items {
+                crate::items::record_message(&tx, id, session, meta)?;
+            }
+            tx.execute(
+                "UPDATE sessions SET pending_handoff = ?2 WHERE id = ?1",
+                params![session, pending_json],
+            )?;
+            let next: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM session_events WHERE session_id = ?1",
+                params![session],
+                |row| row.get(0),
+            )?;
+            insert_event(&tx, session, next, event, &now.to_rfc3339())?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub fn pending_handoffs(&self) -> Result<Vec<(String, String)>, StoreError> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
@@ -1516,30 +1579,29 @@ impl Store {
         session_id: &str,
         nonce: &str,
         accepted_at: i64,
+        fingerprint: Option<&str>,
     ) -> Result<bool, StoreError> {
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let inserted = tx.execute(
-                "INSERT INTO request_nonces (session_id, nonce, accepted_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id, nonce) DO NOTHING",
-                params![session_id, nonce, accepted_at],
-            )? == 1;
-            if inserted {
-                tx.execute(
-                    "DELETE FROM request_nonces
-                     WHERE session_id = ?1
-                       AND nonce NOT IN (
-                           SELECT nonce FROM request_nonces
-                           WHERE session_id = ?1
-                           ORDER BY accepted_at DESC, rowid DESC
-                           LIMIT 512
-                       )",
-                    params![session_id],
-                )?;
-            }
+            let inserted = claim_nonce(&tx, session_id, nonce, accepted_at, fingerprint)?;
             tx.commit()?;
             Ok(inserted)
+        })
+    }
+
+    /// The fingerprint an accepted request was stored with; the outer `None` is a new request.
+    pub fn request_nonce(
+        &self,
+        session_id: &str,
+        nonce: &str,
+    ) -> Result<Option<Option<String>>, StoreError> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT fingerprint FROM request_nonces WHERE session_id = ?1 AND nonce = ?2",
+                params![session_id, nonce],
+                |row| row.get(0),
+            )
+            .optional()
         })
     }
 
@@ -1830,6 +1892,35 @@ pub(crate) fn stamp_millis(at: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+fn claim_nonce(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    nonce: &str,
+    accepted_at: i64,
+    fingerprint: Option<&str>,
+) -> Result<bool, rusqlite::Error> {
+    let inserted = conn.execute(
+        "INSERT INTO request_nonces (session_id, nonce, accepted_at, fingerprint)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(session_id, nonce) DO NOTHING",
+        params![session_id, nonce, accepted_at, fingerprint],
+    )? == 1;
+    if inserted {
+        conn.execute(
+            "DELETE FROM request_nonces
+             WHERE session_id = ?1
+               AND nonce NOT IN (
+                   SELECT nonce FROM request_nonces
+                   WHERE session_id = ?1
+                   ORDER BY accepted_at DESC, rowid DESC
+                   LIMIT 512
+               )",
+            params![session_id],
+        )?;
+    }
+    Ok(inserted)
+}
+
 fn insert_event(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -1953,11 +2044,11 @@ mod tests {
     #[test]
     fn request_nonces_are_idempotent_and_bounded() {
         let db = db();
-        assert!(db.claim_request_nonce("s1", "first", 1).unwrap());
-        assert!(!db.claim_request_nonce("s1", "first", 2).unwrap());
+        assert!(db.claim_request_nonce("s1", "first", 1, None).unwrap());
+        assert!(!db.claim_request_nonce("s1", "first", 2, None).unwrap());
         for i in 0..513 {
             assert!(
-                db.claim_request_nonce("s1", &format!("nonce-{i}"), i + 3)
+                db.claim_request_nonce("s1", &format!("nonce-{i}"), i + 3, None)
                     .unwrap()
             );
         }
@@ -1971,7 +2062,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 512);
-        assert!(db.claim_request_nonce("s1", "first", 600).unwrap());
+        assert!(db.claim_request_nonce("s1", "first", 600, None).unwrap());
     }
 
     #[test]

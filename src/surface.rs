@@ -151,6 +151,11 @@ const PRESENT: Surface = Surface {
             "share_artifact",
             "share a file, artifact or canvas in its intended chat; title labels the card.",
         ),
+        act(
+            "upload",
+            "upload_file",
+            "store a file -> ref for a message item.",
+        ),
     ],
 };
 
@@ -269,6 +274,11 @@ const READ: Surface = Surface {
             "thread",
             "read_chat",
             "Chat by thread_id; read.agent takes a peer.",
+        ),
+        act(
+            "item",
+            "read_item",
+            "open one item that came with a message.",
         ),
         act(
             "agent",
@@ -1015,6 +1025,19 @@ pub fn advertise(
     out
 }
 
+/// `group_thread` serves both reading and posting; each surface shows only what its actions use.
+fn unused_group_field(surface: &str, act: &Act, field: &str) -> bool {
+    if act.tool != "group_thread" {
+        return false;
+    }
+    match (surface, act.fixed) {
+        ("message", _) => matches!(field, "after_sequence" | "limit" | "detail"),
+        (_, Some("list")) => true,
+        (_, Some("read")) => !matches!(field, "thread_id" | "after_sequence" | "limit" | "detail"),
+        _ => false,
+    }
+}
+
 fn build_surface_definition(
     surface: &Surface,
     active: &[(&Act, &NativeToolDefinition)],
@@ -1025,7 +1048,7 @@ fn build_surface_definition(
         .collect();
     let mut props: BTreeMap<String, Value> = BTreeMap::new();
     let mut any_op = false;
-    let mut listed: Vec<&str> = Vec::new();
+    let mut listed: Vec<(&str, Vec<String>)> = Vec::new();
     let mut lines = Vec::with_capacity(active.len() + 1);
     lines.push(surface.intro.to_string());
 
@@ -1047,7 +1070,7 @@ fn build_surface_definition(
         let mut field_names: Vec<String> = Vec::new();
         if let Some(map) = internal_props {
             for (k, v) in map {
-                if k == "action" || k == "op" {
+                if k == "action" || k == "op" || unused_group_field(surface.name, act, k) {
                     continue;
                 }
                 let mut prop_def = v.clone();
@@ -1083,14 +1106,16 @@ fn build_surface_definition(
         } else {
             String::new()
         };
-        let repeat = listed.contains(&act.tool);
-        listed.push(act.tool);
+        let fields = (act.tool, field_names);
+        let repeat = listed.contains(&fields);
+        let field_names = &fields.1;
         let fields_note = if field_names.is_empty() || repeat {
             String::new()
         } else {
             format!(" Fields: {}.", field_names.join(", "))
         };
         lines.push(format!("- {}: {summary}{op_note}{fields_note}", act.action));
+        listed.push(fields);
     }
 
     let mut schema_props = Map::new();
@@ -1326,6 +1351,12 @@ mod tests {
 
         assert_eq!(resolve("web", &json!({"action": "read"})), "web_read");
         assert_eq!(resolve("bash", &json!({})), "bash");
+
+        let (tool, args) = lower_dotted("read.item", &json!({"event_id": "event-1", "id": "rows"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tool, "read_item");
+        assert_eq!(args, json!({"event_id": "event-1", "id": "rows"}));
     }
 
     #[test]
@@ -1450,6 +1481,43 @@ mod tests {
                     && branch["items"]["type"] == json!("string")
             ),
             "production message schema lost array item details: {production_to}"
+        );
+    }
+
+    #[test]
+    fn read_item_is_advertised_with_its_schema() {
+        let production = advertise(
+            SeatRole::Work,
+            crate::session::work_tool_registry(None, None).definitions(),
+        );
+        let read = production
+            .iter()
+            .find(|definition| definition.name == "read")
+            .expect("read surface");
+        let actions: Vec<&str> = read.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(actions.contains(&"item"), "read actions: {actions:?}");
+        let properties = &read.input_schema["properties"];
+        assert_eq!(properties["event_id"]["type"], "string");
+        assert!(properties["id"].is_object());
+        assert!(read.description.contains("item: open one item"));
+
+        let desk_cli =
+            desk_cli_definitions(&crate::session::coordination_tool_registry(None).definitions());
+        let dotted = desk_cli
+            .iter()
+            .find(|definition| definition.name == "read.item")
+            .expect("desk read.item schema");
+        assert_eq!(dotted.input_schema["required"], json!(["event_id", "id"]));
+        assert!(
+            !dotted.input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("reader")
         );
     }
 

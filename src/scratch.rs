@@ -179,14 +179,48 @@ fn try_store(
     Ok(path)
 }
 
-fn is_upload_name(name: &str) -> bool {
+pub(crate) fn is_upload_name(name: &str) -> bool {
     let Some((stem, ext)) = name.split_once('.') else {
         return false;
     };
     stem.len() == 32
         && stem.bytes().all(|b| b.is_ascii_hexdigit())
         && (1..=5).contains(&ext.len())
-        && !ext.contains('.')
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(crate) fn upload_ext<'a>(name: Option<&'a str>, fallback: &'a str) -> &'a str {
+    name.and_then(|name| Path::new(name).extension())
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| {
+            (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or(fallback)
+}
+
+/// The name clients use for a stored upload, so a send never carries a path.
+pub fn upload_ref(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    (is_upload_name(name) && upload_roots().iter().any(|root| path == root.join(name)))
+        .then(|| format!("upload:{name}"))
+}
+
+/// Open the upload behind a ref's name, refusing links and anything we did not store.
+pub(crate) fn open_upload(name: &str) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !is_upload_name(name) {
+        return None;
+    }
+    upload_roots().iter().find_map(|root| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join(name))
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    })
 }
 
 fn owned_by_us(meta: &std::fs::Metadata) -> bool {

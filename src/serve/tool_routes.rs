@@ -51,6 +51,7 @@ impl Seat {
                 "context_limit",
                 "reach_policy",
                 "share_artifact",
+                "upload_file",
             ],
             Self::Lead => &[
                 "list_coordination_agents",

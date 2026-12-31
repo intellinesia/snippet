@@ -86,6 +86,8 @@ impl std::fmt::Display for ActionableError {
     }
 }
 
+impl std::error::Error for ActionableError {}
+
 #[derive(Debug, Error)]
 pub enum ToolError {
     #[error("{0}")]

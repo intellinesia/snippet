@@ -645,7 +645,7 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
     if bytes.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "empty upload");
     }
-    const MAX_UPLOAD_FILE_BYTES: usize = 1024 * 1024 * 1024;
+    use crate::scratch::MAX_UPLOAD_FILE_BYTES;
     if bytes.len() > MAX_UPLOAD_FILE_BYTES {
         return api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -692,15 +692,7 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
         }
         p
     } else {
-        let ext = req
-            .name
-            .as_deref()
-            .and_then(|n| std::path::Path::new(n).extension())
-            .and_then(|e| e.to_str())
-            .filter(|e| {
-                !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-            .unwrap_or("png");
+        let ext = crate::scratch::upload_ext(req.name.as_deref(), "png");
         match crate::scratch::store_upload(&bytes, ext) {
             Ok(path) => path,
             Err(e) => {
@@ -713,8 +705,11 @@ pub(super) async fn upload_fs_file(Json(req): Json<UploadReq>) -> Response {
             }
         }
     };
-    Json(serde_json::json!({"path": path.display().to_string(), "size": bytes.len()}))
-        .into_response()
+    let mut out = serde_json::json!({"path": path.display().to_string(), "size": bytes.len()});
+    if let Some(reference) = crate::scratch::upload_ref(&path) {
+        out["ref"] = reference.into();
+    }
+    Json(out).into_response()
 }
 
 #[cfg(test)]

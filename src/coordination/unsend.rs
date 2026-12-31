@@ -20,6 +20,7 @@ const KEPT_KEYS: &[&str] = &[
     "from_kind",
     "from_id",
     "recipient",
+    "request_fingerprint",
     "in_reply_to",
     "reply_to",
     "origin_session",
@@ -169,6 +170,7 @@ impl Store {
             if changed == 0 {
                 return Ok(Err(UnsendError::AlreadyUnsent(event_id.to_string())));
             }
+            tx.execute("DELETE FROM item_files WHERE event_id=?1", [&event.event_id])?;
             tx.execute(
                 "UPDATE message_deliveries
                  SET delivered_at = COALESCE(delivered_at, ?2), skipped_at = COALESCE(skipped_at, ?2)

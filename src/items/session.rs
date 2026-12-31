@@ -1,0 +1,361 @@
+//! Items sent into a session. A transcript position can be reused after a rewind,
+//! so each message gets its own id, carried in the text as an `<items>` block.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use super::{Refusal, list, sources, stored_files, stored_path, visible_words};
+use crate::coordination::Store;
+
+/// Canvases share the place column with sessions, whose ids never hold a colon.
+pub(crate) const CANVAS_PLACE: &str = "canvas:";
+
+static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)\s*<items message="(sm-[0-9a-f-]{36})">.*?</items>"#).expect("valid regex")
+});
+
+fn unsaved(error: impl std::fmt::Display) -> Refusal {
+    Refusal::new(
+        "item_not_saved",
+        format!("items could not be saved: {error}"),
+    )
+}
+
+pub(crate) fn record_message(
+    conn: &Connection,
+    id: &str,
+    session: &str,
+    meta: &Value,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO item_messages(id, meta, created_at) VALUES(?1, ?2, ?3)",
+        params![id, meta.to_string(), chrono::Utc::now().to_rfc3339()],
+    )?;
+    conn.execute(
+        "INSERT INTO item_message_places(message_id, session_id) VALUES(?1, ?2)",
+        params![id, crate::conversations::canonical_session_id(session)],
+    )?;
+    for (item, name) in stored_files(meta) {
+        if !stored_path(name).is_some_and(|path| path.is_file()) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "item `{item}` file is unavailable"
+            )));
+        }
+        conn.execute(
+            "INSERT INTO item_message_files(message_id, item_id, filename) VALUES(?1, ?2, ?3)",
+            params![id, item, name],
+        )?;
+    }
+    Ok(())
+}
+
+/// Save the items of one session message. Returns its id and the text to deliver.
+pub(crate) fn save_message(
+    store: &Store,
+    session: &str,
+    body: &str,
+    meta: &Value,
+) -> Result<(String, String), Refusal> {
+    let id = format!("sm-{}", uuid::Uuid::new_v4());
+    store
+        .with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            record_message(&tx, &id, session, meta)?;
+            tx.commit()
+        })
+        .map_err(unsaved)?;
+    let summary = list(&id, true, body, meta).unwrap_or_default();
+    let block = crate::envelope::Envelope::new("items")
+        .attr("message", &id)
+        .text(summary)
+        .render();
+    let text = if body.is_empty() {
+        block
+    } else {
+        format!("{body}\n\n{block}")
+    };
+    Ok((id, text))
+}
+
+/// Keep the items of a canvas comment, replacing what an interrupted send with this id left.
+pub(crate) fn replace_message(
+    store: &Store,
+    id: &str,
+    place: &str,
+    meta: &Value,
+) -> Result<(), Refusal> {
+    store
+        .with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM item_messages WHERE id = ?1", [id])?;
+            record_message(&tx, id, place, meta)?;
+            tx.commit()
+        })
+        .map_err(unsaved)
+}
+
+/// Edited words may only link to items the message already has.
+pub(crate) fn check_links(words: &str, meta: &Value) -> Result<(), Refusal> {
+    let known = |id: &str| {
+        meta.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .any(|item| item.eq_ignore_ascii_case(id))
+    };
+    match super::input::links(words).into_iter().find(|id| !known(id)) {
+        Some(id) => Err(Refusal::new(
+            "missing_item",
+            "the words link to an item this comment does not have",
+        )
+        .item(&id)),
+        None => Ok(()),
+    }
+}
+
+/// Take back a message that was never delivered.
+pub(crate) fn forget_message(store: &Store, id: &str) {
+    let gone =
+        store.with_connection(|conn| conn.execute("DELETE FROM item_messages WHERE id = ?1", [id]));
+    if let Err(error) = gone {
+        eprintln!("[items] `{id}` was not removed: {error}");
+    }
+}
+
+/// The ids of every message with items that `text` holds.
+fn ids(text: &str) -> impl Iterator<Item = &str> {
+    BLOCK
+        .captures_iter(text)
+        .filter_map(|found| found.get(1).map(|id| id.as_str()))
+}
+
+/// A session text as people read it, without the block or item links.
+pub(crate) fn session_words(text: &str) -> String {
+    visible_words(&BLOCK.replace_all(text, ""))
+}
+
+/// The items kept for `id` in `session`.
+pub(crate) fn meta_in(store: &Store, session: &str, id: &str) -> Option<Value> {
+    let session = crate::conversations::canonical_session_id(session);
+    let meta: String = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT m.meta FROM item_messages m JOIN item_message_places p ON p.message_id = m.id
+                 WHERE m.id = ?1 AND p.session_id = ?2",
+                [id, &session],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .ok()??;
+    serde_json::from_str(&meta).ok()
+}
+
+/// Show each entry's items as `message_id` and `meta` instead of the agent's block.
+pub(crate) fn show_items<'a>(
+    store: &Store,
+    session: &str,
+    entries: impl IntoIterator<Item = &'a mut Value>,
+) {
+    for entry in entries {
+        let Some(text) = entry["text"]
+            .as_str()
+            .filter(|_| matches!(entry["kind"].as_str(), None | Some("user_input" | "steer")))
+        else {
+            if let Some(id) = entry["id"]
+                .as_str()
+                .filter(|_| entry["kind"] == "session_handoff")
+                && let Some(meta) = meta_in(store, session, id)
+            {
+                entry["message_id"] = json!(id);
+                entry["meta"] = meta;
+            }
+            continue;
+        };
+        let Some(id) = ids(text).next().map(str::to_string) else {
+            continue;
+        };
+        if let Some(meta) = meta_in(store, session, &id) {
+            entry["text"] = json!(BLOCK.replace_all(text, ""));
+            entry["message_id"] = json!(id);
+            entry["meta"] = meta;
+        }
+    }
+}
+
+/// A fork holds the same messages, so it keeps their items after the original is deleted.
+pub(crate) fn share_with_fork(
+    store: &Store,
+    from: &str,
+    to: &str,
+    transcript: &str,
+    handoffs: &[String],
+) -> Result<(), crate::store::StoreError> {
+    static ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"message=\\*"(sm-[0-9a-f-]{36})"#).expect("valid regex"));
+    let held = ID
+        .captures_iter(transcript)
+        .filter_map(|found| found.get(1).map(|id| id.as_str()))
+        .chain(handoffs.iter().map(String::as_str));
+    store.with_connection(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        for id in held {
+            tx.execute(
+                "INSERT OR IGNORE INTO item_message_places(message_id, session_id)
+                 SELECT message_id, ?1 FROM item_message_places WHERE message_id = ?2 AND session_id = ?3",
+                params![to, id, from],
+            )?;
+        }
+        tx.commit()
+    })
+}
+
+/// Called with the session row, so a deleted session leaves no claimed files.
+pub(crate) fn drop_session(conn: &Connection, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM item_message_places WHERE session_id = ?1",
+        [session],
+    )?;
+    conn.execute(
+        "DELETE FROM item_messages
+         WHERE NOT EXISTS (SELECT 1 FROM item_message_places WHERE message_id = id)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// The items of a session message, for a reader who can open that session.
+pub(super) fn readable(store: &Store, reader: (&str, &str), id: &str) -> Option<Value> {
+    let (meta, places): (String, Vec<String>) = store
+        .with_connection(|conn| {
+            let Some(meta) = conn
+                .query_row(
+                    "SELECT meta FROM item_messages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let places = conn
+                .prepare("SELECT session_id FROM item_message_places WHERE message_id = ?1")?
+                .query_map([id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(Some((meta, places)))
+        })
+        .ok()??;
+    places
+        .iter()
+        .any(|place| {
+            if place.starts_with(CANVAS_PLACE) {
+                sources::can_read_canvas(reader)
+            } else {
+                sources::can_read_session(store, reader, place)
+            }
+        })
+        .then(|| serde_json::from_str(&meta).ok())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{HarnessEvent, HarnessState};
+    use crate::llm::HarnessMessage;
+
+    fn note(store: &Store, session: &str, words: &str) -> (String, String) {
+        let mut items = vec![serde_json::from_value(json!({"id": "n", "md": words})).unwrap()];
+        crate::items::normalize("see", &mut items).unwrap();
+        let sender = [("session".to_string(), session.to_string())];
+        let (body, meta) = crate::items::prepare(store, &sender, "see", &items).unwrap();
+        save_message(store, session, &body, &meta).unwrap()
+    }
+
+    fn files(store: &Store) -> i64 {
+        store
+            .with_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM item_message_files", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn only_readers_of_the_session_open_its_items() {
+        let store = Store::open_in_memory().unwrap();
+        crate::items::bind_session(&store, "s1", "maker");
+        crate::items::bind_session(&store, "s2", "other");
+        let (id, text) = note(&store, "s1", "words");
+        let read = |reader| crate::items::read(&store, reader, &id, "n").is_some();
+        assert!(read(("human", crate::coordination::LOCAL_HUMAN_ID)));
+        assert!(read(("session", "s1")));
+        assert!(read(("agent", "maker")));
+        assert!(!read(("agent", "other")));
+        assert!(!read(("session", "s2")));
+
+        // The session was sent an artifact of another one, so its readers open that version only.
+        let source = format!("s{}", uuid::Uuid::new_v4().simple());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, "first").unwrap();
+        crate::artifacts::present(&source, &file, None, None, None).unwrap();
+        let item = json!({"id": "r", "ref": format!("artifact:{source}/report"), "attach": true});
+        let items = [serde_json::from_value(item).unwrap()];
+        let human = [("human".to_string(), "local".to_string())];
+        let (body, meta) = crate::items::prepare(&store, &human, "see", &items).unwrap();
+        let (sent, _) = save_message(&store, "s1", &body, &meta).unwrap();
+        let opens = |reader| crate::items::read(&store, reader, &sent, "r").is_some();
+        assert!(opens(("agent", "maker")) && opens(("session", "s1")));
+        assert!(!opens(("agent", "other")) && !opens(("session", "s2")));
+
+        let mut elsewhere = json!([{"kind": "user_input", "text": text}]);
+        let before = elsewhere.clone();
+        show_items(&store, "s2", elsewhere.as_array_mut().unwrap());
+        assert_eq!(elsewhere, before, "a copied block opens nothing elsewhere");
+    }
+
+    #[test]
+    fn an_id_outlives_a_rewind_and_a_fork_outlives_the_original() {
+        let store = Store::open_in_memory().unwrap();
+        crate::items::bind_session(&store, "conversations/one", "maker");
+        let (first, kept) = note(&store, "conversations/one", "first");
+        let (second, dropped) = note(&store, "conversations/one", "second");
+        let state = HarnessState {
+            workspace: "/tmp".into(),
+            messages: vec![HarnessMessage::user(kept.clone())],
+            events: vec![
+                HarnessEvent::UserInput { text: kept },
+                HarnessEvent::UserInput { text: dropped },
+            ],
+            ..Default::default()
+        };
+        let point = crate::session::ForkPoint {
+            event_end: 1,
+            message_end: 1,
+        };
+        let source = crate::config::workspaces_root().join("conversations/one");
+        let fork =
+            crate::session::write_forked_conversation_in(&store, &source, &state, point).unwrap();
+
+        // A message after a rewind takes the old place in the transcript, not the old id.
+        let (third, _) = note(&store, "conversations/one", "third");
+        assert!(third != second && third != first);
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let md =
+            |id: &str| crate::items::read(&store, human, id, "n").map(|item| item["md"].clone());
+        assert_eq!(md(&second), Some(json!("second")));
+
+        assert!(meta_in(&store, &fork.id, &first).is_some());
+        assert!(meta_in(&store, &fork.id, &second).is_none());
+        store.delete_conversation("conversations/one").unwrap();
+        assert_eq!(md(&first), Some(json!("first")));
+        assert_eq!(md(&second), None);
+        assert_eq!(files(&store), 1);
+        store.delete_conversation(&fork.id).unwrap();
+        assert_eq!(files(&store), 0);
+    }
+}

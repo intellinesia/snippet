@@ -40,6 +40,7 @@ pub mod gemini;
 pub mod harness;
 pub mod history_archive;
 pub mod inline;
+pub mod items;
 mod lane_log;
 pub mod lanes;
 pub mod lead;

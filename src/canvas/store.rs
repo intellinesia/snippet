@@ -14,7 +14,8 @@ use super::html::{self, IdGen};
 use super::links::{CanvasLink, format_markdown_link, is_safe_component};
 use super::model::{
     Author, Batch, BatchCommit, CANVAS_FORMAT_VERSION, CanvasError, CanvasSnapshot, CommentEvent,
-    CommentRecord, Frame, Op, Pin, PinStatus, PinsFile, Share, ShareEvent, ShareRecord, ShareScope,
+    CommentRecord, CommentRequest, Frame, Op, Pin, PinStatus, PinsFile, Share, ShareEvent,
+    ShareRecord, ShareScope,
 };
 use super::render::{
     ElementRect, FrameRenderer, MAX_RENDER_SCALE, MIN_RENDER_SCALE, RenderError, Rendered,
@@ -143,9 +144,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CanvasError> {
     Ok(())
 }
 
-fn clean_comment_text(text: &str) -> Result<String, CanvasError> {
+fn clean_comment_text(text: &str, has_items: bool) -> Result<String, CanvasError> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && !has_items {
         return Err(CanvasError::InvalidArgument(
             "comment text cannot be empty".into(),
         ));
@@ -276,6 +277,8 @@ pub struct CanvasStore {
     frames: BTreeMap<String, Frame>,
     ops_log: Vec<Batch>,
     pins: Vec<Pin>,
+    /// Client key to the fingerprint and thread of the send that used it.
+    comment_requests: BTreeMap<String, (String, String)>,
     shares: Vec<ShareEntry>,
     meta: CanvasMeta,
     tokens: BTreeMap<String, String>,
@@ -290,6 +293,13 @@ pub struct NewPin {
     pub dx: f32,
     pub dy: f32,
     pub text: String,
+}
+
+/// What a signed-in send adds to a comment.
+#[derive(Debug, Clone, Default)]
+pub struct CommentExtras {
+    pub request: Option<CommentRequest>,
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -329,6 +339,7 @@ impl CanvasStore {
             frames: BTreeMap::new(),
             ops_log: Vec::new(),
             pins: Vec::new(),
+            comment_requests: BTreeMap::new(),
             shares: Vec::new(),
             meta: CanvasMeta::default(),
             tokens: BTreeMap::new(),
@@ -460,6 +471,20 @@ impl CanvasStore {
         author: Author,
         via_share: Option<String>,
     ) -> Result<Pin, CanvasError> {
+        self.add_pin_with(new, author, via_share, CommentExtras::default())
+    }
+
+    pub(crate) fn comment_request(&self, key: &str) -> Option<&(String, String)> {
+        self.comment_requests.get(key)
+    }
+
+    pub fn add_pin_with(
+        &mut self,
+        new: NewPin,
+        author: Author,
+        via_share: Option<String>,
+        extras: CommentExtras,
+    ) -> Result<Pin, CanvasError> {
         let NewPin {
             frame_id,
             el_id,
@@ -512,9 +537,10 @@ impl CanvasStore {
             rev,
             dx,
             dy,
-            text: clean_comment_text(&text)?,
+            text: clean_comment_text(&text, extras.message_id.is_some())?,
+            message_id: extras.message_id,
         };
-        self.commit_comments(vec![event], &author, via_share)?;
+        self.commit_comments(vec![event], &author, via_share, extras.request)?;
         Ok(self.pin(&thread_id).expect("thread just opened"))
     }
 
@@ -545,6 +571,21 @@ impl CanvasStore {
         author: Author,
         via_share: Option<String>,
     ) -> Result<Pin, CanvasError> {
+        let extras = CommentExtras::default();
+        self.update_pin_with(pin_id, status, reply, text, author, via_share, extras)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pin_with(
+        &mut self,
+        pin_id: &str,
+        status: Option<PinStatus>,
+        reply: Option<String>,
+        text: Option<String>,
+        author: Author,
+        via_share: Option<String>,
+        extras: CommentExtras,
+    ) -> Result<Pin, CanvasError> {
         if !is_safe_component(pin_id) {
             return Err(CanvasError::InvalidId(pin_id.to_string()));
         }
@@ -554,7 +595,7 @@ impl CanvasStore {
         let thread_id = pin_id.to_string();
         let mut events = Vec::new();
         if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-            let text = clean_comment_text(&text)?;
+            let text = clean_comment_text(&text, false)?;
             if text != current.text {
                 events.push(CommentEvent::Edit {
                     thread_id: thread_id.clone(),
@@ -567,11 +608,13 @@ impl CanvasStore {
                 });
             }
         }
-        if let Some(reply) = reply.filter(|r| !r.trim().is_empty()) {
+        let has_items = extras.message_id.is_some();
+        if let Some(reply) = reply.filter(|r| has_items || !r.trim().is_empty()) {
             events.push(CommentEvent::Reply {
                 thread_id: thread_id.clone(),
                 comment_id: threads::new_comment_id(),
-                text: clean_comment_text(&reply)?,
+                text: clean_comment_text(&reply, has_items)?,
+                message_id: extras.message_id,
             });
         }
         match status {
@@ -588,7 +631,7 @@ impl CanvasStore {
             _ => {}
         }
         if !events.is_empty() {
-            self.commit_comments(events, &author, via_share)?;
+            self.commit_comments(events, &author, via_share, extras.request)?;
         }
         Ok(self.pin(pin_id).expect("thread exists"))
     }
@@ -598,6 +641,7 @@ impl CanvasStore {
         events: Vec<CommentEvent>,
         author: &Author,
         via_share: Option<String>,
+        mut request: Option<CommentRequest>,
     ) -> Result<(), CanvasError> {
         let ts = chrono::Utc::now().timestamp();
         let records: Vec<CommentRecord> = events
@@ -607,6 +651,7 @@ impl CanvasStore {
                 ts,
                 author: author.clone(),
                 via_share: via_share.clone(),
+                request: request.take(),
                 event,
             })
             .collect();
@@ -616,7 +661,15 @@ impl CanvasStore {
         }
         append_jsonl(&self.root, COMMENTS_FILE, &records)?;
         self.pins = next;
+        records.iter().for_each(|rec| self.note_request(rec));
         Ok(())
+    }
+
+    fn note_request(&mut self, rec: &CommentRecord) {
+        if let Some(CommentRequest { key, fingerprint }) = rec.request.clone() {
+            let thread = rec.event.thread_id().to_string();
+            self.comment_requests.insert(key, (fingerprint, thread));
+        }
     }
 
     pub fn shares(&self) -> Vec<Share> {
@@ -1339,6 +1392,7 @@ impl CanvasStore {
                 ts,
                 author,
                 via_share: None,
+                request: None,
                 event,
             };
             let rev = self.frames.get(&pin.frame_id).map(|f| f.rev).unwrap_or(0);
@@ -1354,6 +1408,7 @@ impl CanvasStore {
                     dx: pin.dx,
                     dy: pin.dy,
                     text: pin.text.clone(),
+                    message_id: None,
                 },
             ));
             if let Some(reply) = pin.reply.filter(|r| !r.trim().is_empty()) {
@@ -1364,6 +1419,7 @@ impl CanvasStore {
                         thread_id: pin.id.clone(),
                         comment_id: format!("{}-c1", pin.id),
                         text: reply,
+                        message_id: None,
                     },
                 ));
             }
@@ -1437,6 +1493,7 @@ impl CanvasStore {
             for rec in read_jsonl::<CommentRecord>(&comments_path)? {
                 check_format_version(rec.format_version)?;
                 apply_comment(&mut self.pins, &rec)?;
+                self.note_request(&rec);
             }
         } else {
             self.migrate_legacy_pins()?;
