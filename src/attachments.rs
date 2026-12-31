@@ -97,7 +97,7 @@ fn describe(path: &str, name: Option<&str>, image_marker: bool) -> Attachment {
     }
 }
 
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     name.chars()
         .map(|c| {
             if matches!(c, ']' | '[' | '/' | ':' | ';' | '\n' | '\r') {
