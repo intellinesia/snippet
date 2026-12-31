@@ -9,10 +9,11 @@
 mod agents;
 mod asks;
 pub mod attention;
+pub(crate) mod blockers;
 pub mod board;
 pub mod checklist;
-mod consumed;
 pub(crate) mod checklist_notice;
+mod consumed;
 pub mod direct;
 mod events;
 pub mod groups;
@@ -22,8 +23,8 @@ pub(crate) mod lead_digest;
 pub mod typed;
 pub use last_message::LastMessage;
 pub mod desk_fallbacks;
-pub mod due;
 pub mod desk_inbox;
+pub mod due;
 pub mod followups;
 pub mod loose_ends;
 pub mod turns;
@@ -44,6 +45,7 @@ pub mod unsend;
 
 pub use crate::store::{Store, StoreError};
 pub use agents::AgentRemoval;
+pub use blockers::{BLOCKER, BLOCKER_ESCALATED};
 pub use board::{
     ALL_AGENTS, BoardEntry, BoardEntryKind, BoardGroup, BoardGrouping, BoardQuery, NewBoardEntry,
 };
@@ -59,11 +61,10 @@ pub use groups::{
 pub use identity::{AgentHome, IdentityError};
 pub use task_state::{Decision, PendingReport, StatePatch, TaskState, VerifyMethod, VerifyMode};
 pub use tasks::{
-    ALL_STATUSES, BLOCKER, BLOCKER_ESCALATED, BlockedReason, HandoffMode, NotificationMarker,
-    OPEN_STATUSES, OwnerUnable, Task, TaskAgent, TaskFilter, TaskHandoff, TaskLink, TaskLinkKind,
-    TaskMove, TaskResult, TaskStatus, TaskSubStatus, WorkStep, blocker_event_id, offer_marker,
-    plan_counts, progress_stamp, stall_marker_for_current_spell, stall_threshold_minutes,
-    stalled_minutes,
+    ALL_STATUSES, BlockedReason, HandoffMode, NotificationMarker, OPEN_STATUSES, Task, TaskAgent,
+    TaskFilter, TaskHandoff, TaskLink, TaskLinkKind, TaskMove, TaskResult, TaskStatus,
+    TaskSubStatus, WorkStep, offer_marker, plan_counts, progress_stamp,
+    stall_marker_for_current_spell, stall_threshold_minutes, stalled_minutes,
 };
 
 /// The built-in general coding agent. Lead dispatches to it unless a

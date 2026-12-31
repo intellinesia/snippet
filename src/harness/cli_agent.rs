@@ -312,6 +312,8 @@ fn transcript_mark(messages: &[HarnessMessage], upto: usize) -> String {
 }
 
 const HANDOFF_BUDGET: usize = 40_000;
+/// Room for a whole Lead digest, whose updates are capped at 24 KB.
+const DIGEST_CHARS: usize = 25_000;
 
 fn clip_chars(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -393,14 +395,38 @@ struct Handoff {
 
 const DURABLE_SAVE: &str = "Memory (global, project or agent) takes what holds beyond this conversation: user preferences and rules, decisions and why, root causes, project facts and conventions. The conversation's own working state belongs in the summary, not in memory. An agent curates its own agent memory here and nowhere else. ";
 
+#[test]
+fn cli_catch_up_keeps_a_saved_digest_after_a_long_request() {
+    let digest = format!("<status_digest count=\"1\">{}</status_digest>", "x".repeat(23_900));
+    let messages = [HarnessMessage::user(format!("{}\n\n{digest}", "y".repeat(4_000)))];
+    for fresh in [true, false] {
+        assert!(handoff(&messages, fresh).unwrap().text.contains(&digest));
+    }
+}
+
 fn handoff(messages: &[HarnessMessage], fresh: bool) -> Option<Handoff> {
     let mut entries: Vec<String> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
     let mut summary: Option<String> = None;
-    for m in messages {
+    let last_user = messages
+        .iter()
+        .rposition(|m| matches!(m, HarnessMessage::User { .. }));
+    for (at, m) in messages.iter().enumerate() {
         match m {
             HarnessMessage::User { content, .. } if !content.trim().is_empty() => {
-                entries.push(format!("user: {}", clip_chars(content, 2_000)));
+                // A saved digest is already receipted. If the CLI died before reading
+                // it, this catch-up is its only showing, so don't clip it away.
+                let digest = (!fresh || Some(at) == last_user)
+                    .then(|| content.rfind("\n\n<status_digest "))
+                    .flatten()
+                    .unwrap_or(content.len());
+                let (request, digest) = content.split_at(digest);
+                let mut entry = format!("user: {}", clip_chars(request, 2_000));
+                if !digest.is_empty() {
+                    entry.push_str("\n\n");
+                    entry.push_str(&clip_chars(digest, DIGEST_CHARS));
+                }
+                entries.push(entry);
             }
             HarnessMessage::Assistant {
                 content,
@@ -978,10 +1004,8 @@ fn gh_api_write(words: &[&str]) -> bool {
                 return true;
             }
         }
-        if matches!(
-            word,
-            "-f" | "-F" | "--raw-field" | "--field" | "--input"
-        ) || word.starts_with("--raw-field=")
+        if matches!(word, "-f" | "-F" | "--raw-field" | "--field" | "--input")
+            || word.starts_with("--raw-field=")
             || word.starts_with("--field=")
         {
             return true;
@@ -1092,9 +1116,10 @@ fn bash_effect_risk(command: &str) -> ToolEffectRisk {
     {
         return ToolEffectRisk::HighRisk;
     }
-    if keys.as_ref().is_some_and(|keys| {
-        keys.iter().any(|key| key == "gh" || key.starts_with("gh "))
-    }) && gh_writes(&tokens)
+    if keys
+        .as_ref()
+        .is_some_and(|keys| keys.iter().any(|key| key == "gh" || key.starts_with("gh ")))
+        && gh_writes(&tokens)
     {
         return ToolEffectRisk::HighRisk;
     }
@@ -1557,8 +1582,7 @@ impl DedupeInner {
     }
 
     fn cleanup(&mut self, now: tokio::time::Instant) {
-        self.protected
-            .retain(|_, record| record.expires_at > now);
+        self.protected.retain(|_, record| record.expires_at > now);
         self.explicit.retain(|_, record| {
             record
                 .operation
@@ -2059,19 +2083,58 @@ fn tool_prompt_preamble(kind: CliKind) -> String {
 /// Preserve action-specific guidance for human-visible writes. Use only actions actually
 /// projected for this seat; the seat tool registry remains the authority.
 fn routed_action_guide(def: &NativeToolDefinition) -> Vec<String> {
-    let actionable = matches!(def.name.as_str(), "message" | "task" | "tasks" | "session" | "sessions" | "progress" | "present" | "delegate");
-    if !actionable { return vec![]; }
-    let Some(actions) = def.input_schema.pointer("/properties/action/enum").and_then(Value::as_array) else { return vec![]; };
-    let Some(surface) = crate::surface::SURFACES.iter().find(|s| s.name == def.name) else { return vec![]; };
-    surface.acts.iter().filter(|a| actions.iter().any(|v| v.as_str() == Some(a.action)))
-        .filter(|a| matches!(a.tool, "send_agent_message" | "post_task_coordination" | "group_thread" |
-            "report_mission_task" | "start_task" | "create_mission_task" | "claim_and_dispatch_task" |
-            "desk_session_create" | "create_mission_session" | "deliver_to_session" | "present_file" |
-            "share_artifact" | "progress_report" | "delegate_task" | "pass_turn" | "submit_review" | "settle_blocked_task"))
-        .map(|a| format!("  {}: {}", a.action, a.about)).collect()
+    let actionable = matches!(
+        def.name.as_str(),
+        "message" | "task" | "tasks" | "session" | "sessions" | "progress" | "present" | "delegate"
+    );
+    if !actionable {
+        return vec![];
+    }
+    let Some(actions) = def
+        .input_schema
+        .pointer("/properties/action/enum")
+        .and_then(Value::as_array)
+    else {
+        return vec![];
+    };
+    let Some(surface) = crate::surface::SURFACES.iter().find(|s| s.name == def.name) else {
+        return vec![];
+    };
+    surface
+        .acts
+        .iter()
+        .filter(|a| actions.iter().any(|v| v.as_str() == Some(a.action)))
+        .filter(|a| {
+            matches!(
+                a.tool,
+                "send_agent_message"
+                    | "post_task_coordination"
+                    | "group_thread"
+                    | "report_mission_task"
+                    | "start_task"
+                    | "create_mission_task"
+                    | "claim_and_dispatch_task"
+                    | "desk_session_create"
+                    | "create_mission_session"
+                    | "deliver_to_session"
+                    | "present_file"
+                    | "share_artifact"
+                    | "progress_report"
+                    | "delegate_task"
+                    | "pass_turn"
+                    | "submit_review"
+                    | "settle_blocked_task"
+            )
+        })
+        .map(|a| format!("  {}: {}", a.action, a.about))
+        .collect()
 }
 
-fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition], script_defs: &[NativeToolDefinition]) -> String {
+fn tool_guide(
+    kind: CliKind,
+    defs: &[NativeToolDefinition],
+    script_defs: &[NativeToolDefinition],
+) -> String {
     let header = match kind {
         CliKind::Devin => {
             "## Snippet tools and their arguments\n\nCall each through `mcp_call_tool` with `server_name: \"snippet\"` and `tool_name` set to the name below. Pass every required argument by its exact name; optional ones in brackets.\n"
@@ -2106,13 +2169,18 @@ fn tool_guide(kind: CliKind, defs: &[NativeToolDefinition], script_defs: &[Nativ
     // In code mode these are *not* direct MCP tools. A transport change must not
     // turn a script-only function into an advertised direct call.
     if let Some(code) = defs.iter().find(|d| d.name == "code")
-        && let Some(index) = code.description.lines().find(|line| line.starts_with("Functions ONLY inside"))
+        && let Some(index) = code
+            .description
+            .lines()
+            .find(|line| line.starts_with("Functions ONLY inside"))
     {
         out.push_str(index);
         out.push('\n');
         let callable = crate::code_mode::runner::globals(script_defs);
-        for def in script_defs.iter().filter(|d| callable.surfaces.iter().any(|(name, _)| name == &d.name)
-                && !defs.iter().any(|direct| direct.name == d.name)) {
+        for def in script_defs.iter().filter(|d| {
+            callable.surfaces.iter().any(|(name, _)| name == &d.name)
+                && !defs.iter().any(|direct| direct.name == d.name)
+        }) {
             for line in routed_action_guide(def) {
                 out.push_str(&format!("  {}.{}\n", def.name, line.trim_start()));
             }
@@ -7339,14 +7407,20 @@ mod devinrel_tests {
 
     #[test]
     fn acp_guide_preserves_scoped_actions_across_direct_and_code_modes() {
-        use crate::{surface::SeatRole, config::ToolMode, tools::Tool};
-        let tools = vec![crate::coordination_tools::SendAgentMessage.definition(),
-            crate::coordination_tools::PostTaskCoordination.definition()];
+        use crate::{config::ToolMode, surface::SeatRole, tools::Tool};
+        let tools = vec![
+            crate::coordination_tools::SendAgentMessage.definition(),
+            crate::coordination_tools::PostTaskCoordination.definition(),
+        ];
         for kind in [CliKind::Devin, CliKind::Antigravity] {
             for mode in [ToolMode::Direct, ToolMode::Code] {
-                let (direct, scripts) = crate::code_mode::runner::seat_tools(SeatRole::Work, tools.clone(), mode);
+                let (direct, scripts) =
+                    crate::code_mode::runner::seat_tools(SeatRole::Work, tools.clone(), mode);
                 let guide = tool_guide(kind, &direct, &scripts);
-                assert!(guide.contains("incoming reply_to as to") && guide.contains("exact message event id"));
+                assert!(
+                    guide.contains("incoming reply_to as to")
+                        && guide.contains("exact message event id")
+                );
                 assert!(guide.contains("named task room"));
                 assert!(!guide.contains("in_reply_to targets the message")); // no group tool
                 if mode == ToolMode::Code {
@@ -7354,7 +7428,11 @@ mod devinrel_tests {
                     assert!(!guide.contains("- `message`("));
                 }
             }
-            let (direct, scripts) = crate::code_mode::runner::seat_tools(SeatRole::Lane, tools.clone(), ToolMode::Direct);
+            let (direct, scripts) = crate::code_mode::runner::seat_tools(
+                SeatRole::Lane,
+                tools.clone(),
+                ToolMode::Direct,
+            );
             assert!(!tool_guide(kind, &direct, &scripts).contains("incoming reply_to"));
         }
     }
@@ -7889,10 +7967,7 @@ mod devinrel_tests {
         ));
         let vault_provider = vault.clone();
         state.vault = std::sync::Arc::new(move || {
-            Ok(vault_provider
-                .lock()
-                .expect("test vault lock")
-                .clone())
+            Ok(vault_provider.lock().expect("test vault lock").clone())
         });
         let state = std::sync::Arc::new(state);
 
@@ -7905,7 +7980,10 @@ mod devinrel_tests {
         .await;
         let first_text = result_texts(&first).join("\n");
         assert!(!first_text.contains(secret_one), "{first_text}");
-        assert!(first_text.contains("[vault:SNIPPET_DEDUPE_ONE]"), "{first_text}");
+        assert!(
+            first_text.contains("[vault:SNIPPET_DEDUPE_ONE]"),
+            "{first_text}"
+        );
 
         *vault.lock().expect("test vault lock") =
             crate::vault::Vault::test_with_secrets(&[("SNIPPET_DEDUPE_TWO", secret_two)]);
@@ -7918,7 +7996,10 @@ mod devinrel_tests {
         .await;
         let second_text = result_texts(&second).join("\n");
         assert!(!second_text.contains(secret_two), "{second_text}");
-        assert!(second_text.contains("[vault:SNIPPET_DEDUPE_TWO]"), "{second_text}");
+        assert!(
+            second_text.contains("[vault:SNIPPET_DEDUPE_TWO]"),
+            "{second_text}"
+        );
     }
 
     #[tokio::test]
@@ -7948,7 +8029,9 @@ mod devinrel_tests {
             "replay carries the original result: {replay}"
         );
         assert_eq!(
-            replay.pointer("/result/_meta/dedupe/role").and_then(Value::as_str),
+            replay
+                .pointer("/result/_meta/dedupe/role")
+                .and_then(Value::as_str),
             Some("explicit_replay")
         );
 
@@ -7963,7 +8046,10 @@ mod devinrel_tests {
             "explicit payload mismatch must not execute"
         );
         assert_eq!(conflict["id"], 3);
-        assert_eq!(conflict.pointer("/error/code").and_then(Value::as_i64), Some(-32000));
+        assert_eq!(
+            conflict.pointer("/error/code").and_then(Value::as_i64),
+            Some(-32000)
+        );
         assert_eq!(
             conflict
                 .pointer("/error/data/dedupe/role")
@@ -7986,7 +8072,9 @@ mod devinrel_tests {
             let mut request = bash_request(id, "sleep 999");
             request["params"][field] = value;
             let st = state.clone();
-            handles.push(tokio::spawn(async move { mcp_dispatch(&st, request).await }));
+            handles.push(tokio::spawn(
+                async move { mcp_dispatch(&st, request).await },
+            ));
         }
         let mut executions = Vec::new();
         for _ in 0..4 {
@@ -8163,20 +8251,32 @@ mod devinrel_tests {
         let params = request.get("params").cloned().expect("params");
         let arguments = params.get("arguments").cloned().expect("arguments");
         let semantic = semantic_key(&state.token, "bash", &params, &arguments);
-        state.dedupe.inner.lock().expect("dedupe lock").protected.insert(
-            semantic,
-            ProtectedRecord {
-                operation: None,
-                operation_id: 999,
-                expires_at: tokio::time::Instant::now() + HIGH_RISK_REPLAY_TTL,
-            },
-        );
+        state
+            .dedupe
+            .inner
+            .lock()
+            .expect("dedupe lock")
+            .protected
+            .insert(
+                semantic,
+                ProtectedRecord {
+                    operation: None,
+                    operation_id: 999,
+                    expires_at: tokio::time::Instant::now() + HIGH_RISK_REPLAY_TTL,
+                },
+            );
 
         let reply = mcp_dispatch(&state, request)
             .await
             .expect("protection returned a response");
-        assert!(calls.try_recv().is_err(), "protected duplicate did not execute");
-        assert_eq!(reply.pointer("/error/code").and_then(Value::as_i64), Some(-32000));
+        assert!(
+            calls.try_recv().is_err(),
+            "protected duplicate did not execute"
+        );
+        assert_eq!(
+            reply.pointer("/error/code").and_then(Value::as_i64),
+            Some(-32000)
+        );
         assert_eq!(
             reply
                 .pointer("/error/data/dedupe/role")
@@ -8221,7 +8321,10 @@ mod devinrel_tests {
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
-            effect_risk("message_parent", &json!({"message": "status", "wait": true})),
+            effect_risk(
+                "message_parent",
+                &json!({"message": "status", "wait": true})
+            ),
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
@@ -8292,7 +8395,10 @@ mod devinrel_tests {
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
-            effect_risk("canvas", &json!({"action": "pins", "op": "reply", "pin_id": "p1", "reply": "done"})),
+            effect_risk(
+                "canvas",
+                &json!({"action": "pins", "op": "reply", "pin_id": "p1", "reply": "done"})
+            ),
             ToolEffectRisk::HighRisk
         );
         assert_eq!(
@@ -8680,14 +8786,12 @@ mod devinrel_tests {
         let (state, mut calls) = test_mcp_state("tok");
         let state = std::sync::Arc::new(state);
         let st = state.clone();
-        let first = tokio::spawn(async move {
-            mcp_dispatch(&st, bash_request(1, "sleep 999")).await
-        });
+        let first =
+            tokio::spawn(async move { mcp_dispatch(&st, bash_request(1, "sleep 999")).await });
         let first_call = calls.recv().await.expect("first request executed");
         let st = state.clone();
-        let second = tokio::spawn(async move {
-            mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await
-        });
+        let second =
+            tokio::spawn(async move { mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await });
         let second_call = tokio::time::timeout(std::time::Duration::from_secs(2), calls.recv())
             .await
             .expect("same id with different params executes independently")
@@ -8702,7 +8806,10 @@ mod devinrel_tests {
             .send(success_value("second output"))
             .expect("second reply channel open");
         let first_reply = first.await.expect("first joined").expect("first replied");
-        let second_reply = second.await.expect("second joined").expect("second replied");
+        let second_reply = second
+            .await
+            .expect("second joined")
+            .expect("second replied");
         assert!(
             result_texts(&first_reply)
                 .first()
@@ -8757,22 +8864,29 @@ mod devinrel_tests {
         let state_a = std::sync::Arc::new(state_a);
         let state_b = std::sync::Arc::new(state_b);
         assert_ne!(
-            semantic_key("lane-a", "bash", &Value::Null, &json!({"command": "cat Cargo.toml"})),
-            semantic_key("lane-b", "bash", &Value::Null, &json!({"command": "cat Cargo.toml"}))
+            semantic_key(
+                "lane-a",
+                "bash",
+                &Value::Null,
+                &json!({"command": "cat Cargo.toml"})
+            ),
+            semantic_key(
+                "lane-b",
+                "bash",
+                &Value::Null,
+                &json!({"command": "cat Cargo.toml"})
+            )
         );
 
         let st = state_a.clone();
-        let first = tokio::spawn(async move {
-            mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await
-        });
+        let first =
+            tokio::spawn(async move { mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await });
         let st = state_b.clone();
-        let second = tokio::spawn(async move {
-            mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await
-        });
-        let (call_a, call_b) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            async { tokio::join!(calls_a.recv(), calls_b.recv()) },
-        )
+        let second =
+            tokio::spawn(async move { mcp_dispatch(&st, bash_request(1, "cat Cargo.toml")).await });
+        let (call_a, call_b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(calls_a.recv(), calls_b.recv())
+        })
         .await
         .expect("different lane scopes both execute");
         call_a
@@ -9094,7 +9208,10 @@ mod preamble_tests {
         ];
         for (kind, facts) in cases {
             let text = tool_prompt_preamble(kind);
-            assert!(!text.contains("change_files"), "a common preamble must not promise an editor to a read-only desk");
+            assert!(
+                !text.contains("change_files"),
+                "a common preamble must not promise an editor to a read-only desk"
+            );
             assert!(
                 text.len() <= 1100,
                 "{kind:?} preamble is {} bytes",

@@ -8,6 +8,7 @@ const DESK_FALLBACK_TICKS: u64 = 15;
 pub(crate) async fn due_loop(d: Shared) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut sweeps = 0u64;
+    let up_since = chrono::Utc::now();
     loop {
         tick.tick().await;
         let at = chrono::Utc::now();
@@ -29,7 +30,7 @@ pub(crate) async fn due_loop(d: Shared) {
         }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
-            stall::ignored_blocker_sweep(&d.store, at);
+            super::coordination::relay_stuck_blockers(&d, up_since, at).await;
         }
         if sweeps % 60 == 0
             && !crate::mission_autonomy::in_quiet_hours(&crate::mission_autonomy::load().settings)

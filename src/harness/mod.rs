@@ -520,6 +520,9 @@ pub struct HarnessState {
     pub why: Option<StatusWhy>,
     #[serde(skip)]
     pub transitions: Vec<StatusChange>,
+    /// Held updates shown by messages not yet saved; receipted when they are.
+    #[serde(skip)]
+    pub unsaved_updates: Vec<String>,
 }
 
 impl HarnessState {

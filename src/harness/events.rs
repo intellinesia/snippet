@@ -66,14 +66,15 @@ impl CodingHarness {
             vars.consecutive_failed_turns = 0;
         }
         state.pending_question = None;
+        let content = if answering {
+            crate::envelope::Envelope::new("answer")
+                .child("body", &text)
+                .render()
+        } else {
+            self.with_lead_digest(&mut state.unsaved_updates, &text)
+        };
         state.messages.push(HarnessMessage::User {
-            content: if answering {
-                crate::envelope::Envelope::new("answer")
-                    .child("body", &text)
-                    .render()
-            } else {
-                self.with_lead_digest(&state.messages, &text)
-            },
+            content,
             human_direction: source.and_then(|source| source.human_direction),
         });
         Self::note_human_wait(state, &text, false);

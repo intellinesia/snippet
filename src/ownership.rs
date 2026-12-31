@@ -159,7 +159,7 @@ fn task_gate(ctx: &ToolContext, targets: &[PathBuf]) -> Gate {
             .is_some_and(|o| o.session_id == task.session_id);
         if !same_session {
             return Gate::Refuse(format!(
-                "`{}` is owned by task `{owner}`; wait for it or ask Lead to re-scope.",
+                "`{}` is owned by task `{owner}`; wait for it or ask that task's owner to re-scope.",
                 owned.display()
             ));
         }
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(
             gate(&ctx, "bash", &json!({"command": "echo hi > docs/x"})),
             Gate::Refuse(format!(
-                "`{}` is owned by task `theirs`; wait for it or ask Lead to re-scope.",
+                "`{}` is owned by task `theirs`; wait for it or ask that task's owner to re-scope.",
                 root.join("docs/x").display()
             ))
         );

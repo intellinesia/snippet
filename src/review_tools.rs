@@ -634,9 +634,10 @@ impl Tool for SubmitReview {
             }
         } else if let Some(member) = seated_here {
             if review_route(&store, &task, &state) != VerifyMode::Reviewer {
-                return Err(ToolError::msg(
-                    "this review has used its rounds and is with Lead now",
-                ));
+                return Err(ToolError::msg(format!(
+                    "this review has used its rounds and is with the task's owner, {}, now",
+                    task.notification_target()
+                )));
             }
             member.agent_id.clone()
         } else {
@@ -648,7 +649,7 @@ impl Tool for SubmitReview {
                 || seated_reviewer(&store, &task).is_some()
             {
                 return Err(ToolError::msg(
-                    "only the reviewer of this task, or Lead when it holds the verification, may give a verdict",
+                    "only the reviewer of this task, or its owner once the review is with them, may give a verdict",
                 ));
             }
             ctx.agent_id().unwrap_or("reviewer").to_string()

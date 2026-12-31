@@ -189,6 +189,7 @@ mod assistant_dedup_tests {
             status: HarnessStatus::Idle,
             why: None,
             transitions: Vec::new(),
+            unsaved_updates: Vec::new(),
             created_at: "t".into(),
             updated_at: "t".into(),
             workspace: "/tmp".into(),
@@ -1275,8 +1276,15 @@ mod steer_and_interrupt_tests {
             let extra = serde_json::Map::from_iter([("kind".to_string(), json!("status"))]);
             store
                 .send_direct_message_typed(
-                    ("agent", "a"), ("agent", lead), key, key,
-                    "2026-01-01T00:00:00Z", None, None, None, extra,
+                    ("agent", "a"),
+                    ("agent", lead),
+                    key,
+                    key,
+                    "2026-01-01T00:00:00Z",
+                    None,
+                    None,
+                    None,
+                    extra,
                 )
                 .unwrap()
         };
@@ -1310,7 +1318,10 @@ mod steer_and_interrupt_tests {
             let request = request.map(str::to_string);
             let (tx, rx) = mpsc::unbounded_channel();
             let join = tokio::spawn(async move {
-                harness.run_interactive(&mut model, request, rx, None, None).await.unwrap()
+                harness
+                    .run_interactive(&mut model, request, rx, None, None)
+                    .await
+                    .unwrap()
             });
             (tx, join)
         };
@@ -1318,7 +1329,9 @@ mod steer_and_interrupt_tests {
             seen.lock().unwrap()[call]
                 .iter()
                 .map(|m| match m {
-                    HarnessMessage::User { content, .. } => content.matches(&format!(">{body}<")).count(),
+                    HarnessMessage::User { content, .. } => {
+                        content.matches(&format!(">{body}<")).count()
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -1327,7 +1340,11 @@ mod steer_and_interrupt_tests {
         let first = tell("built one");
         tell("built two");
         let (tx, join) = run(
-            vec![tool_call_output("bash", "c1"), text_output("ok"), text_output("ok")],
+            vec![
+                tool_call_output("bash", "c1"),
+                text_output("ok"),
+                text_output("ok"),
+            ],
             Some("hello"),
         );
         started.notified().await;
@@ -1352,19 +1369,30 @@ mod steer_and_interrupt_tests {
         wait_for_idle_final(&store, lead).await;
         drop(tx);
         let state = join.await.unwrap();
-        assert!(state.events.iter().all(|e| !matches!(e, HarnessEvent::UserInput { text } if text.contains("status_digest"))));
+        assert!(state.events.iter().all(
+            |e| !matches!(e, HarnessEvent::UserInput { text } if text.contains("status_digest"))
+        ));
 
         tell("built while down");
         let (tx, join) = run(vec![text_output("ok")], None);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(seen.lock().unwrap().len(), 3, "a held update starts no turn");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "a held update starts no turn"
+        );
         drop(tx);
         join.await.unwrap();
         let (tx, join) = run(vec![text_output("ok")], Some("after restart"));
         while seen.lock().unwrap().len() < 4 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        for body in ["built one", "built two", "built mid turn", "built while down"] {
+        for body in [
+            "built one",
+            "built two",
+            "built mid turn",
+            "built while down",
+        ] {
             assert_eq!(times(3, body), 1, "{body}");
         }
         assert!(store.held_lead_updates(50).unwrap().is_empty());
