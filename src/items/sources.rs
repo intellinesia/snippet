@@ -171,6 +171,11 @@ fn artifact_entry_path(
     Ok((dir, path))
 }
 
+pub(super) fn artifact_identity(pinned: &str) -> Option<Value> {
+    let parsed = parse_artifact_ref(pinned).ok()?;
+    Some(json!({"session": parsed.session, "id": parsed.id, "version": parsed.version?}))
+}
+
 fn artifact_ref_text(reference: &ArtifactRef, version: u32) -> String {
     format!(
         "artifact:{}/{}@{}",

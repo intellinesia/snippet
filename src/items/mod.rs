@@ -212,6 +212,16 @@ fn stored_files(meta: &Value) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+/// The exact artifact versions a message shows, as the file request store names them.
+pub(crate) fn attached_artifacts(meta: &Value) -> Vec<Value> {
+    meta.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["attach"] == true)
+        .filter_map(|item| sources::artifact_identity(item["ref"].as_str()?))
+        .collect()
+}
+
 /// Claim the files a message uses, in the transaction that saves it.
 pub(crate) fn record(
     tx: &rusqlite::Transaction<'_>,
@@ -325,10 +335,7 @@ pub fn read(store: &Store, reader: (&str, &str), event_id: &str, id: &str) -> Op
         None => session::readable(store, reader, event_id)?,
     };
     let id = id.to_ascii_lowercase();
-    let item = meta
-        .as_array()?
-        .iter()
-        .find(|item| item["id"] == id)?;
+    let item = meta.as_array()?.iter().find(|item| item["id"] == id)?;
     let pinned = item["ref"].as_str()?;
     let mut out = json!({ "item": item });
     let Some(name) = pinned.strip_prefix("sha256:") else {

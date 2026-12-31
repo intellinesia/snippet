@@ -1105,6 +1105,15 @@ fn split_items(body: &str) -> Result<(String, Vec<crate::items::Input>), ToolErr
     Ok((words.to_string(), items))
 }
 
+/// Tell the sender which file request its message closed.
+fn note_closed_request(db: &Store, sent: &CoordinationEvent, out: &mut Value) {
+    if sent.payload["meta"].is_array()
+        && let Some(request) = db.request_closed_by(&sent.event_id)
+    {
+        out["request_closed"] = json!(request);
+    }
+}
+
 fn refused_items(refusal: crate::items::Refusal) -> ToolError {
     ToolError::msg(format!("{refusal}. Nothing was sent."))
 }
@@ -1755,13 +1764,15 @@ impl Tool for SendAgentMessage {
         let thread =
             crate::coordination::direct_thread_id((sender_kind, &sender_id), (to_kind, to_id));
         let receipt = |saved: &CoordinationEvent| {
-            json!({
+            let mut out = json!({
                 "event_id": saved.event_id,
                 "thread_id": saved.thread_id,
                 "sequence": saved.sequence,
                 "to": format!("{to_kind}:{to_id}"),
                 "note": "Accepted and queued for delivery. This is conversation only; it does not start work.",
-            })
+            });
+            note_closed_request(&db, saved, &mut out);
+            out
         };
         if let Some(saved) = db
             .message_for_key(&thread, &sender_id, &key)
@@ -3575,7 +3586,9 @@ impl Tool for GroupThread {
                     "kind": "coordination_event",
                     "event": event.clone(),
                 }));
-                Ok(ToolResult::success(json!(event)))
+                let mut out = json!(event);
+                note_closed_request(&db, &event, &mut out);
+                Ok(ToolResult::success(out))
             }
             "set_lead" => {
                 let thread_id = arguments
@@ -4354,10 +4367,14 @@ impl Tool for ShareArtifactTool {
                     json!({"kind": "coordination_event", "event": event}),
                 );
             }
-            let delivered_ref = artifact_ref_from_payload(&event.payload["artifact"])
-                .unwrap_or_else(|| artifact_ref.clone());
+            let delivered = match &event.payload["artifact"] {
+                Value::Null => &artifact_payload, // delivered as an attached item
+                card => card,
+            };
+            let delivered_ref =
+                artifact_ref_from_payload(delivered).unwrap_or_else(|| artifact_ref.clone());
             return Ok(ToolResult::success(json!({
-                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":event.payload["artifact"], "ref":delivered_ref,
+                "event_id":event.event_id, "thread_id":event.thread_id, "artifact":delivered, "ref":delivered_ref,
                 "request_id":request, "request_closed":true, "replayed":replay, "link_refreshed":refreshed,
             })));
         }
@@ -8053,6 +8070,167 @@ mod tests {
         fn drop(&mut self) {
             crate::artifacts::delete_session(&self.session);
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_chosen_file_attached_in_the_original_chat_closes_a_request() {
+        let owed = OwedFile::new().await;
+        crate::items::bind_session(&owed.db, &owed.session, &owed.owner);
+        std::fs::write(&owed.file, "two").unwrap();
+        crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
+            .unwrap();
+        let exact = |version: u32, how: &str| {
+            format!(
+                "<meta id=f ref=artifact:{}/{}@{version}{how}>",
+                owed.session, owed.artifact
+            )
+        };
+        let group = |thread: &str, body: String| {
+            let args = json!({"action": "post", "thread_id": thread, "body": body});
+            async { GroupThread.execute(&owed.ctx(), args).await.unwrap().value["data"].clone() }
+        };
+        let elsewhere = owed
+            .db
+            .create_group(
+                "Other",
+                ("human", "human"),
+                &[owed.owner.clone()],
+                None,
+                CHAT_T0,
+            )
+            .unwrap()
+            .id;
+        let attached = format!("The report.\n{}", exact(1, " attach"));
+        group(&owed.group, attached.clone()).await;
+        assert_eq!(owed.item().state, "open", "no file was chosen yet");
+
+        let selected = OpenThreadUpdate
+            .execute(
+                &owed.ctx(),
+                json!({"id": owed.request, "version": 1, "select_artifact": owed.artifact,
+                    "artifact_version": 1}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(selected.value["status"], "error", "{:?}", selected.value);
+        for (thread, body) in [
+            (&owed.group, format!("The report.\n{}", exact(1, ""))),
+            (
+                &owed.group,
+                format!("The [report](meta:f).\n{}", exact(1, "")),
+            ),
+            (&owed.group, format!("The report.\n{}", exact(2, " attach"))),
+            (&elsewhere, attached.clone()),
+        ] {
+            let sent = group(thread, body.clone()).await;
+            assert!(sent.get("request_closed").is_none(), "{body}");
+            assert_eq!(owed.item().state, "open", "{body}");
+        }
+
+        owed.db
+            .with_connection(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_close BEFORE UPDATE ON open_threads
+                     WHEN NEW.settled_via='artifact_delivery'
+                     BEGIN SELECT RAISE(ABORT, 'close failed'); END;",
+                )
+            })
+            .unwrap();
+        let posts = owed.posts();
+        let args = json!({"action": "post", "thread_id": owed.group, "body": attached});
+        assert!(GroupThread.execute(&owed.ctx(), args).await.is_err());
+        assert_eq!(
+            owed.posts(),
+            posts,
+            "the message and the closing go together"
+        );
+        owed.db
+            .with_connection(|c| c.execute_batch("DROP TRIGGER fail_close"))
+            .unwrap();
+
+        let sent = group(&owed.group, attached.clone()).await;
+        assert_eq!(sent["request_closed"], owed.request);
+        let item = owed.item();
+        assert_eq!(item.state, "done");
+        assert_eq!(item.settled_link.as_deref(), sent["event_id"].as_str());
+
+        let posts = owed.posts();
+        let shared = owed.share(json!({"request_version": null})).await.unwrap();
+        assert_eq!(shared["replayed"], true);
+        assert_eq!(shared["event_id"], sent["event_id"]);
+        assert_eq!(owed.posts(), posts, "present.share does not post it twice");
+        let again = group(&owed.group, attached).await;
+        assert!(again.get("request_closed").is_none());
+        assert_eq!(owed.item().settled_link, item.settled_link);
+    }
+
+    #[tokio::test]
+    async fn a_file_owed_twice_closes_only_the_request_that_was_answered() {
+        let owed = OwedFile::new().await;
+        crate::items::bind_session(&owed.db, &owed.session, &owed.owner);
+        let choose = async |request: &str| {
+            OpenThreadUpdate
+                .execute(
+                    &owed.ctx(),
+                    json!({"id": request, "version": 1, "select_artifact": owed.artifact,
+                        "artifact_version": 1}),
+                )
+                .await
+                .unwrap()
+        };
+        let origin = owed
+            .db
+            .post_group_message(
+                &owed.group,
+                ("human", "human"),
+                "And again",
+                &[],
+                None,
+                "ask-2",
+                CHAT_T0,
+            )
+            .unwrap()
+            .event_id;
+        owed.db
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT INTO loose_origins(inbox_id,message_id,owner,thread_id,eligible)
+                     VALUES('event-2',?1,?2,?3,1)",
+                    rusqlite::params![origin, owed.owner, owed.group],
+                )
+            })
+            .unwrap();
+        let second = OpenThreadTrack
+            .execute(
+                &owed.ctx(),
+                json!({"title":"Send it again", "message_id":origin, "require_artifact_delivery":true}),
+            )
+            .await
+            .unwrap()
+            .value["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        choose(&owed.request).await;
+        choose(&second).await;
+        let post = async |extra: Value| {
+            let mut args = json!({"action": "post", "thread_id": owed.group, "body": format!(
+                "The report.\n<meta id=f ref=artifact:{}/{}@1 attach>", owed.session, owed.artifact
+            )});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            GroupThread.execute(&owed.ctx(), args).await.unwrap().value["data"].clone()
+        };
+        assert!(post(json!({})).await.get("request_closed").is_none());
+        let reply = post(json!({"in_reply_to": origin, "reply_stage": "answer"})).await;
+        assert_eq!(reply["request_closed"], second);
+        assert_eq!(owed.item().state, "open");
+        assert_eq!(
+            post(json!({})).await["request_closed"],
+            owed.request,
+            "only one is left, so nothing is ambiguous"
+        );
     }
 
     #[tokio::test]

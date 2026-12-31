@@ -694,6 +694,116 @@ fn artifact_destination_tx(
     })
 }
 
+/// A message closes a file request only when it attaches the chosen version, in
+/// the chat that asked, from the request's owner. Linked and hidden items never do.
+pub(super) fn settle_shown_file_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event: &super::types::CoordinationEvent,
+) -> rusqlite::Result<()> {
+    if event.actor_kind != "agent"
+        || !matches!(
+            event.event_type.as_str(),
+            "direct_message.sent" | "group_message"
+        )
+    {
+        return Ok(());
+    }
+    let shown = crate::items::attached_artifacts(&event.payload["meta"]);
+    if shown.is_empty() {
+        return Ok(());
+    }
+    let open: Vec<OpenThread> = tx
+        .prepare(&format!(
+            "{SELECT} WHERE owner=?1 AND thread_id=?2 AND kind='thread'
+             AND require_artifact_delivery=1 AND state IN ('open','asked','tasked')"
+        ))?
+        .query_map(params![event.actor_id, event.thread_id], row)?
+        .collect::<Result<_, _>>()?;
+    let mut matching = Vec::new();
+    for item in open {
+        let here = artifact_destination_tx(tx, &item)?
+            .is_some_and(|(_, event_type, _)| event_type == event.event_type);
+        if here
+            && item
+                .selected_artifact
+                .as_ref()
+                .is_some_and(|chosen| shown.contains(chosen))
+        {
+            matching.push(item);
+        }
+    }
+    let reply = ["in_reply_to", "reply_to"]
+        .iter()
+        .find_map(|field| event.payload[*field].as_str());
+    // One file can be owed twice. Only a reply says which request this one answers.
+    let request = match matching
+        .iter()
+        .find(|item| reply.is_some() && item.origin_message.as_deref() == reply)
+    {
+        Some(answered) => answered,
+        None if matching.len() == 1 => &matching[0],
+        None => return Ok(()),
+    };
+    let now = norm(&event.created_at)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    settle_delivery_tx(tx, request, &event.event_type, &event.event_id, &now)
+}
+
+/// Close a file request with the message that shows its file.
+fn settle_delivery_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &OpenThread,
+    event_type: &str,
+    event_id: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let (Some(thread_id), Some(origin)) =
+        (item.thread_id.as_deref(), item.origin_message.as_deref())
+    else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE message_deliveries SET awaiting_reply=NULL
+         WHERE event_id=?1 AND recipient=?2",
+        params![origin, super::direct::actor_ref("agent", &item.owner)],
+    )?;
+    if event_type == "group_message" {
+        tx.execute(
+            "INSERT OR IGNORE INTO group_replies(post_event_id,agent_id,reply_event_id,claimed_at)
+             VALUES(?1,?2,?3,?4)",
+            params![origin, item.owner, event_id, now],
+        )?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_rounds WHERE thread_id=?1
+             AND status='open' AND latest_event_id=?2)",
+            params![thread_id, origin],
+            |r| r.get::<_, bool>(0),
+        )? {
+            super::groups::answer_group_round_on(tx, thread_id, &item.owner, now)?;
+        }
+    }
+    retire_open_thread_check_tx(tx, item, now)?;
+    tx.execute(
+        "UPDATE open_threads SET state='done',phase='off',settled_via='artifact_delivery',
+         settled_link=?2,completion_note='Artifact posted in the original chat',version=version+1,
+         check_event=NULL,check_inbox_id=NULL,check_version=NULL,updated_at=?3 WHERE id=?1",
+        params![item.id, event_id, now],
+    )?;
+    tx.execute(
+        "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
+         VALUES(?1,?2,?3,?4,'artifact_delivery',?5,?6)",
+        params![
+            item.id,
+            item.version + 1,
+            item.cycle,
+            item.owner,
+            now,
+            format!("artifact-delivery:{}:{}", item.id, item.cycle)
+        ],
+    )?;
+    Ok(())
+}
+
 /// Only one-call binding needs a request version, but every link refresh needs integrity.
 #[derive(Clone, Copy)]
 pub(crate) struct ExactShare {
@@ -802,6 +912,21 @@ impl ExactShare {
 }
 
 impl Store {
+    /// The file request this message closed, if any.
+    pub(crate) fn request_closed_by(&self, event_id: &str) -> Option<String> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT id FROM open_threads
+                 WHERE settled_link=?1 AND settled_via='artifact_delivery'",
+                [event_id],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Atomically record the user-visible artifact and finish its Open Thread.
     /// Use the regular chat event and receipt tables, not a second outbox. A
     /// commit is the delivery receipt (the record is visible on chat reload),
@@ -842,6 +967,23 @@ impl Store {
                 return Err(invalid().into());
             }
             let identity = serde_json::json!({"session":artifact["session"], "id":artifact["id"], "version":artifact["version"]});
+            // An ordinary message already showed this file, so answer with it instead of posting twice.
+            if replay
+                && item.selected_artifact.as_ref() == Some(&identity)
+                && let Some(link) = item.settled_link.as_deref()
+                && let Some(shown) = tx
+                    .query_row(
+                        "SELECT event_id,thread_id,partition_key,sequence,event_type,actor_kind,actor_id,
+                                payload_version,payload_json,causation_id,correlation_id,idempotency_key,created_at
+                         FROM board_events WHERE event_id=?1 AND idempotency_key<>?2",
+                        params![link, key],
+                        super::events::event_from_row,
+                    )
+                    .optional()?
+                && !super::unsend::is_unsent(&shown.payload)
+            {
+                return Ok((shown, true, false));
+            }
             if let Some(version) = exact.request_version.filter(|_| !replay) {
                 exact.check_binding(version, &item, &identity)?;
                 if item.selected_artifact.is_none() {
@@ -937,30 +1079,7 @@ impl Store {
                  VALUES (?1,'agent',?2,?3,?4,?4,?4)",
                 params![saved.event_id, owner, author_ref, now],
             )?;
-            tx.execute(
-                "UPDATE message_deliveries SET awaiting_reply=NULL
-                 WHERE event_id=?1 AND recipient=?2",
-                params![origin, author_ref],
-            )?;
-            if event_type == "group_message" && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM group_rounds WHERE thread_id=?1
-                 AND status='open' AND latest_event_id=?2)",
-                params![thread_id, origin], |r| r.get::<_, bool>(0),
-            )? {
-                super::groups::answer_group_round_on(&tx, thread_id, owner, &now)?;
-            }
-            retire_open_thread_check_tx(&tx, &item, &now)?;
-            tx.execute(
-                "UPDATE open_threads SET state='done',phase='off',settled_via='artifact_delivery',
-                 settled_link=?2,completion_note='Artifact posted in the original chat',version=version+1,
-                 check_event=NULL,check_inbox_id=NULL,check_version=NULL,updated_at=?3 WHERE id=?1",
-                params![id, saved.event_id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO loose_changes(item_id,version,cycle,actor,action,at,request_key)
-                 VALUES(?1,?2,?3,?4,'artifact_delivery',?5,?6)",
-                params![id, item.version + 1, item.cycle, owner, now, key],
-            )?;
+            settle_delivery_tx(&tx, &item, event_type, &saved.event_id, &now)?;
             tx.commit()?;
             Ok((saved, false, false))
         })
