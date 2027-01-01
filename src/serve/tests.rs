@@ -1791,6 +1791,36 @@ fn blocker_with_items(d: &Daemon, body: &str, count: usize) -> crate::coordinati
 }
 
 #[tokio::test]
+async fn a_desk_row_leads_with_the_outcome_and_keeps_its_task_when_clipped() {
+    for (words, title, cut) in [
+        ("Done: shipped\nScope: as briefed".to_string(), "Ship it".to_string(), false),
+        (format!("Done: shipped {}", "<a & b> ".repeat(300)), "\"<&>\" ".repeat(200), true),
+    ] {
+        for status in ["done", "blocked"] {
+            let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+            blocker_post(&d, "rook", "setup");
+            let now = chrono::Utc::now().to_rfc3339();
+            d.store.update_task_in("t1", &now, |t| t.title = title.clone()).unwrap();
+            if status == "blocked" {
+                report_blocked(&d, "work-1", &words);
+            } else {
+                d.store
+                    .update_task_in("t1", &now, |t| t.notify_once(status, &words))
+                    .unwrap();
+            }
+            lead::deliver_lead_reports(&d).await;
+            let row = waking_rows(&d, "rook").remove(0).summary;
+            assert!(row.starts_with("<task_report> Done: shipped"), "{row}");
+            assert!(row.contains(&format!("<task id=\"t1\" status=\"{status}\" title=")), "{row}");
+            assert!(row.ends_with("/> </task_report>"), "{row}");
+            assert!(row.chars().count() <= 800, "{row}");
+            assert_eq!(row.contains("… <task "), cut, "{row}");
+            assert!(!cut || row.chars().count() > 780, "{row}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn blocker_notices_and_relays_list_the_items_a_post_carries() {
     use crate::coordination::types::AgentStatus;
     for report_first in [false, true] {

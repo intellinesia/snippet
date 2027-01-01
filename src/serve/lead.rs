@@ -1415,6 +1415,34 @@ fn relay_text(
         .render()
 }
 
+/// The outcome first, then the task it is about, in a row the inbox stores uncut.
+fn outcome_row(task: &Task, status: &str, message: &str) -> String {
+    use crate::attachments::clip;
+    use crate::coordination::desk_inbox::SUMMARY_PART_CHARS;
+    let about = crate::envelope::Envelope::new("task")
+        .attr("id", &task.id)
+        .attr("status", status)
+        .attr("title", clip(&task.title, 80, "…"));
+    let render = |text: &str| {
+        crate::envelope::Envelope::new("task_report")
+            .text(text)
+            .nested(&about)
+            .render()
+    };
+    let fits = |row: &String| clip(row, SUMMARY_PART_CHARS, "") == clip(row, usize::MAX, "");
+    let full = render(message);
+    if fits(&full) {
+        return full;
+    }
+    // Escaping grows the text, so measure the rendered row.
+    let head = clip(message, SUMMARY_PART_CHARS, "…");
+    (0..SUMMARY_PART_CHARS)
+        .rev()
+        .map(|room| render(&clip(&head, room, "…")))
+        .find(fits)
+        .unwrap_or_else(|| render(""))
+}
+
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
 fn desk_report_text(
     task: &Task,
@@ -1424,6 +1452,9 @@ fn desk_report_text(
     let tag = post
         .map(|post| (post, crate::items::desk_tag(&post.payload)))
         .filter(|(_, tag)| !tag.is_empty());
+    if tag.is_none() && marker.kind != crate::coordination::BLOCKER {
+        return outcome_row(task, &marker.kind, &marker.message);
+    }
     // A desk row is clipped, which would cut a long post without saying so.
     let message = if let Some((post, tag)) = tag {
         // The items go first and take from the words' room, so the row keeps both.
@@ -1431,10 +1462,8 @@ fn desk_report_text(
         let words = marker.message.strip_prefix(&head).unwrap_or(&marker.message);
         let room = NOTICE_CHARS.saturating_sub(tag.chars().count());
         format!("{head}{tag}: {}", clip_notice(words.trim_start(), room))
-    } else if marker.kind == crate::coordination::BLOCKER {
-        notice_text(&marker.message)
     } else {
-        marker.message.clone()
+        notice_text(&marker.message)
     };
     crate::envelope::Envelope::new("task_report")
         .attr("task_id", &task.id)

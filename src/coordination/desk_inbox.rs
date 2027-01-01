@@ -10,7 +10,7 @@ use super::{Store, StoreError};
 use crate::attachments::clip;
 
 pub const APPROVAL_PRIORITY: i64 = 50;
-pub(super) const SUMMARY_PART_CHARS: usize = 800;
+pub(crate) const SUMMARY_PART_CHARS: usize = 800;
 pub(crate) const RECENT_PARTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
