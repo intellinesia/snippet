@@ -15,11 +15,12 @@
 //! one-off server on 127.0.0.1 that answers only GET for those files and sends
 //! a Content-Security-Policy that allows nothing but that server and inline
 //! code: no fetch, no other origin, no frames, no forms, no `file:` reads. The
-//! browser is also pointed at a proxy that doesn't exist and told that every
-//! host but 127.0.0.1 fails to resolve, so nothing leaves the machine even if
-//! the policy were bypassed. When no browser is found, or the render fails or
-//! runs past its time, there is no still and the app keeps the page's icon and
-//! name.
+//! browser is also pointed at a proxy that doesn't exist, told that every
+//! address but that one server's fails to resolve, and kept from sending
+//! WebRTC traffic around the proxy, so nothing leaves the machine, or reaches
+//! anything else on it, even if the policy were bypassed or the page sends
+//! itself elsewhere. When no browser is found, or the render fails or runs past
+//! its time, there is no still and the app keeps the page's icon and name.
 
 use std::collections::HashSet;
 use std::fs;
@@ -222,8 +223,8 @@ fn find_browser() -> Option<PathBuf> {
 }
 
 /// The browser's flags: headless, a throwaway profile, nothing reachable but
-/// the one-off server.
-pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
+/// the one-off server on `port`.
+pub fn browser_args(profile: &Path, shot: &Path, port: u16, url: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "--headless=new",
         "--disable-gpu",
@@ -246,13 +247,21 @@ pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
         // Otherwise Chrome can wait for the desktop keyring to be unlocked.
         "--password-store=basic",
         // Anything that isn't the one-off server goes to a proxy that isn't
-        // there, and no other host resolves.
+        // there.
         "--proxy-server=http://127.0.0.1:9",
-        "--host-resolver-rules=MAP * ^NOTFOUND , EXCLUDE 127.0.0.1",
+        // WebRTC ignores that proxy. Chrome obeys only the first of these and
+        // headless shells only the second.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    // The first matching rule wins. EXCLUDE can't name a port, so it would let
+    // a page reach every other server on this machine.
+    args.push(format!(
+        "--host-resolver-rules=MAP 127.0.0.1:{port} 127.0.0.1:{port} , MAP * ^NOTFOUND"
+    ));
     args.push(format!("--user-data-dir={}", profile.display()));
     args.push(format!("--window-size={VIEW_WIDTH},{VIEW_HEIGHT}"));
     args.push(format!("--virtual-time-budget={SCRIPT_BUDGET_MS}"));
@@ -365,7 +374,7 @@ fn render_within(
     let url = format!("http://127.0.0.1:{}/{entry_url}", server.port);
 
     let mut child = Command::new(browser)
-        .args(browser_args(&profile, &shot, &url))
+        .args(browser_args(&profile, &shot, server.port, &url))
         .current_dir(work.path())
         .env("HOME", work.path())
         .stdin(Stdio::null())
@@ -610,11 +619,18 @@ mod tests {
 
     #[test]
     fn the_browser_gets_a_dead_proxy_no_name_lookups_and_a_throwaway_profile() {
-        let args = browser_args(Path::new("/p"), Path::new("/s.png"), "http://127.0.0.1:1/");
+        let args = browser_args(
+            Path::new("/p"),
+            Path::new("/s.png"),
+            4321,
+            "http://127.0.0.1:4321/",
+        );
         for a in [
             "--headless=new",
             "--proxy-server=http://127.0.0.1:9",
-            "--host-resolver-rules=MAP * ^NOTFOUND , EXCLUDE 127.0.0.1",
+            "--host-resolver-rules=MAP 127.0.0.1:4321 127.0.0.1:4321 , MAP * ^NOTFOUND",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--user-data-dir=/p",
             "--block-new-web-contents",
             "--password-store=basic",
@@ -624,7 +640,7 @@ mod tests {
         }
         assert!(!args.iter().any(|x| x.contains("no-sandbox")));
         assert!(!args.iter().any(|x| x.contains("file-access")));
-        assert_eq!(args.last().unwrap(), "http://127.0.0.1:1/");
+        assert_eq!(args.last().unwrap(), "http://127.0.0.1:4321/");
     }
 
     #[test]
@@ -773,7 +789,69 @@ mod tests {
         render(&browser, &version, "index.html", &out).unwrap();
         let still = image::open(&out).unwrap().to_rgb8();
         let p = still.get_pixel(480, 300);
-        assert!(p[0] > 150 && p[1] < 90 && p[2] < 90, "{p:?}");
+        assert!(is_red(p.0), "{p:?}");
+    }
+
+    /// The colour at the middle of the still of a red page with `html` in it.
+    fn middle_of_still(browser: &Path, html: &str) -> Result<[u8; 3], String> {
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("v1");
+        fs::create_dir_all(&version).unwrap();
+        let page = format!("<!doctype html><body style='margin:0;background:#d02020'>{html}");
+        fs::write(version.join("index.html"), page).unwrap();
+        let out = dir.path().join("v1.jpg");
+        render(browser, &version, "index.html", &out)?;
+        Ok(image::open(&out).unwrap().to_rgb8().get_pixel(480, 300).0)
+    }
+
+    fn is_red(p: [u8; 3]) -> bool {
+        p[0] > 150 && p[1] < 90 && p[2] < 90
+    }
+
+    #[test]
+    fn a_page_cannot_send_a_real_browser_to_another_local_server() {
+        let Some(browser) = find_browser() else {
+            eprintln!("no Chromium-family browser here; skipped");
+            return;
+        };
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/x?q=secret", other.local_addr().unwrap());
+        for html in [
+            format!("<script>location='{url}'</script>"),
+            format!("<meta http-equiv=refresh content='0;url={url}'>"),
+        ] {
+            let middle = middle_of_still(&browser, &html);
+            assert!(other.accept().is_err(), "reached by {html}");
+            // Still red, or a browser that broke, would prove nothing.
+            match middle {
+                Ok(p) => assert!(!is_red(p), "never left: {html}"),
+                Err(e) => assert!(e.contains("net::ERR_"), "{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_send_webrtc_packets_from_a_real_browser() {
+        let Some(browser) = find_browser() else {
+            eprintln!("no Chromium-family browser here; skipped");
+            return;
+        };
+        let stun = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        stun.set_nonblocking(true).unwrap();
+        // The timers keep the page open long enough for packets to be sent.
+        let html = format!(
+            "<script>const p=new RTCPeerConnection({{iceServers:[{{urls:'stun:{}'}}]}});\
+             p.createDataChannel('x');\
+             p.createOffer().then(o=>p.setLocalDescription(o)).then(()=>{{\
+             document.body.style.background='#2020d0'}});\
+             let n=0;(function hold(){{let x=0;for(let i=0;i<3e7;i++)x+=i;\
+             if(n++<25)setTimeout(hold,100)}})();</script>",
+            stun.local_addr().unwrap()
+        );
+        let middle = middle_of_still(&browser, &html).unwrap();
+        assert!(middle[2] > 150 && middle[0] < 90, "never ran: {middle:?}");
+        assert!(stun.recv_from(&mut [0; 64]).is_err(), "a packet got out");
     }
 
     #[test]
