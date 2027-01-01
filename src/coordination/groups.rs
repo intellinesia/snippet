@@ -1237,7 +1237,7 @@ impl Store {
             ).optional()? {
                 return Ok((existing, false));
             }
-            if let Some(gate) = gate
+            if let Some(gate) = &mut gate
                 && let Some(moved_on) = super::catch_up::check(&tx, gate)?
             {
                 tx.commit()?;
@@ -1459,6 +1459,9 @@ impl Store {
                 if actor.0 == "agent" && event.payload["reply_stage"] == "clarification" {
                     super::asks::settle_asked_back(&tx, actor.1, target, &stamp)?;
                 }
+            }
+            if let Some(gate) = gate {
+                super::catch_up::sent(&tx, gate)?;
             }
             tx.commit()?;
             Ok((saved, true))

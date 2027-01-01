@@ -835,7 +835,7 @@ impl Store {
                     params![thread_id, id, kind],
                 )?;
             }
-            if let Some(gate) = gate
+            if let Some(gate) = &mut gate
                 && let Some(moved_on) = super::catch_up::check(&conn, gate)?
             {
                 conn.commit()?;
@@ -965,6 +965,9 @@ impl Store {
                     created_at
                 ],
             )?;
+            if let Some(gate) = gate {
+                super::catch_up::sent(&conn, gate)?;
+            }
             conn.commit()?;
             Ok((saved, true))
         })?;

@@ -1025,7 +1025,7 @@ pub(super) fn run_desk_fallbacks(
 
 const DESK_HOLD_MAX_SECS: i64 = 60;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Answer in that thread now if you can; otherwise post one natural line before lookup, dispatch or action, unless you already did or they asked to hear only when done. A group post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. Target the exact ask throughout: reply_to in a DM (interim kind=status without re), in_reply_to with reply_stage=status, clarification or answer in a group. Only the answer settles it, but an untargeted group post can close it early. Then do the work and post the real answer, reading the last few messages first only if it needs earlier context. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Read the chat first (read.thread, or read.agent peer=human) and pass its tip= with the post. Answer in that thread now if you can; otherwise post one natural line before lookup, dispatch or action, unless you already did or they asked to hear only when done. A group post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. Target the exact ask throughout: reply_to in a DM (interim kind=status without re), in_reply_to with reply_stage=status, clarification or answer in a group. Only the answer settles it, but an untargeted group post can close it early. Then do the work and post the real answer. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -1397,9 +1397,6 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 envelope =
                     crate::envelope::insert_before_child(&envelope, "event", &context.render());
             }
-            if let Some(so_far) = chat_so_far(&d.store, &batch) {
-                envelope = crate::envelope::insert_before_child(&envelope, "event", &so_far);
-            }
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
             envelope =
@@ -1436,32 +1433,6 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
         }
         log_unread(d, &batch, now);
     }
-}
-
-/// Where the group stands, for a wake about one group. A wake that touches
-/// several chats carries none of them; the check on each reply covers those.
-fn chat_so_far(
-    store: &crate::store::Store,
-    batch: &crate::coordination::desk_inbox::DeskBatch,
-) -> Option<String> {
-    let mut places = batch.events.iter().map(|e| {
-        let thread = e.thread_id.as_deref();
-        e.reply_thread.as_deref().or(thread)
-    });
-    let thread = places.next()??;
-    if !thread.starts_with("group:") || places.any(|other| other != Some(thread)) {
-        return None;
-    }
-    let carried: String = batch.events.iter().map(|e| e.summary.as_str()).collect();
-    let (lines, through) = store
-        .chat_so_far(&batch.agent_id, thread, &carried)
-        .inspect_err(|error| eprintln!("[desk events] chat so far: {error}"))
-        .ok()??;
-    let envelope = crate::envelope::Envelope::new("chat_so_far")
-        .attr("thread_id", thread)
-        .attr("through", through.to_string())
-        .child("recent", lines);
-    Some(envelope.render())
 }
 
 /// Counts behind the unread list at this steer, for measuring it. Never text.
@@ -4555,7 +4526,7 @@ pub(super) mod tests {
                 })
                 .unwrap()
         };
-        store.caught_up("inbox-answerer", "direct:agent:answerer|human:local");
+        store.without_tips();
         let send = |to: &str, reply_to: Option<&str>, kind: Option<&str>| {
             let d = d.clone();
             let req = serde_json::from_value(json!({
@@ -7898,7 +7869,7 @@ pub(super) mod tests {
             "{text}"
         );
         assert!(
-            text.contains("reading the last few messages first only if it needs earlier context"),
+            text.contains("Read the chat first"),
             "{text}"
         );
     }

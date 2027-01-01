@@ -330,6 +330,17 @@ fn settled_elsewhere(conn: &Connection, ask: &Ask) -> rusqlite::Result<Option<&'
     )? {
         return Ok(Some("owner_noop"));
     }
+    // The owner read it and chose to say nothing.
+    if ask.state == AskState::Unseen && yes(&format!("{WAKE} AND di.resolution='noop'"))? {
+        let (thread, sequence): (String, i64) = conn.query_row(
+            "SELECT thread_id,sequence FROM board_events WHERE event_id=?1",
+            [&ask.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if super::catch_up::has_read(conn, &ask.owner, &thread, sequence)? {
+            return Ok(Some("read"));
+        }
+    }
     if ask.state == AskState::Unseen
         && yes(&format!(
             "{WAKE} AND di.resolution IN ('noop','ack') AND EXISTS(SELECT 1 FROM board_events e
