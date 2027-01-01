@@ -422,7 +422,7 @@ fn thinking_lines(text: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 /// Map one event to a block of styled, wrapped lines. Empty = hidden.
-pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'static>> {
     if let Some(card) = event_card(event) {
         return card_lines(&card, width);
     }
@@ -693,11 +693,7 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
 pub(super) fn strip_attachment_markers(text: &str) -> String {
     let kept: Vec<&str> = text
         .lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            !((t.starts_with("[attached image —") || t.starts_with("[attached file —"))
-                && t.ends_with(']'))
-        })
+        .filter(|line| !marker_rows(line).any(|caps| &caps[0] == line.trim()))
         .collect();
     kept.join("\n").trim_end().to_string()
 }
@@ -924,9 +920,10 @@ static PASTED_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|
     regex::Regex::new(r"\[pasted text — \d+ lines?\]\n([\s\S]*?)\n\[/pasted text\]")
         .expect("valid regex")
 });
-static ATTACHED_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"\[attached (image|file) — ([^\]/]*)(/[^\]]+)\]").expect("valid regex")
-});
+
+fn marker_rows(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
+    text.lines().flat_map(crate::attachments::line_markers)
+}
 
 fn strip_pasted_blocks(text: &str) -> String {
     PASTED_RE.replace_all(text, "").into_owned()
@@ -936,7 +933,8 @@ fn strip_pasted_blocks(text: &str) -> String {
 /// (its size and first line).
 pub(super) fn attachment_rows(text: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
-    for caps in ATTACHED_RE.captures_iter(text) {
+    for caps in marker_rows(text) {
+        let description = caps.get(2).map_or("", |m| m.as_str());
         let path = caps[3].trim();
         let file = std::path::Path::new(path)
             .file_name()
@@ -945,7 +943,7 @@ pub(super) fn attachment_rows(text: &str) -> Vec<(String, String)> {
             .to_string();
         let lower = file.to_lowercase();
         // A sent item is stored under its hash, so its marker carries the name people know.
-        let file = match caps[2].split_once(';') {
+        let file = match description.split_once(';') {
             Some((name, _)) => {
                 let name = name.trim();
                 name.strip_prefix("pasted text (")
@@ -957,7 +955,7 @@ pub(super) fn attachment_rows(text: &str) -> Vec<(String, String)> {
         };
         let kind = if &caps[1] == "image" {
             "image"
-        } else if caps[2].contains("pasted text") {
+        } else if description.starts_with("pasted text (") {
             "pasted"
         } else if [
             ".m4a", ".mp3", ".wav", ".ogg", ".opus", ".webm", ".aac", ".flac",

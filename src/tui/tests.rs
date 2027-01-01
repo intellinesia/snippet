@@ -314,6 +314,22 @@ fn sent_files_show_their_names_and_old_messages_still_read() {
 }
 
 #[test]
+fn broken_marker_keeps_the_words_and_both_following_files() {
+    let words = "[attached file — example]\n[attached file — unfinished";
+    let sent = format!(
+        "{words}\n\n[attached image — Q3.png; call view_image on this exact path to see it: /m/cd.png]\n\n[attached file — notes.pdf; read it at this exact path: /m/ab.pdf]"
+    );
+    assert_eq!(strip_attachment_markers(&sent), words);
+    assert_eq!(
+        attachment_rows(&sent),
+        [
+            ("image".into(), "Q3.png".into()),
+            ("file".into(), "notes.pdf".into()),
+        ]
+    );
+}
+
+#[test]
 fn ctrl_f_opens_sessions_and_ctrl_g_still_steers() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = tui_app();
