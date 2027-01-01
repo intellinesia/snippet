@@ -1545,6 +1545,10 @@ pub(crate) async fn restart_continuation(d: Shared) {
     let cutoff = cutoff_dt.to_rfc3339();
     let cutoff_unix = cutoff_dt.timestamp();
 
+    let held = d.store.note_held_replies_cut_off().unwrap_or_else(|error| {
+        eprintln!("[restart] held replies: {error}");
+        Vec::new()
+    });
     let mut resumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     match d.store.restart_interrupted_resumable(&cutoff, cutoff_unix) {
         Ok(resumable) => {
@@ -1593,6 +1597,12 @@ pub(crate) async fn restart_continuation(d: Shared) {
         Err(error) => {
             eprintln!("[restart] resumable sessions query failed: {error}");
         }
+    }
+
+    // A resumed turn sends its own version, or leaves this for its end.
+    for session in held.iter().filter(|id| !resumed.contains(*id)) {
+        d.store
+            .settle_held_replies(session, crate::coordination::catch_up::TurnEnd::CutOff);
     }
 
     if let Ok(hits) = d.store.restart_interrupted_sessions() {

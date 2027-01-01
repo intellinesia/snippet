@@ -1124,6 +1124,7 @@ fn catch_up_gate(
         // One hand-back per reply, whatever the reason, and none near the desk's turn cap.
         hold: !crate::plain_words::handed_back(db, agent, chat)
             && !db.desk_cap_pressure(agent).unwrap_or(false),
+        reply: None,
         missed: None,
     })
 }
@@ -2126,6 +2127,11 @@ impl Tool for SendAgentMessage {
             "kind": "coordination_event",
             "event": saved,
         }));
+        if reaction.is_some()
+            && let Some(session) = ctx.durable_session_id()
+        {
+            let _ = db.drop_held_reply(session, &saved.thread_id);
+        }
         let mut res = receipt(&saved);
         if let Some(missed) = gate.and_then(|g| g.missed) {
             res["said_meanwhile"] = json!(missed);
@@ -3755,6 +3761,9 @@ impl Tool for GroupThread {
                             request.as_ref().map(|(_, print)| print.as_str()),
                         )
                         .map_err(|e| ToolError::msg(format!("react in group: {e}")))?;
+                    if let Some(session) = ctx.durable_session_id() {
+                        let _ = db.drop_held_reply(session, thread_id);
+                    }
                     same_request(&event, request.as_ref())?;
                     return Ok(ToolResult::success(json!(event)));
                 }
@@ -10993,6 +11002,61 @@ mod group_round_tool_tests {
         let warning = json!({"to": "human", "body": "The disk is full, stop the import.", "urgency": "urgent"});
         let sent = reply(warning).await.expect("an urgent message never waits");
         assert!(sent.to_string().contains("great"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_held_reply_goes_out_when_its_agent_is_cut_off() {
+        use crate::coordination::catch_up::TurnEnd;
+        use crate::harness::StatusWhy as W;
+        let limit = W::Limit { resets_at: None };
+        assert_eq!(TurnEnd::of("idle", Some(&limit)), Some(TurnEnd::CutOff));
+        assert_eq!(TurnEnd::of("failed", Some(&W::Fatal)), Some(TurnEnd::CutOff));
+        assert_eq!(TurnEnd::of("idle", Some(&W::TurnEnd)), Some(TurnEnd::Finished));
+        assert_eq!(TurnEnd::of("idle", Some(&W::Restarted)), None);
+        assert_eq!(TurnEnd::of("waiting_for_input", Some(&W::Approval)), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, g) = setup(dir.path());
+        let a = desk(dir.path(), "a");
+        let said = |text: &str| {
+            let posts = db.events_for_thread(&g, 0, 200).unwrap();
+            posts.iter().filter(|e| e.payload["body"] == text).count()
+        };
+        let held = async |ask: &str, body: &str| {
+            let ask = user_says(&db, &g, ask);
+            user_says(&db, &g, "one more thing");
+            let args = json!({"thread_id": g, "in_reply_to": ask.event_id, "reply_stage": "answer", "body": body});
+            say(&a, args.clone()).await.unwrap_err();
+            args
+        };
+        let end = |how| db.settle_held_replies("inbox-a", how);
+
+        held("is it done?", "Yes, done.").await;
+        end(TurnEnd::CutOff);
+        end(TurnEnd::CutOff);
+        assert_eq!(said("Yes, done."), 1, "sent once, as it was");
+
+        held("and now?", "Still done.").await;
+        end(TurnEnd::Finished);
+        assert_eq!(said("Still done."), 0, "the agent left it");
+
+        let again = held("sure?", "Quite sure.").await;
+        say(&a, again).await.unwrap();
+        end(TurnEnd::CutOff);
+        assert_eq!(said("Quite sure."), 1, "it already sent its own");
+
+        held("before the restart?", "Before it.").await;
+        assert_eq!(db.note_held_replies_cut_off().unwrap(), ["inbox-a"]);
+        end(TurnEnd::Finished);
+        assert_eq!(said("Before it."), 1, "a resumed turn that forgot it still sends it");
+
+        db.send_direct_message(("human", "local"), ("agent", "a"), "ping", "dm", &now_rfc3339())
+            .unwrap();
+        let dm = json!({"to": "human", "body": "All good here."});
+        SendAgentMessage.execute(&a, dm).await.unwrap_err();
+        end(TurnEnd::CutOff);
+        let sent = db.recent_direct_thread_events("direct:agent:a|human:local", 5).unwrap();
+        assert_eq!(sent.last().unwrap().payload["body"], "All good here.");
     }
 
     #[tokio::test]

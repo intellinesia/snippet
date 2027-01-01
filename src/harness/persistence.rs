@@ -497,6 +497,14 @@ impl CodingHarness {
                 if prev_status != "running" && status == "running" {
                     let _ = store.resume_limit_blocked(&id, &now);
                 }
+                if prev_status == "running"
+                    && let Some(end) = crate::coordination::catch_up::TurnEnd::of(
+                        &status,
+                        state.why.as_ref(),
+                    )
+                {
+                    store.settle_held_replies(&id, end);
+                }
                 if prev_status == "running" && status != "running" {
                     let had_waiting = !state.human_waiting.is_empty();
                     crate::serve::relay_desk_reply(&store, &id, state);

@@ -1124,8 +1124,15 @@ impl Store {
         created_at: &str,
         extra: Option<serde_json::Value>,
         wake_agents: bool,
-        gate: Option<&mut super::catch_up::Gate>,
+        mut gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
+        if let Some(gate) = &mut gate {
+            gate.reply = Some(serde_json::json!({
+                "group": thread_id, "from_kind": actor.0, "from": actor.1, "body": body,
+                "mentions": mentions, "in_reply_to": in_reply_to, "key": idempotency_key,
+                "extra": extra,
+            }));
+        }
         let event_id = uuid::Uuid::new_v4().to_string();
         let after = |secs: i64| {
             chrono::DateTime::parse_from_rfc3339(created_at)

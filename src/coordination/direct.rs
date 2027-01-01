@@ -802,8 +802,16 @@ impl Store {
         origin_lane: Option<&str>,
         about_task: Option<&str>,
         mut extra: serde_json::Map<String, serde_json::Value>,
-        gate: Option<&mut super::catch_up::Gate>,
+        mut gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
+        if let Some(gate) = &mut gate {
+            gate.reply = Some(serde_json::json!({
+                "from_kind": sender.0, "from": sender.1, "to_kind": recipient.0,
+                "to": recipient.1, "body": body, "key": idempotency_key,
+                "session": origin_session, "lane": origin_lane, "task": about_task,
+                "extra": extra,
+            }));
+        }
         let thread_id = extra
             .remove("target_thread")
             .and_then(|v| v.as_str().map(str::to_string))

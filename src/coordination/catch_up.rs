@@ -24,6 +24,8 @@ pub(crate) struct Gate {
     pub answering: Option<String>,
     /// Hand the reply back when something is new. Otherwise only report it.
     pub hold: bool,
+    /// How to send this reply later, kept while it is handed back.
+    pub reply: Option<serde_json::Value>,
     /// Filled for a reply that went out past messages its writer had not seen.
     pub missed: Option<String>,
 }
@@ -42,6 +44,7 @@ pub(crate) fn ensure(conn: &Connection) -> rusqlite::Result<()> {
              session TEXT NOT NULL, thread TEXT NOT NULL,
              through INTEGER NOT NULL DEFAULT 0, held_at INTEGER,
              held INTEGER NOT NULL DEFAULT 0,
+             reply TEXT, cut_off INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY(session, thread)
          );",
     )
@@ -138,8 +141,15 @@ pub(crate) fn check(conn: &Connection, gate: &mut Gate) -> rusqlite::Result<Opti
         seen_through(conn, &gate.session, &gate.thread, last.sequence)?;
     }
     conn.execute(
-        "UPDATE chat_seen SET held_at=?3, held=held+?4 WHERE session=?1 AND thread=?2",
-        params![gate.session, gate.thread, hold.then_some(now), hold],
+        "UPDATE chat_seen SET held_at=?3, held=held+?4, reply=?5, cut_off=0
+         WHERE session=?1 AND thread=?2",
+        params![
+            gate.session,
+            gate.thread,
+            hold.then_some(now),
+            hold,
+            gate.reply.take().filter(|_| hold).map(|r| r.to_string())
+        ],
     )?;
     if new.is_empty() {
         return Ok(None);
@@ -157,7 +167,123 @@ pub(crate) fn check(conn: &Connection, gate: &mut Gate) -> rusqlite::Result<Opti
     )))))
 }
 
+/// What a turn's end means for a reply handed back in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    /// The agent finished without it, so it chose to leave it.
+    Finished,
+    /// A limit or an error stopped the agent before it could choose.
+    CutOff,
+}
+
+impl TurnEnd {
+    /// None while the turn can still go on: paused, or stopped by a restart.
+    pub(crate) fn of(status: &str, why: Option<&crate::harness::StatusWhy>) -> Option<Self> {
+        use crate::harness::StatusWhy as W;
+        match (status, why) {
+            ("failed", _) | (_, Some(W::Limit { .. } | W::Stale)) => Some(Self::CutOff),
+            (_, Some(W::Restarted)) => None,
+            ("idle", _) => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
 impl Store {
+    /// On startup: whoever was handed a reply back may not remember it.
+    pub(crate) fn note_held_replies_cut_off(&self) -> Result<Vec<String>, StoreError> {
+        self.with_connection(|conn| {
+            conn.execute("UPDATE chat_seen SET cut_off=1 WHERE reply IS NOT NULL", [])?;
+            conn.prepare("SELECT DISTINCT session FROM chat_seen WHERE cut_off=1")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })
+    }
+
+    /// The agent answered here in another way.
+    pub(crate) fn drop_held_reply(&self, session: &str, thread: &str) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE chat_seen SET reply=NULL, held_at=NULL, cut_off=0 WHERE session=?1 AND thread=?2",
+                params![session, thread],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Send the original of every reply the agent was cut off from sending again.
+    pub(crate) fn settle_held_replies(&self, session: &str, end: TurnEnd) {
+        let held = self.with_connection(|conn| {
+            conn.prepare_cached(
+                "SELECT thread,reply,cut_off FROM chat_seen WHERE session=?1 AND reply IS NOT NULL",
+            )?
+            .query_map([session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        for (thread, reply, cut_off) in held.unwrap_or_else(|error| {
+            eprintln!("[catch up] held replies of {session}: {error}");
+            Vec::new()
+        }) {
+            if cut_off || end == TurnEnd::CutOff {
+                match self.send_held_reply(&reply) {
+                    Ok(event) => crate::session::emit_device_event(serde_json::json!({
+                        "kind": "coordination_event",
+                        "event": event,
+                    })),
+                    // It can't be sent any more, as when the ask has its answer.
+                    Err(StoreError::Refused(refusal)) => {
+                        eprintln!("[catch up] held reply of {session}: {}", refusal.message)
+                    }
+                    Err(error) => {
+                        eprintln!("[catch up] held reply of {session} not sent: {error}");
+                        continue;
+                    }
+                }
+            }
+            if let Err(error) = self.drop_held_reply(session, &thread) {
+                eprintln!("[catch up] clear held reply of {session}: {error}");
+            }
+        }
+    }
+
+    /// The saved key makes a second send of the same reply a no-op.
+    fn send_held_reply(&self, reply: &str) -> Result<CoordinationEvent, StoreError> {
+        let reply: serde_json::Value = serde_json::from_str(reply).unwrap_or_default();
+        let text = |key: &str| reply[key].as_str().unwrap_or_default();
+        let maybe = |key: &str| reply[key].as_str();
+        let extra = reply["extra"].as_object().cloned();
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Some(thread) = maybe("group") {
+            let mentions: Vec<String> =
+                serde_json::from_value(reply["mentions"].clone()).unwrap_or_default();
+            return self.post_group_message_ex(
+                thread,
+                (text("from_kind"), text("from")),
+                text("body"),
+                &mentions,
+                maybe("in_reply_to"),
+                text("key"),
+                &now,
+                extra.map(serde_json::Value::Object),
+            );
+        }
+        self.send_direct_with_payload(
+            (text("from_kind"), text("from")),
+            (text("to_kind"), text("to")),
+            text("body"),
+            text("key"),
+            &now,
+            maybe("session"),
+            maybe("lane"),
+            maybe("task"),
+            extra.unwrap_or_default(),
+            None,
+        )
+        .map(|(event, _)| event)
+    }
+
     /// The session's model was given the chat up to `through`.
     pub(crate) fn note_chat_seen(
         &self,
