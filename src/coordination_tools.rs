@@ -1597,7 +1597,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 #[derive(Default)]
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer the latest ask in the reader's words. Keep what changes what they do or trust; proof stays on the ticket. Send a file or note in the body: <meta id=f ref=REF attach>, REF from present.upload, never a path.";
+pub(crate) const POST_BODY: &str = "Answer the latest ask in the reader's words. Keep what changes what they do or trust; proof stays on the ticket. Send a file or note as a tag starting its own line: <meta id=f ref=REF attach>, REF from present.upload, never a path.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "Exact message ID for an answer or reaction, including a reply to its source session.";
@@ -3434,7 +3434,7 @@ fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
         .sum();
     if unquoted > GROUP_POST_MAX_CHARS || trimmed.chars().count() > GROUP_POST_MAX_QUOTED_CHARS {
         return Err(
-            "Too long for one post. Post the gist and add the detail as <meta id=detail attach>Markdown</meta> or attach a file using the ref from present.upload.",
+            "Too long for one post. Post the gist, then start a new line with <meta id=detail attach>Markdown</meta>, or attach a file using the ref from present.upload.",
         );
     }
     let stripped = strip_leading_mentions(trimmed);
@@ -3832,7 +3832,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            "Available in the worker session, not delivered to the requester. To deliver, reply in the original chat with <meta id=f ref=artifact:SESSION/ID@VERSION attach>. For a tracked file, select that version with loose.update first and check request_closed afterwards.",
+            "Available in the worker session, not delivered to the requester. To deliver, reply in the original chat and start a new line with <meta id=f ref=artifact:SESSION/ID@VERSION attach>. For a tracked file, select that version with loose.update first and check request_closed afterwards.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -4016,7 +4016,7 @@ fn share_canvas(
             .attr("session", session)
             .attr("canvas", canvas_id)
             .child("link", link)
-            .child("note", "Available in the worker session, not delivered to the requester. To send a frame, include <meta id=view ref=canvas:ID/FRAME attach> in your original chat reply.")
+            .child("note", "Available in the worker session, not delivered to the requester. To send a frame, reply in the original chat and start a new line with <meta id=view ref=canvas:ID/FRAME attach>.")
             .render();
         crate::coordination::origin::tell_managing_desk(
             &db,

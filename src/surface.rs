@@ -149,12 +149,12 @@ const PRESENT: Surface = Surface {
         act(
             "share",
             "share_artifact",
-            "send a standalone card. For a message with items, use meta tags in its body.",
+            "send a standalone card. For a message with items, start a body line with each meta tag.",
         ),
         act(
             "upload",
             "upload_file",
-            "store a local file, unsent -> ref for a message item: <meta id=f ref=REF attach>.",
+            "store a local file, unsent -> ref for a message item, a tag starting its own line: <meta id=f ref=REF attach>.",
         ),
     ],
 };
