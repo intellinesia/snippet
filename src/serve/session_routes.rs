@@ -1410,12 +1410,13 @@ mod redaction_tests {
 
         // Snippet's own credential files: valid ones redact, broken ones withhold.
         std::fs::remove_dir(&vault_file).unwrap();
-        let toml = format!("[profiles.a]\napi_key = \"{SECRET}\"\n");
+        let toml = format!("[profiles.a]\nmodel = \"test\"\napi_key = \"{SECRET}\"\n");
+        let daemon = format!(r#"{{"token":"{SECRET}"}}"#);
         let json = format!("{{\"access_token\": \"{SECRET}\"}}");
         for (name, valid) in [
             ("config.toml", &toml),
-            ("serve.json", &json),
-            ("serve.json.bak", &json),
+            ("serve.json", &daemon),
+            ("serve.json.bak", &daemon),
             ("xai_auth.json", &json),
             ("chatgpt_auth.json", &json),
         ] {
@@ -1458,9 +1459,29 @@ mod redaction_tests {
             assert_eq!(body["log"], SECRET, "nothing is configured");
         }
 
+        for raw in [
+            "api_key = 'S",
+            "manual_approval = 'S'",
+            "[model]\nprovider = 'S'\nmodel = 'test'\napi_key = ''",
+        ] {
+            let file = vault_file.with_file_name("config.toml");
+            std::fs::write(&file, raw.replace('S', SECRET)).unwrap();
+            let err = crate::config::SnippetConfig::load(&file).await.unwrap_err();
+            assert!(!format!("{err:?} {err}").contains(SECRET));
+            std::fs::remove_file(file).unwrap();
+        }
+
         // Files that parse but hide a credential from a plain key lookup.
         let mut leaks = Vec::new();
         for (name, hidden) in [
+            ("config.toml", "[profiles.a]\napi_key = 'S'"),
+            (
+                "config.toml",
+                "manual_approval = 'S'\nexa_api_key = 'other-value'",
+            ),
+            ("serve.json", r#"{"token":"other-value","pid":"S"}"#),
+            ("serve.json.bak", r#"{"token":null,"url":"S"}"#),
+            ("serve.token", "other-value\nS"),
             ("serve.json", r#"{"token": {"value": "S"}}"#),
             ("serve.json", r#"{"a": [{"token": [{"value": "S"}]}]}"#),
             ("serve.json", r#"{"token": ["S"]}"#),
@@ -1468,9 +1489,9 @@ mod redaction_tests {
             ("serve.json", r#"{"token": "S", "token": "other-value"}"#),
             (
                 "serve.json",
-                r#"{"a": [{"token": "S", "tok\u0065n": null}]}"#,
+                r#"{"token":"other-value","a": [{"token": "S", "tok\u0065n": null}]}"#,
             ),
-            ("serve.json", r#"{"a": {"token": "S"}, "a": {}}"#),
+            ("serve.json", r#"{"token":"other-value","a": {"token": "S"}, "a": {}}"#),
             ("config.toml", "[model.api_key]\nvalue = \"S\""),
             ("config.toml", "[[setups.a.api_key]]\nvalue = \"S\""),
             // A profile or setup name gets no exception.
@@ -1488,6 +1509,7 @@ mod redaction_tests {
             let file = vault_file.with_file_name(name);
             std::fs::write(&file, hidden.replace('S', SECRET)).unwrap();
             let (status, body) = log(ws, None).await;
+            assert!(!body.to_string().contains(SECRET), "{name}");
             if status != StatusCode::SERVICE_UNAVAILABLE || !body.to_string().contains(name) {
                 leaks.push(hidden);
             }

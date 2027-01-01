@@ -415,11 +415,23 @@ fn collect_credentials(value: &Value, path: &str, out: &mut Vec<(String, String)
 fn file_credentials(name: &str, bytes: &[u8]) -> Option<Vec<(String, String)>> {
     let text = std::str::from_utf8(bytes).ok()?;
     if name == "serve.token" {
-        return Some(vec![("value".to_string(), text.trim().to_string())]);
+        let token = text.trim();
+        if token.len() < 16 || token.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some(vec![("value".to_string(), token.to_string())]);
     }
     let UniqueKeys(value) = if name.ends_with(".toml") {
+        // Generic traversal alone accepts documents the runtime cannot load.
+        crate::config::SnippetConfig::parse_runtime(text).ok()?;
         toml::from_str(text).ok()?
     } else {
+        if matches!(name, "serve.json" | "serve.json.bak") {
+            let info: crate::serve::sidecar::DaemonInfo = serde_json::from_str(text).ok()?;
+            if info.token.trim().len() < PARTIAL_SEED || info.token.contains(char::is_whitespace) {
+                return None;
+            }
+        }
         serde_json::from_str(text).ok()?
     };
     let mut found = Vec::new();

@@ -686,12 +686,15 @@ impl SnippetConfig {
             }
         };
 
-        let mut config: Self = toml::from_str(&raw).map_err(|error| {
-            ToolError::msg(format!(
-                "failed to parse config `{}` as TOML: {error}",
-                path.display()
-            ))
-        })?;
+        let mut config = Self::parse_runtime(&raw)?;
+        config.resolve_relative_paths(path);
+        Ok(config)
+    }
+
+    pub(crate) fn parse_runtime(raw: &str) -> Result<Self, ToolError> {
+        // TOML diagnostics include source lines and rejected values.
+        let mut config: Self =
+            toml::from_str(raw).map_err(|_| ToolError::msg("failed to parse config as TOML"))?;
 
         if let Some(ref setups) = config.setups {
             if let Some(ref active) = config.active_setup {
@@ -705,8 +708,7 @@ impl SnippetConfig {
 
         if !provider_supported(&config.model.provider) {
             return Err(ToolError::msg(format!(
-                "unsupported model.provider `{}`; expected one of {}",
-                config.model.provider,
+                "unsupported model.provider; expected one of {}",
                 SUPPORTED_PROVIDERS
                     .iter()
                     .map(|p| format!("`{p}`"))
@@ -714,7 +716,6 @@ impl SnippetConfig {
                     .join(", ")
             )));
         }
-        config.resolve_relative_paths(path);
         Ok(config)
     }
 
@@ -1152,7 +1153,7 @@ impl Default for InferenceProfileConfig {
 pub fn save_config(config: &SnippetConfig, path: &Path) -> Result<(), String> {
     let toml_str = toml::to_string_pretty(config).map_err(|e| e.to_string())?;
     toml::from_str::<SnippetConfig>(&toml_str)
-        .map_err(|e| format!("refusing to write config that won't round-trip: {e}"))?;
+        .map_err(|_| "refusing to write config that won't round-trip".to_string())?;
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let _ = std::fs::create_dir_all(parent);
