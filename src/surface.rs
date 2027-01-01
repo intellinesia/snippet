@@ -139,7 +139,7 @@ const PROCESS: Surface = Surface {
 
 const PRESENT: Surface = Surface {
     name: "present",
-    intro: "Present or share files and artifacts.",
+    intro: "Show here or prepare a message item.",
     acts: &[
         act(
             "show",
@@ -149,12 +149,12 @@ const PRESENT: Surface = Surface {
         act(
             "share",
             "share_artifact",
-            "share a file, artifact or canvas in its intended chat; title labels the card.",
+            "send a standalone card. For a message with items, use meta tags in its body.",
         ),
         act(
             "upload",
             "upload_file",
-            "store a file -> ref for a message item.",
+            "store a local file, unsent -> ref for a message item: <meta id=f ref=REF attach>.",
         ),
     ],
 };

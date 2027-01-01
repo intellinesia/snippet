@@ -367,7 +367,7 @@ fn linked_task_outcome(
     match status {
         "done" if item.require_artifact_delivery => LinkedTaskOutcome::Return {
             note: format!(
-                "The linked work finished. Request {} still needs the artifact in the original chat; use present.share with request_id.",
+                "The linked work finished. For request {}, select the artifact version with loose.update and attach it in the original chat.",
                 item.id
             ),
             action: "artifact_delivery_pending",
@@ -1435,7 +1435,7 @@ impl Store {
             };
             if state == Some("done") && old.require_artifact_delivery {
                 return Err(rusqlite::Error::InvalidParameterName(
-                    "This request stays open until present.share records the artifact delivery".into(),
+                    "This request stays open until you attach the selected artifact version in the original chat".into(),
                 ));
             }
             if state == Some("done") && old.state == "tasked" && old.task_fulfills
@@ -3824,7 +3824,7 @@ mod tests {
         assert_eq!(after.state, "open");
         assert!(after.task_id.is_none());
         assert_eq!(last_action(&store, &item.id), "artifact_delivery_pending");
-        assert!(notes(&store, &item.id)[0].contains("present.share"));
+        assert!(notes(&store, &item.id)[0].contains("attach it in the original chat"));
     }
 
     #[test]

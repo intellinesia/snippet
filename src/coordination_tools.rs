@@ -161,7 +161,7 @@ impl Tool for OpenThreadTrack {
             name: "loose_track".into(),
             description: "Track a desk follow-up by message_id or stable request_key. Accept review with only review_id and ids. Settle the source event separately.".into(),
             input_schema: schema(
-                json!({"title":{"type":"string"},"detail":{"type":"string"},"deadline_at":{"type":"string","description":"Owner deadline (RFC3339, 12h default). Act early on evidence."},"check_in":{"type":"string","description":"RFC3339 hold or snooze (max two). No deadline_at."},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Require present.share of exact version here."},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
+                json!({"title":{"type":"string"},"detail":{"type":"string"},"deadline_at":{"type":"string","description":"Owner deadline (RFC3339, 12h default). Act early on evidence."},"check_in":{"type":"string","description":"RFC3339 hold or snooze (max two). No deadline_at."},"message_id":{"type":"string"},"require_artifact_delivery":{"type":"boolean","description":"Require the selected artifact version attached here."},"request_key":{"type":"string"},"review_id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}),
                 &[],
             ),
         }
@@ -964,7 +964,7 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     }
     if !current.is_empty() {
         out.push(
-            "Share milestones and blockers with everyone on the task via message.task; report with task.report when done.".to_string(),
+            "Use message.task when someone on the task needs to act or know; routine progress stays on the board. Report with task.report when done.".to_string(),
         );
     }
 
@@ -1597,7 +1597,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 #[derive(Default)]
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer the latest ask in your own words. Link the result once; mention material caveats. Keep proof on the ticket.";
+pub(crate) const POST_BODY: &str = "Answer the latest ask in the reader's words. Keep what changes what they do or trust; proof stays on the ticket. Send a file or note in the body: <meta id=f ref=REF attach>, REF from present.upload, never a path.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "Exact message ID for an answer or reaction, including a reply to its source session.";
@@ -1617,7 +1617,7 @@ impl Tool for SendAgentMessage {
                     "urgency":{"type":"string","enum":["normal","urgent"],"description":"default normal; `interrupt` is always urgent"},
                     "reply_to":{"type":"string","description":DESK_QUOTE},
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
-                    "forward":{"type":"string","description":"Quote this message ID above the body (1,500 chars; attachments kept)."},
+                    "forward":{"type":"string","description":"Quote this message ID above the body (1,500 chars; attached items kept)."},
                     "question_task":{"type":"string","description":"Desk question to human only: id of your open task this answer would unblock."},
                     "choices":{"type":"array","items":{"type":"string"}}
                 }),
@@ -3434,7 +3434,7 @@ fn check_group_post_chatter(body: &str) -> Result<(), &'static str> {
         .sum();
     if unquoted > GROUP_POST_MAX_CHARS || trimmed.chars().count() > GROUP_POST_MAX_QUOTED_CHARS {
         return Err(
-            "Too long for one post. Put long material in a file shared with present.share (path, to: the group) and post the gist.",
+            "Too long for one post. Post the gist and add the detail as <meta id=detail attach>Markdown</meta> or attach a file using the ref from present.upload.",
         );
     }
     let stripped = strip_leading_mentions(trimmed);
@@ -3832,7 +3832,7 @@ fn mirror_artifact_to_desk(db: &Store, session: &str, artifact: &crate::artifact
         .child("artifact_title", &artifact.title)
         .child(
             "note",
-            "Available in the worker session, not delivered to the requester. If wanted, use present.share in the original chat with a readable title. For a tracked file, share its exact session, id and version with request_id and request_version. The card is the delivery; don't announce it again.",
+            "Available in the worker session, not delivered to the requester. To deliver, reply in the original chat with <meta id=f ref=artifact:SESSION/ID@VERSION attach>. For a tracked file, select that version with loose.update first and check request_closed afterwards.",
         )
         .render();
     let mut extra = serde_json::Map::new();
@@ -4016,7 +4016,7 @@ fn share_canvas(
             .attr("session", session)
             .attr("canvas", canvas_id)
             .child("link", link)
-            .child("note", "Available in the worker session, not delivered to the requester. If wanted, use present.share with the canvas link in the original chat.")
+            .child("note", "Available in the worker session, not delivered to the requester. To send a frame, include <meta id=view ref=canvas:ID/FRAME attach> in your original chat reply.")
             .render();
         crate::coordination::origin::tell_managing_desk(
             &db,
@@ -7989,7 +7989,7 @@ mod tests {
             .unwrap();
         assert_loose_invalid_input(
             premature_close,
-            "This request stays open until present.share records the artifact delivery",
+            "This request stays open until you attach the selected artifact version in the original chat",
         );
 
         let worker = format!("build-{}", Uuid::new_v4());

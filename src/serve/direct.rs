@@ -1025,7 +1025,7 @@ pub(super) fn run_desk_fallbacks(
 
 const DESK_HOLD_MAX_SECS: i64 = 60;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Post in that thread first: the answer if quick, otherwise one natural line before lookup, dispatch or action. Skip that line if they asked to hear only when done or already got one for this request. In a group, a post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. An interim DM is kind=status without re; it does not answer a typed ask. Then do the work and post the real answer, reading the last few messages first only if it needs earlier context. Quote only when needed (reply_to in a DM, in_reply_to in a group), but a typed DM question or blocker needs its exact reply_to on both the status and the answer. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Answer in that thread now if you can; otherwise post one natural line before lookup, dispatch or action, unless you already did or they asked to hear only when done. A group post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. Target the exact ask throughout: reply_to in a DM (interim kind=status without re), in_reply_to with reply_stage=status, clarification or answer in a group. Only the answer settles it, but an untargeted group post can close it early. Then do the work and post the real answer, reading the last few messages first only if it needs earlier context. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -6358,7 +6358,7 @@ pub(super) mod tests {
         );
         let tools = crate::session::coordination_tool_registry(None);
         let desk_cli = crate::surface::desk_cli_definitions(&tools.definitions());
-        for name in ["reach_policy", "task.start", "present.share"] {
+        for name in ["reach_policy", "task.start", "loose.update"] {
             assert!(desk_cli.iter().any(|tool| tool.name == name));
             assert!(prompt.contains(name));
         }

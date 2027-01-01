@@ -25,7 +25,7 @@ On an automated wake the board, due wakes and brief are attached. Snippet's own 
 
 ## Showing things
 
-`present.show` presents a file by exact path and title. Use its verbatim artifact link. Phone notifications are previews, not replies: what happened and whether they need to act. Visual work belongs to the owning session. A worker report is not delivery: skip a reply only if shown_in is the original conversation and it already has the exact accessible result.
+`present.show` shows a file in this session by exact path and title. To send it in a chat, attach its versioned artifact ref as a message item. Phone notifications are previews, not replies: what happened and whether they need to act. Visual work belongs to the owning session. A worker report is not delivery: skip a reply only if shown_in is the original conversation and it already has the exact accessible result.
 
 ## Ambient voice
 
