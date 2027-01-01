@@ -8,7 +8,7 @@ const DESK_FALLBACK_TICKS: u64 = 15;
 pub(crate) async fn due_loop(d: Shared) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut sweeps = 0u64;
-    let up_since = chrono::Utc::now();
+    let started = chrono::Utc::now();
     loop {
         tick.tick().await;
         let at = chrono::Utc::now();
@@ -26,15 +26,24 @@ pub(crate) async fn due_loop(d: Shared) {
             blocked::blocked_sweep(&d.store, at, stall::probe_session);
         }
         if sweeps % 600 == 0 {
-            let store = d.store.clone();
+            let (store, canvas, first) = (d.store.clone(), d.canvas.clone(), sweeps == 0);
+            let owner = d.admission_owner.clone();
             tokio::task::spawn_blocking(move || {
                 crate::scratch::sweep_all();
+                // What an earlier process left half sent. Its sends are all over by now.
+                if first {
+                    if let Err(error) = store.release_lost_items(&owner) {
+                        eprintln!("[items] lost messages keep their items: {error}");
+                    }
+                    let before = started.to_rfc3339();
+                    crate::canvas::comments::release_unsaved(&store, &canvas, &before);
+                }
                 crate::items::sweep(&store);
             });
         }
         if sweeps % 30 == 0 {
             stall::not_started_sweep(&d.store, at, stall::probe_session);
-            super::coordination::relay_stuck_blockers(&d, up_since, at).await;
+            super::coordination::relay_stuck_blockers(&d, started, at).await;
         }
         if sweeps % 60 == 0
             && !crate::mission_autonomy::in_quiet_hours(&crate::mission_autonomy::load().settings)

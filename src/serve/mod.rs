@@ -203,10 +203,8 @@ pub(crate) struct Daemon {
     /// Serializes git WRITE operations daemon-wide so a user's git action can't
     /// race the agent's edits (or another git write) on the same index.
     git_write: Mutex<()>,
-    /// Recent idempotency nonces for inbound client inputs: `"session:nonce"` →
-    /// first-seen time. Prevents duplicate user messages and decision retries when
-    /// the mobile client resends after a reconnect.
-    seen_nonces: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// A pending send from this daemon may still be in flight.
+    admission_owner: String,
     /// Queue entries removed/steered while an in-flight step still owns the
     /// harness state. The attach stream applies this shared overlay immediately
     /// for every connected client; the harness later persists the real removal.
@@ -306,46 +304,27 @@ impl Daemon {
             .is_some_and(|t| token_matches(t, &self.token))
     }
 
-    /// Claim a client request id, returning false when it is a replay.
-    ///
-    /// Two levels, both in-process or in the store: an in-memory map for the
-    /// current run, and `request_nonces` for anything that outlives it. There
-    /// used to be a third — a session's `.nonces.json` sidecar, read as a
-    /// compatibility fallback from when sessions lived in files. It is gone:
-    /// the files held nothing the store did not, the entries were provably
-    /// older than every stored one, and a missing file read returning `None`
-    /// meant the fallback could rot silently without failing a single test.
-    fn accept_nonce(&self, session_id: &str, nonce: &str, fingerprint: Option<&str>) -> bool {
-        let key = format!("{session_id}:{nonce}");
-        let mut map = self.seen_nonces.lock().unwrap();
-        if map.contains_key(&key) {
-            return false;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0);
-        let Ok(inserted) = self
-            .store
-            .claim_request_nonce(session_id, nonce, now, fingerprint)
-        else {
-            return false;
+    fn admit_request(
+        &self,
+        session: &str,
+        nonce: Option<&str>,
+        fingerprint: Option<&str>,
+        recoverable: bool,
+        items: Option<(&str, &serde_json::Value)>,
+    ) -> Result<crate::admission::Admission, crate::store::StoreError> {
+        let request = crate::admission::Request {
+            session,
+            nonce,
+            fingerprint,
+            owner: &self.admission_owner,
         };
-        if !inserted {
-            map.insert(key, std::time::Instant::now());
-            return false;
-        }
-        map.insert(key, std::time::Instant::now());
-        true
+        let now = chrono::Utc::now().timestamp();
+        self.store.admit_request(&request, recoverable, items, now)
     }
 
-    fn forget_nonce(&self, session_id: &str, nonce: &str) {
-        self.seen_nonces
-            .lock()
-            .unwrap()
-            .remove(&format!("{session_id}:{nonce}"));
-        if let Err(error) = self.store.release_request_nonce(session_id, nonce) {
-            eprintln!("[nonce] `{session_id}` cannot resend a refused input: {error}");
+    fn release_request(&self, session: &str, nonce: &str) {
+        if let Err(error) = self.store.release_request(session, nonce) {
+            eprintln!("[nonce] `{session}` cannot resend a refused input: {error}");
         }
     }
 
@@ -1210,6 +1189,18 @@ impl Daemon {
         input: LoopInput,
         guard: Option<TaskDeliveryGuard<'_>>,
     ) -> Result<DeliveryOutcome, String> {
+        self.deliver_addressed(id, input.with_item_blocks_quoted(), guard)
+            .await
+    }
+
+    /// `deliver` for text that ends with its own `<items>` block from `address_message`.
+    /// Every other caller's blocks are pasted words, which `deliver` quotes.
+    async fn deliver_addressed(
+        &self,
+        id: &str,
+        input: LoopInput,
+        guard: Option<TaskDeliveryGuard<'_>>,
+    ) -> Result<DeliveryOutcome, String> {
         let hide = match input.inner() {
             LoopInput::Unqueue(queued) | LoopInput::SteerQueued(queued) => Some(queued.clone()),
             _ => None,
@@ -1240,6 +1231,8 @@ impl Daemon {
         }
         let (inner, source) = input.unwrap_source();
         let has_human_direction = source.as_ref().is_some_and(|s| s.human_direction.is_some());
+        // The first turn of a new loop drops the source, and the receipt with it.
+        let has_receipt = source.as_ref().is_some_and(|s| s.receipt.is_some());
         let inner = match inner {
             LoopInput::UserMessage(text) => {
                 LoopInput::UserMessage(self.with_transcripts(text).await)
@@ -1308,6 +1301,7 @@ impl Daemon {
         };
         let initial = if guard.is_some()
             || has_human_direction
+            || has_receipt
             || state.pending_question.is_some()
             || matches!(input.inner(), LoopInput::Answer(_))
         {
@@ -1637,6 +1631,7 @@ fn daemon_router(daemon: &Shared) -> Router {
 /// Run the daemon's HTTP/WS server on `127.0.0.1:port`, bring up the tunnel, and
 /// print a scannable QR + connection string. The token is the app-layer auth gate.
 pub async fn run_serve(
+    _ownership: &DaemonOwnership,
     config: SnippetConfig,
     config_path: PathBuf,
     host: &str,
@@ -1659,7 +1654,7 @@ pub async fn run_serve(
         sessions: Mutex::new(HashMap::new()),
         shells: crate::term::SessionTerms::new(global_shell_cwd()),
         git_write: Mutex::new(()),
-        seen_nonces: std::sync::Mutex::new(HashMap::new()),
+        admission_owner: uuid::Uuid::new_v4().to_string(),
         queue_hidden: std::sync::Mutex::new(HashMap::new()),
         queue_revision: AtomicU64::new(0),
         drain: DrainControl::default(),
@@ -1907,6 +1902,9 @@ const ITEMS_UNSUPPORTED: &str = "Notes, files and Snippet items can't be sent he
 
 const APP_OUTDATED: &str = "Update the Snippet app to send files. Nothing was sent.";
 
+const APP_OUTDATED_REPEAT: &str =
+    "Update the Snippet app to send files. An earlier message with this id was already received.";
+
 /// Places that cannot keep items refuse them, since ignoring the field would lose a file silently.
 fn refuse_items(meta: &serde_json::Value) -> Result<(), Response> {
     if has_items(meta) {
@@ -1937,14 +1935,8 @@ fn idempotency_conflict() -> Response {
 fn check_items(
     body: &str,
     meta: &mut [crate::items::Input],
-    old_files: &serde_json::Value,
     reaction: bool,
 ) -> Result<(), Response> {
-    // Ignoring them would lose the files silently.
-    if has_items(old_files) {
-        // The app shows `error` as it stands, so it is words and not a code.
-        return Err(api_error(StatusCode::BAD_REQUEST, APP_OUTDATED));
-    }
     if !meta.is_empty() && reaction {
         return Err(item_error(crate::items::Refusal::new(
             "invalid_meta",
@@ -1954,13 +1946,41 @@ fn check_items(
     crate::items::normalize(body, meta).map_err(item_error)
 }
 
+/// Whether a request repeats the one that saved this message.
+fn repeats(
+    saved: &serde_json::Value,
+    fingerprint: &str,
+    words: &str,
+    old_files: &serde_json::Value,
+) -> bool {
+    // A message saved before fingerprints has nothing to compare, so its retry returns it.
+    let Some(original) = saved["request_fingerprint"].as_str() else {
+        return true;
+    };
+    if !has_items(old_files) {
+        return original == fingerprint;
+    }
+    // Only an earlier daemon saved files without items, so the send was accepted before the update.
+    has_items(&saved["attachments"])
+        && saved.get("meta").is_none()
+        && saved["body"]
+            .as_str()
+            .is_some_and(|body| body.starts_with(words.trim()))
+}
+
 /// The body to save and, when the send carries items, their pinned list.
 async fn prepare_body(
     d: &Shared,
     sender: (&str, &str),
     body: &str,
+    old_files: &serde_json::Value,
     meta: Vec<crate::items::Input>,
 ) -> Result<(String, Option<serde_json::Value>), Response> {
+    // Refused only here, after the replay lookup, so a retry of a saved send is not told it failed.
+    if has_items(old_files) {
+        // The app shows `error` as it stands, so it is words and not a code.
+        return Err(api_error(StatusCode::BAD_REQUEST, APP_OUTDATED));
+    }
     if meta.is_empty() {
         return Ok((body.trim().to_string(), None));
     }

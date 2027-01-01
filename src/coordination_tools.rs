@@ -8406,6 +8406,11 @@ mod tests {
         assert_eq!(shared["replayed"], true);
         assert_eq!(shared["event_id"], sent["event_id"]);
         assert_eq!(owed.posts(), posts, "present.share does not post it twice");
+        for actor in [("agent", owed.owner.as_str()), ("human", "human")] {
+            let kept = owed.db.unsend_message(id, None, actor, &now_rfc3339());
+            assert_eq!(kept.unwrap_err().code(), "settled_request");
+        }
+        assert!(crate::items::read(&owed.db, ("agent", "colleague"), id, "f").is_some());
         let again = group(&owed.group, attached).await;
         assert!(again.get("request_closed").is_none());
         assert_eq!(owed.item().settled_link, item.settled_link);

@@ -10,6 +10,7 @@ impl CodingHarness {
             written_events: std::sync::atomic::AtomicUsize::new(0),
             parking: Default::default(),
             presence: Default::default(),
+            received: Default::default(),
         }
     }
 
@@ -208,6 +209,7 @@ impl CodingHarness {
                 let mut woke = false;
                 for input in std::mem::take(&mut pending_inputs) {
                     let (inner, source) = input.unwrap_source();
+                    self.note_received(source.as_ref());
                     let Some(inner) =
                         self.checklist_input(&state, inner, was_running && !lane_prompt_shown)
                     else {
@@ -700,6 +702,7 @@ impl CodingHarness {
                     biased;
                     input = input_rx.recv() => { self.parking.wake().await; match input.map(LoopInput::unwrap_source) {
                         Some((LoopInput::UserMessage(text) | LoopInput::Answer(text), source)) => {
+                            self.note_received(source.as_ref());
                             let text = text.trim().to_string();
                             if text.is_empty() {
                                 continue;
@@ -809,7 +812,8 @@ impl CodingHarness {
                             }
                         }
                         Some((LoopInput::DrainQueue {id,item,receipt}, _)) => self.receive_drain(&mut state,id,item,receipt),
-                        Some((LoopInput::Queue(item), _)) => {
+                        Some((LoopInput::Queue(item), source)) => {
+                            self.note_received(source.as_ref());
                             queue_held(&mut state, item);
                             self.persist(&mut state, &lanes).await?;
                         }
@@ -832,7 +836,7 @@ impl CodingHarness {
                         }
                         Some((LoopInput::DropQueued, _)) => {
                             if !state.queued_inputs.is_empty() {
-                                state.queued_inputs.clear();
+                                state.drop_queued();
                                 self.persist(&mut state, &lanes).await?;
                             }
                         }

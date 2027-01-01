@@ -164,6 +164,7 @@ impl CodingHarness {
             reflected_events: Some(0),
             why: None,
             transitions: Vec::new(),
+            unsent: Vec::new(),
             unsaved_updates,
         };
         if running {
@@ -300,6 +301,14 @@ impl CodingHarness {
         crate::store::Store::open(path).ok()
     }
 
+    /// Note a client message that is in the state from here on.
+    pub(super) fn note_received(&self, source: Option<&DecisionSource>) {
+        if let Some(receipt) = source.and_then(|source| source.receipt.clone()) {
+            let mut received = self.received.lock().unwrap_or_else(|e| e.into_inner());
+            received.push(receipt);
+        }
+    }
+
     /// Save the session to the database: scalar state plus the transcript tail.
     ///
     /// Appends only the messages and events that are not already durable, so the
@@ -360,96 +369,70 @@ impl CodingHarness {
             });
 
         let result = async {
+            use std::sync::atomic::Ordering::{Acquire, Release};
+            let messages_from = self.written_messages.load(Acquire);
+            let events_from = self.written_events.load(Acquire);
+            let messages_from = (!state.history_rewritten && messages_from <= state.messages.len())
+                .then_some(messages_from);
+            let events_from = (!state.events_rewritten && events_from <= state.events.len())
+                .then_some(events_from);
+            let receipts = self
+                .received
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             on_busy(|| {
-                store.save_session_scalar(
+                store.save_harness_snapshot(
                     &id,
                     &key,
                     &workspace,
-                    title.as_deref(),
                     &status,
                     &scalar,
-                    &state.created_at,
-                    &now,
+                    state,
+                    messages_from,
+                    events_from,
+                    &receipts,
                 )
             })
             .await?;
-            if !state.transitions.is_empty() {
-                on_busy(|| store.append_session_transitions(&id, &state.transitions)).await?;
-            }
-
-            let messages_rewritten = state.history_rewritten
-                || self
-                    .written_messages
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    > state.messages.len();
-            let events_rewritten = state.events_rewritten
-                || self
-                    .written_events
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    > state.events.len();
-            let mut active = false;
-            let mut turn_text: Option<String> = None;
-            if messages_rewritten {
-                on_busy(|| {
-                    store.replace_messages_showing(
-                        &id,
-                        &state.messages,
-                        &state.unsaved_updates,
-                        &now,
-                    )
-                })
-                .await?;
-            } else {
-                let from = self
-                    .written_messages
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if from < state.messages.len() {
-                    turn_text = state.messages[from..].iter().rev().find_map(|m| match m {
-                        HarnessMessage::Assistant { content, .. } if !content.trim().is_empty() => {
-                            Some(content.clone())
-                        }
-                        _ => None,
-                    });
-                    active |= state.messages[from..].iter().any(|m| {
-                        matches!(
-                            m,
-                            HarnessMessage::User { .. } | HarnessMessage::Assistant { .. }
-                        )
-                    });
-                    on_busy(|| {
-                        store.append_messages_showing(
-                            &id,
-                            &state.messages[from..],
-                            &state.unsaved_updates,
-                            &now,
-                        )
-                    })
-                    .await?;
+            // Advance immediately: a later failure must not append the same tail twice.
+            self.written_messages.store(state.messages.len(), Release);
+            self.written_events.store(state.events.len(), Release);
+            self.received
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..receipts.len());
+            state.transitions.clear();
+            state.history_rewritten = false;
+            state.events_rewritten = false;
+            crate::coordination::lead_digest::announce_shown(&std::mem::take(
+                &mut state.unsaved_updates,
+            ));
+            crate::items::release_unsent(&store, &id, &std::mem::take(&mut state.unsent));
+            let messages = messages_from.map_or(&[][..], |n| &state.messages[n..]);
+            let events = events_from.map_or(&[][..], |n| &state.events[n..]);
+            let turn_text = messages.iter().rev().find_map(|m| match m {
+                HarnessMessage::Assistant { content, .. } if !content.trim().is_empty() => {
+                    Some(content.clone())
                 }
-            }
-            let mut has_new_decision = false;
-            if events_rewritten {
-                on_busy(|| store.replace_conversation_events(&id, &state.events, &now)).await?;
-            } else {
-                let from = self
-                    .written_events
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if from < state.events.len() {
-                    active |= state.events[from..].iter().any(|e| {
-                        matches!(
-                            e,
-                            HarnessEvent::UserInput { .. }
-                                | HarnessEvent::Steer { .. }
-                                | HarnessEvent::AssistantText { .. }
-                        )
-                    });
-                    has_new_decision = state.events[from..]
-                        .iter()
-                        .any(|e| matches!(e, HarnessEvent::Decision { .. }));
-                    on_busy(|| store.append_conversation_events(&id, &state.events[from..], &now))
-                        .await?;
-                }
-            }
+                _ => None,
+            });
+            let active = messages.iter().any(|m| {
+                matches!(
+                    m,
+                    HarnessMessage::User { .. } | HarnessMessage::Assistant { .. }
+                )
+            }) || events.iter().any(|e| {
+                matches!(
+                    e,
+                    HarnessEvent::UserInput { .. }
+                        | HarnessEvent::Steer { .. }
+                        | HarnessEvent::AssistantText { .. }
+                )
+            });
+            let has_new_decision = events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::Decision { .. }));
             if let Some((run_id, status, summary)) = crate::recurring::settled_attempt(state) {
                 let at = Utc::now().timestamp();
                 on_busy(|| store.settle_recurring_attempt(run_id, &id, status, Some(&summary), at))
@@ -478,15 +461,6 @@ impl CodingHarness {
 
         match result {
             Ok(()) => {
-                state.transitions.clear();
-                crate::coordination::lead_digest::announce_shown(&state.unsaved_updates);
-                state.unsaved_updates.clear();
-                self.written_messages
-                    .store(state.messages.len(), std::sync::atomic::Ordering::Release);
-                self.written_events
-                    .store(state.events.len(), std::sync::atomic::Ordering::Release);
-                state.history_rewritten = false;
-                state.events_rewritten = false;
                 // Park any work a dead session was doing. Done AFTER the write,
                 // so the parked state never contradicts what the store holds.
                 crate::session::park_failed_session_work(&id, &prev_status, state);

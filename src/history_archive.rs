@@ -423,45 +423,20 @@ const SEARCHABLE_KINDS: [&str; 5] = [
     "system_decision",
 ];
 
-fn tag_end(text: &str, from: usize) -> Option<usize> {
-    let mut quote = None;
-    for (offset, c) in text[from..].char_indices() {
-        match c {
-            '"' | '\'' if quote.is_none() => quote = Some(c),
-            c if Some(c) == quote => quote = None,
-            '>' if quote.is_none() => return Some(from + offset),
-            _ => {}
-        }
-    }
-    None
-}
-
+/// Only a block the daemon wrote is cut. Its text is escaped, so it never holds a
+/// raw `<` or `>`, and inside tool JSON its quotes and newlines carry backslashes.
 fn without_items_envelope(text: &str) -> String {
+    static BLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"<items(?: message=\\*"sm-[0-9a-f-]{36}\\*")?>(?:\s|\\+n)*read\.item event_id=[^<>]*</items>"#,
+        )
+        .expect("valid regex")
+    });
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(relative) = text[cursor..].find("<items") {
-        let start = cursor + relative;
-        let after_name = start + "<items".len();
-        let valid = match text[after_name..].chars().next() {
-            None => true,
-            Some(c) => c == '>' || c == '/' || c.is_whitespace(),
-        };
-        if !valid {
-            out.push_str(&text[cursor..after_name]);
-            cursor = after_name;
-            continue;
-        }
-        out.push_str(&text[cursor..start]);
-        let Some(end) = tag_end(text, after_name) else {
-            return out;
-        };
-        if text[start..end].trim_end().ends_with('/') {
-            cursor = end + 1;
-        } else if let Some(close) = text[end + 1..].find("</items>") {
-            cursor = end + 1 + close + "</items>".len();
-        } else {
-            return out;
-        }
+    for block in BLOCK.find_iter(text) {
+        out.push_str(&text[cursor..block.start()]);
+        cursor = block.end();
         if out.ends_with('\n') && text[cursor..].starts_with('\n') {
             cursor += 1;
         }
@@ -1162,5 +1137,74 @@ mod tests {
                 .all(|hit| !hit.text.contains("meta:rows") && !hit.text.contains("hiddenitem")),
             "{hits:?}"
         );
+    }
+
+    #[test]
+    fn only_a_complete_items_block_is_left_out_of_the_index() {
+        let id = "sm-0d45cc01-3d5b-40e7-b980-f2d2b4ca611c";
+        let listed = "read.item event_id=e1 id=<id> opens one.\nrows \"a > b\" file 10B linked";
+        let session = crate::envelope::Envelope::new("items")
+            .attr("message", id)
+            .text(listed)
+            .render();
+        let child = crate::envelope::Envelope::new("direct_message")
+            .child("items", listed)
+            .child("body", "after")
+            .render();
+        assert_eq!(
+            visible_index_words(&format!("before\n\n{session}\nafter")),
+            "before\n\nafter"
+        );
+        assert_eq!(
+            visible_index_words(&child),
+            "<direct_message>\n<body>after</body>\n</direct_message>"
+        );
+        let in_tool = json!({"text": format!("before\n\n{session} after")}).to_string();
+        assert_eq!(
+            visible_index_words(&in_tool),
+            json!({"text": "before\n\n after"}).to_string()
+        );
+
+        for kept in [
+            "before <items",
+            "before <items message=\"after",
+            "before <items> after",
+            "before <items/> after",
+            "before <items kind='x'>mine</items> after",
+            "before <items message=\"sm-1\">read.item event_id=e1</items> after",
+            "before <items>read.item event_id=e1 after",
+            "before <items>read.item event_id=e1 <b>after</b></items>",
+            "before </items> after",
+        ] {
+            assert_eq!(visible_index_words(kept), kept);
+            assert_eq!(
+                visible_index_words(&format!("{kept}\n\n{session}")),
+                format!("{kept}\n\n")
+            );
+        }
+    }
+
+    #[test]
+    fn text_around_a_broken_items_block_stays_searchable() {
+        let store = Store::open_in_memory().expect("open store");
+        let broken = "alpha <items message=\"sm-1\">\nread.item event_id=e1 omega";
+        let messages = vec![
+            HarnessMessage::user(broken.to_string()),
+            HarnessMessage::ToolResult {
+                tool_call_id: "c1".into(),
+                tool_name: "bash".into(),
+                content: json!({"data": {"stdout": broken, "tail": "zulu"}}),
+            },
+        ];
+        let turns = archive_messages(&store, "broken", &messages, "2026-01-01T00:00:00Z")
+            .expect("archive messages");
+        for (query, found) in [("alpha", 2), ("omega", 2), ("zulu", 1)] {
+            let hits = search_history(&store, "broken", query, 5).expect("search");
+            assert_eq!(hits.len(), found, "{query}");
+        }
+        let stored = recall_turn(&store, "broken", turns[0].archive_id)
+            .expect("recall")
+            .expect("archived turn");
+        assert_eq!(stored.payload["content"], broken);
     }
 }

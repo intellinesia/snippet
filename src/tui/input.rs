@@ -1,5 +1,6 @@
 use super::app::*;
-use crate::harness::{HarnessStatus, LoopInput};
+use super::outbox::*;
+use crate::harness::LoopInput;
 
 impl App {
     pub(crate) fn input_clear(&mut self) {
@@ -20,12 +21,6 @@ impl App {
         self.input.chars().count()
     }
 
-    /// Replace the input from a recalled history entry (clears any paste chips).
-    pub(crate) fn recall_set(&mut self, value: String) {
-        self.pasted_blocks.clear();
-        self.input_set(value);
-    }
-
     /// True when the cursor sits on the first / last line of the input.
     pub(crate) fn input_on_first_line(&self) -> bool {
         let end = self.input_byte_at(self.input_cursor);
@@ -43,14 +38,14 @@ impl App {
         }
         let pos = match self.history_pos {
             None => {
-                self.history_draft = self.expand_input();
+                self.history_draft = self.draft();
                 self.input_history.len() - 1
             }
             Some(0) => return true, // already at the oldest
             Some(p) => p - 1,
         };
         self.history_pos = Some(pos);
-        self.recall_set(self.input_history[pos].clone());
+        self.set_draft(self.input_history[pos].clone());
         true
     }
 
@@ -61,13 +56,13 @@ impl App {
             None => false,
             Some(p) if p + 1 < self.input_history.len() => {
                 self.history_pos = Some(p + 1);
-                self.recall_set(self.input_history[p + 1].clone());
+                self.set_draft(self.input_history[p + 1].clone());
                 true
             }
             Some(_) => {
                 self.history_pos = None;
                 let draft = std::mem::take(&mut self.history_draft);
-                self.recall_set(draft);
+                self.set_draft(draft);
                 true
             }
         }
@@ -164,11 +159,8 @@ impl App {
         self.suggestion_index = 0;
     }
 
-    /// Grab an image from the system clipboard (a screenshot) and attach it: write
-    /// it to the workspace temp dir and drop a chip that expands to its path on
-    /// send, so the agent can `view_image` it. macOS via `osascript`; Linux via
-    /// `wl-paste` (Wayland) or `xclip` (X11). Multiple screenshots accumulate as
-    /// separate chips.
+    /// Attach an image from the system clipboard (a screenshot). macOS via `osascript`;
+    /// Linux via `wl-paste` (Wayland) or `xclip` (X11).
     pub(crate) fn paste_clipboard_image(&mut self) {
         let dir = self
             .options
@@ -239,8 +231,9 @@ impl App {
             };
             return;
         }
-        self.attachments
-            .push((true, dest.display().to_string(), "screenshot".to_string()));
+        let bytes = std::fs::read(&dest);
+        let _ = std::fs::remove_file(&dest);
+        self.attach_file(true, "screenshot.png", bytes);
     }
 
     /// If `text` is exactly one existing file path (as a terminal pastes when you
@@ -261,110 +254,33 @@ impl App {
         if p.is_file() { Some(p) } else { None }
     }
 
-    /// Copy a dropped file into the workspace scratch dir and add a chip that
-    /// expands to its path on send (images → view_image, others → read).
+    /// Store a dropped file now, so later edits to it do not change what is sent.
     pub(crate) fn attach_dropped(&mut self, src: &std::path::Path) {
-        let is_img = matches!(
+        let image = matches!(
             src.extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_lowercase())
                 .as_deref(),
             Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif")
         );
-        let subdir = if is_img { "images" } else { "files" };
-        let dir = self
-            .options
-            .config
-            .workspace
-            .join(".snippet")
-            .join("scratch")
-            .join(subdir);
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            self.status = format!("couldn't attach: {error}");
-            return;
-        }
-        let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-        let dest = dir.join(format!("{}-{fname}", uuid::Uuid::new_v4().simple()));
-        if let Err(error) = std::fs::copy(src, &dest) {
-            self.status = format!("couldn't attach {fname}: {error}");
-            return;
-        }
-        self.attachments
-            .push((is_img, dest.display().to_string(), fname.to_string()));
-        /* attach pill is enough */
-    }
-
-    /// Expand any paste chips in the current input back to their real content.
-    /// A short paste goes inline as plain text; a longer one travels between
-    /// `[pasted text — N lines]` markers (the same block the app sends, which the
-    /// transcript collapses into a card); only a paste too big for the agent's
-    /// context goes to a scratch file it reads selectively.
-    pub(crate) const PASTE_BLOCK_CHARS: usize = 600;
-    pub(crate) const PASTE_BLOCK_LINES: usize = 8;
-    pub(crate) const PASTE_FILE_CHARS: usize = 30_000;
-
-    pub(crate) fn expand_input(&self) -> String {
-        let mut out = self.input.clone();
-        for (marker, content) in &self.pasted_blocks {
-            let body = content.trim_end();
-            let lines = body.lines().count().max(1);
-            let chars = body.chars().count();
-            let replacement = if chars > Self::PASTE_FILE_CHARS {
-                match self.write_paste_file(body) {
-                    Ok(path) => format!(
-                        "[attached file — pasted text ({lines} lines); read it at this exact path: {path}]"
-                    ),
-                    Err(_) => pasted_block(body, lines),
-                }
-            } else if lines >= Self::PASTE_BLOCK_LINES || chars >= Self::PASTE_BLOCK_CHARS {
-                pasted_block(body, lines)
-            } else {
-                body.to_string()
-            };
-            out = out.replace(marker, &replacement);
-        }
-        out
-    }
-
-    /// Persist one big pasted block under the workspace scratch dir and return
-    /// its path (same lifecycle as attached screenshots).
-    pub(crate) fn write_paste_file(&self, content: &str) -> std::io::Result<String> {
-        let dir = self
-            .options
-            .config
-            .workspace
-            .join(".snippet")
-            .join("scratch")
-            .join("pastes");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!(
-            "paste-{}.txt",
-            &uuid::Uuid::new_v4().to_string()[..8]
-        ));
-        std::fs::write(&path, content)?;
-        Ok(path.display().to_string())
-    }
-
-    /// The message to send: the expanded input plus any pending attachments, each
-    /// appended as an explicit marker (images → view_image, files → read) so the
-    /// agent opens them. Attachments live outside the input text and are cleared
-    /// with it on send.
-    pub(crate) fn message_for_send(&self) -> String {
-        let mut out = self.expand_input();
-        // Exactly the marker shape `strip_attachment_markers` hides from the
-        // transcript: `[attached image — …]` / `[attached file — …]` (the em-dash
-        // must immediately follow "image"/"file " — no filename before it).
-        for (is_img, path, _name) in &self.attachments {
-            if !out.is_empty() {
-                out.push('\n');
+        let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let bytes = match std::fs::metadata(src) {
+            Ok(meta) if meta.len() > crate::scratch::MAX_UPLOAD_FILE_BYTES as u64 => {
+                Err(std::io::Error::other("the file is over 1 GB"))
             }
-            out.push_str(&if *is_img {
-                format!("[attached image — call view_image on this exact path to view it: {path}]")
-            } else {
-                format!("[attached file — read it at this exact path: {path}]")
-            });
+            _ => std::fs::read(src),
+        };
+        self.attach_file(image, name, bytes);
+    }
+
+    fn attach_file(&mut self, image: bool, name: &str, bytes: std::io::Result<Vec<u8>>) {
+        match bytes
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| store_file(image, name, &bytes))
+        {
+            Ok(file) => self.attachments.push(file),
+            Err(error) => self.status = format!("couldn't attach {name}: {error}"),
         }
-        out
     }
 
     pub(crate) fn input_backspace(&mut self) {
@@ -466,84 +382,39 @@ impl App {
             return;
         }
 
-        let text = self.message_for_send();
-        let text = text.trim().to_string();
-        if text.is_empty() {
+        let draft = self.draft();
+        if draft.is_empty() {
             if !self.agent_alive() {
                 self.status = String::new();
             }
             return;
         }
-        // Record for Up/Down history recall (skip consecutive duplicates).
-        if !text.starts_with("/voice key")
-            && self.input_history.last().map(String::as_str) != Some(text.as_str())
-        {
-            self.input_history.push(text.clone());
+        let words = draft.words();
+        if !words.starts_with("/voice key") {
+            self.remember(&draft);
         }
         self.history_pos = None;
         self.input_clear();
         self.scroll = 0;
 
-        if text.starts_with('/') {
-            self.handle_slash_command(&text);
+        if words.starts_with('/') {
+            self.handle_slash_command(&words);
             return;
         }
 
-        // While the agent is executing, hold the message instead of steering the
-        // running turn — it's submitted when the run finishes (or is stopped). Esc
-        // stops the run, which flushes the queue immediately.
         // While the agent is executing, hold the message (shown above the prompt).
-        // Do not toast the footer — the input-area queue preview is enough.
         // Ctrl+S steers immediately instead of queueing (see handle_key).
         if self.agent_busy() {
-            if let Some(st) = self.state.as_mut() {
-                let item = crate::harness::QueuedInput {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    text: text.clone(),
-                    source: None,
-                };
-                st.queued_inputs.push(item.clone());
-                if let Err(error) = self.send_loop_input(LoopInput::Queue(item)) {
-                    self.error = Some(error);
-                }
-            }
-            return;
+            self.queue_draft(draft);
+        } else {
+            self.send_draft(draft);
         }
-
-        self.submit_text(text);
     }
 
-    /// Send one input to the loop now (answer a pending question, steer an idle
-    /// resident loop, or spawn a fresh run if none is alive). Used by `submit` when
-    /// not busy and by the queue flush.
-    pub(crate) fn submit_text(&mut self, text: String) {
-        self.scroll = 0;
-        if self.agent_alive() {
-            let waiting = self
-                .state
-                .as_ref()
-                .map(|s| s.status == HarnessStatus::WaitingForInput)
-                .unwrap_or(false);
-            let input = if waiting {
-                LoopInput::Answer(text)
-            } else {
-                LoopInput::UserMessage(text)
-            };
-            if let Err(error) = self.send_loop_input(input) {
-                self.error = Some(error);
-            } else {
-                // Hold busy locally until state catches up so a fast follow-up
-                // queues instead of steering mid-run.
-                self.sent_turn_pending = true;
-                self.was_busy = true;
-            }
-        } else {
-            // Resume the existing conversation rather than starting fresh — after an
-            // interrupt the agent has died but the transcript is intact; resume=false
-            // would clobber it into a new conversation.
-            self.spawn_loop(Some(text), true);
-            self.sent_turn_pending = true;
-            self.was_busy = true;
+    /// Record for Up/Down history recall, skipping consecutive duplicates.
+    fn remember(&mut self, draft: &Draft) {
+        if self.input_history.last() != Some(draft) {
+            self.input_history.push(draft.clone());
         }
     }
 
@@ -552,62 +423,31 @@ impl App {
     pub(crate) fn steer_now(&mut self) {
         // Composer first. If it's empty but a message is already queued, that
         // queued text IS the steer — Ctrl+G must not no-op.
-        let text = self.message_for_send().trim().to_string();
-        if text.is_empty() {
-            if self.held_queue().is_empty() {
+        let draft = self.draft();
+        if draft.is_empty() {
+            let Some(item) = self.held_queue().first().cloned() else {
                 return;
-            }
-            let item = self.held_queue().first().cloned();
-            if let Some(item) = item {
-                self.pending_steers.push(item.text);
-                let _ = self.send_loop_input(LoopInput::SteerQueued(item.id));
-            }
+            };
+            self.pending_steers.push(item.text);
+            let _ = self.send_loop_input(LoopInput::SteerQueued(item.id));
             self.input_clear();
             self.scroll = 0;
             return;
-        } else if !self.held_queue().is_empty() {
-            let _ = self.send_loop_input(LoopInput::DropQueued);
         }
-        if text.starts_with('/') {
-            self.handle_slash_command(&text);
+        if !self.held_queue().is_empty() {
+            self.drop_queue();
+        }
+        let words = draft.words();
+        if words.starts_with('/') {
+            self.handle_slash_command(&words);
             self.input_clear();
             return;
         }
-        // Record history like submit.
-        if self.input_history.last().map(String::as_str) != Some(text.as_str()) {
-            self.input_history.push(text.clone());
-        }
+        self.remember(&draft);
         self.history_pos = None;
         self.input_clear();
-        self.scroll = 0;
-        // Keep the words on screen until the harness writes Steer / UserInput.
-        self.pending_steers.push(text.clone());
         // Deliver now even if busy — the harness hands it to the running turn.
-        // `submit_text` retains its local busy marker until persisted state catches
-        // up, so a fast Enter after this steer queues instead of becoming a second,
-        // timing-dependent steer.
-        self.submit_text(text);
-    }
-
-    pub(crate) fn prune_pending_steers(&mut self) {
-        if self.pending_steers.is_empty() {
-            return;
-        }
-        let Some(state) = self.state.as_ref() else {
-            return;
-        };
-        let mut remaining = Vec::new();
-        for pending in self.pending_steers.drain(..) {
-            let still_waiting = !state.events.iter().rev().any(|e| match e {
-                crate::harness::HarnessEvent::Steer { text }
-                | crate::harness::HarnessEvent::UserInput { text } => text == &pending,
-                _ => false,
-            });
-            if still_waiting {
-                remaining.push(pending);
-            }
-        }
-        self.pending_steers = remaining;
+        self.steer_draft(draft);
     }
 
     pub(crate) fn held_queue(&self) -> &[crate::harness::QueuedInput] {
@@ -616,8 +456,4 @@ impl App {
             .map(|s| s.queued_inputs.as_slice())
             .unwrap_or(&[])
     }
-}
-
-fn pasted_block(body: &str, lines: usize) -> String {
-    format!("\n[pasted text — {lines} lines]\n{body}\n[/pasted text]\n")
 }

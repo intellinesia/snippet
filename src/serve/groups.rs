@@ -399,9 +399,7 @@ async fn post_group(
     Json(mut req): Json<GroupPostReq>,
 ) -> Response {
     let reaction = req.reaction.is_some();
-    if let Err(refused) =
-        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
-    {
+    if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
         return refused;
     }
     let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
@@ -428,7 +426,15 @@ async fn post_group(
         // Keep HTTP request keys distinct from internal group event keys.
         let key = format!("group-post:{key}");
         match d.store.human_group_post_for_key(&id, &key) {
-            Ok(Some(saved)) => return group_post_response(saved, Some(&fingerprint)),
+            Ok(Some(saved)) => {
+                let same =
+                    super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
+                return if same {
+                    Json(saved).into_response()
+                } else {
+                    super::idempotency_conflict()
+                };
+            }
             Ok(None) => (key, Some(fingerprint)),
             Err(error) => return store_error(StatusCode::INTERNAL_SERVER_ERROR, error),
         }
@@ -444,7 +450,15 @@ async fn post_group(
         return api_error(StatusCode::NOT_FOUND, "group unavailable");
     }
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(&d, ("human", "human"), &req.body, meta).await {
+    let (body, meta) = match super::prepare_body(
+        &d,
+        ("human", "human"),
+        &req.body,
+        &req.attachments,
+        meta,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };

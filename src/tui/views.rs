@@ -864,7 +864,7 @@ pub(crate) fn render_term(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut 
         // Spawn at the measured pane size — never 80×24 then resize.
         app.send_term_open();
     } else if need_resize && let Some(a) = app.sidecar_attach.as_ref() {
-        let _ = a.send_term(serde_json::json!({
+        let _ = a.send_frame(&serde_json::json!({
             "wire": "term",
             "op": "resize",
             "id": id,
@@ -1409,9 +1409,18 @@ pub(crate) fn queued_lines(app: &App) -> Vec<Line<'static>> {
         Span::styled(header, Style::default().fg(faint())),
     ])];
     for q in app.held_queue().iter().take(3) {
-        let first = q.text.lines().next().unwrap_or("");
+        let words = crate::items::session_words(&q.text);
+        let mut words = strip_attachment_markers(&words);
+        if words.trim().is_empty() {
+            let names: Vec<_> = attachment_rows(&q.text)
+                .into_iter()
+                .map(|row| row.1)
+                .collect();
+            words = names.join(", ");
+        }
+        let first = words.lines().next().unwrap_or("");
         let mut text: String = first.chars().take(72).collect();
-        if first.chars().count() > 72 || q.text.lines().count() > 1 {
+        if first.chars().count() > 72 || words.lines().count() > 1 {
             text.push('…');
         }
         lines.push(Line::from(vec![

@@ -5,6 +5,7 @@ mod input;
 mod session;
 mod sources;
 
+pub(crate) use input::MAX_TITLE_CHARS;
 pub use input::{Input, Refusal, normalize, parse_tags, visible_words};
 pub(crate) use session::*;
 #[cfg(test)]
@@ -36,9 +37,37 @@ fn stored_path(name: &str) -> Option<PathBuf> {
     .then(|| root().join(name))
 }
 
-fn persist(mut source: impl Read, ext: &str) -> io::Result<(String, u64)> {
+/// The limits an upload has: 1 GB a file, and room left on the disk.
+fn persist(source: impl Read, ext: &str, expected: u64) -> io::Result<(String, u64)> {
+    persist_with(source, ext, expected, crate::scratch::MIN_FREE_BYTES)
+}
+
+fn persist_with(
+    source: impl Read,
+    ext: &str,
+    expected: u64,
+    reserve: u64,
+) -> io::Result<(String, u64)> {
+    const LIMIT: u64 = crate::scratch::MAX_UPLOAD_FILE_BYTES as u64;
+    let too_big = || io::Error::new(io::ErrorKind::FileTooLarge, "it is over 1 GB");
+    if expected > LIMIT {
+        return Err(too_big());
+    }
     let dir = root();
     fs::create_dir_all(&dir)?;
+    if let Some((_, free)) = crate::scratch::fs_space(&dir)
+        && free < expected.saturating_add(reserve)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "the disk has only {} free; make room and send again",
+                crate::scratch::human_bytes(free)
+            ),
+        ));
+    }
+    // The file can grow after it was measured.
+    let mut source = source.take(LIMIT + 1);
     let mut tmp = tempfile::Builder::new()
         .prefix(".writing-")
         .tempfile_in(&dir)?;
@@ -51,6 +80,9 @@ fn persist(mut source: impl Read, ext: &str) -> io::Result<(String, u64)> {
             break;
         }
         size += read as u64;
+        if size > LIMIT {
+            return Err(too_big());
+        }
         hasher.update(&buffer[..read]);
         tmp.write_all(&buffer[..read])?;
     }
@@ -92,7 +124,8 @@ fn pin(store: &Store, sender: &[(String, String)], item: &Input) -> Result<Pinne
         .filter(|title| !title.is_empty())
         .map(str::to_string);
     if let Some(markdown) = &item.md {
-        let (name, size) = persist(markdown.as_bytes(), "md").map_err(unsaved)?;
+        let (name, size) =
+            persist(markdown.as_bytes(), "md", markdown.len() as u64).map_err(unsaved)?;
         return Ok(Pinned {
             kind: "note",
             reference: format!("sha256:{name}"),
@@ -109,7 +142,8 @@ fn pin(store: &Store, sender: &[(String, String)], item: &Input) -> Result<Pinne
             )
         })?;
         let ext = name.rsplit_once('.').map_or("bin", |(_, ext)| ext);
-        let (stored, size) = persist(file, ext).map_err(unsaved)?;
+        let expected = file.metadata().map_err(unsaved)?.len();
+        let (stored, size) = persist(file, ext, expected).map_err(unsaved)?;
         return Ok(Pinned {
             kind: "file",
             reference: format!("sha256:{stored}"),
@@ -464,4 +498,23 @@ pub(crate) fn list(id: &str, from_user: bool, body: &str, meta: &Value) -> Optio
         ));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_keeps_to_the_limits_of_an_upload() {
+        let refused = |expected, reserve| {
+            persist_with(&b"abc"[..], "txt", expected, reserve)
+                .unwrap_err()
+                .kind()
+        };
+        let limit = crate::scratch::MAX_UPLOAD_FILE_BYTES as u64;
+        assert_eq!(refused(limit + 1, 0), io::ErrorKind::FileTooLarge);
+        assert_eq!(refused(3, u64::MAX), io::ErrorKind::StorageFull);
+        let (name, size) = persist_with(&b"abc"[..], "txt", 3, 0).unwrap();
+        assert!(size == 3 && stored_path(&name).unwrap().is_file());
+    }
 }

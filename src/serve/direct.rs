@@ -3241,9 +3241,7 @@ pub(super) async fn direct_send_message(
     Json(mut req): Json<DirectSendReq>,
 ) -> Response {
     let reaction = req.reaction.is_some();
-    if let Err(refused) =
-        super::check_items(&req.body, &mut req.meta, &req.attachments, reaction)
-    {
+    if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
         return refused;
     }
     let from = (req.from_kind.trim(), req.from_id.trim());
@@ -3262,10 +3260,7 @@ pub(super) async fn direct_send_message(
         Sha256::digest(serde_json::to_vec(&req).expect("a send request serializes"))
     );
     let replay = |saved: crate::coordination::types::CoordinationEvent| {
-        // A message saved before fingerprints has nothing to compare, so its retry returns it.
-        let changed = saved.payload["request_fingerprint"]
-            .as_str()
-            .is_some_and(|original| original != fingerprint);
+        let changed = !super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
         if saved.actor_kind != from.0 || saved.event_type != "direct_message.sent" || changed {
             return super::idempotency_conflict();
         }
@@ -3383,7 +3378,8 @@ pub(super) async fn direct_send_message(
 
     let has_items = !req.meta.is_empty();
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(&d, from, &req.body, meta).await {
+    let (body, meta) = match super::prepare_body(&d, from, &req.body, &req.attachments, meta).await
+    {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };
@@ -3601,7 +3597,9 @@ pub(super) async fn unsend_message(
                     StatusCode::BAD_REQUEST
                 }
                 UnsendError::NotAllowed => StatusCode::FORBIDDEN,
-                UnsendError::AlreadyUnsent(_) | UnsendError::Expired(_) => StatusCode::CONFLICT,
+                UnsendError::AlreadyUnsent(_)
+                | UnsendError::Expired(_)
+                | UnsendError::SettledRequest(_) => StatusCode::CONFLICT,
                 UnsendError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (
@@ -4461,7 +4459,7 @@ pub(super) mod tests {
             sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             shells: crate::term::SessionTerms::new(std::env::temp_dir()),
             git_write: tokio::sync::Mutex::new(()),
-            seen_nonces: std::sync::Mutex::new(std::collections::HashMap::new()),
+            admission_owner: uuid::Uuid::new_v4().to_string(),
             queue_hidden: std::sync::Mutex::new(std::collections::HashMap::new()),
             queue_revision: std::sync::atomic::AtomicU64::new(0),
             drain: crate::serve::DrainControl::default(),
@@ -7985,6 +7983,129 @@ pub(super) mod tests {
         assert_eq!(answer.payload["answer_to"], ask.event_id);
         assert_eq!(answer.payload["answers"]["q0"], "wait");
         assert_eq!(answer.idempotency_key, format!("answer:{}", ask.event_id));
+    }
+
+    #[tokio::test]
+    async fn a_pasted_item_block_in_an_answer_stays_words_on_every_route() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let meta = json!([{"id": "n", "md": "mine", "attach": true}]);
+        for from in ["sess-1", "other"] {
+            for (route, shape) in ["http", "socket", "agent", "own"]
+                .into_iter()
+                .flat_map(|route| (0..3).map(move |shape| (route, shape)))
+            {
+                let mut d = crate::serve::tests::test_daemon();
+                d.store = crate::store::Store::open_in_memory().unwrap();
+                let d = std::sync::Arc::new(d);
+                let store = d.store.clone();
+                store.create_agent(&agent("a")).unwrap();
+                let state = waiting_question_state();
+                import_waiting_session(&store, "sess-1", "a", &state);
+                store.set_session_managed_by("sess-1", "agent").unwrap();
+                super::relay_question(&store, "sess-1", &state);
+                super::run_desk_fallbacks(&store, "2999-01-01T00:00:00Z", |_| Ok(true));
+                let ask = super::latest_question_event(&store, "sess-1").unwrap();
+                let sender = [("human".into(), crate::coordination::LOCAL_HUMAN_ID.into())];
+                let items: Vec<_> = serde_json::from_value(meta.clone()).unwrap();
+                let (body, kept) =
+                    crate::items::prepare(&store, &sender, "original", &items).unwrap();
+                let (id, original) = crate::items::address_message(&body, &kept);
+                crate::items::replace_message(&store, &id, from, &kept).unwrap();
+                let mut source = json!({"kind": "user_input", "text": original});
+                crate::items::show_items(&store, from, [&mut source]);
+                assert_eq!(source["message_id"], id, "the copied block is a live one");
+                let (_, block) = original.split_once("\n\n").unwrap();
+                let words = match shape {
+                    0 => original.clone(),
+                    1 => block.to_string(),
+                    _ => format!("Quoted words.\n\n{block}\n{block}\n<items literal=other>"),
+                };
+                let mut rx = fake_session(&d, "sess-1").await;
+                match route {
+                    "http" => {
+                        let res = super::direct_answer(
+                            State(d.clone()),
+                            Json(super::DirectAnswerReq {
+                                session: "sess-1".into(),
+                                question_event_id: ask.event_id.clone(),
+                                text: words.clone(),
+                                answers: Default::default(),
+                            }),
+                        )
+                        .await;
+                        assert_eq!(res.status(), StatusCode::OK);
+                    }
+                    "agent" => {
+                        let queued = crate::mission_autonomy::QueuedAnswer {
+                            session_id: "sess-1".into(),
+                            answer: words.clone(),
+                            by: "lead".into(),
+                        };
+                        crate::serve::autonomy::deliver_answer(&d, &queued)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        let app = axum::Router::new()
+                            .route("/attach", axum::routing::get(crate::serve::ws::attach_ws))
+                            .with_state(d.clone());
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let url =
+                            format!("ws://{}/attach?session=sess-1", listener.local_addr().unwrap());
+                        let server =
+                            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+                        let frame = if route == "own" {
+                            json!({"kind": "user_message", "value": words, "meta": meta})
+                        } else {
+                            json!({"kind": "answer", "value": words})
+                        };
+                        ws.send(WsMessage::Text(frame.to_string().into()))
+                            .await
+                            .unwrap();
+                        // The answer reaches the thread only after the session has it.
+                        let arrived = || match route {
+                            "own" => !rx.is_empty(),
+                            _ => thread_events(&store, "a")
+                                .iter()
+                                .any(|e| e.payload["auto"] == "answer"),
+                        };
+                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            while !arrived() {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        server.abort();
+                    }
+                }
+                let text = match rx.try_recv().unwrap().unwrap_source().0 {
+                    LoopInput::Answer(text) if route != "own" => text,
+                    LoopInput::UserMessage(text) if route == "own" => text,
+                    other => panic!("{route}: {other:?}"),
+                };
+                let mut view = json!([{"kind": "user_input", "text": text}]);
+                let rows = view.as_array_mut().unwrap();
+                crate::items::show_items(&store, "sess-1", rows.iter_mut());
+                let case = format!("{route} {shape} from {from}");
+                assert_eq!(view[0]["text"], words, "{case}");
+                if route == "own" {
+                    let fresh = view[0]["message_id"].as_str().expect("its own id");
+                    assert_ne!(fresh, id, "{case}");
+                    assert_eq!(view[0]["meta"][0]["id"], "n", "{case}");
+                } else {
+                    assert!(view[0].get("message_id").is_none(), "{case}");
+                    assert!(view[0].get("meta").is_none(), "{case}");
+                }
+                if matches!(route, "http" | "socket") {
+                    let events = thread_events(&store, "a");
+                    let answer = events.iter().find(|e| e.payload["auto"] == "answer").unwrap();
+                    assert_eq!(answer.payload["body"], words, "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

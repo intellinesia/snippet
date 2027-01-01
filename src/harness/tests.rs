@@ -1,6 +1,294 @@
 use super::*;
 
 #[tokio::test]
+async fn session_snapshot_rolls_back_at_both_receipt_crash_windows() {
+    use crate::admission::{Admission, Receipt, Request};
+    for failure in [
+        "INSERT ON session_events",
+        "UPDATE OF pending ON request_nonces",
+    ] {
+        for with_items in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.db");
+            let start = || {
+                CodingHarness::new(
+                    HarnessConfig {
+                        state_path: Some(dir.path().join("state.json")),
+                        memory_enabled: false,
+                        ..HarnessConfig::default()
+                    },
+                    ToolRegistry::new(),
+                    ToolContext::new(dir.path())
+                        .unwrap()
+                        .with_store_path(path.clone()),
+                )
+            };
+            let harness = start();
+            let session = harness.session_id().unwrap();
+            let store = harness.store().unwrap();
+            let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+            harness.persist_state(&mut state).await.unwrap();
+            let before = store.load_session_scalar(&session).unwrap().unwrap();
+            let meta = json!([]);
+            let admit = |store: &crate::store::Store, owner: &str, fingerprint: &str| {
+                let (id, text) = crate::items::address_message("equal words", &meta);
+                let request = Request {
+                    session: &session,
+                    nonce: Some("n"),
+                    fingerprint: Some(fingerprint),
+                    owner,
+                };
+                let result = store
+                    .admit_request(
+                        &request,
+                        true,
+                        with_items.then_some((id.as_str(), &meta)),
+                        1,
+                    )
+                    .unwrap();
+                (
+                    result,
+                    if with_items {
+                        text
+                    } else {
+                        "equal words".to_string()
+                    },
+                )
+            };
+            let apply = |h: &CodingHarness, state: &mut HarnessState, text| {
+                h.apply_input(
+                    state,
+                    LoopInput::UserMessage(text).with_receipt(Receipt {
+                        session: session.clone(),
+                        nonce: "n".into(),
+                    }),
+                );
+            };
+            let (result, text) = admit(&store, "old", "same");
+            assert_eq!(result, Admission::New);
+            apply(&harness, &mut state, text);
+            state.title = Some("uncommitted".into());
+            store.with_connection(|c| c.execute_batch(&format!("CREATE TRIGGER crash BEFORE {failure} BEGIN SELECT RAISE(ABORT, 'crash window'); END;"))).unwrap();
+            assert!(
+                harness
+                    .persist_state(&mut state)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("crash window")
+            );
+            drop(harness);
+            drop(store);
+            let harness = start();
+            let store = harness.store().unwrap();
+            store
+                .with_connection(|c| c.execute_batch("DROP TRIGGER crash"))
+                .unwrap();
+            assert_eq!(
+                store.load_session_scalar(&session).unwrap().unwrap(),
+                before
+            );
+            let mut state = harness.load_from_store().await.unwrap().unwrap();
+            assert!(state.events.is_empty() && state.messages.is_empty());
+            assert_eq!(admit(&store, "new", "different").0, Admission::Conflict);
+            let (result, text) = admit(&store, "new", "same");
+            assert_eq!(result, Admission::New);
+            apply(&harness, &mut state, text);
+            harness.persist_state(&mut state).await.unwrap();
+            drop(harness);
+            drop(store);
+            let store = crate::store::Store::open(&path).unwrap();
+            assert_eq!(admit(&store, "third", "same").0, Admission::Replay);
+            assert_eq!(admit(&store, "third", "different").0, Admission::Conflict);
+            for table in ["session_events", "session_messages"] {
+                let rows: (i64, i64) = store
+                    .with_connection(|c| {
+                        c.query_row(
+                            &format!(
+                                "SELECT count(*), max(ordinal) FROM {table} WHERE session_id=?1"
+                            ),
+                            [&session],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(rows, (1, 0));
+            }
+        }
+    }
+}
+
+/// Held updates are receipted by the save that holds the message showing them, or not at all.
+#[tokio::test]
+async fn a_failed_save_keeps_leads_updates_held_until_one_succeeds() {
+    use crate::admission::{Admission, Receipt, Request};
+    let lead = crate::lead::SESSION_ID;
+    for failure in [
+        "INSERT ON session_messages",
+        "INSERT ON session_events",
+        "INSERT ON message_deliveries",
+        "UPDATE OF pending ON request_nonces",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let start = || {
+            CodingHarness::new(
+                HarnessConfig {
+                    state_path: Some(dir.path().join("state.json")),
+                    memory_enabled: false,
+                    ..HarnessConfig::default()
+                },
+                ToolRegistry::new(),
+                ToolContext::new(dir.path())
+                    .unwrap()
+                    .with_store_path(path.clone())
+                    .with_durable_session_id(lead),
+            )
+        };
+        let harness = start();
+        let store = harness.store().unwrap();
+        let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+        harness.persist_state(&mut state).await.unwrap();
+        let extra = serde_json::Map::from_iter([("kind".to_string(), json!("status"))]);
+        let update = store
+            .send_direct_message_typed(
+                ("agent", "a"),
+                ("agent", lead),
+                "built one",
+                "k",
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+                None,
+                extra,
+            )
+            .unwrap();
+        let send = async |h: &CodingHarness, state: &mut HarnessState, nonce: &str| {
+            let request = Request {
+                session: lead,
+                nonce: Some(nonce),
+                fingerprint: Some("same"),
+                owner: "daemon",
+            };
+            let claimed = h.store().unwrap().admit_request(&request, true, None, 1);
+            assert_eq!(claimed.unwrap(), Admission::New);
+            let receipt = Receipt {
+                session: lead.into(),
+                nonce: nonce.into(),
+            };
+            let input = LoopInput::UserMessage("hello".into()).with_receipt(receipt);
+            let (_, source) = input.unwrap_source();
+            h.note_received(source.as_ref());
+            let mut vars = LoopVars::default();
+            h.accept_user_message_with_source(state, &mut vars, "hello".into(), source)
+                .await;
+        };
+        let shown = |state: &HarnessState| -> usize {
+            let texts = state.messages.iter().map(|m| match m {
+                HarnessMessage::User { content, .. } => content.matches(">built one<").count(),
+                _ => 0,
+            });
+            texts.sum()
+        };
+        let held = || store.held_lead_updates(50).unwrap().len();
+
+        send(&harness, &mut state, "n1").await;
+        assert_eq!(shown(&state), 1);
+        store.with_connection(|c| c.execute_batch(&format!("CREATE TRIGGER crash BEFORE {failure} BEGIN SELECT RAISE(ABORT, 'crash window'); END;"))).unwrap();
+        let error = harness.persist_state(&mut state).await.unwrap_err();
+        assert!(error.to_string().contains("crash window"), "{failure}");
+        assert_eq!(held(), 1, "{failure}");
+        assert!(store.load_conversation_messages(lead).unwrap().is_empty());
+        store
+            .with_connection(|c| c.execute_batch("DROP TRIGGER crash"))
+            .unwrap();
+
+        // The message was lost with the process, so the next turn shows the update again.
+        let harness = start();
+        let mut state = harness.load_from_store().await.unwrap().unwrap();
+        send(&harness, &mut state, "n2").await;
+        assert_eq!(shown(&state), 1, "{failure}");
+        harness.persist_state(&mut state).await.unwrap();
+        assert_eq!(held(), 0, "{failure}");
+        assert!(state.unsaved_updates.is_empty());
+        let read = || {
+            let marks = store.direct_deliveries(&[update.event_id.clone()]).unwrap();
+            marks[&update.event_id].1.clone()
+        };
+        let first_read = read();
+        assert!(first_read.is_some());
+
+        // A restart after the good save shows it no more, and its receipt does not move.
+        let harness = start();
+        let mut state = harness.load_from_store().await.unwrap().unwrap();
+        send(&harness, &mut state, "n3").await;
+        harness.persist_state(&mut state).await.unwrap();
+        assert_eq!(shown(&state), 1, "{failure}");
+        assert_eq!(read(), first_read);
+    }
+}
+
+/// A message counts as received once it is saved, whether it was used, queued or held.
+#[tokio::test]
+async fn a_client_message_is_settled_by_the_save_that_holds_it() {
+    use crate::admission::{Admission, Receipt, Request};
+    let dir = tempfile::tempdir().unwrap();
+    let harness = CodingHarness::new(
+        HarnessConfig {
+            state_path: Some(dir.path().join("state.json")),
+            memory_enabled: false,
+            ..HarnessConfig::default()
+        },
+        ToolRegistry::new(),
+        ToolContext::new(dir.path())
+            .unwrap()
+            .with_store_path(dir.path().join("store.db")),
+    );
+    let store = harness.store().unwrap();
+    let mut state = HarnessState::blank(dir.path().display().to_string(), None);
+    let claim = |nonce: &str| {
+        let request = Request {
+            session: "s1",
+            nonce: Some(nonce),
+            fingerprint: None,
+            owner: &uuid::Uuid::new_v4().to_string(),
+        };
+        store.admit_request(&request, true, None, 1).unwrap()
+    };
+    let queued = |id: &str| {
+        LoopInput::Queue(QueuedInput {
+            id: id.into(),
+            text: id.into(),
+            source: None,
+        })
+    };
+    let receipt = |nonce: &str| Receipt {
+        session: "s1".into(),
+        nonce: nonce.into(),
+    };
+    for (nonce, input) in [
+        ("steer", LoopInput::UserMessage("words".into())),
+        ("queue", queued("q1")),
+    ] {
+        assert_eq!(claim(nonce), Admission::New);
+        let input = input.with_receipt(receipt(nonce));
+        assert_eq!(claim(nonce), Admission::New, "not saved yet");
+        harness.apply_input(&mut state, input);
+        harness.persist_state(&mut state).await.unwrap();
+        assert_eq!(claim(nonce), Admission::Replay);
+    }
+    assert!(state.queued_inputs[0].source.is_none());
+
+    assert_eq!(claim("held"), Admission::New);
+    let held = crate::drain::HeldInput::of(&queued("q2").with_receipt(receipt("held")));
+    assert!(held.source.is_none());
+    store
+        .enqueue_drain_start("s1", &held, "2026-12-31T00:00:00Z")
+        .unwrap();
+    assert_eq!(claim("held"), Admission::Replay);
+}
+
+#[tokio::test]
 async fn resume_disarms_the_old_approval_without_dequeueing_a_self_wake() {
     let dir = tempfile::tempdir().unwrap();
     let harness = CodingHarness::new(
@@ -189,6 +477,7 @@ mod assistant_dedup_tests {
             status: HarnessStatus::Idle,
             why: None,
             transitions: Vec::new(),
+            unsent: Vec::new(),
             unsaved_updates: Vec::new(),
             created_at: "t".into(),
             updated_at: "t".into(),

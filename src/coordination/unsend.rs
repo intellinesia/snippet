@@ -43,6 +43,11 @@ pub enum UnsendError {
     NotUnsendable(String, &'static str),
     #[error("only the user can unsend another participant's message")]
     NotAllowed,
+    /// The file it shows settled a request, and that receipt has to stay true.
+    #[error(
+        "message `{0}` delivered the file for a finished request, so it can't be unsent; send a correction instead"
+    )]
+    SettledRequest(String),
     #[error("message `{0}` was already unsent")]
     AlreadyUnsent(String),
     #[error("message `{0}` is older than 30 minutes and can no longer be unsent")]
@@ -58,6 +63,7 @@ impl UnsendError {
             Self::WrongThread { .. } => "wrong_thread",
             Self::NotUnsendable(..) => "not_unsendable",
             Self::NotAllowed => "not_allowed",
+            Self::SettledRequest(_) => "settled_request",
             Self::AlreadyUnsent(_) => "already_unsent",
             Self::Expired(_) => "expired",
             Self::Store(_) => "store",
@@ -160,6 +166,15 @@ impl Store {
                 Ok(event) => event,
                 Err(error) => return Ok(Err(error)),
             };
+            let settled: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM open_threads WHERE settled_link = ?1
+                 AND settled_via = 'artifact_delivery' AND state = 'done')",
+                [&event.event_id],
+                |row| row.get(0),
+            )?;
+            if settled {
+                return Ok(Err(UnsendError::SettledRequest(event_id.to_string())));
+            }
             let notify_key = event.payload["notify_key"].as_str().map(str::to_string);
             let payload = redacted(&event.payload, now, actor);
             let changed = tx.execute(

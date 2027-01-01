@@ -649,84 +649,39 @@ async fn handle_ws(
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
             Message::Text(t) => {
-                // Parse as raw Value first to extract the nonce without
-                // changing the LoopInput serde format.
-                let dominated = serde_json::from_str::<serde_json::Value>(t.as_str());
-                let mut items: Option<(String, String)> = None;
-                if let Ok(val) = dominated {
-                    if val.get("kind").and_then(|k| k.as_str()) == Some("ping") {
-                        let _ = ping_tx.send(());
-                        continue;
-                    }
-                    if val.get("wire").and_then(|w| w.as_str()) == Some("term") {
-                        if let Some(terms) = terms.as_ref() {
-                            apply_term_client(terms, &val);
-                        }
-                        continue;
-                    }
-                    if val.get("kind").and_then(|k| k.as_str()) == Some("history") {
-                        let before =
-                            val.get("before").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let limit = val
-                            .get("limit")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as usize);
-                        let _ = history_request_tx.send((before, limit));
-                        continue;
-                    }
-                    let fingerprint = if super::has_items(&val["meta"]) {
-                        match keep_items(&daemon, &session, &val, read_only).await {
-                            Ok(Some(kept)) => {
-                                items = Some((kept.id, kept.text));
-                                Some(kept.fingerprint)
-                            }
-                            Ok(None) => continue, // duplicate, drop silently
-                            Err(refusal) => {
-                                let _ = refused_tx.send(refused_frame(&val, &refusal));
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(nonce) = val.get("nonce").and_then(|n| n.as_str())
-                        && let Some(kind) = val.get("kind").and_then(|k| k.as_str())
-                    {
-                        // User messages and approval/question answers are both
-                        // retried across reconnects and must be idempotent.
-                        let idempotent = matches!(
-                            kind,
-                            "user_message"
-                                | "answer"
-                                | "approve"
-                                | "approve_all"
-                                | "approve_rule"
-                                | "deny"
-                                | "queue"
-                                | "unqueue"
-                                | "steer_queued"
-                                | "drop_queued"
-                        );
-                        if idempotent
-                            && !daemon.accept_nonce(&session, nonce, fingerprint.as_deref())
-                        {
-                            if let Some((id, _)) = &items {
-                                crate::items::forget_message(&daemon.store, id);
-                            } else if matches!(
-                                daemon.store.request_nonce(&session, nonce),
-                                Ok(Some(Some(_)))
-                            ) {
-                                let _ = refused_tx.send(refused_frame(&val, &changed_retry()));
-                            }
-                            continue; // duplicate — drop silently
-                        }
-                    }
-                }
-                if read_only {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(t.as_str()) else {
+                    continue;
+                };
+                if val["kind"] == "ping" {
+                    let _ = ping_tx.send(());
                     continue;
                 }
-                let parsed_val = serde_json::from_str::<serde_json::Value>(t.as_str()).ok();
-                if let Ok(input) = serde_json::from_str::<LoopInput>(t.as_str()) {
+                if val["wire"] == "term" {
+                    if let Some(terms) = terms.as_ref() {
+                        apply_term_client(terms, &val);
+                    }
+                    continue;
+                }
+                if val["kind"] == "history" {
+                    let before = val["before"].as_u64().unwrap_or(0) as usize;
+                    let limit = val["limit"].as_u64().map(|limit| limit as usize);
+                    let _ = history_request_tx.send((before, limit));
+                    continue;
+                }
+                let admitted = admit(&daemon, &session, &val, read_only)
+                    .await
+                    .unwrap_or_else(|refusal| {
+                        let _ = refused_tx.send(refused_frame(&val, &refusal));
+                        None
+                    });
+                let parsed_val = Some(val);
+                if let Some(Admitted {
+                    input,
+                    items,
+                    receipt,
+                    claimed,
+                }) = admitted
+                {
                     let typed_text = match input.inner() {
                         LoopInput::UserMessage(text) | LoopInput::Answer(text) => {
                             Some(text.clone())
@@ -735,9 +690,6 @@ async fn handle_ws(
                     };
                     let mut input = match &items {
                         Some((_, text)) => with_text(input, text),
-                        None if super::has_items(&field_of(&parsed_val, "attachments")) => {
-                            without_old_files(input)
-                        }
                         None => input,
                     };
                     // Attribution is the daemon's to give, never the client's to claim.
@@ -876,10 +828,19 @@ async fn handle_ws(
                             other => other,
                         }
                     };
-                    if let Err(error) = daemon.deliver(&session, input).await {
+                    let input = match receipt {
+                        Some(receipt) => input.with_receipt(receipt),
+                        None => input,
+                    };
+                    let delivered = if items.is_some() {
+                        daemon.deliver_addressed(&session, input, None).await
+                    } else {
+                        daemon.deliver(&session, input).await
+                    };
+                    if let Err(error) = delivered {
                         let field = |key| parsed_val.as_ref().and_then(|v| v.get(key));
-                        if let Some(nonce) = field("nonce").and_then(|n| n.as_str()) {
-                            daemon.forget_nonce(&session, nonce);
+                        if let Some(nonce) = claimed {
+                            daemon.release_request(&session, &nonce);
                         }
                         if let Some((id, _)) = &items {
                             crate::items::forget_message(&daemon.store, id);
@@ -1408,6 +1369,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_terminal_app_sends_files_as_items_and_repeats_after_a_drop() {
+        use crate::tui::{App, Draft, store_file};
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = crate::session::store_for_sessions().unwrap();
+        let sessions = daemon.store.clone();
+        let daemon = Arc::new(daemon);
+        let saved = format!("tui-{}", uuid::Uuid::new_v4());
+        let state_path = crate::config::workspaces_root().join(&saved);
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.sessions.lock().await.insert(
+            "s1".into(),
+            LiveSession {
+                input_tx,
+                join: tokio::spawn(std::future::pending()),
+                state_path,
+                profile: None,
+                stream: Default::default(),
+                parking: Default::default(),
+                terms: crate::term::SessionTerms::new(std::env::temp_dir()),
+            },
+        );
+        let router = Router::new()
+            .route("/attach", get(attach_ws))
+            .with_state(daemon.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = crate::serve::sidecar::DaemonInfo {
+            url: String::new(),
+            token: "t".into(),
+            pid: 0,
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let connect = || crate::serve::sidecar::attach(&info, std::path::Path::new("s1"));
+        let mut next = async || {
+            let input = tokio::time::timeout(Duration::from_secs(10), input_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match input.inner() {
+                LoopInput::UserMessage(text) => text.clone(),
+                other => panic!("not a message: {other:?}"),
+            }
+        };
+        let mut app = App::new(crate::tui::TuiOptions {
+            config_path: "/nonexistent/config.toml".into(),
+            config: crate::config::SnippetConfig::default(),
+            resume: None,
+        });
+
+        // The same words are already in the history, and this send happens while offline.
+        let typed = Draft {
+            text: "see [Pasted #1]".into(),
+            pasted: vec![("[Pasted #1]".into(), "row\n".repeat(9_000))],
+            files: vec![store_file(true, "Q3; [new].png", b"png").unwrap()],
+        };
+        let words = "see pasted text (9000 lines)";
+        let mut state = crate::harness::HarnessState::blank("/tmp", None);
+        state.events = vec![HarnessEvent::UserInput { text: words.into() }; 250];
+        app.state = Some(state.clone());
+        app.set_draft(typed.clone());
+        app.submit();
+        assert!(app.draft().is_empty());
+        app.confirm_sent();
+        assert_eq!(app.outbox.len(), 1);
+
+        app.attached(connect().await.unwrap());
+        let text = next().await;
+        assert!(text.starts_with(&format!(
+            "{words}\n\n[attached file — pasted text (9000 lines); "
+        )));
+        assert!(text.contains("[attached image — Q3 new .png; call view_image"));
+        app.confirm_sent();
+        assert_eq!(
+            app.outbox.len(),
+            1,
+            "the older message with these words is not it"
+        );
+
+        // The connection drops before the session shows it. The repeat is not delivered again.
+        app.attached(connect().await.unwrap());
+        let plain = |text: &str| Draft {
+            text: text.into(),
+            ..Default::default()
+        };
+        app.send_draft(plain("next"));
+        assert_eq!(next().await, "next");
+
+        state.events.push(HarnessEvent::UserInput { text });
+        sessions
+            .import_session(&saved, "w", &state, &Default::default())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while app.outbox.len() > 1 {
+                app.refresh_state().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.outbox[0].words, "next");
+        assert!(
+            app.events_start > 0,
+            "the server sends only the newest events"
+        );
+        assert!(matches!(
+            app.state.as_ref().unwrap().events.last(),
+            Some(HarnessEvent::UserInput { text }) if !text.contains("<items")
+        ));
+
+        // A refusal gives back everything that was typed and attached.
+        let mut many = typed;
+        many.files = vec![many.files[0].clone(); 8];
+        app.set_draft(many.clone());
+        app.steer_now();
+        assert_eq!(app.pending_steers.len(), 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.error.is_none() {
+                app.take_refusals();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            app.error.as_ref().unwrap().contains("up to 8 files"),
+            "{:?}",
+            app.error
+        );
+        assert!(app.draft() == many && app.pending_steers.is_empty());
+        assert_eq!(app.outbox.len(), 1);
+        app.input_clear();
+        assert!(app.recall_history_prev() && app.draft() == many);
+        sessions.delete_conversation(&saved).unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pasted_session_blocks_are_words_not_an_item_identity() {
+        use serde_json::json;
+        let d = Arc::new(crate::serve::tests::test_daemon());
+        let own = json!([{"id":"n", "md":"mine", "attach":true}]);
+        let frame = json!({"kind":"user_message", "value":"original", "meta":own});
+        let (id, original) = admit(&d, "s1", &frame, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .items
+            .unwrap();
+        let (_, block) = original.split_once("\n\n").unwrap();
+        for session in ["s1", "s2"] {
+            for words in [
+                original.clone(),
+                block.to_string(),
+                format!("Quoted words.\n\n{block}\n{block}\n<items literal=other>"),
+            ] {
+                for frame in [
+                    json!({"kind":"user_message", "value":words}),
+                    json!({"kind":"queue", "value":{"id":"q", "text":words}}),
+                ] {
+                    let sent = admit(&d, session, &frame, false).await.unwrap().unwrap();
+                    let mut view = match sent.input.with_item_blocks_quoted() {
+                        LoopInput::UserMessage(text) => json!([{"kind":"user_input", "text":text}]),
+                        LoopInput::Queue(q) => json!([q]),
+                        _ => unreachable!(),
+                    };
+                    show_items(&d, session, &mut view);
+                    assert_eq!(view[0]["text"], words);
+                    assert!(view[0].get("message_id").is_none() && view[0].get("meta").is_none());
+                }
+                let frame = json!({"kind":"user_message", "value":words, "meta":own});
+                let (fresh, text) = admit(&d, session, &frame, false)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .items
+                    .unwrap();
+                let mut view = json!([{"kind":"steer", "text":text}]);
+                show_items(&d, session, &mut view);
+                assert_ne!(fresh, id);
+                assert_eq!(view[0]["message_id"], fresh);
+                assert_eq!(view[0]["text"], words);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_session_message_keeps_its_items_and_only_an_exact_retry_is_dropped() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -1450,6 +1598,13 @@ mod tests {
             "kind": "user_message", "value": "look", "nonce": "n4",
             "attachments": [{"path": "/tmp/x"}],
         });
+        let old_queue = serde_json::json!({
+            "kind": "queue", "value": {"id": "q0", "text": "look"}, "nonce": "n6",
+            "attachments": [{"path": "/tmp/x"}],
+        });
+        let mut both = old_files.clone();
+        both["nonce"] = "n7".into();
+        both["meta"] = note.clone();
         let mut lost = first.clone();
         lost.as_object_mut().unwrap().remove("meta");
         let frames = [
@@ -1459,6 +1614,8 @@ mod tests {
             lost,
             unsupported,
             old_files,
+            old_queue,
+            both,
             message("n5", "", &note),
             serde_json::json!({
                 "kind": "queue", "value": {"id": "q1", "text": "later"}, "nonce": "n2", "meta": note,
@@ -1471,7 +1628,7 @@ mod tests {
         }
         let mut refused = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while refused.len() < 4 {
+            while refused.len() < 7 {
                 if let WsMessage::Text(text) = ws.next().await.unwrap().unwrap() {
                     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                     if frame["wire"] == "refused" {
@@ -1489,6 +1646,9 @@ mod tests {
             ("n1", "idempotency_conflict"),
             ("n1", "idempotency_conflict"),
             ("n3", "items_unsupported"),
+            ("n4", "app_outdated"),
+            ("n6", "app_outdated"),
+            ("n7", "app_outdated"),
             ("n5", "nothing_visible"),
         ]
         .map(|(nonce, code)| (nonce.to_string(), code.to_string()));
@@ -1504,11 +1664,6 @@ mod tests {
         let LoopInput::UserMessage(text) = sent.inner() else {
             panic!("not a message: {sent:?}");
         };
-        let old = next().await;
-        let LoopInput::UserMessage(old) = old.inner() else {
-            panic!("not a message: {old:?}");
-        };
-        assert_eq!(*old, format!("look\n\n{OLD_FILES_NOTICE}"));
         let queued = next().await;
         let LoopInput::Queue(item) = queued.inner() else {
             panic!("the retries reached the session: {queued:?}");
@@ -1536,15 +1691,158 @@ mod tests {
         let mut restarted = crate::serve::tests::test_daemon();
         restarted.store = store;
         let restarted = Arc::new(restarted);
+        // The session never saved the message, so the retry is delivered with one set of items.
         let retry = message("n1", "look at [it](meta:how)", &note);
-        assert!(
-            keep_items(&restarted, "s1", &retry, false)
-                .await
-                .is_ok_and(|kept| kept.is_none())
-        );
         let changed = message("n1", "look", &note);
-        let refusal = keep_items(&restarted, "s1", &changed, false).await.err();
+        let refusal = admit(&restarted, "s1", &changed, false).await.err();
         assert_eq!(refusal.unwrap().code, "idempotency_conflict");
+        let taken = admit(&restarted, "s1", &retry, false).await;
+        let again = taken.ok().flatten().unwrap().items.unwrap().0;
+        assert_ne!(again, id);
+        assert!(crate::items::read(&restarted.store, human, id, "how").is_none());
+        assert!(crate::items::read(&restarted.store, human, &again, "how").is_some());
+        let repeated = admit(&restarted, "s1", &retry, false).await;
+        assert!(repeated.is_ok_and(|admitted| admitted.is_none()));
+    }
+
+    #[tokio::test]
+    async fn sockets_racing_on_one_nonce_send_one_message_and_refuse_the_rest() {
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = crate::store::Store::open_in_memory().unwrap();
+        let daemon = Arc::new(daemon);
+        let race = async |nonce: &str, frames: Vec<serde_json::Value>| {
+            let sends = frames.into_iter().map(|mut frame| {
+                frame["nonce"] = nonce.into();
+                let daemon = daemon.clone();
+                tokio::spawn(async move { admit(&daemon, "s1", &frame, false).await })
+            });
+            let (mut sent, mut dropped, mut refused) = (0, 0, 0);
+            for send in futures_util::future::join_all(sends).await {
+                match send.unwrap() {
+                    Ok(Some(_)) => sent += 1,
+                    Ok(None) => dropped += 1,
+                    Err(refusal) => {
+                        assert_eq!(refusal.code, "idempotency_conflict");
+                        refused += 1;
+                    }
+                }
+            }
+            (sent, dropped, refused)
+        };
+        let words = |n: usize| serde_json::json!({"kind": "user_message", "value": n.to_string()});
+        let items = |n: usize| {
+            serde_json::json!({"kind": "user_message", "value": "see",
+                "meta": [{"id": "n", "md": n.to_string(), "attach": true}]})
+        };
+        for round in 0..5 {
+            let nonce = |name: &str| format!("{name}{round}");
+            let many = |frame: &dyn Fn(usize) -> serde_json::Value| (0..8).map(frame).collect();
+            assert_eq!(race(&nonce("words"), many(&words)).await, (1, 0, 7));
+            assert_eq!(race(&nonce("items"), many(&items)).await, (1, 0, 7));
+            assert_eq!(race(&nonce("same"), many(&|_| items(0))).await, (1, 7, 0));
+        }
+        let kept: i64 = daemon
+            .store
+            .with_connection(|c| {
+                c.query_row("SELECT COUNT(*) FROM item_messages", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(kept, 10, "a refused send keeps no items");
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_an_item_message_matches_after_its_upload_is_gone() {
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = crate::store::Store::open_in_memory().unwrap();
+        let daemon = Arc::new(daemon);
+        let path = crate::scratch::store_upload(b"%PDF", "pdf").ok().unwrap();
+        let reference = crate::scratch::upload_ref(&path).unwrap();
+        let first = serde_json::json!({"kind": "user_message", "value": "look", "nonce": "n",
+            "meta": [{"id": "f", "ref": reference, "attach": true}]});
+        let sent = admit(&daemon, "s1", &first, false).await.ok().flatten();
+        assert!(sent.unwrap().items.is_some());
+        std::fs::remove_file(&path).unwrap();
+        let mut queued = first.clone();
+        queued["kind"] = "queue".into();
+        queued["value"] = serde_json::json!({"id": "q", "text": "look"});
+        for retry in [&first, &queued] {
+            let retry = admit(&daemon, "s1", retry, false).await;
+            assert!(retry.is_ok_and(|admitted| admitted.is_none()));
+        }
+        let words = serde_json::json!({"kind": "user_message", "value": "look", "nonce": "n"});
+        assert!(admit(&daemon, "s1", &words, false).await.is_err());
+
+        // It also reuses the nonce of a steer for the words it steered.
+        let steer = serde_json::json!({"kind": "steer_queued", "value": "q1", "nonce": "s"});
+        assert!(admit(&daemon, "s1", &steer, false).await.is_ok());
+        let words = serde_json::json!({"kind": "user_message", "value": "words", "nonce": "s"});
+        assert!(
+            admit(&daemon, "s1", &words, false)
+                .await
+                .is_ok_and(|sent| sent.is_none())
+        );
+
+        // A view that cannot send must not use up a nonce either.
+        let view = serde_json::json!({"kind": "user_message", "value": "x", "nonce": "v"});
+        assert!(
+            admit(&daemon, "s1", &view, true)
+                .await
+                .is_ok_and(|sent| sent.is_none())
+        );
+        assert!(
+            admit(&daemon, "s1", &view, false)
+                .await
+                .is_ok_and(|sent| sent.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn old_files_are_refused_whole_and_a_retry_of_a_saved_one_is_dropped() {
+        let mut daemon = crate::serve::tests::test_daemon();
+        daemon.store = crate::store::Store::open_in_memory().unwrap();
+        let daemon = Arc::new(daemon);
+        let files = serde_json::json!([{"path": "/tmp/gone.pdf", "name": "Q3.pdf"}]);
+        let frame = |kind: &str, nonce: &str| {
+            let value = match kind {
+                "queue" => serde_json::json!({"id": "q", "text": "look"}),
+                _ => "look".into(),
+            };
+            serde_json::json!({"kind": kind, "value": value, "nonce": nonce, "attachments": files})
+        };
+        for kind in ["user_message", "queue", "answer"] {
+            let refusal = admit(&daemon, "s1", &frame(kind, kind), false).await.err();
+            let refusal = refusal.unwrap();
+            assert_eq!(
+                (refusal.code, refusal.message.as_str()),
+                ("app_outdated", crate::serve::APP_OUTDATED)
+            );
+            assert_eq!(daemon.store.request_nonce("s1", kind).unwrap(), None);
+            let refusal = admit(&daemon, "s1", &frame(kind, kind), true).await.err();
+            assert_eq!(refusal.unwrap().code, "read_only");
+        }
+
+        // The daemon before this one kept only the nonce of a message it accepted.
+        daemon
+            .admit_request("s1", Some("before"), None, false, None)
+            .unwrap();
+        for kind in ["user_message", "queue"] {
+            let retry = admit(&daemon, "s1", &frame(kind, "before"), false).await;
+            assert!(retry.is_ok_and(|admitted| admitted.is_none()));
+        }
+
+        // The words alone were saved under this nonce, so the files must not pass as sent.
+        let words = serde_json::json!({"kind": "user_message", "value": "look", "nonce": "w"});
+        assert!(
+            admit(&daemon, "s1", &words, false)
+                .await
+                .is_ok_and(|sent| sent.is_some())
+        );
+        let refusal = admit(&daemon, "s1", &frame("user_message", "w"), false)
+            .await
+            .err();
+        let refusal = refusal.unwrap();
+        assert_eq!(refusal.code, "idempotency_conflict");
+        assert!(!refusal.message.to_lowercase().contains("nothing was sent"));
     }
 
     #[tokio::test]
@@ -1717,7 +2015,6 @@ mod tests {
             "a session change must trigger a state check"
         );
     }
-
 }
 
 fn stream_frame(
@@ -1801,31 +2098,6 @@ fn with_text(input: LoopInput, text: &str) -> LoopInput {
     }
 }
 
-struct KeptItems {
-    id: String,
-    text: String,
-    fingerprint: String,
-}
-
-fn field_of(frame: &Option<serde_json::Value>, key: &str) -> serde_json::Value {
-    frame.as_ref().map(|v| v[key].clone()).unwrap_or_default()
-}
-
-/// Files the way older apps send them. A session in those apps shows no
-/// refusal, so the words go through and say what is missing.
-fn without_old_files(mut input: LoopInput) -> LoopInput {
-    if let LoopInput::UserMessage(text)
-    | LoopInput::Queue(crate::harness::QueuedInput { text, .. }) = &mut input
-    {
-        *text = format!("{}\n\n{OLD_FILES_NOTICE}", text.trim())
-            .trim()
-            .to_string();
-    }
-    input
-}
-
-const OLD_FILES_NOTICE: &str = "[Files not delivered. Update the Snippet app and send them again.]";
-
 fn changed_retry() -> crate::items::Refusal {
     crate::items::Refusal::new(
         "idempotency_conflict",
@@ -1844,61 +2116,165 @@ fn refused_frame(val: &serde_json::Value, refusal: &crate::items::Refusal) -> se
     })
 }
 
-/// Check and save the items of one message. `None` means this exact message was already accepted.
-async fn keep_items(
+/// A frame accepted for delivery.
+struct Admitted {
+    input: LoopInput,
+    /// The message id and the text that carries it, when the message has items.
+    items: Option<(String, String)>,
+    /// Settles the claim once the session has saved the message.
+    receipt: Option<crate::admission::Receipt>,
+    /// The nonce to give back if the session does not take the input.
+    claimed: Option<String>,
+}
+
+/// User messages and approval or question answers are retried across reconnects.
+fn is_retried(kind: &str) -> bool {
+    matches!(
+        kind,
+        "user_message"
+            | "answer"
+            | "approve"
+            | "approve_all"
+            | "approve_rule"
+            | "deny"
+            | "queue"
+            | "unqueue"
+            | "steer_queued"
+            | "drop_queued"
+    )
+}
+
+/// Check a frame and claim its nonce, keeping its items in the same save. `None` is a
+/// frame to drop: this exact one was already accepted, or it is not an input.
+async fn admit(
     daemon: &Shared,
     session: &str,
     val: &serde_json::Value,
     read_only: bool,
-) -> Result<Option<KeptItems>, crate::items::Refusal> {
+) -> Result<Option<Admitted>, crate::items::Refusal> {
+    use crate::admission::Admission;
     use crate::items::Refusal;
-    let words = match val["kind"].as_str() {
-        Some("user_message") => val["value"].as_str(),
-        Some("queue") if val["value"]["id"].is_string() => val["value"]["text"].as_str(),
-        _ => {
+    let kind = val["kind"].as_str().unwrap_or_default();
+    let words = match kind {
+        "user_message" | "answer" => val["value"].as_str(),
+        "queue" => val["value"]["text"].as_str(),
+        _ => None,
+    };
+    let has_items = super::has_items(&val["meta"]);
+    let old_files = super::has_items(&val["attachments"]);
+    let mut meta: Vec<crate::items::Input> = Vec::new();
+    if has_items {
+        if !matches!(kind, "user_message" | "queue") {
             return Err(Refusal::new("items_unsupported", super::ITEMS_UNSUPPORTED));
         }
+        if words.is_none() {
+            return Err(Refusal::new(
+                "invalid_meta",
+                "the message has no text field",
+            ));
+        }
     }
-    .ok_or_else(|| Refusal::new("invalid_meta", "the message has no text field"))?;
-    if read_only {
+    if read_only && (has_items || old_files) {
         return Err(Refusal::new(
             "read_only",
             "this view cannot send; nothing was sent",
         ));
     }
-    let mut meta: Vec<crate::items::Input> = serde_json::from_value(val["meta"].clone())
-        .map_err(|error| Refusal::new("invalid_meta", error.to_string()))?;
-    // A retry can move from the queue to a plain message, so only the content counts.
-    let fingerprint = {
-        use sha2::Digest;
-        let content = serde_json::json!([words.trim(), val["meta"]]).to_string();
-        format!("{:x}", sha2::Sha256::digest(content.as_bytes()))
-    };
-    if let Some(nonce) = val["nonce"].as_str() {
-        match daemon.store.request_nonce(session, nonce) {
-            Ok(None) => {}
-            Ok(Some(stored)) if stored.as_deref() == Some(&fingerprint) => return Ok(None),
-            Ok(Some(_)) => return Err(changed_retry()),
-            Err(error) => return Err(Refusal::new("item_not_saved", error.to_string())),
-        }
+    if has_items {
+        meta = serde_json::from_value(val["meta"].clone())
+            .map_err(|error| Refusal::new("invalid_meta", error.to_string()))?;
     }
-    crate::items::normalize(words, &mut meta)?;
-    let (store, session, words) = (
-        daemon.store.clone(),
-        session.to_string(),
-        words.to_string(),
-    );
-    // Uploads reach 1 GB, so copying and hashing stays off the async workers.
-    tokio::task::spawn_blocking(move || {
-        let sender = [("human".to_string(), crate::coordination::LOCAL_HUMAN_ID.to_string())];
-        let (body, meta) = crate::items::prepare(&store, &sender, &words, &meta)?;
-        let (id, text) = crate::items::save_message(&store, &session, &body, &meta)?;
-        Ok(Some(KeptItems {
-            id,
-            text,
-            fingerprint,
-        }))
-    })
-    .await
-    .map_err(|error| Refusal::new("item_not_saved", error.to_string()))?
+    if read_only {
+        return Ok(None);
+    }
+    let input = match serde_json::from_value::<LoopInput>(val.clone()) {
+        Ok(input) => input,
+        Err(error) if has_items || old_files => {
+            return Err(Refusal::new("invalid_meta", error.to_string()));
+        }
+        Err(_) => return Ok(None),
+    };
+    // A retry can move from the queue to a plain message, so only the content counts.
+    // Old files are never accepted, so they match no fingerprint.
+    let fingerprint = words.filter(|_| !old_files).map(|words| {
+        use sha2::Digest;
+        let content = if has_items {
+            serde_json::json!([words.trim(), val["meta"]])
+        } else {
+            serde_json::json!(["text", words.trim()])
+        };
+        format!("{:x}", sha2::Sha256::digest(content.to_string().as_bytes()))
+    });
+    let nonce = val["nonce"].as_str().filter(|_| is_retried(kind));
+    let unsaved = |error: crate::store::StoreError| {
+        Refusal::new("item_not_saved", format!("nothing was sent: {error}"))
+    };
+    let request = crate::admission::Request {
+        session,
+        nonce,
+        fingerprint: fingerprint.as_deref(),
+        owner: &daemon.admission_owner,
+    };
+    match daemon.store.earlier_request(&request).map_err(unsaved)? {
+        Some(Admission::Conflict) if old_files => {
+            return Err(Refusal::new(
+                "idempotency_conflict",
+                super::APP_OUTDATED_REPEAT,
+            ));
+        }
+        Some(Admission::Conflict) => return Err(changed_retry()),
+        Some(_) => return Ok(None),
+        None => {}
+    }
+    if old_files {
+        return Err(Refusal::new("app_outdated", super::APP_OUTDATED));
+    }
+    let mut items = None;
+    let mut pinned = None;
+    if has_items {
+        let words = words.unwrap_or_default().to_string();
+        crate::items::normalize(&words, &mut meta)?;
+        let store = daemon.store.clone();
+        // Uploads reach 1 GB, so copying and hashing stays off the async workers.
+        let (body, list) = tokio::task::spawn_blocking(move || {
+            let sender = [(
+                "human".to_string(),
+                crate::coordination::LOCAL_HUMAN_ID.to_string(),
+            )];
+            crate::items::prepare(&store, &sender, &words, &meta)
+        })
+        .await
+        .map_err(|error| Refusal::new("item_not_saved", error.to_string()))??;
+        items = Some(crate::items::address_message(&body, &list));
+        pinned = Some(list);
+    }
+    let kept = items.as_ref().zip(pinned.as_ref());
+    // An approval is never taken over after a restart: it could approve something newer.
+    let recoverable = words.is_some();
+    // Another socket may have claimed the nonce while the files were copied.
+    match daemon
+        .admit_request(
+            session,
+            nonce,
+            fingerprint.as_deref(),
+            recoverable,
+            kept.map(|((id, _), list)| (id.as_str(), list)),
+        )
+        .map_err(unsaved)?
+    {
+        Admission::New => {}
+        Admission::Replay => return Ok(None),
+        Admission::Conflict => return Err(changed_retry()),
+    }
+    Ok(Some(Admitted {
+        input,
+        items,
+        receipt: nonce
+            .filter(|_| recoverable)
+            .map(|nonce| crate::admission::Receipt {
+                session: session.to_string(),
+                nonce: nonce.to_string(),
+            }),
+        claimed: nonce.map(str::to_string),
+    }))
 }

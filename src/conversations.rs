@@ -155,6 +155,11 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              accepted_at INTEGER NOT NULL,
              -- What a send with items held, so a changed retry is refused.
              fingerprint TEXT,
+             -- 1 until the session has saved the message, so a crash cannot make its
+             -- retry look like a repeat. `message_id` is its items until then.
+             pending INTEGER NOT NULL DEFAULT 0,
+             message_id TEXT,
+             owner TEXT,
              PRIMARY KEY (session_id, nonce)
          );
 
@@ -378,22 +383,8 @@ impl Store {
         }
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let mut next: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM session_messages WHERE session_id = ?1",
-                params![session_id],
-                |row| row.get(0),
-            )?;
-            let mut written = Vec::with_capacity(messages.len());
-            for message in messages {
-                insert_message(&tx, session_id, next, message, now)?;
-                written.push(next);
-                next += 1;
-            }
+            let written = append_conversation_messages(&tx, session_id, messages, now)?;
             crate::coordination::lead_digest::receipt_shown(&tx, session_id, shown, now)?;
-            tx.execute(
-                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
-                params![session_id, now],
-            )?;
             tx.commit()?;
             Ok(written)
         })
@@ -613,25 +604,7 @@ impl Store {
         }
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO session_transitions (session_id, from_status, to_status, why_json, at)
-                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
-                )?;
-                for change in changes {
-                    let why = change
-                        .why
-                        .as_ref()
-                        .and_then(|w| serde_json::to_string(w).ok());
-                    insert.execute(params![
-                        id,
-                        crate::session::status_str(change.from),
-                        crate::session::status_str(change.to),
-                        why,
-                        change.at
-                    ])?;
-                }
-            }
+            append_session_transitions(&tx, id, changes)?;
             tx.commit()?;
             Ok(())
         })
@@ -1137,31 +1110,16 @@ impl Store {
     ) -> Result<(), StoreError> {
         let _signal = SessionChangeSignal;
         self.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO sessions (id, workspace_key, workspace, title, status,
-                created_at, updated_at, state_json, role)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(id) DO UPDATE SET
-                workspace = excluded.workspace,
-                title = excluded.title,
-                status = excluded.status,
-                updated_at = excluded.updated_at,
-                state_json = excluded.state_json",
-                params![
-                    id,
-                    workspace_key,
-                    workspace,
-                    title,
-                    status,
-                    created_at,
-                    now,
-                    scalar_json,
-                    if crate::lead::is_session_id(id) {
-                        "lead"
-                    } else {
-                        "standard"
-                    }
-                ],
+            save_session_scalar(
+                conn,
+                id,
+                workspace_key,
+                workspace,
+                title,
+                status,
+                scalar_json,
+                created_at,
+                now,
             )?;
             Ok(())
         })
@@ -1516,13 +1474,7 @@ impl Store {
         let _signal = SessionChangeSignal;
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute(
-                "DELETE FROM session_messages WHERE session_id = ?1",
-                params![session_id],
-            )?;
-            for (ordinal, message) in messages.iter().enumerate() {
-                insert_message(&tx, session_id, ordinal as i64, message, now)?;
-            }
+            replace_conversation_messages(&tx, session_id, messages, now)?;
             crate::coordination::lead_digest::receipt_shown(&tx, session_id, shown, now)?;
             tx.commit()?;
             Ok(())
@@ -1539,53 +1491,9 @@ impl Store {
         let _signal = SessionChangeSignal;
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            // Unchanged rows keep their original time, so a rewind or a title edit
-            // does not restamp the whole history with "now".
-            let prior: std::collections::HashMap<i64, (String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT ordinal, payload_json, created_at FROM session_events
-                     WHERE session_id = ?1",
-                )?;
-                stmt.query_map(params![session_id], |row| {
-                    Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-                })?
-                .collect::<Result<_, _>>()?
-            };
-            tx.execute(
-                "DELETE FROM session_events WHERE session_id = ?1",
-                params![session_id],
-            )?;
-            for (ordinal, event) in events.iter().enumerate() {
-                let ordinal = ordinal as i64;
-                let stamp = match prior.get(&ordinal) {
-                    Some((payload, at))
-                        if serde_json::to_string(event).ok().as_deref() == Some(payload) =>
-                    {
-                        at.as_str()
-                    }
-                    _ => now,
-                };
-                insert_event(&tx, session_id, ordinal, event, stamp)?;
-            }
+            replace_conversation_events(&tx, session_id, events, now)?;
             tx.commit()?;
             Ok(())
-        })
-    }
-
-    /// Atomically claim a client request id. `false` means it was already
-    /// accepted, so a reconnect must not deliver the same input again.
-    pub fn claim_request_nonce(
-        &self,
-        session_id: &str,
-        nonce: &str,
-        accepted_at: i64,
-        fingerprint: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let inserted = claim_nonce(&tx, session_id, nonce, accepted_at, fingerprint)?;
-            tx.commit()?;
-            Ok(inserted)
         })
     }
 
@@ -1605,17 +1513,6 @@ impl Store {
         })
     }
 
-    /// Give back a claimed nonce whose request was not accepted, so a resend works.
-    pub fn release_request_nonce(&self, session_id: &str, nonce: &str) -> Result<(), StoreError> {
-        self.with_connection(|conn| {
-            conn.execute(
-                "DELETE FROM request_nonces WHERE session_id = ?1 AND nonce = ?2",
-                params![session_id, nonce],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Append events to the log, continuing from the current maximum ordinal.
     pub fn append_conversation_events(
         &self,
@@ -1629,15 +1526,7 @@ impl Store {
         }
         self.with_connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let mut next: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM session_events WHERE session_id = ?1",
-                params![session_id],
-                |row| row.get(0),
-            )?;
-            for event in events {
-                insert_event(&tx, session_id, next, event, now)?;
-                next += 1;
-            }
+            append_conversation_events(&tx, session_id, events, now)?;
             tx.commit()?;
             Ok(())
         })
@@ -1892,7 +1781,7 @@ pub(crate) fn stamp_millis(at: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
-fn claim_nonce(
+pub(crate) fn claim_nonce(
     conn: &rusqlite::Connection,
     session_id: &str,
     nonce: &str,
@@ -1908,17 +1797,236 @@ fn claim_nonce(
     if inserted {
         conn.execute(
             "DELETE FROM request_nonces
-             WHERE session_id = ?1
+             WHERE session_id = ?1 AND pending = 0 AND nonce != ?2
                AND nonce NOT IN (
                    SELECT nonce FROM request_nonces
-                   WHERE session_id = ?1
+                   WHERE session_id = ?1 AND pending = 0
                    ORDER BY accepted_at DESC, rowid DESC
                    LIMIT 512
                )",
-            params![session_id],
+            params![session_id, nonce],
         )?;
     }
     Ok(inserted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_session_scalar(
+    tx: &rusqlite::Connection,
+    id: &str,
+    workspace_key: &str,
+    workspace: &str,
+    title: Option<&str>,
+    status: &str,
+    scalar_json: &str,
+    created_at: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO sessions (id, workspace_key, workspace, title, status,
+        created_at, updated_at, state_json, role)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+     ON CONFLICT(id) DO UPDATE SET
+        workspace = excluded.workspace,
+        title = excluded.title,
+        status = excluded.status,
+        updated_at = excluded.updated_at,
+        state_json = excluded.state_json",
+        params![
+            id,
+            workspace_key,
+            workspace,
+            title,
+            status,
+            created_at,
+            now,
+            scalar_json,
+            if crate::lead::is_session_id(id) {
+                "lead"
+            } else {
+                "standard"
+            }
+        ],
+    )?;
+    Ok(())
+}
+
+fn append_session_transitions(
+    tx: &rusqlite::Connection,
+    id: &str,
+    changes: &[crate::harness::StatusChange],
+) -> rusqlite::Result<()> {
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO session_transitions (session_id, from_status, to_status, why_json, at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+        )?;
+        for change in changes {
+            let why = change
+                .why
+                .as_ref()
+                .and_then(|w| serde_json::to_string(w).ok());
+            insert.execute(params![
+                id,
+                crate::session::status_str(change.from),
+                crate::session::status_str(change.to),
+                why,
+                change.at
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_conversation_events(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    events: &[HarnessEvent],
+    now: &str,
+) -> rusqlite::Result<()> {
+    // Unchanged rows keep their original time, so a rewind or a title edit
+    // does not restamp the whole history with "now".
+    let prior: std::collections::HashMap<i64, (String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT ordinal, payload_json, created_at FROM session_events
+             WHERE session_id = ?1",
+        )?;
+        stmt.query_map(params![session_id], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    tx.execute(
+        "DELETE FROM session_events WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    for (ordinal, event) in events.iter().enumerate() {
+        let ordinal = ordinal as i64;
+        let stamp = match prior.get(&ordinal) {
+            Some((payload, at))
+                if serde_json::to_string(event).ok().as_deref() == Some(payload) =>
+            {
+                at.as_str()
+            }
+            _ => now,
+        };
+        insert_event(tx, session_id, ordinal, event, stamp)?;
+    }
+    Ok(())
+}
+
+fn append_conversation_events(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    events: &[HarnessEvent],
+    now: &str,
+) -> rusqlite::Result<()> {
+    let mut next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM session_events WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    for event in events {
+        insert_event(tx, session_id, next, event, now)?;
+        next += 1;
+    }
+    Ok(())
+}
+
+fn append_conversation_messages(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    messages: &[HarnessMessage],
+    now: &str,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM session_messages WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    let mut written = Vec::with_capacity(messages.len());
+    for message in messages {
+        insert_message(tx, session_id, next, message, now)?;
+        written.push(next);
+        next += 1;
+    }
+    tx.execute(
+        "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+        params![session_id, now],
+    )?;
+    Ok(written)
+}
+
+fn replace_conversation_messages(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    messages: &[HarnessMessage],
+    now: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM session_messages WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    for (ordinal, message) in messages.iter().enumerate() {
+        insert_message(tx, session_id, ordinal as i64, message, now)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// A receipt is final exactly when the session and both logs become durable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_harness_snapshot(
+        &self,
+        id: &str,
+        key: &str,
+        workspace: &str,
+        status: &str,
+        scalar: &str,
+        state: &crate::harness::HarnessState,
+        messages_from: Option<usize>,
+        events_from: Option<usize>,
+        receipts: &[crate::admission::Receipt],
+    ) -> Result<(), StoreError> {
+        let _signal = SessionChangeSignal;
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let now = &state.updated_at;
+            save_session_scalar(
+                &tx,
+                id,
+                key,
+                workspace,
+                state.title.as_deref(),
+                status,
+                scalar,
+                &state.created_at,
+                now,
+            )?;
+            if !state.transitions.is_empty() {
+                append_session_transitions(&tx, id, &state.transitions)?;
+            }
+            match messages_from {
+                None => replace_conversation_messages(&tx, id, &state.messages, now)?,
+                Some(n) if n < state.messages.len() => {
+                    append_conversation_messages(&tx, id, &state.messages[n..], now)?;
+                }
+                _ => {}
+            }
+            match events_from {
+                None => replace_conversation_events(&tx, id, &state.events, now)?,
+                Some(n) if n < state.events.len() => {
+                    append_conversation_events(&tx, id, &state.events[n..], now)?
+                }
+                _ => {}
+            }
+            crate::coordination::lead_digest::receipt_shown(&tx, id, &state.unsaved_updates, now)?;
+            for receipt in receipts {
+                crate::admission::settle(&tx, receipt)?;
+            }
+            tx.commit()
+        })
+    }
 }
 
 fn insert_event(
@@ -2044,13 +2152,19 @@ mod tests {
     #[test]
     fn request_nonces_are_idempotent_and_bounded() {
         let db = db();
-        assert!(db.claim_request_nonce("s1", "first", 1, None).unwrap());
-        assert!(!db.claim_request_nonce("s1", "first", 2, None).unwrap());
+        let claim = |nonce: &str, at| {
+            let request = crate::admission::Request {
+                session: "s1",
+                nonce: Some(nonce),
+                fingerprint: None,
+                owner: &uuid::Uuid::new_v4().to_string(),
+            };
+            db.admit_request(&request, false, None, at).unwrap() == crate::admission::Admission::New
+        };
+        assert!(claim("first", 1));
+        assert!(!claim("first", 2));
         for i in 0..513 {
-            assert!(
-                db.claim_request_nonce("s1", &format!("nonce-{i}"), i + 3, None)
-                    .unwrap()
-            );
+            assert!(claim(&format!("nonce-{i}"), i + 3));
         }
         let count: i64 = db
             .with_connection(|connection| {
@@ -2062,7 +2176,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 512);
-        assert!(db.claim_request_nonce("s1", "first", 600, None).unwrap());
+        assert!(claim("first", 600));
     }
 
     #[test]
