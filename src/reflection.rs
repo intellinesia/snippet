@@ -673,7 +673,13 @@ fn digest_line_limit(score: i64) -> usize {
 }
 
 fn job_text(line: &BoardLine) -> String {
-    let summary = flat(&line.summary, MAX_SIGNAL_CHARS);
+    let mut summary = flat(&line.summary, MAX_SIGNAL_CHARS);
+    // Reports name their task last, where the clip can cut it.
+    if let Some(task) = line.correlation_id.as_deref()
+        && !summary.contains(task)
+    {
+        summary.push_str(&format!(" (task {task})"));
+    }
     match line.session_id.as_deref().filter(|id| !id.is_empty()) {
         Some(session) => format!("[{}](session:{session}) #{}: {summary}", line.kind, line.id),
         None => format!("{} #{}: {summary}", line.kind, line.id),
@@ -893,6 +899,15 @@ mod tests {
         let later = next_review_mark(&old, &[], 100 + DAILY_SECS);
         assert_eq!(later.reviews_today, 1);
         assert_eq!(later.last_board_id, old.last_board_id);
+    }
+
+    #[test]
+    fn a_clipped_report_still_names_its_task() {
+        let mut report = line(7, "reported", &format!("finished: Done: {}\nTask: t-9", "x".repeat(400)));
+        report.correlation_id = Some("t-9".into());
+        assert!(job_text(&report).ends_with(" (task t-9)"));
+        report.summary = "finished: Done: ok\nTask: t-9".into();
+        assert_eq!(job_text(&report).matches("t-9").count(), 1);
     }
 
     #[test]

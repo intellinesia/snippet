@@ -1155,8 +1155,8 @@ mod tests {
         assert!(!state.review_started_at.is_empty());
         assert_eq!(
             state.pending_report.unwrap().summary,
-            "Scope: fix a
-Done: all of it
+            "Done: all of it
+Scope: fix a
 How: re-ran everything"
         );
         let events = store.events_for_thread(&task.thread_id, 0, 100).unwrap();

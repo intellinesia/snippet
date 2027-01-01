@@ -5660,7 +5660,7 @@ pub(crate) fn announce_report(
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{} - {verb}: {summary_for_board}", task.id),
+                summary: &format!("{verb}: {summary_for_board}\nTask: {}", task.id),
                 correlation_id: Some(&task.id),
                 created_at: &now,
             },
@@ -5737,16 +5737,11 @@ struct ReportArgs {
     artifacts: Vec<String>,
 }
 
-/// A done report is its three short parts; blocked and failed reports, and
-/// Lead's own, may be a plain summary.
-fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<String, ToolError> {
-    let parts = [
-        ("Scope", args.scope.trim()),
-        ("Done", args.done.trim()),
-        ("How", args.how.trim()),
-    ];
+/// The outcome leads because desk rows and previews clip the end.
+fn report_text(args: &ReportArgs) -> Result<String, ToolError> {
     let summary = args.summary.trim();
-    if parts.iter().all(|(_, text)| text.is_empty()) {
+    let (scope, done, how) = (args.scope.trim(), args.done.trim(), args.how.trim());
+    if [scope, done, how].iter().all(|text| text.is_empty()) {
         if summary.is_empty() {
             return Err(ToolError::msg(
                 "say what happened: include `summary` (or `scope`, `done`, `how`)",
@@ -5754,20 +5749,9 @@ fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<St
         }
         return Ok(summary.to_string());
     }
-    let _ = is_mc;
-    let non_empty: Vec<String> = parts
+    Ok([("Done", done), ("Summary", summary), ("Scope", scope), ("How", how)]
         .iter()
         .filter(|(_, text)| !text.is_empty())
-        .map(|(label, text)| format!("{label}: {text}"))
-        .collect();
-    if !summary.is_empty() && non_empty.len() < 3 {
-        return Ok(format!("{}\nSummary: {summary}", non_empty.join("\n")));
-    }
-    if non_empty.len() < 3 && *status == TaskStatus::Done {
-        return Ok(non_empty.join("\n"));
-    }
-    Ok(parts
-        .iter()
         .map(|(label, text)| format!("{label}: {text}"))
         .collect::<Vec<_>>()
         .join("\n"))
@@ -5830,7 +5814,7 @@ impl Tool for ReportMissionTask {
             }
         }
         let now = now_rfc3339();
-        let summary = report_text(&args, &status, is_mc)?;
+        let summary = report_text(&args)?;
         guard_task_change(ctx, &store, &args.task_id, "report", args.takeover_reason.as_deref())?;
         if status == TaskStatus::Done {
             let current = store
@@ -6592,8 +6576,22 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "exactly one entry on the worker's board");
         assert_eq!(rows[0].kind, "reported");
-        assert!(rows[0].summary.contains("all green"));
+        assert_eq!(
+            rows[0].summary,
+            "finished: Done: all\nScope: s\nHow: all green\nTask: t1"
+        );
         assert_eq!(rows[0].correlation_id.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn a_report_leads_with_its_outcome_and_skips_empty_parts() {
+        let text = |args: Value| report_text(&serde_json::from_value(args).unwrap()).unwrap();
+        let blocked = json!({"task_id":"t1","status":"blocked","scope":"s","summary":"no key"});
+        assert_eq!(text(blocked), "Summary: no key\nScope: s");
+        let all = json!({"task_id":"t1","status":"done","scope":"s","done":"d","how":"h","summary":"x"});
+        assert_eq!(text(all), "Done: d\nSummary: x\nScope: s\nHow: h");
+        let plain = json!({"task_id":"t1","status":"failed","summary":"gave up"});
+        assert_eq!(text(plain), "gave up");
     }
 
     /// A task is created against the agent the target session is bound to, so
