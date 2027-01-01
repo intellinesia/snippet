@@ -2,8 +2,8 @@
 //! per version so the app can show what a page looks like without opening it.
 //!
 //! ```text
-//! ~/.snippet/artifacts/<session dir>/<id>/stills/v<N>.jpg     the picture
-//! ~/.snippet/artifacts/<session dir>/<id>/stills/v<N>.failed  render failed
+//! ~/.snippet/artifacts/<session dir>/<id>/stills/v<N>.jpg       the picture
+//! ~/.snippet/artifacts/<session dir>/<id>/stills/v<N>.failed-2  render failed
 //! ```
 //!
 //! Stills sit beside the version folders, never inside them, so a version's
@@ -15,10 +15,12 @@
 //! one-off server on 127.0.0.1 that answers only GET for those files and sends
 //! a Content-Security-Policy that allows nothing but that server and inline
 //! code: no fetch, no other origin, no frames, no forms, no `file:` reads. The
-//! browser is also pointed at a proxy that doesn't exist and told that every
-//! host name fails to resolve, so nothing leaves the machine even if the
-//! policy were bypassed. When no browser is found, or the render fails or runs
-//! past its time, there is no still and the app keeps the page's icon and name.
+//! browser is also pointed at a proxy that doesn't exist, told that every
+//! address but that one server's fails to resolve, and kept from sending
+//! WebRTC traffic around the proxy, so nothing leaves the machine, or reaches
+//! anything else on it, even if the policy were bypassed or the page sends
+//! itself elsewhere. When no browser is found, or the render fails or runs past
+//! its time, there is no still and the app keeps the page's icon and name.
 
 use std::collections::HashSet;
 use std::fs;
@@ -39,6 +41,45 @@ const STILL_WIDTH: u32 = 960;
 const SCRIPT_BUDGET_MS: u32 = 3000;
 /// The longest a render may take before the browser is stopped.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(20);
+/// How much of the end of the browser's error output is kept while it runs.
+const STDERR_KEPT: usize = 8 * 1024;
+/// What a render's error may quote from it. The page can write there too and
+/// fake any log line, so only these exact words are ever passed on.
+const BROWSER_FAULTS: &[&str] = &[
+    "error while loading shared libraries",
+    "No usable sandbox",
+    "Running as root without --no-sandbox is not supported",
+    "Missing X server or $DISPLAY",
+    "No space left on device",
+];
+const NET_ERRORS: &[&str] = &[
+    "net::ERR_ABORTED",
+    "net::ERR_ACCESS_DENIED",
+    "net::ERR_ADDRESS_UNREACHABLE",
+    "net::ERR_BLOCKED_BY_ADMINISTRATOR",
+    "net::ERR_BLOCKED_BY_CLIENT",
+    "net::ERR_BLOCKED_BY_RESPONSE",
+    "net::ERR_CONNECTION_ABORTED",
+    "net::ERR_CONNECTION_CLOSED",
+    "net::ERR_CONNECTION_FAILED",
+    "net::ERR_CONNECTION_REFUSED",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_CONNECTION_TIMED_OUT",
+    "net::ERR_EMPTY_RESPONSE",
+    "net::ERR_FAILED",
+    "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+    "net::ERR_INSUFFICIENT_RESOURCES",
+    "net::ERR_INTERNET_DISCONNECTED",
+    "net::ERR_INVALID_URL",
+    "net::ERR_NAME_NOT_RESOLVED",
+    "net::ERR_NETWORK_ACCESS_DENIED",
+    "net::ERR_NETWORK_CHANGED",
+    "net::ERR_OUT_OF_MEMORY",
+    "net::ERR_PROXY_CONNECTION_FAILED",
+    "net::ERR_TIMED_OUT",
+    "net::ERR_TUNNEL_CONNECTION_FAILED",
+    "net::ERR_UNSAFE_PORT",
+];
 
 /// What a page may load: only the one-off server's own files and inline code.
 pub const STILL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
@@ -56,8 +97,14 @@ pub fn still_path(artifact_dir: &Path, n: u32) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// Plain `.failed` markers date from when the browser couldn't reach the page
+/// server, so they don't count and those pages get one more try.
 fn failed_marker(artifact_dir: &Path, n: u32) -> PathBuf {
-    stills_dir(artifact_dir).join(format!("v{n}.failed"))
+    stills_dir(artifact_dir).join(format!("v{n}.failed-2"))
+}
+
+fn settled(artifact_dir: &Path, n: u32) -> bool {
+    still_path(artifact_dir, n).is_some() || failed_marker(artifact_dir, n).exists()
 }
 
 /// Drop the stills of versions that no longer exist.
@@ -85,7 +132,7 @@ fn in_flight() -> &'static Mutex<HashSet<PathBuf>> {
 /// Start taking the still of a version in the background when there is
 /// none yet, it hasn't failed before and no render of it is running.
 pub fn ensure(artifact_dir: &Path, version_dir: &Path, entry: &str, n: u32) {
-    if still_path(artifact_dir, n).is_some() || failed_marker(artifact_dir, n).exists() {
+    if settled(artifact_dir, n) {
         return;
     }
     let Some(browser) = browser() else {
@@ -176,8 +223,8 @@ fn find_browser() -> Option<PathBuf> {
 }
 
 /// The browser's flags: headless, a throwaway profile, nothing reachable but
-/// the one-off server.
-pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
+/// the one-off server on `port`.
+pub fn browser_args(profile: &Path, shot: &Path, port: u16, url: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "--headless=new",
         "--disable-gpu",
@@ -197,14 +244,24 @@ pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
         "--metrics-recording-only",
         "--deny-permission-prompts",
         "--block-new-web-contents",
+        // Otherwise Chrome can wait for the desktop keyring to be unlocked.
+        "--password-store=basic",
         // Anything that isn't the one-off server goes to a proxy that isn't
-        // there, and no host name resolves.
+        // there.
         "--proxy-server=http://127.0.0.1:9",
-        "--host-resolver-rules=MAP * ~NOTFOUND",
+        // WebRTC ignores that proxy. Chrome obeys only the first of these and
+        // headless shells only the second.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    // The first matching rule wins. EXCLUDE can't name a port, so it would let
+    // a page reach every other server on this machine.
+    args.push(format!(
+        "--host-resolver-rules=MAP 127.0.0.1:{port} 127.0.0.1:{port} , MAP * ^NOTFOUND"
+    ));
     args.push(format!("--user-data-dir={}", profile.display()));
     args.push(format!("--window-size={VIEW_WIDTH},{VIEW_HEIGHT}"));
     args.push(format!("--virtual-time-budget={SCRIPT_BUDGET_MS}"));
@@ -213,9 +270,89 @@ pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
     args
 }
 
+/// The end of a browser's error output, read as it runs so it never blocks.
+struct StderrTail {
+    kept: Arc<Mutex<Vec<u8>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl StderrTail {
+    fn read(mut from: impl Read + Send + 'static) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let sink = kept.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = sink.lock().unwrap();
+                kept.extend_from_slice(&buf[..n]);
+                let over = kept.len().saturating_sub(STDERR_KEPT);
+                kept.drain(..over);
+            }
+        });
+        Self { kept, thread }
+    }
+
+    /// `what`, followed by the known faults the browser last named, if any.
+    fn explain(self, what: String) -> String {
+        // A helper process can outlive the browser and hold the pipe open, so
+        // the wait for its end is short.
+        let started = Instant::now();
+        while !self.thread.is_finished() && started.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let faults = known_faults(&self.kept.lock().unwrap());
+        if faults.is_empty() {
+            what
+        } else {
+            format!("{what}: {}", faults.join(", "))
+        }
+    }
+}
+
+/// The last three different known faults in a browser's error output, in order.
+fn known_faults(raw: &[u8]) -> Vec<&'static str> {
+    let text = String::from_utf8_lossy(raw);
+    let mut found: Vec<(usize, &'static str)> = BROWSER_FAULTS
+        .iter()
+        .filter_map(|f| Some((text.rfind(f)?, *f)))
+        .collect();
+    for (at, _) in text.match_indices("net::ERR_") {
+        let code = &text[at + "net::".len()..];
+        let end = code
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(code.len());
+        let known = NET_ERRORS
+            .iter()
+            .find(|e| e.strip_prefix("net::") == Some(&code[..end]));
+        found.push((at, known.copied().unwrap_or("another net error")));
+    }
+    found.sort_unstable();
+    let mut last = Vec::new();
+    for (_, fault) in found.into_iter().rev() {
+        if last.len() < 3 && !last.contains(&fault) {
+            last.push(fault);
+        }
+    }
+    last.reverse();
+    last
+}
+
 /// Take the still: copy the version, serve the copy, run the browser, scale
 /// the picture and store it at `out` as JPEG.
 pub fn render(browser: &Path, version_dir: &Path, entry: &str, out: &Path) -> Result<(), String> {
+    render_within(browser, version_dir, entry, out, RENDER_TIMEOUT)
+}
+
+fn render_within(
+    browser: &Path,
+    version_dir: &Path,
+    entry: &str,
+    out: &Path,
+    limit: Duration,
+) -> Result<(), String> {
     let work = tempfile::tempdir().map_err(|e| format!("work folder: {e}"))?;
     let site = work.path().join("site");
     copy_tree(version_dir, &site).map_err(|e| format!("copy page: {e}"))?;
@@ -237,30 +374,31 @@ pub fn render(browser: &Path, version_dir: &Path, entry: &str, out: &Path) -> Re
     let url = format!("http://127.0.0.1:{}/{entry_url}", server.port);
 
     let mut child = Command::new(browser)
-        .args(browser_args(&profile, &shot, &url))
+        .args(browser_args(&profile, &shot, server.port, &url))
         .current_dir(work.path())
         .env("HOME", work.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start browser: {e}"))?;
+    let stderr = StderrTail::read(child.stderr.take().ok_or("browser output: no pipe")?);
     let started = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if started.elapsed() > RENDER_TIMEOUT {
+        if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
             server.stop();
-            return Err("the browser took too long".into());
+            return Err(stderr.explain("the browser took too long".into()));
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     server.stop();
     if !shot.is_file() {
-        return Err(format!("the browser made no picture ({status})"));
+        return Err(stderr.explain(format!("the browser made no picture ({status})")));
     }
     let img = image::open(&shot).map_err(|e| format!("read picture: {e}"))?;
     let h = STILL_WIDTH * img.height() / img.width().max(1);
@@ -481,20 +619,28 @@ mod tests {
 
     #[test]
     fn the_browser_gets_a_dead_proxy_no_name_lookups_and_a_throwaway_profile() {
-        let args = browser_args(Path::new("/p"), Path::new("/s.png"), "http://127.0.0.1:1/");
+        let args = browser_args(
+            Path::new("/p"),
+            Path::new("/s.png"),
+            4321,
+            "http://127.0.0.1:4321/",
+        );
         for a in [
             "--headless=new",
             "--proxy-server=http://127.0.0.1:9",
-            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--host-resolver-rules=MAP 127.0.0.1:4321 127.0.0.1:4321 , MAP * ^NOTFOUND",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--user-data-dir=/p",
             "--block-new-web-contents",
+            "--password-store=basic",
             "--disable-extensions",
         ] {
             assert!(args.iter().any(|x| x == a), "{a}");
         }
         assert!(!args.iter().any(|x| x.contains("no-sandbox")));
         assert!(!args.iter().any(|x| x.contains("file-access")));
-        assert_eq!(args.last().unwrap(), "http://127.0.0.1:1/");
+        assert_eq!(args.last().unwrap(), "http://127.0.0.1:4321/");
     }
 
     #[test]
@@ -539,6 +685,83 @@ mod tests {
         assert!(!out2.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_render_says_what_the_browser_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("v1");
+        fs::create_dir_all(&version).unwrap();
+        fs::write(version.join("index.html"), "<p>x</p>").unwrap();
+        let out = dir.path().join("v1.jpg");
+        let run = |script: &str| {
+            let fake = dir.path().join("browser.sh");
+            fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            render_within(&fake, &version, "index.html", &out, Duration::from_secs(1)).unwrap_err()
+        };
+        let e = run("echo 'Page load failed: net::ERR_FAILED' >&2");
+        assert!(e.starts_with("the browser made no picture"), "{e}");
+        assert!(e.ends_with("): net::ERR_FAILED"), "{e}");
+        // The sleep keeps the pipe open after the shell is stopped.
+        let started = Instant::now();
+        let e = run("echo 'FATAL: No usable sandbox! page words' >&2; sleep 6; :");
+        assert_eq!(e, "the browser took too long: No usable sandbox");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_render_error_names_known_faults_and_never_the_pages_words() {
+        let explain = |log: String| {
+            let tail = StderrTail::read(std::io::Cursor::new(log.into_bytes()));
+            let kept = tail.kept.clone();
+            let e = tail.explain("failed".into());
+            assert!(kept.lock().unwrap().len() <= STDERR_KEPT);
+            e
+        };
+        let noise = "é dbus noise\n".repeat(STDERR_KEPT);
+        let fault = "Page load failed: net::ERR_FAILED\n";
+        // A page's message can fake a log header on its next line.
+        let faked = "[1:1:INFO:CONSOLE:3] \"a\n[1:1:ERROR:a.cc:1] private page text\", source: x\n";
+        let long = format!(
+            "[1:1:INFO:CONSOLE:3] \"{}\n[1:1:ERROR:a.cc:1] private page text\"\n",
+            "private ".repeat(STDERR_KEPT)
+        );
+        assert_eq!(explain(faked.into()), "failed");
+        assert_eq!(explain(long.clone()), "failed");
+        assert_eq!(explain(noise.clone()), "failed");
+        for before in [faked, &long, &noise] {
+            assert_eq!(
+                explain(format!("{before}{fault}")),
+                "failed: net::ERR_FAILED"
+            );
+        }
+        assert_eq!(
+            explain("net::ERR_PRIVATE_WORDS net::ERR_FAILED_PRIVATELY".into()),
+            "failed: another net error"
+        );
+        assert_eq!(
+            explain(
+                "net::ERR_ABORTED net::ERR_FAILED net::ERR_TIMED_OUT net::ERR_FAILED net::ERR_INVALID_URL"
+                    .into()
+            ),
+            "failed: net::ERR_TIMED_OUT, net::ERR_FAILED, net::ERR_INVALID_URL"
+        );
+    }
+
+    #[test]
+    fn a_failure_from_before_the_page_server_was_reachable_is_tried_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stills_dir(dir.path());
+        fs::create_dir_all(&s).unwrap();
+        fs::write(s.join("v1.failed"), "x").unwrap();
+        assert!(!settled(dir.path(), 1));
+        fs::write(failed_marker(dir.path(), 1), "x").unwrap();
+        assert!(settled(dir.path(), 1));
+        prune(dir.path(), &[2]);
+        assert_eq!(fs::read_dir(&s).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_real_browser_draws_the_page_when_one_is_installed() {
         let Some(browser) = find_browser() else {
@@ -566,7 +789,69 @@ mod tests {
         render(&browser, &version, "index.html", &out).unwrap();
         let still = image::open(&out).unwrap().to_rgb8();
         let p = still.get_pixel(480, 300);
-        assert!(p[0] > 150 && p[1] < 90 && p[2] < 90, "{p:?}");
+        assert!(is_red(p.0), "{p:?}");
+    }
+
+    /// The colour at the middle of the still of a red page with `html` in it.
+    fn middle_of_still(browser: &Path, html: &str) -> Result<[u8; 3], String> {
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("v1");
+        fs::create_dir_all(&version).unwrap();
+        let page = format!("<!doctype html><body style='margin:0;background:#d02020'>{html}");
+        fs::write(version.join("index.html"), page).unwrap();
+        let out = dir.path().join("v1.jpg");
+        render(browser, &version, "index.html", &out)?;
+        Ok(image::open(&out).unwrap().to_rgb8().get_pixel(480, 300).0)
+    }
+
+    fn is_red(p: [u8; 3]) -> bool {
+        p[0] > 150 && p[1] < 90 && p[2] < 90
+    }
+
+    #[test]
+    fn a_page_cannot_send_a_real_browser_to_another_local_server() {
+        let Some(browser) = find_browser() else {
+            eprintln!("no Chromium-family browser here; skipped");
+            return;
+        };
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/x?q=secret", other.local_addr().unwrap());
+        for html in [
+            format!("<script>location='{url}'</script>"),
+            format!("<meta http-equiv=refresh content='0;url={url}'>"),
+        ] {
+            let middle = middle_of_still(&browser, &html);
+            assert!(other.accept().is_err(), "reached by {html}");
+            // Still red, or a browser that broke, would prove nothing.
+            match middle {
+                Ok(p) => assert!(!is_red(p), "never left: {html}"),
+                Err(e) => assert!(e.contains("net::ERR_"), "{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_send_webrtc_packets_from_a_real_browser() {
+        let Some(browser) = find_browser() else {
+            eprintln!("no Chromium-family browser here; skipped");
+            return;
+        };
+        let stun = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        stun.set_nonblocking(true).unwrap();
+        // The timers keep the page open long enough for packets to be sent.
+        let html = format!(
+            "<script>const p=new RTCPeerConnection({{iceServers:[{{urls:'stun:{}'}}]}});\
+             p.createDataChannel('x');\
+             p.createOffer().then(o=>p.setLocalDescription(o)).then(()=>{{\
+             document.body.style.background='#2020d0'}});\
+             let n=0;(function hold(){{let x=0;for(let i=0;i<3e7;i++)x+=i;\
+             if(n++<25)setTimeout(hold,100)}})();</script>",
+            stun.local_addr().unwrap()
+        );
+        let middle = middle_of_still(&browser, &html).unwrap();
+        assert!(middle[2] > 150 && middle[0] < 90, "never ran: {middle:?}");
+        assert!(stun.recv_from(&mut [0; 64]).is_err(), "a packet got out");
     }
 
     #[test]
