@@ -2255,20 +2255,32 @@ impl Tool for ViewTaskBoard {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "view_task_board".into(),
-            description: "Who is doing what: every open task and those finished in the last day, with status, the session doing it and the agents on it. Use it to check whether someone is already on something, or to find the task to message (send_agent_message to task:<id>). inspect_task gives one task's detail.".into(),
-            input_schema: schema(json!({}), &[]),
+            description: "Who is doing what: every open task and those finished in the last day, with status, the session doing it and the agents on it. `contains` searches every task, however old, by title, brief or result: use it before starting work and to recall how something went. inspect_task gives one task with its updates.".into(),
+            input_schema: schema(json!({"contains": {"type": "string", "description": "words to find, e.g. a pull request number or a feature"}}), &[]),
         }
     }
-    async fn execute(&self, ctx: &ToolContext, _arguments: Value) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let db = db(ctx)?;
-        let tasks = db
+        let mut tasks = db
             .list_tasks(None, None)
             .map_err(|e| ToolError::msg(format!("list tasks: {e}")))?;
+        let wanted = arguments["contains"].as_str().unwrap_or("").trim().to_lowercase();
+        let searching = !wanted.is_empty();
+        if searching {
+            tasks.retain(|t| {
+                let result = t.result.as_ref().map_or("", |r| r.summary.as_str());
+                [t.title.as_str(), t.description.as_str(), result]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&wanted))
+            });
+            tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            tasks.truncate(20);
+        }
         let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
         let shown: Vec<Value> = tasks
             .iter()
             .filter(|task| {
-                !task.status.is_terminal() || {
+                searching || !task.status.is_terminal() || {
                     let finished = task.completed_at.as_deref().unwrap_or(&task.updated_at);
                     chrono::DateTime::parse_from_rfc3339(finished).map_or(true, |at| at >= cutoff)
                 }
@@ -2287,6 +2299,7 @@ impl Tool for ViewTaskBoard {
                     "status": task.status,
                     "session_id": task.session_id,
                     "team": team,
+                    "result": task.result.as_ref().map(|r| clip(&r.summary, 160)),
                     "requested_by": task.created_by_id,
                     "updated_at": task.updated_at,
                 })
@@ -2523,8 +2536,15 @@ impl Tool for CreateMissionTask {
 
 #[derive(Deserialize)]
 struct StartTaskArgs {
+    /// The task this carries on with, instead of making a new one.
+    #[serde(default)]
+    task_id: Option<String>,
+    /// Skip showing related tasks. Not advertised: an agent repeats its call.
+    #[serde(default)]
+    new: bool,
     #[serde(default)]
     checklist: Vec<String>,
+    #[serde(default)]
     title: String,
     /// The worker's full brief: what, where, why, done criteria, what is ruled out.
     description: String,
@@ -2916,9 +2936,10 @@ impl Tool for StartTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "start_task".into(),
-            description: "Start your own task in one call: continue a warm `session` that already holds the context, or open a fresh one in `folder` (`workspace`: worktree|folder). Big or multi-step work always goes to a session. `blocked_by` queues it behind other tasks; it starts by itself when they finish.".into(),
+            description: "Carry on with a task, or start one. `task_id` carries on: fixes, another review, the merge and release checks belong to the task that began the work, and a finished one reopens in its session. Without it, a new task starts in a warm `session`, or a fresh one in `folder` (`workspace`: worktree|folder). `blocked_by` queues it behind other tasks.".into(),
             input_schema: schema(
                 json!({
+                    "task_id": {"type": "string", "description": "your task to carry on with; `description` says what is next"},
                     "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
                     "description": {"type": "string", "description": crate::prompts::TICKET_TEXT},
                     "checklist": {"type":"array","items":{"type":"string"},"description":"Requested outcomes the assigned session must complete."},
@@ -2934,7 +2955,7 @@ impl Tool for StartTask {
                     "tool_mode": {"type": "string", "enum": ["code", "direct", "inherit"], "description": "the work session's tool mode: code for multi-step or batch work, direct for quick single steps"},
                     "message_id": {"type": "string", "description": "the user message this work serves; omit when the wake holds just that one"},
                 }),
-                &["title", "description"],
+                &["description"],
             ),
         }
     }
@@ -2967,6 +2988,16 @@ impl Tool for StartTask {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(id) = args.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let id = id.trim_start_matches("task:");
+            return continue_task(ctx, &args, id, &agent_id, session_query, tool_mode).await;
+        }
+        if args.title.trim().is_empty() {
+            return Err(ToolError::msg("a new task needs a `title`"));
+        }
+        if !args.new {
+            offer_related_tasks(ctx, &args, &agent_id, session_query)?;
+        }
         if args.blocked_by.is_empty() {
             check_slot_cap(ctx, &agent_id, session_query)?;
         }
@@ -3059,27 +3090,7 @@ impl Tool for StartTask {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let mut unlinked = None;
-        if let Ok(store) = db(ctx) {
-            let named = args
-                .message_id
-                .as_deref()
-                .map(|id| id.trim().trim_start_matches("msg:").to_string())
-                .filter(|id| !id.is_empty());
-            let origin = named
-                .clone()
-                .or_else(|| store.wake_origin(&agent_id).ok().flatten());
-            let linked = origin.is_some_and(|id| {
-                store
-                    .set_task_origin(&task_id, &agent_id, &id)
-                    .unwrap_or(false)
-            });
-            if !linked && let Some(id) = named {
-                unlinked = Some(format!(
-                    "`{id}` is not a user message in one of your chats, so the task was started without it."
-                ));
-            }
-        }
+        let unlinked = link_origin(ctx, &task_id, &agent_id, args.message_id.as_deref());
         let session_id = data["task"]["session_id"]
             .as_str()
             .unwrap_or_default()
@@ -3142,6 +3153,214 @@ impl Tool for StartTask {
             "next": next,
         })))
     }
+}
+
+/// Record the user message a task serves: the one named, else the single one
+/// behind this wake. Returns a warning when the named message can't be used.
+fn link_origin(
+    ctx: &ToolContext,
+    task_id: &str,
+    agent_id: &str,
+    message_id: Option<&str>,
+) -> Option<String> {
+    let store = db(ctx).ok()?;
+    let named = message_id
+        .map(|id| id.trim().trim_start_matches("msg:").to_string())
+        .filter(|id| !id.is_empty());
+    let origin = named
+        .clone()
+        .or_else(|| store.wake_origin(agent_id).ok().flatten());
+    let linked = origin.is_some_and(|id| {
+        store
+            .set_task_origin(task_id, agent_id, &id)
+            .unwrap_or(false)
+    });
+    named.filter(|_| !linked).map(|id| {
+        format!("`{id}` is not a user message in one of your chats, so the task runs without it.")
+    })
+}
+
+/// Show the desk, once, the tasks it already has that look like the same piece
+/// of work. The same call again starts the new task. An error, so the event
+/// behind the first call stays open.
+fn offer_related_tasks(
+    ctx: &ToolContext,
+    args: &StartTaskArgs,
+    agent_id: &str,
+    session_query: Option<&str>,
+) -> Result<(), ToolError> {
+    let session = session_query.and_then(|q| resolve_target_session(q).ok());
+    let now = chrono::Utc::now();
+    let related = db(ctx)?
+        .related_tasks(agent_id, &args.title, session.as_deref(), now)
+        .map_err(|e| ToolError::msg(format!("look up related tasks: {e}")))?;
+    // A retry of the same call is answered by the filing itself.
+    let retried = related.iter().any(|(t, _)| {
+        t.title.trim().eq_ignore_ascii_case(args.title.trim())
+            && t.description.trim() == args.description.trim()
+    });
+    let lines: Vec<String> = related
+        .iter()
+        .filter(|(t, _)| !args.blocked_by.iter().any(|b| b.trim() == t.id))
+        .take(3)
+        .map(|(t, why)| {
+            format!(
+                "- \"{}\" (task_id {}, {}, last touched {} ago): {why}",
+                clip(&t.title, 80),
+                t.id,
+                t.status,
+                compact_age(&t.updated_at, now),
+            )
+        })
+        .collect();
+    if retried || lines.is_empty() {
+        return Ok(());
+    }
+    static SHOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = format!("{agent_id}\n{}", args.title.trim().to_lowercase());
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if shown.remove(&key) {
+        return Ok(());
+    }
+    shown.insert(key);
+    Err(ToolError::msg(format!(
+        "Nothing started yet: you may already have a task for this.\n{}\nSame piece of work (fixes, another review, the merge, a release check, an answer to a follow-up)? Run task.start with that task_id and say in `description` what is next. A separate result? Run the same call again.",
+        lines.join("\n")
+    )))
+}
+
+/// Carry on with a task the desk already has. A finished one reopens in its
+/// session with its last result; an open one takes the addition on its
+/// checklist and its brief, so its session is told and nothing is dropped.
+async fn continue_task(
+    ctx: &ToolContext,
+    args: &StartTaskArgs,
+    id: &str,
+    agent_id: &str,
+    session_query: Option<&str>,
+    tool_mode: Option<String>,
+) -> Result<ToolResult, ToolError> {
+    let store = db(ctx)?;
+    let fail = |e: crate::store::StoreError| ToolError::msg(e.to_string());
+    let ask = args.description.trim();
+    if ask.is_empty() {
+        return Err(ToolError::msg("say in `description` what is next on this task"));
+    }
+    let mut task = store
+        .get_task(id)
+        .map_err(fail)?
+        .ok_or_else(|| ToolError::msg(format!("no task `{id}`; task.list finds yours")))?;
+    if store.task_desk(&task).map_err(fail)?.as_deref() != Some(agent_id) {
+        return Err(ToolError::msg(format!(
+            "task `{id}` belongs to another desk; message its owner instead"
+        )));
+    }
+    if task.status == TaskStatus::Cancelled {
+        return Err(ToolError::msg(format!(
+            "task `{id}` was cancelled. If the user asked for the work again, start a new one."
+        )));
+    }
+    let now = now_rfc3339();
+    let finished = task.status.is_terminal();
+    let mut items = args.checklist.clone();
+    if finished {
+        let session = continued_session(&store, args, &task, session_query).await?;
+        check_slot_cap(ctx, agent_id, Some(&session))?;
+        if session != task.session_id {
+            store.move_task_session(id, &session, &now).map_err(fail)?;
+        }
+        crate::session::wake_settled(&session);
+        if let Some(mode) = tool_mode.as_deref() {
+            set_work_session_tool_mode(&session, mode)?;
+        }
+        task = crate::review_tools::revise_task(&store, id, ask, agent_id, &now)?;
+        store.clear_task_origin(id).map_err(fail)?;
+        // The task page shows what reopened it.
+        store
+            .record_task_update(agent_id, &task.session_id, None, Some(id), ask, &now)
+            .map_err(fail)?;
+    } else if items.is_empty() {
+        let line = if args.title.trim().is_empty() { ask } else { args.title.trim() };
+        items.push(clip(&line.split_whitespace().collect::<Vec<_>>().join(" "), 390));
+    }
+    for item in items {
+        let revision = store.task_checklist(id).map_err(fail)?.revision;
+        let (_, event) = store
+            .checklist_call(
+                id,
+                crate::coordination::checklist::Actor::Desk(agent_id),
+                Some(revision),
+                Some(crate::coordination::checklist::Change::Add(item)),
+                &now,
+            )
+            .map_err(fail)?;
+        if let Some(event) = event {
+            crate::session::emit_device_event(json!({"kind": "coordination_event", "event": event}));
+        }
+    }
+    if !finished {
+        task = store
+            .update_task_in(id, &now, |t| {
+                t.description = format!("{}\n\nAdded later: {ask}", t.description.trim_end());
+            })
+            .map_err(fail)?;
+    }
+    let unlinked = link_origin(ctx, id, agent_id, args.message_id.as_deref());
+    let label = task.title.trim();
+    Ok(ToolResult::success(json!({
+        "warning": unlinked,
+        "task_id": id,
+        "session_id": task.session_id,
+        "status": task.status,
+        "continued": true,
+        "link": format!("[{label}](task:{id})"),
+        "session_link": format!("[{label}](session:{})", task.session_id),
+        "next": if finished {
+            "reopened; its session has what you asked and its last result. Its report arrives as an event."
+        } else {
+            "added to the open task; its session sees it on the checklist and in the brief."
+        },
+    })))
+}
+
+/// The session a finished task carries on in: the one named, else its own,
+/// else a new one in `folder` when its own was deleted.
+async fn continued_session(
+    store: &Store,
+    args: &StartTaskArgs,
+    task: &Task,
+    session_query: Option<&str>,
+) -> Result<String, ToolError> {
+    if let Some(query) = session_query {
+        let session = resolve_target_session(query)?;
+        if crate::session::is_inbox_session_id(&session) || session == crate::lead::SESSION_ID {
+            return Err(ToolError::msg("work runs in a work session, not in an inbox"));
+        }
+        return Ok(session);
+    }
+    if let Ok(session) = resolve_target_session(&task.session_id) {
+        return Ok(session);
+    }
+    let (Some(folder), Some(workspace)) = (
+        args.folder.as_deref().map(str::trim).filter(|f| !f.is_empty()),
+        args.workspace,
+    ) else {
+        return Err(ToolError::msg(
+            "this task's session was deleted; add `session`, or `folder` and `workspace` for a new one",
+        ));
+    };
+    let (session, _) =
+        open_folder_session(folder, &task.title, true, args.force_new, workspace, None).await?;
+    if let Some(sessions) = crate::session::store_for_sessions() {
+        let _ = sessions.set_session_role(
+            &session.id,
+            crate::session::role_str(crate::session::SessionRole::Standard),
+            Some(&task.created_by_id),
+        );
+        let _ = sessions.set_session_managed_by(&session.id, "agent");
+    }
+    Ok(session.id)
 }
 
 /// Refuse a start at the cap, unless the work joins a session already holding a
@@ -3605,17 +3824,6 @@ async fn create_task_inner(
                     "event": saved,
                 }));
             }
-            let _ = store.record_board_entry(
-                created_by.1,
-                crate::coordination::BoardEntryKind::Dispatched,
-                &crate::coordination::NewBoardEntry {
-                    session_id: Some(&task.session_id),
-                    workspace: None,
-                    summary: &format!("{} - claimed: {}", task.id, task.title),
-                    correlation_id: Some(task.id.as_str()),
-                    created_at: &event.created_at,
-                },
-            );
         }
         let note = if blockers.is_empty() {
             format!(
@@ -3974,7 +4182,7 @@ impl Tool for FileFollowUpTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "file_follow_up_task".into(),
-            description: "File a distinct follow-up to the task you hold. By default it waits until the current task finishes, with at most one deferred follow-up for the same session. With after_current=false, pick a different idle session. For the same outcome, ask its creating desk to extend the checklist. The description is the whole briefing.".into(),
+            description: "File a separate result that came out of the task you hold, never its own fixes, re-review or merge. By default it waits until the current task finishes, with at most one deferred follow-up for the same session. With after_current=false, pick a different idle session. For the same outcome, ask its creating desk to extend the checklist. The description is the whole briefing.".into(),
             input_schema: schema(
                 json!({
                     "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
@@ -5624,7 +5832,7 @@ impl Tool for RegisterAgent {
     }
 }
 
-/// Tell the board, the requester and the task room how a task ended.
+/// Tell the requester and the task's page how a task ended.
 pub(crate) fn announce_report(
     ctx: &ToolContext,
     store: &Store,
@@ -5648,25 +5856,6 @@ pub(crate) fn announce_report(
         .or_else(|| current.clone().next())
         .map(|member| member.agent_id.clone())
         .or_else(|| ctx.agent_id().map(str::to_string));
-    if let Some(agent_id) = reporter.as_deref() {
-        let verb = match status_for_board {
-            TaskStatus::Done => "finished",
-            TaskStatus::Blocked => "blocked",
-            _ => "failed",
-        };
-        let _ = store.record_board_entry(
-            agent_id,
-            crate::coordination::BoardEntryKind::Reported,
-            &crate::coordination::NewBoardEntry {
-                session_id: Some(&task.session_id),
-                workspace: None,
-                summary: &format!("{} - {verb}: {summary_for_board}", task.id),
-                correlation_id: Some(&task.id),
-                created_at: &now,
-            },
-        );
-    }
-
     if status_for_board.is_terminal()
         && let Ok(Some(reply_to)) = store.task_requester(&task.id)
         && let Some((kind, id)) = reply_to.split_once(':')
@@ -5681,7 +5870,7 @@ pub(crate) fn announce_report(
             ("agent", crate::lead::SESSION_ID),
             (kind, id),
             &body,
-            &format!("task-outcome:{}", task.id),
+            &format!("task-outcome:{}:{}", task.id, task.completed_at.as_deref().unwrap_or(&now)),
             &now,
         );
     }
@@ -5697,7 +5886,10 @@ pub(crate) fn announce_report(
         payload: crate::coordination_tools::stamp_origin(
             ctx,
             json!({
-                "body": format!("Task reported {status_for_board}: {summary_for_board}"),
+                "body": match status_for_board {
+                    TaskStatus::Done => summary_for_board.to_string(),
+                    _ => format!("{}: {summary_for_board}", if status_for_board == TaskStatus::Blocked { "Blocked" } else { "Failed" }),
+                },
                 "task_id": task.id,
                 "status": status_for_board.to_string(),
                 "summary": summary_for_board,
@@ -5737,40 +5929,28 @@ struct ReportArgs {
     artifacts: Vec<String>,
 }
 
-/// A done report is its three short parts; blocked and failed reports, and
-/// Lead's own, may be a plain summary.
-fn report_text(args: &ReportArgs, status: &TaskStatus, is_mc: bool) -> Result<String, ToolError> {
-    let parts = [
-        ("Scope", args.scope.trim()),
-        ("Done", args.done.trim()),
-        ("How", args.how.trim()),
-    ];
-    let summary = args.summary.trim();
-    if parts.iter().all(|(_, text)| text.is_empty()) {
-        if summary.is_empty() {
-            return Err(ToolError::msg(
-                "say what happened: include `summary` (or `scope`, `done`, `how`)",
-            ));
-        }
-        return Ok(summary.to_string());
+/// A report reads from its outcome down: what was done, what changed from the
+/// brief, how it was checked.
+fn report_text(args: &ReportArgs) -> Result<String, ToolError> {
+    let part = |label: &str, text: &str| match text.trim() {
+        "" => None,
+        text => Some(format!("{label}{text}")),
+    };
+    let parts: Vec<String> = [
+        part("", &args.done),
+        part("", &args.summary),
+        part("Scope: ", &args.scope),
+        part("Checked: ", &args.how),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        return Err(ToolError::msg(
+            "say what happened: include `summary` (or `done`, `scope`, `how`)",
+        ));
     }
-    let _ = is_mc;
-    let non_empty: Vec<String> = parts
-        .iter()
-        .filter(|(_, text)| !text.is_empty())
-        .map(|(label, text)| format!("{label}: {text}"))
-        .collect();
-    if !summary.is_empty() && non_empty.len() < 3 {
-        return Ok(format!("{}\nSummary: {summary}", non_empty.join("\n")));
-    }
-    if non_empty.len() < 3 && *status == TaskStatus::Done {
-        return Ok(non_empty.join("\n"));
-    }
-    Ok(parts
-        .iter()
-        .map(|(label, text)| format!("{label}: {text}"))
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(parts.join("\n\n"))
 }
 pub struct ReportMissionTask;
 
@@ -5830,7 +6010,7 @@ impl Tool for ReportMissionTask {
             }
         }
         let now = now_rfc3339();
-        let summary = report_text(&args, &status, is_mc)?;
+        let summary = report_text(&args)?;
         guard_task_change(ctx, &store, &args.task_id, "report", args.takeover_reason.as_deref())?;
         if status == TaskStatus::Done {
             let current = store
@@ -6167,6 +6347,80 @@ mod tests {
             let named = agents.iter().filter(|agent| agent.id.starts_with('a'));
             assert_eq!(named.count(), 16);
         }
+    }
+
+    /// One piece of work stays on one task: a second start is shown the first,
+    /// and carrying on reopens it with nothing of the new ask lost.
+    #[tokio::test]
+    async fn a_follow_up_carries_on_with_the_finished_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("snippet.db")).unwrap();
+        store.create_agent(&worker("scout")).unwrap();
+        let ctx = desk_ctx(dir.path(), "scout");
+        let session = crate::session::create_blank_session(
+            dir.path(),
+            "Warm",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        let first = StartTask
+            .execute(&ctx, json!({"title": "Review PR #315", "description": "Check it.", "session": session.id}))
+            .await
+            .unwrap();
+        let id = first.value["data"]["task_id"].as_str().unwrap().to_string();
+        // Open: the ask lands on the checklist and in the brief.
+        StartTask
+            .execute(
+                &ctx,
+                json!({"task_id": id, "description": "Also try it on a phone."}),
+            )
+            .await
+            .unwrap();
+        let open = store.get_task(&id).unwrap().unwrap();
+        assert!(
+            open.description.starts_with("Check it.")
+                && open.description.ends_with("Also try it on a phone.")
+        );
+        assert_eq!(
+            store.task_checklist(&id).unwrap().items[0].text,
+            "Also try it on a phone."
+        );
+
+        store
+            .with_connection(|c| {
+                c.execute("UPDATE tasks SET status='done', result_json='{\"summary\":\"Looks right\",\"artifacts\":[],\"authoritative\":true}' WHERE id=?1", [&id])
+            })
+            .unwrap();
+        let again = json!({"title": "Merge PR 315", "description": "Merge it.", "folder": dir.path(), "workspace": "folder", "force_new": true});
+        let shown = StartTask
+            .execute(&ctx, again.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            shown.contains(&id) && shown.contains("same pull request"),
+            "{shown}"
+        );
+        assert_eq!(store.list_tasks(None, None).unwrap().len(), 1);
+
+        let on = StartTask
+            .execute(&ctx, json!({"task_id": id, "description": "Merge it."}))
+            .await
+            .unwrap();
+        assert_eq!(
+            on.value["data"]["session_id"],
+            first.value["data"]["session_id"]
+        );
+        let back = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(back.status, TaskStatus::InProgress);
+        let state = store.task_state(&id).unwrap().unwrap();
+        assert_eq!(state.previous_result.unwrap().summary, "Looks right");
+        assert!(state.decisions.iter().any(|d| d.text.contains("Merge it.")));
+
+        // A hint, not a refusal: the same call again is a separate result.
+        StartTask.execute(&ctx, again.clone()).await.unwrap();
+        assert_eq!(store.list_tasks(None, None).unwrap().len(), 2);
     }
 
     /// `start_task` files AND claims in one call: the roster seat is `active`
@@ -6586,14 +6840,15 @@ mod tests {
         let stored = db.get_task("t1").unwrap().unwrap();
         assert_eq!(stored.status, TaskStatus::Done);
 
-        // AND the worker's own board carries the report.
-        let rows = db
-            .read_board("snippet", &crate::coordination::BoardQuery::default(), 10)
-            .unwrap();
-        assert_eq!(rows.len(), 1, "exactly one entry on the worker's board");
-        assert_eq!(rows[0].kind, "reported");
-        assert!(rows[0].summary.contains("all green"));
-        assert_eq!(rows[0].correlation_id.as_deref(), Some("t1"));
+        // And the report is on the task's own record, once.
+        let reports: Vec<_> = db
+            .events_for_thread(&stored.thread_id, 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "task.reported")
+            .collect();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].payload.to_string().contains("all green"));
     }
 
     /// A task is created against the agent the target session is bound to, so
@@ -6803,16 +7058,6 @@ mod tests {
         let s_row = db.get_session_row("s-mc").unwrap().unwrap();
         assert_eq!(s_row.role, "specialized");
         assert_eq!(s_row.agent_id.as_deref(), Some("reviewer"));
-
-        // Credited to the agent holding the lease, not the first one on the roster.
-        let reviewer_board = db
-            .read_board("reviewer", &crate::coordination::BoardQuery::default(), 10)
-            .unwrap();
-        assert!(
-            reviewer_board
-                .iter()
-                .any(|e| e.summary.contains("finished"))
-        );
 
         // Verify thread event was emitted
         let events = db.events_for_thread(&task.thread_id, 0, 10).unwrap();

@@ -803,7 +803,7 @@ fn progress_nudge(rounds: u64, since: u64) -> String {
         .child(
             "note",
             format!(
-                "{since} tool rounds since your last update to your desk. Send it a concise delta now (done, found, next, blockers; no recap): `snippet tool progress.report summary=\"...\"`. It lands on the desk's board without waking it; if the desk must act, message.send it a question or blocker. Then carry on."
+                "{since} tool rounds since your last update. If something changed that whoever follows this task would want to know, write it on the task in one or two plain sentences: `snippet tool progress.report summary=\"...\"`. It wakes nobody; if your desk must act, message.send it a question or blocker. Nothing new? Just carry on."
             ),
         )
         .render()
@@ -1221,7 +1221,6 @@ fn internal_effect_risk(name: &str, arguments: &Value) -> ToolEffectRisk {
         | "read_agent_thread"
         | "read_coordination_thread"
         | "read_agent_inbox"
-        | "read_coordination_board"
         | "inspect_session"
         | "list_sessions"
         | "inspect_task"
@@ -8358,7 +8357,7 @@ mod devinrel_tests {
             ("process", json!({"action": "watches"})),
             ("wake", json!({"action": "automation", "op": "show"})),
             ("wake", json!({"action": "every", "op": "show"})),
-            ("read", json!({"action": "board"})),
+            ("read", json!({"action": "chats"})),
             ("web", json!({"action": "search"})),
             ("skill", json!({"action": "load"})),
         ] {

@@ -1848,6 +1848,11 @@ pub(crate) fn relay_stop(
             }
         }
     }
+    let wake = stop_wakes_desk(store, session_id, status, desk_decides, approval_pending);
+    // Nothing for the desk to do: the stall sweep asks the session to report.
+    if !wake && !approval_pending {
+        return;
+    }
     let body = envelope.child("note", note).render();
     let key = format!("session-stopped:{session_id}:{}", state.events.len());
     let mut extra = serde_json::Map::new();
@@ -1856,16 +1861,7 @@ pub(crate) fn relay_stop(
     if let Some(approval) = shell_approval {
         extra.insert("shell_approval".into(), approval);
     }
-    extra.insert(
-        "wake".into(),
-        json!(stop_wakes_desk(
-            store,
-            session_id,
-            status,
-            desk_decides,
-            approval_pending
-        )),
-    );
+    extra.insert("wake".into(), json!(wake));
     if let Err(error) = store.send_direct_message_typed(
         ("session", session_id),
         ("agent", &desk),
@@ -5415,8 +5411,7 @@ pub(super) mod tests {
             store.get_task("finding-task").unwrap().unwrap().status,
             crate::coordination::TaskStatus::InProgress
         );
-        let board = store.read_board("a", &Default::default(), 10).unwrap();
-        assert_eq!(board.iter().filter(|row| row.kind == "progress").count(), 2);
+        assert_eq!(store.recent_updates("a", 10).unwrap().len(), 2);
 
         // Restart recovery re-presents one unresolved inbox row, not two
         // findings and not another board write.

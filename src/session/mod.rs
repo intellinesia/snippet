@@ -537,7 +537,6 @@ pub(crate) fn lead_tool_registry(exa_api_key: Option<String>) -> ToolRegistry {
         "claim_and_dispatch_task",
         "pass_turn",
         "post_coordination_message",
-        "record_coordination_note",
         "read_agent_inbox",
     ] {
         tools.remove(name);

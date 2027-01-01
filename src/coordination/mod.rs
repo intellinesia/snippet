@@ -10,9 +10,9 @@ mod agents;
 mod asks;
 pub mod attention;
 pub(crate) mod blockers;
-pub mod board;
 pub(crate) mod catch_up;
 pub mod checklist;
+pub(crate) mod task_updates;
 pub(crate) mod checklist_notice;
 mod consumed;
 pub mod direct;
@@ -47,9 +47,7 @@ pub mod unsend;
 pub use crate::store::{Store, StoreError};
 pub use agents::AgentRemoval;
 pub use blockers::{BLOCKER, BLOCKER_ESCALATED};
-pub use board::{
-    ALL_AGENTS, BoardEntry, BoardEntryKind, BoardGroup, BoardGrouping, BoardQuery, NewBoardEntry,
-};
+pub use task_updates::TaskUpdate;
 pub use consumed::envelope_consumed;
 pub use direct::{
     DirectThreadSummary, InboxEntry, InboxKind, InboxQuery, LOCAL_HUMAN_ID, OwedReply,

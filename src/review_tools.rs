@@ -743,26 +743,6 @@ pub(crate) fn apply_verdict(
                 .map_err(|e| ToolError::msg(format!("return review: {e}")))?,
         )
     };
-    if reviewer != crate::lead::SESSION_ID {
-        let verdict = if approve { "approved" } else { "sent back" };
-        let summary = format!(
-            "{} {verdict}: {} {}",
-            task.id,
-            task.title,
-            findings.join("; ")
-        );
-        let _ = store.record_board_entry(
-            reviewer,
-            crate::coordination::BoardEntryKind::Noted,
-            &crate::coordination::NewBoardEntry {
-                session_id: Some(&task.session_id),
-                workspace: None,
-                summary: summary.trim(),
-                correlation_id: Some(&task.id),
-                created_at: &now,
-            },
-        );
-    }
     let by = if human { "human" } else { reviewer };
     let at = chrono::DateTime::parse_from_rfc3339(&now)
         .map(|at| at.timestamp())
@@ -1155,9 +1135,7 @@ mod tests {
         assert!(!state.review_started_at.is_empty());
         assert_eq!(
             state.pending_report.unwrap().summary,
-            "Scope: fix a
-Done: all of it
-How: re-ran everything"
+            "all of it\n\nScope: fix a\n\nChecked: re-ran everything"
         );
         let events = store.events_for_thread(&task.thread_id, 0, 100).unwrap();
         assert!(

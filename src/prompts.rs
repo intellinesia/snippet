@@ -289,7 +289,7 @@ pub struct SpecializedAgentPromptContext<'a> {
 /// Introduce an agent without giving a delegated lane its desk's duties.
 fn identity_overlay(agent_id: &str, identity: &str, reflect: bool) -> String {
     let reflection = if reflect {
-        "\n\n## Improving yourself\n\nJudge how the playbook held up. Where memory writes are enabled, keep what changes future work in the agent's playbook. Put role-changing lessons on the board for your desk to weigh; if it changes your identity, the user and Lead are told."
+        "\n\n## Improving yourself\n\nJudge how the playbook held up. Where memory writes are enabled, keep what changes future work in the agent's playbook. Put role-changing lessons in your report for your desk to weigh; if it changes your identity, the user and Lead are told."
     } else {
         ""
     };
@@ -701,7 +701,6 @@ mod seat_layer_tests {
                     "present.show",
                     "read.chats",
                     "read.thread",
-                    "read.board",
                     "message.post",
                     "message.send",
                 ],

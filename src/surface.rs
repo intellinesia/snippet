@@ -291,11 +291,6 @@ const READ: Surface = Surface {
             "room messages.",
         ),
         act("inbox", "read_agent_inbox", "an agent's inbox items."),
-        act(
-            "board",
-            "read_coordination_board",
-            "Recent board entries.",
-        ),
         fixed("groups", "group_thread", "list", "your groups."),
         fixed(
             "group",
@@ -376,7 +371,7 @@ const TASK: Surface = Surface {
         act(
             "list",
             "view_task_board",
-            "every open task and those finished in the last day.",
+            "open and just-finished tasks; contains= searches them all.",
         ),
         act(
             "claim",
@@ -577,11 +572,11 @@ const SESSION: Surface = Surface {
 
 const PROGRESS: Surface = Surface {
     name: "progress",
-    intro: "Delta updates on the board of the desk that manages this session.",
+    intro: "The updates people read on a task's page.",
     acts: &[act(
         "report",
         "progress_report",
-        "quiet progress or a finding that changes the owning desk's plan; neither closes the task.",
+        "one plain sentence on what changed, or a finding that changes the owning desk's plan; neither closes the task.",
     )],
 };
 
@@ -1682,7 +1677,6 @@ mod tests {
         assert!(!cli_names.iter().any(|n| n == "complete_goal"));
         assert!(!cli_names.iter().any(|n| n == "update_plan"));
         for hidden in [
-            "record_coordination_note",
             "list_coordination_agents",
             "register_agent",
             "context_limit",

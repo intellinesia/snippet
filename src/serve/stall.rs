@@ -334,8 +334,8 @@ pub(super) fn sweep(
         {
             // Same one-per-quiet-spell clock as the existing desk notice. Do
             // not use a human question, rate limit, pause or failure as a wake.
-            if let Err(e) = store.nudge_stalled_checklist(&task, &stamp, &now.to_rfc3339()) {
-                eprintln!("[checklist] could not enqueue stalled-item notice: {e}");
+            if let Err(e) = store.ask_for_report(&task, &stamp, &now.to_rfc3339()) {
+                eprintln!("[checklist] could not ask for a report: {e}");
                 continue;
             }
         }

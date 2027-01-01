@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::coordination::{BoardQuery, Task, TaskState, TaskStatus, VerifyMode};
+use crate::coordination::{Task, TaskState, TaskStatus, VerifyMode};
 use crate::review_tools::REVIEW_TIMEOUT_SECS;
 use crate::store::Store;
 
@@ -771,7 +771,7 @@ pub(crate) async fn agent_now(State(d): State<Shared>, Path(agent_id): Path<Stri
 
     let board_rows = d
         .store
-        .read_board(&agent_id, &BoardQuery::default(), 5)
+        .recent_updates(&agent_id, 5)
         .unwrap_or_default()
         .into_iter()
         .map(|entry| {
@@ -806,7 +806,7 @@ pub(crate) async fn agent_now(State(d): State<Shared>, Path(agent_id): Path<Stri
 mod tests {
     use super::*;
     use crate::coordination::types::{Agent, AgentKind, AgentStatus};
-    use crate::coordination::{BoardEntryKind, NewBoardEntry, PendingReport, WorkStep};
+    use crate::coordination::{PendingReport, WorkStep};
     use crate::llm::HarnessMessage;
 
     #[test]
@@ -1252,14 +1252,13 @@ mod tests {
 
         for i in 1..=6 {
             d.store
-                .record_board_entry(
+                .record_task_update(
                     "snippet",
-                    BoardEntryKind::Progress,
-                    &NewBoardEntry {
-                        summary: &format!("entry {i}"),
-                        created_at: &format!("2026-11-12T18:0{i}:00Z"),
-                        ..Default::default()
-                    },
+                    "technoxi-xdr-bridge",
+                    None,
+                    Some("eb1b9fce"),
+                    &format!("entry {i}"),
+                    &format!("2026-11-12T18:0{i}:00Z"),
                 )
                 .unwrap();
         }

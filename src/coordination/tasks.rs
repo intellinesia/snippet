@@ -1154,6 +1154,36 @@ pub(super) fn transfer_lease_on(
     Ok(())
 }
 
+const RELATED_DAYS: i64 = 14;
+
+/// Pull request numbers a title names: "#12", "PR 12", "pull/12".
+fn pull_requests(title: &str) -> std::collections::HashSet<String> {
+    static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:#|\bPRs?\s*#?|\bpull(?:/|\s+request\s*#?))(\d+)").unwrap()
+    });
+    NAMED
+        .captures_iter(title)
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
+fn title_words(title: &str) -> std::collections::HashSet<String> {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn same_words(
+    a: &std::collections::HashSet<String>,
+    b: &std::collections::HashSet<String>,
+) -> bool {
+    let shared = a.intersection(b).count();
+    shared >= 2 && shared * 4 >= a.len().min(b.len()) * 3
+}
+
 impl Store {
     /// Create a task AND its message room in one transaction.
     ///
@@ -1932,7 +1962,8 @@ impl Store {
     /// Reopen a done task in the session that did it: back to in progress with
     /// that session bound to report again. The caller records the revision.
     pub fn reopen_for_revision(&self, id: &str, now: &str) -> Result<Task, StoreError> {
-        let mv = TaskMove::new(&[TaskStatus::Done], TaskStatus::InProgress, "reopen");
+        let from = [TaskStatus::Done, TaskStatus::Failed];
+        let mv = TaskMove::new(&from, TaskStatus::InProgress, "reopen");
         let (task, was, moved) = self.transition_task(id, now, mv, |task| {
             task.completed_at = None;
             task.result = None;
@@ -1945,6 +1976,66 @@ impl Store {
             });
         }
         Ok(task)
+    }
+
+    /// Point a finished task and its worker's seat at another session, before it
+    /// reopens there.
+    pub(crate) fn move_task_session(
+        &self,
+        id: &str,
+        session: &str,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        self.update_task_in(id, now, |task| task.session_id = session.to_string())?;
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE task_agents SET work_session_id=?2
+                 WHERE task_id=?1 AND role='implementer' AND removed_at IS NULL",
+                params![id, session],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// A desk's own recent tasks that may be the same piece of work as a new
+    /// title: same pull request, same session, or mostly the same words.
+    /// Newest first, each with the reason it is listed.
+    pub(crate) fn related_tasks(
+        &self,
+        desk: &str,
+        title: &str,
+        session: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(Task, &'static str)>, StoreError> {
+        let recent: Vec<Task> = self.with_connection(|conn| {
+            conn.prepare(&format!(
+                "SELECT {TASK_COLUMNS} FROM tasks
+                 WHERE created_by_kind='agent' AND created_by_id=?1 AND status<>'cancelled'
+                   AND julianday(updated_at) >= julianday(?2)
+                 ORDER BY updated_at DESC LIMIT 300"
+            ))?
+            .query_map(
+                params![desk, (now - chrono::Duration::days(RELATED_DAYS)).to_rfc3339()],
+                task_from_row,
+            )?
+            .collect()
+        })?;
+        let (prs, words) = (pull_requests(title), title_words(title));
+        Ok(recent
+            .into_iter()
+            .filter_map(|task| {
+                let why = if !prs.is_disjoint(&pull_requests(&task.title)) {
+                    "same pull request"
+                } else if session.is_some_and(|s| s == task.session_id) {
+                    "same session"
+                } else if same_words(&words, &title_words(&task.title)) {
+                    "similar title"
+                } else {
+                    return None;
+                };
+                Some((task, why))
+            })
+            .collect())
     }
 
     /// Re-queue unfinished work so dispatch delivers it again: blocked, failed,

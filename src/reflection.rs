@@ -14,21 +14,10 @@ const MAX_SIGNAL_ROWS: i64 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflectionMark {
-    pub last_board_id: i64,
     pub last_at: i64,
     pub identity_commit: Option<String>,
     pub reviews_today: i64,
     pub day: String,
-    pub last_plan_board_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoardLine {
-    pub id: i64,
-    pub kind: String,
-    pub summary: String,
-    pub session_id: Option<String>,
-    pub correlation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +39,11 @@ impl ReviewSignal {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewInput {
-    pub board_lines: Vec<BoardLine>,
     pub misses: Vec<ReviewSignal>,
     pub overdue: Vec<ReviewSignal>,
-    pub jobs: Vec<BoardLine>,
-    pub last_plan: Option<BoardLine>,
+    /// Work that finished since the last review.
+    pub jobs: Vec<ReviewSignal>,
+    pub last_plan: Option<String>,
 }
 
 impl ReviewInput {
@@ -81,6 +70,7 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), rusqlite::
              reviews_today INTEGER NOT NULL DEFAULT 0,
              day TEXT NOT NULL DEFAULT '',
              last_plan_board_id INTEGER,
+             last_plan TEXT,
              active_review INTEGER,
              review_human_day TEXT,
              review_peer INTEGER NOT NULL DEFAULT 0,
@@ -144,17 +134,15 @@ impl Store {
     pub fn reflection_mark(&self, agent_id: &str) -> Result<Option<ReflectionMark>, StoreError> {
         self.with_connection(|conn| {
             conn.query_row(
-                "SELECT last_board_id, last_at, identity_commit, reviews_today, day, last_plan_board_id
+                "SELECT last_at, identity_commit, reviews_today, day
                  FROM agent_reflections WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ReflectionMark {
-                        last_board_id: row.get(0)?,
-                        last_at: row.get(1)?,
-                        identity_commit: row.get(2)?,
-                        reviews_today: row.get(3)?,
-                        day: row.get(4)?,
-                        last_plan_board_id: row.get(5)?,
+                        last_at: row.get(0)?,
+                        identity_commit: row.get(1)?,
+                        reviews_today: row.get(2)?,
+                        day: row.get(3)?,
                     })
                 },
             )
@@ -170,52 +158,25 @@ impl Store {
         self.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO agent_reflections
-                    (agent_id, last_board_id, last_at, identity_commit, reviews_today, day, last_plan_board_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    (agent_id, last_at, identity_commit, reviews_today, day)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(agent_id) DO UPDATE SET
-                    last_board_id = excluded.last_board_id,
                     last_at = excluded.last_at,
                     identity_commit = excluded.identity_commit,
                     review_peer = CASE WHEN last_at=excluded.last_at THEN review_peer ELSE 0 END,
                     review_files = CASE WHEN last_at=excluded.last_at THEN review_files ELSE 0 END,
                     review_chases = CASE WHEN last_at=excluded.last_at THEN review_chases ELSE 0 END,
                     reviews_today = excluded.reviews_today,
-                    day = excluded.day,
-                    last_plan_board_id = excluded.last_plan_board_id",
+                    day = excluded.day",
                 params![
                     agent_id,
-                    mark.last_board_id,
                     mark.last_at,
                     mark.identity_commit,
                     mark.reviews_today,
-                    mark.day,
-                    mark.last_plan_board_id
+                    mark.day
                 ],
             )?;
             Ok(())
-        })
-    }
-
-    pub fn board_since(&self, agent_id: &str, after_id: i64) -> Result<Vec<BoardLine>, StoreError> {
-        self.with_connection(|conn| {
-            conn.prepare(
-                "SELECT id, kind, summary, session_id, correlation_id
-                 FROM agent_board WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
-            )?
-            .query_map(params![agent_id, after_id], board_line)?
-            .collect::<Result<_, _>>()
-        })
-    }
-
-    fn board_line(&self, agent_id: &str, id: i64) -> Result<Option<BoardLine>, StoreError> {
-        self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT id, kind, summary, session_id, correlation_id
-                 FROM agent_board WHERE agent_id = ?1 AND id = ?2",
-                params![agent_id, id],
-                board_line,
-            )
-            .optional()
         })
     }
 
@@ -225,12 +186,7 @@ impl Store {
         mark: &ReflectionMark,
         now: i64,
     ) -> Result<ReviewInput, StoreError> {
-        let board_lines = self.board_since(agent_id, mark.last_board_id)?;
-        let jobs = board_lines
-            .iter()
-            .filter(|line| is_job_end(line))
-            .cloned()
-            .collect();
+        let jobs = self.review_finished_jobs(agent_id, mark.last_at, now)?;
         let mut misses = self.review_task_misses(agent_id, mark.last_at, now)?;
         misses.extend(self.review_takeover_misses(agent_id, mark.last_at, now)?);
         misses.extend(self.review_fallback_misses(agent_id, mark.last_at, now)?);
@@ -238,12 +194,18 @@ impl Store {
         misses.extend(self.review_nagged_dm_misses(agent_id, mark.last_at, now)?);
         let mut overdue = self.review_overdue_threads(agent_id, mark.last_at, now)?;
         overdue.extend(self.review_overdue_wakes(agent_id, mark.last_at, now)?);
-        let last_plan = match mark.last_plan_board_id {
-            Some(id) => self.board_line(agent_id, id)?,
-            None => None,
-        };
+        // A plan from before it had its own column is still in the old table.
+        let last_plan = self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(last_plan, (SELECT summary FROM agent_board WHERE id = last_plan_board_id))
+                 FROM agent_reflections WHERE agent_id = ?1",
+                params![agent_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })?;
         Ok(ReviewInput {
-            board_lines,
             misses: dedupe(misses),
             overdue: dedupe(overdue),
             jobs,
@@ -251,6 +213,39 @@ impl Store {
         })
     }
 
+    fn review_finished_jobs(
+        &self,
+        agent_id: &str,
+        since: i64,
+        now: i64,
+    ) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.with_connection(|conn| {
+            conn.prepare(
+                "SELECT t.id, t.title, COALESCE(json_extract(t.result_json, '$.summary'), ''), MAX(tt.at)
+                 FROM task_transitions tt JOIN tasks t ON t.id = tt.task_id
+                 WHERE CAST(strftime('%s', tt.at) AS INTEGER) > ?1
+                   AND CAST(strftime('%s', tt.at) AS INTEGER) <= ?2
+                   AND tt.to_status = 'done'
+                   AND ((t.created_by_kind = 'agent' AND t.created_by_id = ?3)
+                     OR EXISTS(SELECT 1 FROM task_agents ta
+                                WHERE ta.task_id = t.id AND ta.agent_id = ?3))
+                 GROUP BY t.id ORDER BY MAX(tt.at) LIMIT ?4",
+            )?
+            .query_map(params![since, now, agent_id, MAX_SIGNAL_ROWS], |row| {
+                let id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let result: String = row.get(2)?;
+                Ok(ReviewSignal::new(
+                    format!("job:{id}"),
+                    1,
+                    signal_text(format!("{} done: {result}", task_link(&title, &id))),
+                ))
+            })?
+            .collect()
+        })
+    }
+
+    /// A desk carrying on with its own finished task (`reopen`) is no miss.
     fn review_task_misses(
         &self,
         agent_id: &str,
@@ -259,7 +254,7 @@ impl Store {
     ) -> Result<Vec<ReviewSignal>, StoreError> {
         self.with_connection(|conn| {
             conn.prepare(
-                "SELECT t.id, t.title, tt.to_status, tt.actor, tt.at
+                "SELECT t.id, t.title, tt.to_status, tt.at
                  FROM task_transitions tt JOIN tasks t ON t.id = tt.task_id
                  WHERE CAST(strftime('%s', tt.at) AS INTEGER) > ?1
                    AND CAST(strftime('%s', tt.at) AS INTEGER) <= ?2
@@ -267,18 +262,16 @@ impl Store {
                      OR EXISTS(SELECT 1 FROM task_agents ta
                                 WHERE ta.task_id = t.id AND ta.agent_id = ?3))
                    AND (tt.to_status IN ('failed', 'cancelled')
-                     OR tt.actor = 'reopen'
-                     OR (tt.from_status = 'done' AND tt.to_status NOT IN ('done', 'failed', 'cancelled')))
+                     OR (tt.from_status = 'done' AND tt.actor <> 'reopen'
+                         AND tt.to_status NOT IN ('done', 'failed', 'cancelled')))
                  ORDER BY tt.at, t.id LIMIT ?4",
             )?
             .query_map(params![since, now, agent_id, MAX_SIGNAL_ROWS], |row| {
                 let id: String = row.get(0)?;
                 let title: String = row.get(1)?;
                 let to: String = row.get(2)?;
-                let actor: String = row.get(3)?;
-                let at: String = row.get(4)?;
-                let reopened =
-                    actor == "reopen" || !matches!(to.as_str(), "failed" | "cancelled");
+                let at: String = row.get(3)?;
+                let reopened = !matches!(to.as_str(), "failed" | "cancelled");
                 let verb = if reopened {
                     "was reopened"
                 } else {
@@ -586,24 +579,6 @@ impl Store {
     }
 }
 
-fn board_line(row: &rusqlite::Row<'_>) -> Result<BoardLine, rusqlite::Error> {
-    Ok(BoardLine {
-        id: row.get(0)?,
-        kind: row.get(1)?,
-        summary: row.get(2)?,
-        session_id: row.get(3)?,
-        correlation_id: row.get(4)?,
-    })
-}
-
-pub fn is_job_end(line: &BoardLine) -> bool {
-    line.kind == "reported"
-        || (line.summary.starts_with("lane ")
-            && [" completed:", " failed:"]
-                .iter()
-                .any(|w| line.summary.contains(w)))
-}
-
 pub fn day_key(now: i64) -> String {
     chrono::DateTime::from_timestamp(now, 0)
         .unwrap_or_default()
@@ -642,7 +617,7 @@ pub fn review_decision(
     ReviewDecision::Defer
 }
 
-pub fn next_review_mark(mark: &ReflectionMark, lines: &[BoardLine], now: i64) -> ReflectionMark {
+pub fn next_review_mark(mark: &ReflectionMark, now: i64) -> ReflectionMark {
     let day = day_key(now);
     let reviews_today = if mark.day == day {
         mark.reviews_today
@@ -650,15 +625,10 @@ pub fn next_review_mark(mark: &ReflectionMark, lines: &[BoardLine], now: i64) ->
         0
     } + 1;
     ReflectionMark {
-        last_board_id: lines
-            .last()
-            .map(|line| line.id)
-            .unwrap_or(mark.last_board_id),
         last_at: now,
         identity_commit: mark.identity_commit.clone(),
         reviews_today,
         day,
-        last_plan_board_id: mark.last_plan_board_id,
     }
 }
 
@@ -672,21 +642,13 @@ fn digest_line_limit(score: i64) -> usize {
     }
 }
 
-fn job_text(line: &BoardLine) -> String {
-    let summary = flat(&line.summary, MAX_SIGNAL_CHARS);
-    match line.session_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(session) => format!("[{}](session:{session}) #{}: {summary}", line.kind, line.id),
-        None => format!("{} #{}: {summary}", line.kind, line.id),
-    }
-}
-
 fn review_note(home: &std::path::Path) -> String {
     let home = home
         .to_str()
         .filter(|s| s.len() <= 120)
         .unwrap_or("your agent home");
     format!(
-        "Review only. Compare the last plan with outcomes and identify missed moves. Read the board, sessions or tasks only as needed. Stop investigating once you have enough evidence. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with deadline_at or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Settle your own desk events when warranted and withdraw an ordinary DM question only with exact evidence. You may recover an idle or failed session you manage on its active task using task.session resume=true with profile and exactly one related delivered re event. Do not start new work. Stop after planning and steering."
+        "Review only. Compare the last plan with outcomes and identify missed moves. Read sessions or tasks only as needed. Stop investigating once you have enough evidence. Commit lasting lessons to memory, skills or playbooks in {home}; edit identity only for a role change. Write 1-3 next moves via snippet tool progress.report summary='plan: ...'. Steer your managed sessions or ask peers via message.send (3 peer messages, never urgent). File up to 2 task.follow_up with a work session_id. Set up to 3 loose.track with deadline_at or wake.once combined. Only a question or blocker only the user can settle may go to human, once per day. Settle your own desk events when warranted and withdraw an ordinary DM question only with exact evidence. You may recover an idle or failed session you manage on its active task using task.session resume=true with profile and exactly one related delivered re event. Do not start new work. Stop after planning and steering."
     )
 }
 
@@ -716,7 +678,12 @@ fn render_review(
             .iter()
             .map(|signal| (Section::Overdue, signal.text.clone())),
     );
-    entries.extend(input.jobs.iter().map(|line| (Section::Job, job_text(line))));
+    entries.extend(
+        input
+            .jobs
+            .iter()
+            .map(|signal| (Section::Job, signal.text.clone())),
+    );
     entries.truncate(line_limit);
 
     let mut misses = String::new();
@@ -746,7 +713,7 @@ fn render_review(
         .child("jobs", jobs)
         .child_opt(
             "last_plan",
-            input.last_plan.as_ref().map(|line| line.summary.as_str()),
+            input.last_plan.as_deref(),
         )
         .child("note", review_note(home))
         .render()
@@ -793,26 +760,14 @@ pub fn identity_notice(agent_id: &str, commit: &str, subject: &str, size: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordination::{BoardEntryKind, NewBoardEntry, Task};
-
-    fn line(id: i64, kind: &str, summary: &str) -> BoardLine {
-        BoardLine {
-            id,
-            kind: kind.into(),
-            summary: summary.into(),
-            session_id: None,
-            correlation_id: None,
-        }
-    }
+    use crate::coordination::Task;
 
     fn mark(last_at: i64) -> ReflectionMark {
         ReflectionMark {
-            last_board_id: 0,
             last_at,
             identity_commit: None,
             reviews_today: 0,
             day: String::new(),
-            last_plan_board_id: None,
         }
     }
 
@@ -826,13 +781,12 @@ mod tests {
         let mut initial = mark(100);
         initial.reviews_today = 2;
         initial.day = day_key(100);
-        initial.last_plan_board_id = Some(42);
         store.set_reflection_mark("a", &initial).unwrap();
         assert_eq!(store.reflection_mark("a").unwrap(), Some(initial));
         store
             .with_connection(|conn| {
                 conn.prepare(
-                    "SELECT reviews_today, day, last_plan_board_id FROM agent_reflections",
+                    "SELECT reviews_today, day, last_plan FROM agent_reflections",
                 )?
                 .exists([])
             })
@@ -881,23 +835,19 @@ mod tests {
     }
 
     #[test]
-    fn next_mark_counts_a_new_day_and_preserves_the_previous_plan() {
+    fn next_mark_counts_a_new_day() {
         let mut old = mark(100);
         old.reviews_today = 3;
         old.day = day_key(100);
-        old.last_plan_board_id = Some(7);
-        let same = next_review_mark(&old, &[line(9, "reported", "done")], 200);
-        assert_eq!(same.last_board_id, 9);
+        let same = next_review_mark(&old, 200);
         assert_eq!(same.reviews_today, 4);
-        assert_eq!(same.last_plan_board_id, Some(7));
-        let later = next_review_mark(&old, &[], 100 + DAILY_SECS);
+        let later = next_review_mark(&old, 100 + DAILY_SECS);
         assert_eq!(later.reviews_today, 1);
-        assert_eq!(later.last_board_id, old.last_board_id);
     }
 
     #[test]
     fn envelope_has_review_attribution_sections_plan_and_byte_cap() {
-        let mut input = ReviewInput {
+        let input = ReviewInput {
             misses: vec![ReviewSignal::new(
                 "m1",
                 5,
@@ -905,12 +855,11 @@ mod tests {
             )],
             overdue: vec![ReviewSignal::new("o1", 2, "loose thread passed")],
             jobs: (1..30)
-                .map(|id| line(id, "reported", &"job ".repeat(80)))
+                .map(|id| ReviewSignal::new(format!("job:{id}"), 1, "job ".repeat(80)))
                 .collect(),
-            last_plan: Some(line(8, "plan", "plan: inspect the failed task")),
+            last_plan: Some("plan: inspect the failed task".into()),
             ..Default::default()
         };
-        input.board_lines = input.jobs.clone();
         let rendered = review_envelope(std::path::Path::new("/home/a"), &input, 100, 200);
         assert!(rendered.starts_with("<review "));
         assert!(rendered.contains("source=\"self_review\""));
@@ -1018,18 +967,16 @@ mod tests {
             r#"{"task_id":"t1","agent_id":"a","session":"sess-t1"}"#,
             3_500,
         );
+        // Carried on and finished since: work done, not a miss.
         store
-            .record_board_entry(
-                "a",
-                BoardEntryKind::Reported,
-                &NewBoardEntry {
-                    session_id: Some("sess-t1"),
-                    workspace: None,
-                    summary: "t1 — failed: red tests",
-                    correlation_id: Some("t1"),
-                    created_at: &ts(4_500),
-                },
-            )
+            .with_connection(|conn| {
+                conn.execute_batch(&format!(
+                    "INSERT INTO task_transitions (task_id, from_status, to_status, actor, at) VALUES
+                     ('t1', 'done', 'in_progress', 'reopen', '{0}'),
+                     ('t1', 'in_progress', 'done', 'complete', '{0}');",
+                    ts(4_500)
+                ))
+            })
             .unwrap();
 
         let input = store.review_input("a", &mark(since), now).unwrap();

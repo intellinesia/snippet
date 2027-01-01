@@ -298,7 +298,7 @@ mod tests {
         ));
         for cmd in [
             "cargo build",
-            "snippet tool read.board; ~/flutter/bin/flutter build apk",
+            "snippet tool task.list; ~/flutter/bin/flutter build apk",
             "cat a > b",
             "snippet tool message.send body=\"$(git push)\"",
             "ssh mac",

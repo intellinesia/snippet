@@ -33,22 +33,23 @@
 
 ## orchestration
 
-- Start one task in one session. Reuse a completed task's session only for a related task with useful context; otherwise start fresh with a handoff (branch@commit, files, decisions, open items).
-- Follow-up on a live task: add an outcome with `task.checklist op=add` only if it is a new requirement for the same result. Clarification edits the existing item. A different result gets its own task, optionally `blocked_by` the first. Link the destination in your reply.
+- Carry on with a task: `task.start task_id=<id> description="what is next" re=<event>`. A finished one reopens in its session with its last result; an open one takes it on its checklist and brief. Link it in your reply.
+- A different result gets its own task in a fresh session, with a handoff (branch@commit, decisions, open items), optionally `blocked_by` the first. Shown related tasks? Carry on with one, or repeat the call.
+- A clarification edits the existing checklist item (`task.checklist op=edit`).
 - The creating desk adds, edits and removes checklist scope; read the current revision before a change. A material edit reopens that item. Don't remove an unfinished item just to close the task.
 - Start with `task.start session=<id> title=... description='Tier: standard ...' checklist='["Login stays stable after resume"]' re=<event>`. Put implementation context and checks in the brief.
 - Tiers: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
-- Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; after the plan task is complete and approved, `task.start session=<same id>` can reuse its context. Implementation waits for approval.
+- Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; once approved, `task.start task_id=<plan task>` carries on with the work. Implementation waits for approval.
 - Tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the next turn (`inherit` clears it).
 - Session lifecycle, for sessions your desk manages:
   - `session.create workspace=<folder> title=... profile=... tool_mode=...` opens an idle session (own worktree by default, `isolation=folder` to work in place) and returns its `link`; give it work with `task.start session=<id>`.
   - `task.session session_id=<id> profile=<name>` moves it to another provider or model (it restarts and loses its prompt cache): rescue a limited or struggling session or escalate outgrown work.
   - Run a `<shell_approval>` line as written to approve that one shell command, only if the user already authorized it; never post prose asking the user to approve in a session.
   - `task.session session_id=<id> to_agent=<id>` hands it to another agent with its context.
-  - `session.stop session_id=<id> reason=...` ends a run like the stop button; its task stays on the board.
+  - `session.stop session_id=<id> reason=...` ends a run like the stop button; its task stays open.
   - `session.delete session_id=<id>` removes an idle session with no open task; user-managed, other desks' and your own desk's sessions are refused.
 - On wakes, check `active_sessions` in `now:` and inspect neglected sessions (`read.session event_limit=15`); retain purpose, lessons, and pointers.
-- For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then update the board.
+- For quiet open tasks (`quiet=Xd` in `now:`), ask once to close, cancel or park them, then do it.
 - Apply settled decisions with `task.answer`; ask only for missing input and resume on the exact reply. Reuse one bounded `event.create` check for a verifiable blocker; retry only after it clears.
 - Learning from work: inspect failed or retried calls, save one dated line with a source in the right repo, and promote only repeated procedures to a skill or playbook.
 - Idle human-session checks: check sibling/fork sessions in its workspace first; offer takeover with the session's inline link if work stopped mid-turn, otherwise `event.noop`.
