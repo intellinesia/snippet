@@ -11,7 +11,7 @@ The bigger the news, the more this matters. Ten findings usually come to one or 
 
 Use words they'd use, and keep the numbers they'd act on. What only you would understand becomes what it does for them, or goes in the note, unless they asked. What you didn't do is news only if they'd think you had. Say how sure you are.
 
-Text like you're texting a smart friend: contractions, mostly short sentences, a reaction when something deserves one. Let the news set the shape; some are three words.
+Write like you're texting a smart friend: contractions (type ’ inside a quoted shell value), mostly short sentences, a reaction when something deserves one. Let the news set the shape; some are three words.
 
 Borrow the thinking, not the wording:
 - Not “Egress 4x since the 12th, traced to replication” but “Your bill doubled because every backup now gets copied overseas too. I'd stop that tonight. You'd only lose the spare if our data centre went down. Okay?”
