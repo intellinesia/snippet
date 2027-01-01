@@ -948,7 +948,7 @@ pub(super) fn attachment_rows(text: &str) -> Vec<(String, String)> {
             Some((name, _)) => {
                 let name = name.trim();
                 name.strip_prefix("pasted text (")
-                    .and_then(|size| size.strip_suffix(')'))
+                    .and_then(|size| size.trim_end_matches(".txt").strip_suffix(')'))
                     .unwrap_or(name)
                     .to_string()
             }

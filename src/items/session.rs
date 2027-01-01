@@ -176,7 +176,13 @@ pub(crate) fn meta_in(store: &Store, session: &str, id: &str) -> Option<Value> {
             .optional()
         })
         .ok()??;
-    serde_json::from_str(&meta).ok()
+    saved_items(&meta)
+}
+
+fn saved_items(meta: &str) -> Option<Value> {
+    let mut meta = serde_json::from_str(meta).ok()?;
+    super::name_files(&mut meta);
+    Some(meta)
 }
 
 /// A reply typed in a session keeps its tags in the transcript, where its writer reads
@@ -418,7 +424,7 @@ pub(super) fn readable(store: &Store, reader: (&str, &str), id: &str) -> Option<
                 sources::can_read_session(store, reader, place)
             }
         })
-        .then(|| serde_json::from_str(&meta).ok())?
+        .then(|| saved_items(&meta))?
 }
 
 #[cfg(test)]

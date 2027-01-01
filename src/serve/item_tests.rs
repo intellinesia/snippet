@@ -331,7 +331,7 @@ async fn a_recorded_voice_note_is_told_apart_from_a_picked_recording() {
     assert_eq!(files[0]["voice_note"], true);
     assert!(files[1].get("voice_note").is_none());
     let body = sent["payload"]["body"].as_str().unwrap();
-    assert!(body.contains("Take; recorded voice note: "), "{body}");
+    assert!(body.contains("Take.m4a; recorded voice note: "), "{body}");
     assert!(body.contains("Song.m4a; read it at this exact path: "));
 }
 

@@ -1450,7 +1450,7 @@ mod tests {
         app.attached(connect().await.unwrap());
         let text = next().await;
         assert!(text.starts_with(&format!(
-            "{}\n\n[attached file — pasted text (9000 lines); ",
+            "{}\n\n[attached file — pasted text (9000 lines).txt; ",
             crate::items::quote_item_blocks(&words)
         )));
         assert!(text.contains("[attached image — Q3 new .png; call view_image"));
