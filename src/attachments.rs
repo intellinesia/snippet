@@ -64,6 +64,47 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
+/// The name for the file at `path` when it is given a title. Apps save and open a file by its
+/// name, so the title keeps the file's own ending: `v1.2` for an APK is `v1.2.apk`.
+pub(crate) fn file_name(title: &str, path: &str) -> String {
+    // Two spellings of one type.
+    const SAME: [(&str, &str); 5] = [
+        ("jpg", "jpeg"),
+        ("htm", "html"),
+        ("yml", "yaml"),
+        ("tif", "tiff"),
+        ("mpg", "mpeg"),
+    ];
+    let title = title.trim();
+    let (real, shown) = (extension(path), extension(title));
+    // An upload whose own ending was missing or unusual is stored as `bin`.
+    if title.is_empty()
+        || real.is_empty()
+        || real == "bin"
+        || real == shown
+        || SAME.contains(&(&real, &shown))
+        || SAME.contains(&(&shown, &real))
+    {
+        return title.to_string();
+    }
+    let room = crate::items::MAX_TITLE_CHARS - real.len() - 1;
+    let title: String = title.chars().take(room).collect();
+    format!("{}.{real}", title.trim_end_matches(['.', ' ']))
+}
+
+/// Correct the file names of a saved message as it is read: older ones lost their endings.
+pub(crate) fn name_files(payload: &mut Value) {
+    let files = payload.get_mut("attachments").and_then(Value::as_array_mut);
+    for file in files.into_iter().flatten() {
+        if let (Some(name), Some(path)) = (file["name"].as_str(), file["path"].as_str()) {
+            file["name"] = file_name(name, path).into();
+        }
+    }
+    if let Some(meta) = payload.get_mut("meta") {
+        crate::items::name_files(meta);
+    }
+}
+
 fn describe(path: &str, name: Option<&str>, image_marker: bool) -> Attachment {
     let mime = mime_for(path);
     let kind = if mime.starts_with("audio/") {
@@ -76,7 +117,7 @@ fn describe(path: &str, name: Option<&str>, image_marker: bool) -> Attachment {
     let name = name
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .map(str::to_string)
+        .map(|n| file_name(n, path))
         .or_else(|| {
             Path::new(path)
                 .file_name()
@@ -453,6 +494,33 @@ mod tests {
     }
 
     #[test]
+    fn a_title_keeps_the_ending_of_its_file() {
+        for (title, file, name) in [
+            ("Android app", "0a.apk", "Android app.apk"),
+            ("Android app.APK", "0a.apk", "Android app.APK"),
+            ("Build v1.2", "0a.apk", "Build v1.2.apk"),
+            ("Ready...", "0a.pdf", "Ready.pdf"),
+            ("holiday.jpeg", "0a.jpg", "holiday.jpeg"),
+            ("backup.tar", "0a.gz", "backup.tar.gz"),
+            ("Makefile", "0a.bin", "Makefile"),
+        ] {
+            assert_eq!(file_name(title, file), name);
+        }
+        let mut saved = serde_json::json!({
+            "body": "",
+            "attachments": [{"name": "Android app", "path": "/f/0a.apk"}],
+            "meta": [
+                {"kind": "file", "ref": "sha256:0a.apk", "title": "Android app"},
+                {"kind": "note", "ref": "sha256:0b.md", "title": "Build details"},
+            ],
+        });
+        name_files(&mut saved);
+        assert_eq!(saved["attachments"][0]["name"], "Android app.apk");
+        assert_eq!(saved["meta"][0]["title"], "Android app.apk");
+        assert_eq!(saved["meta"][1]["title"], "Build details");
+    }
+
+    #[test]
     fn stored_files_read_back_from_their_markers() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, bytes: &[u8]| {
@@ -473,7 +541,7 @@ mod tests {
             [("file", Some(4)), ("image", Some(3)), ("audio", Some(3))]
         );
         let body = files.each_ref().map(marker).join("\n\n");
-        assert!(body.contains("Take; recorded voice note"), "{body}");
+        assert!(body.contains("Take.m4a; recorded voice note"), "{body}");
         assert_eq!(parse(&body), files);
         let long = format!("{}\n\n{body}", "x".repeat(1600));
         assert_eq!(parse(&clip(&long, 1500, "")), files);

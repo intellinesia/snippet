@@ -1450,7 +1450,7 @@ mod tests {
         app.attached(connect().await.unwrap());
         let text = next().await;
         assert!(text.starts_with(&format!(
-            "{}\n\n[attached file — pasted text (9000 lines); ",
+            "{}\n\n[attached file — pasted text (9000 lines).txt; ",
             crate::items::quote_item_blocks(&words)
         )));
         assert!(text.contains("[attached image — Q3 new .png; call view_image"));
@@ -1829,7 +1829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_files_are_refused_whole_and_a_retry_of_a_saved_one_is_dropped() {
+    async fn old_files_are_refused_whole_even_under_a_saved_nonce() {
         let mut daemon = crate::serve::tests::test_daemon();
         daemon.store = crate::store::Store::open_in_memory().unwrap();
         let daemon = Arc::new(daemon);
@@ -1853,28 +1853,14 @@ mod tests {
             assert_eq!(refusal.unwrap().code, "read_only");
         }
 
-        // The daemon before this one kept only the nonce of a message it accepted.
+        // A nonce the daemon already holds does not get old files accepted.
         daemon
             .admit_request("s1", Some("before"), None, false, None)
             .unwrap();
         for kind in ["user_message", "queue"] {
-            let retry = admit(&daemon, "s1", &frame(kind, "before"), false).await;
-            assert!(retry.is_ok_and(|admitted| admitted.is_none()));
+            let refusal = admit(&daemon, "s1", &frame(kind, "before"), false).await;
+            assert_eq!(refusal.err().unwrap().code, "app_outdated");
         }
-
-        // The words alone were saved under this nonce, so the files must not pass as sent.
-        let words = serde_json::json!({"kind": "user_message", "value": "look", "nonce": "w"});
-        assert!(
-            admit(&daemon, "s1", &words, false)
-                .await
-                .is_ok_and(|sent| sent.is_some())
-        );
-        let refusal = admit(&daemon, "s1", &frame("user_message", "w"), false)
-            .await
-            .err();
-        let refusal = refusal.unwrap();
-        assert_eq!(refusal.code, "idempotency_conflict");
-        assert!(!refusal.message.to_lowercase().contains("nothing was sent"));
     }
 
     #[tokio::test]
@@ -2212,6 +2198,9 @@ async fn admit(
             "this view cannot send; nothing was sent",
         ));
     }
+    if old_files {
+        return Err(Refusal::new("app_outdated", super::APP_OUTDATED));
+    }
     if has_items {
         meta = serde_json::from_value(val["meta"].clone())
             .map_err(|error| Refusal::new("invalid_meta", error.to_string()))?;
@@ -2221,14 +2210,13 @@ async fn admit(
     }
     let input = match serde_json::from_value::<LoopInput>(val.clone()) {
         Ok(input) => input,
-        Err(error) if has_items || old_files => {
+        Err(error) if has_items => {
             return Err(Refusal::new("invalid_meta", error.to_string()));
         }
         Err(_) => return Ok(None),
     };
     // A retry can move from the queue to a plain message, so only the content counts.
-    // Old files are never accepted, so they match no fingerprint.
-    let fingerprint = words.filter(|_| !old_files).map(|words| {
+    let fingerprint = words.map(|words| {
         use sha2::Digest;
         let content = if has_items {
             serde_json::json!([words.trim(), val["meta"]])
@@ -2248,18 +2236,9 @@ async fn admit(
         owner: &daemon.admission_owner,
     };
     match daemon.store.earlier_request(&request).map_err(unsaved)? {
-        Some(Admission::Conflict) if old_files => {
-            return Err(Refusal::new(
-                "idempotency_conflict",
-                super::APP_OUTDATED_REPEAT,
-            ));
-        }
         Some(Admission::Conflict) => return Err(changed_retry()),
         Some(_) => return Ok(None),
         None => {}
-    }
-    if old_files {
-        return Err(Refusal::new("app_outdated", super::APP_OUTDATED));
     }
     let mut items = None;
     let mut pinned = None;

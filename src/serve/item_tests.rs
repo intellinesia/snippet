@@ -235,83 +235,33 @@ async fn files_from_an_app_that_was_not_updated_are_refused_everywhere() {
 }
 
 #[tokio::test]
-async fn a_file_send_accepted_before_the_update_replays_and_a_changed_one_conflicts() {
+async fn a_retry_that_still_carries_old_files_is_refused_and_saves_nothing() {
     let d = daemon(&["a"]);
     let group = d
         .store
         .create_group("build", ("human", "human"), &["a".into()], None, NOW)
         .unwrap()
         .id;
-    let (_, path) = upload(&d, "old.txt", b"old").await;
-    let body = format!("look\n\n[attached file: {}]", path.display());
-    let direct_saved = d
-        .store
-        .send_direct_message(("human", "local"), ("agent", "a"), &body, "old", NOW)
-        .unwrap();
-    let group_saved = d
-        .store
-        .post_group_message_with_outcome(
-            &group,
-            ("human", "human"),
-            &body,
-            &[],
-            None,
-            "group-post:old",
-            NOW,
-            Some(json!({"request_fingerprint": "from the earlier daemon"})), None)
-        .unwrap()
-        .0;
-    let mut note_saved = direct_saved.clone();
-    note_saved.event_id = "note".into();
-    note_saved.sequence = 0;
-    note_saved.partition_key = "thread:t".into();
-    note_saved.thread_id = "t".into();
-    note_saved.event_type = "message.posted".into();
-    note_saved.actor_id = "human".into();
-    note_saved.payload = json!({"body": body, "thread_id": "t"});
-    let note_saved = d.store.append_event(&note_saved).unwrap();
-    std::fs::remove_file(&path).unwrap();
-
-    let files = json!([{"path": path}]);
-    let post = |key: &str| json!({"body": "look", "idempotency_key": key});
-    for (uri, thread, saved, request) in [
+    let thread = crate::coordination::direct_thread_id(("human", "local"), ("agent", "a"));
+    let post = json!({"body": "look", "idempotency_key": "old"});
+    for (uri, thread, request) in [
         (
             "/coordination/direct/messages".to_string(),
-            direct_saved.thread_id.clone(),
-            direct_saved,
+            thread,
             dm("old", "look", json!([])),
         ),
-        (
-            format!("/groups/{group}/post"),
-            group,
-            group_saved,
-            post("old"),
-        ),
-        (
-            "/coordination/threads/t/messages".into(),
-            "t".into(),
-            note_saved,
-            post("old"),
-        ),
+        (format!("/groups/{group}/post"), group, post.clone()),
+        ("/coordination/threads/t/messages".into(), "t".into(), post),
     ] {
-        let count = || d.store.events_for_thread(&thread, 0, 50).unwrap().len();
-        let before = count();
-        let mut retry = request.clone();
-        retry["attachments"] = files.clone();
-        let (status, replayed) = call(&d, "POST", &uri, retry.clone()).await;
-        assert!(status.is_success(), "{uri}: {replayed}");
-        assert_eq!(replayed["event_id"], json!(saved.event_id), "{uri}");
-
-        // Only a message this daemon saved can tell that the files were added later.
-        let mut words = request;
-        words["idempotency_key"] = json!("new");
-        let (status, sent) = call(&d, "POST", &uri, words).await;
+        let (status, sent) = call(&d, "POST", &uri, request.clone()).await;
         assert!(status.is_success(), "{uri}: {sent}");
-        retry["idempotency_key"] = json!("new");
+        let mut retry = request;
+        retry["attachments"] = json!([{"path": "/tmp/gone.txt"}]);
         let (status, refused) = call(&d, "POST", &uri, retry).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {refused}");
-        assert_eq!(refused["error"], "idempotency_conflict");
-        assert_eq!(count(), before + 1, "{uri}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {refused}");
+        assert_eq!(refused["error"], APP_OUTDATED);
+        let saved = d.store.events_for_thread(&thread, 0, 10).unwrap();
+        assert_eq!(saved.len(), 1, "{uri}");
     }
 }
 
@@ -330,7 +280,7 @@ async fn a_recorded_voice_note_is_told_apart_from_a_picked_recording() {
     assert_eq!(files[0]["voice_note"], true);
     assert!(files[1].get("voice_note").is_none());
     let body = sent["payload"]["body"].as_str().unwrap();
-    assert!(body.contains("Take; recorded voice note: "), "{body}");
+    assert!(body.contains("Take.m4a; recorded voice note: "), "{body}");
     assert!(body.contains("Song.m4a; read it at this exact path: "));
 }
 

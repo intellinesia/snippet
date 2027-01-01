@@ -375,9 +375,10 @@ pub(super) fn event_from_row(
     row: &rusqlite::Row<'_>,
 ) -> Result<CoordinationEvent, rusqlite::Error> {
     let payload_json: String = row.get(8)?;
-    let payload: Value = serde_json::from_str(&payload_json).map_err(|error| {
+    let mut payload: Value = serde_json::from_str(&payload_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
     })?;
+    crate::attachments::name_files(&mut payload);
     Ok(CoordinationEvent {
         event_id: row.get(0)?,
         thread_id: row.get(1)?,
