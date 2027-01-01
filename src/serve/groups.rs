@@ -402,6 +402,9 @@ async fn post_group(
     if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
         return refused;
     }
+    if let Err(refused) = super::refuse_old_files(&req.attachments) {
+        return refused;
+    }
     let (key, fingerprint) = if let Some(key) = req.idempotency_key.as_deref() {
         if key.is_empty()
             || key.len() > 128
@@ -427,9 +430,7 @@ async fn post_group(
         let key = format!("group-post:{key}");
         match d.store.human_group_post_for_key(&id, &key) {
             Ok(Some(saved)) => {
-                let same =
-                    super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
-                return if same {
+                return if super::repeats(&saved.payload, &fingerprint) {
                     Json(saved).into_response()
                 } else {
                     super::idempotency_conflict()
@@ -450,15 +451,7 @@ async fn post_group(
         return api_error(StatusCode::NOT_FOUND, "group unavailable");
     }
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(
-        &d,
-        ("human", "human"),
-        &req.body,
-        &req.attachments,
-        meta,
-    )
-    .await
-    {
+    let (body, meta) = match super::prepare_body(&d, ("human", "human"), &req.body, meta).await {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };
