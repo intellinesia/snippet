@@ -3265,7 +3265,7 @@ async fn continue_task(
     let finished = task.status.is_terminal();
     let mut items = args.checklist.clone();
     if finished {
-        let session = continued_session(&store, args, &task, session_query).await?;
+        let session = continued_session(args, &task, session_query).await?;
         check_slot_cap(ctx, agent_id, Some(&session))?;
         if session != task.session_id {
             store.move_task_session(id, &session, &now).map_err(fail)?;
@@ -3327,7 +3327,6 @@ async fn continue_task(
 /// The session a finished task carries on in: the one named, else its own,
 /// else a new one in `folder` when its own was deleted.
 async fn continued_session(
-    store: &Store,
     args: &StartTaskArgs,
     task: &Task,
     session_query: Option<&str>,
