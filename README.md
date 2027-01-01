@@ -75,7 +75,7 @@ Snippet does not install a tunnel. Set one up yourself:
 - **Tailscale** (recommended): install it on this machine and your phone and run `tailscale up`. `--tunnel tailscale` serves privately on your tailnet at a stable address; `--tunnel funnel` makes it public.
 - **Cloudflare**: install `cloudflared`. `--tunnel cloudflare` opens a quick tunnel whose address changes on every restart.
 
-With the default `auto`, serve uses Tailscale if it is connected, then `cloudflared` if installed, otherwise it listens on this machine only. Other flags: `--port` (default 8787), `--host`, `--token`, `--no-tunnel`, `--public-url`.
+The default `auto` tries private Tailscale Serve. If that fails, Snippet runs without a tunnel. Public Cloudflare quick tunnels and Tailscale Funnel require an explicit `--tunnel` choice or a saved `tunnel` setting in `serve.toml`. Other flags: `--port` (default 8787), `--host`, `--token`, `--no-tunnel`, `--public-url`.
 
 `serve` prints a QR code and a connection string. Add it in the app under **Add machine**.
 

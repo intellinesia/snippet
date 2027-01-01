@@ -63,24 +63,16 @@ pub(super) async fn open(tunnel: Tunnel, port: u16) -> Result<(String, Running),
                 "Tailscale is installed but not connected. Run `tailscale up` and try again."
                     .to_string()
             })?;
-            start_tailscale(&bin, &dns, port, ts_port, funnel).await
+            start_tailscale(&bin, &dns, port, ts_port, funnel, false).await
         }
         Tunnel::Auto { ts_port } => {
             if let Some(bin) = find_tailscale()
                 && let Some(dns) = tailscale_dns_name(&bin).await
             {
-                // A taken port must not silently become a public trycloudflare link.
-                if let Some(taken) = tailscale_conflict(&bin, &dns, port, ts_port, false).await {
-                    println!("tailscale serve did not start: {taken}. Staying local.");
-                    return Ok((local, Running::Nothing));
-                }
-                match start_tailscale(&bin, &dns, port, ts_port, false).await {
+                match start_tailscale(&bin, &dns, port, ts_port, false, true).await {
                     Ok(up) => return Ok(up),
                     Err(e) => println!("tailscale serve did not start: {e}"),
                 }
-            }
-            if let Some(bin) = find_cloudflared() {
-                return start_cloudflared_quick(&bin, port).await;
             }
             println!("{}", setup_help(port));
             Ok((local, Running::Nothing))
@@ -91,13 +83,12 @@ pub(super) async fn open(tunnel: Tunnel, port: u16) -> Result<(String, Running),
 pub fn setup_help(port: u16) -> String {
     format!(
         "No tunnel is set up, so the daemon is only reachable from this machine (http://127.0.0.1:{port}).
-To reach it from your phone, set up one of these, then run `snippet serve --restart`:
-  Tailscale    install it from https://tailscale.com/download on this machine and your phone,
-               then run `tailscale up`. Private to your tailnet, and the address never changes.
-  Cloudflare   install cloudflared (`brew install cloudflared`, or
-               https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).
-               A public https link that changes on every restart.
-Pick one explicitly with `snippet serve --tunnel tailscale|funnel|cloudflare`, or bring your own with --public-url."
+Auto only tries private Tailscale Serve. To reach the daemon from your phone:
+  Tailscale    Install https://tailscale.com/download on both devices, run `tailscale up`,
+               then run `snippet serve --restart` in auto mode.
+  Cloudflare   For a public URL that changes on restart, install cloudflared and run
+               `snippet serve --restart --tunnel cloudflare`. Installing it alone is not enough.
+For public Tailscale Funnel, select `--tunnel funnel`. For your own tunnel, use --public-url."
     )
 }
 
@@ -144,6 +135,9 @@ async fn tailscale_dns_name(bin: &std::path::Path) -> Option<String> {
     .await
     .ok()?
     .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     if v.get("BackendState").and_then(|s| s.as_str()) != Some("Running") {
         return None;
@@ -158,10 +152,11 @@ async fn start_tailscale(
     port: u16,
     ts_port: u16,
     funnel: bool,
+    require_status: bool,
 ) -> Result<(String, Running), String> {
     let verb = if funnel { "funnel" } else { "serve" };
     let target = format!("http://127.0.0.1:{port}");
-    if let Some(taken) = tailscale_conflict(bin, dns, port, ts_port, funnel).await {
+    if let Some(taken) = tailscale_conflict(bin, dns, port, ts_port, funnel, require_status).await {
         return Err(taken);
     }
     let run = tokio::process::Command::new(bin)
@@ -211,8 +206,12 @@ async fn tailscale_conflict(
     port: u16,
     ts_port: u16,
     funnel: bool,
+    require_status: bool,
 ) -> Option<String> {
     let Some(status) = tailscale_serve_status(bin).await else {
+        if require_status {
+            return Some("could not read `tailscale serve status`".into());
+        }
         eprintln!("could not read `tailscale serve status`; skipping the port conflict check");
         return None;
     };
@@ -363,6 +362,97 @@ mod tests {
     const DNS: &str = "box.tail0.ts.net";
     const OURS: &str = "http://127.0.0.1:8787";
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloudflare_requires_opt_in() {
+        use std::os::unix::fs::PermissionsExt;
+        const CASE: &str = "SNIPPET_TEST_TUNNEL_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let settings: super::super::lifecycle::ServeSettings =
+                toml::from_str(match case.as_str() {
+                    "saved" => "tunnel = 'cloudflare'",
+                    "failed" => "tunnel = 'auto'",
+                    _ => "",
+                })
+                .unwrap();
+            let kind = (case == "cli")
+                .then_some("cloudflare")
+                .or(settings.tunnel.as_deref());
+            let tunnel = resolve_tunnel(kind, false, None, None).unwrap();
+            let (url, running) = open(tunnel, 8787).await.unwrap();
+            match case.as_str() {
+                "cli" | "saved" => {
+                    assert_eq!(url, "https://fixture.trycloudflare.com");
+                    running.stop().await;
+                }
+                "connected" => {
+                    assert_eq!(url, format!("https://{DNS}:8443"));
+                    assert!(matches!(running, Running::Tailscale { funnel: false, .. }));
+                }
+                _ => {
+                    assert_eq!(url, OURS);
+                    assert!(matches!(running, Running::Nothing));
+                }
+            }
+            return;
+        }
+
+        // Keep provider discovery and logs isolated from the host and parallel tests.
+        let dir = tempfile::tempdir().unwrap();
+        let install = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        install(
+            "cloudflared",
+            r#"echo "$*" >> "$HOME/cloudflare.calls"
+echo https://fixture.trycloudflare.com"#,
+        );
+        install(
+            "tailscale",
+            r#"case "$*" in
+  version) exit 0 ;;
+  status*) [ "$SNIPPET_TEST_TUNNEL_CASE" != offline ] || exit 1
+    echo '{"BackendState":"Running","Self":{"DNSName":"box.tail0.ts.net."}}' ;;
+  'serve status --json') [ "$SNIPPET_TEST_TUNNEL_CASE" != unreadable ] || exit 1
+    echo '{}' ;;
+  'serve --bg --https=8443 http://127.0.0.1:8787') [ "$SNIPPET_TEST_TUNNEL_CASE" != failed ] ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        for case in [
+            "offline",
+            "unreadable",
+            "failed",
+            "connected",
+            "cli",
+            "saved",
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::tunnel::tests::cloudflare_requires_opt_in",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CASE, case)
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{case}: {out:?}"
+            );
+            if !matches!(case, "cli" | "saved") {
+                assert!(!dir.path().join("cloudflare.calls").exists());
+                assert_eq!(stdout.contains(&setup_help(8787)), case != "connected");
+            }
+        }
+    }
+
     fn web(port: u16, handlers: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "TCP": { port.to_string(): { "HTTPS": true } },
@@ -449,8 +539,10 @@ mod tests {
             "http://127.0.0.1:3999",
         ]);
 
-        let refused = start_tailscale(&bin, &dns, 8787, 8448, false).await.err();
-        let shared = start_tailscale(&bin, &dns, 8787, 8447, false).await;
+        let refused = start_tailscale(&bin, &dns, 8787, 8448, false, false)
+            .await
+            .err();
+        let shared = start_tailscale(&bin, &dns, 8787, 8447, false, false).await;
         let after_start = tailscale_serve_status(&bin).await.unwrap();
         let url = match shared {
             Ok((url, running)) => {

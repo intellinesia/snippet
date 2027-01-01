@@ -38,10 +38,9 @@ enum Command {
         /// own cloudflared/named tunnel as a service, pointed at the local port).
         #[arg(long)]
         public_url: Option<String>,
-        /// How to reach the daemon remotely: auto (default: Tailscale if connected,
-        /// else cloudflared if installed, else local only), tailscale (tailnet only),
-        /// funnel (Tailscale Funnel, public), cloudflare (quick tunnel), or none.
-        /// Snippet never installs these; set one up yourself.
+        /// Auto (default) tries private Tailscale Serve, otherwise stays local.
+        /// Select tailscale (tailnet only), funnel (public), cloudflare (public
+        /// quick tunnel), or none. Omit to use the saved setting if present.
         #[arg(long)]
         tunnel: Option<String>,
         /// HTTPS port Snippet claims on this machine's Tailscale name (default 8443).
