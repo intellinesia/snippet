@@ -6669,10 +6669,11 @@ mod tests {
         assert!(full_rows.iter().all(|row| row.get("checks").is_some()));
         assert!(full.value["data"]["next_cursor"].as_str().is_some());
 
+        let check_in = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let stale = OpenThreadUpdate
             .execute(
                 &ctx,
-                json!({"id": rows[0]["id"], "version": 999, "check_in": "2027-01-01T00:00:00Z"}),
+                json!({"id": rows[0]["id"], "version": 999, "check_in": check_in}),
             )
             .await
             .unwrap();
