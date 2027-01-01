@@ -82,6 +82,18 @@ pub struct NewBoardEntry<'a> {
     pub created_at: &'a str,
 }
 
+/// The last line of a report's row: which task, how it ended, what it was.
+pub(crate) fn report_footer(task: &str, verb: &str, title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Task: {task} ({verb}): {title}")
+}
+
+pub(crate) fn split_report_footer<'a>(summary: &'a str, task: &str) -> Option<(&'a str, &'a str)> {
+    summary
+        .rsplit_once('\n')
+        .filter(|(_, footer)| footer.starts_with(&format!("Task: {task} (")))
+}
+
 /// Optional narrowing for board recall. Applied in SQL so a filtered page is
 /// still filled to `limit`.
 #[derive(Debug, Clone, Default)]

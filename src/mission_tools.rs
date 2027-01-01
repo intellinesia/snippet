@@ -5660,7 +5660,10 @@ pub(crate) fn announce_report(
             &crate::coordination::NewBoardEntry {
                 session_id: Some(&task.session_id),
                 workspace: None,
-                summary: &format!("{summary_for_board}\nTask: {} ({verb})", task.id),
+                summary: &format!(
+                    "{summary_for_board}\n{}",
+                    crate::coordination::board::report_footer(&task.id, verb, &task.title)
+                ),
                 correlation_id: Some(&task.id),
                 created_at: &now,
             },
@@ -6578,7 +6581,7 @@ mod tests {
         assert_eq!(rows[0].kind, "reported");
         assert_eq!(
             rows[0].summary,
-            "Done: all\nScope: s\nHow: all green\nTask: t1 (finished)"
+            "Done: all\nScope: s\nHow: all green\nTask: t1 (finished): do the thing"
         );
         assert_eq!(rows[0].correlation_id.as_deref(), Some("t1"));
     }

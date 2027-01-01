@@ -376,6 +376,49 @@ pub fn clip(text: &str, max: usize, ellipsis: &str) -> String {
     parts.join(" ")
 }
 
+/// `text` on one line, at most `max` characters once escaped, markers included.
+/// A marker that does not fit is left out whole.
+pub fn fit(text: &str, max: usize, escape: fn(&str) -> String) -> String {
+    let cost = |text: &str| escape(text).chars().count();
+    let whole = clip(text, usize::MAX, "");
+    if cost(&whole) <= max {
+        return whole;
+    }
+    let (mut out, mut left, mut at) = (String::new(), max.saturating_sub(1), 0);
+    let end = (text.len(), text.len());
+    for (start, close) in marker_spans(text).into_iter().chain([end]) {
+        for word in text[at..start].split_whitespace() {
+            let gap = usize::from(!out.is_empty());
+            if gap + cost(word) > left {
+                if gap < left {
+                    out.push_str(&" "[..gap]);
+                    left -= gap;
+                }
+                for c in word.chars() {
+                    let Some(rest) = left.checked_sub(cost(c.encode_utf8(&mut [0; 4]))) else {
+                        break;
+                    };
+                    left = rest;
+                    out.push(c);
+                }
+                return format!("{}…", out.trim_end());
+            }
+            out.push_str(&" "[..gap]);
+            out.push_str(word);
+            left -= gap + cost(word);
+        }
+        let marker = &text[start..close];
+        let gap = usize::from(!out.is_empty());
+        if !marker.is_empty() && gap + cost(marker) <= left {
+            out.push_str(&" "[..gap]);
+            out.push_str(marker);
+            left -= gap + cost(marker);
+        }
+        at = close;
+    }
+    format!("{out}…")
+}
+
 pub fn stamp(payload: &mut Value) {
     let Some(map) = payload.as_object_mut() else {
         return;

@@ -1792,9 +1792,15 @@ fn blocker_with_items(d: &Daemon, body: &str, count: usize) -> crate::coordinati
 
 #[tokio::test]
 async fn a_desk_row_leads_with_the_outcome_and_keeps_its_task_when_clipped() {
-    for (words, title, cut) in [
-        ("Done: shipped\nScope: as briefed".to_string(), "Ship it".to_string(), false),
-        (format!("Done: shipped {}", "<a & b> ".repeat(300)), "\"<&>\" ".repeat(200), true),
+    let marker = |chars: usize| format!("[attached file: /{}]", "m".repeat(chars - 18));
+    let (small, big) = (marker(100), marker(828));
+    let text = "<a & b> ".repeat(300);
+    for (words, title, cut, kept) in [
+        ("Done: shipped\nScope: as briefed".to_string(), "Ship it".to_string(), false, 0),
+        (format!("Done: shipped {text}"), "\"<&>\" ".repeat(200), true, 0),
+        (format!("Done: shipped {big}"), big.clone(), true, 0),
+        (format!("Done: shipped {big} {small} {text}"), "Ship it".into(), true, 1),
+        (format!("Done: shipped {}", format!("{small} ").repeat(12)), "Ship it".into(), true, 7),
     ] {
         for status in ["done", "blocked"] {
             let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
@@ -1812,10 +1818,12 @@ async fn a_desk_row_leads_with_the_outcome_and_keeps_its_task_when_clipped() {
             let row = waking_rows(&d, "rook").remove(0).summary;
             assert!(row.starts_with("<task_report> Done: shipped"), "{row}");
             assert!(row.contains(&format!("<task id=\"t1\" status=\"{status}\" title=")), "{row}");
+            assert_eq!(row.matches(&small).count(), kept, "{row}");
+            assert_eq!(row.matches("[attached").count(), kept, "{row}");
             assert!(row.ends_with("/> </task_report>"), "{row}");
             assert!(row.chars().count() <= 800, "{row}");
             assert_eq!(row.contains("… <task "), cut, "{row}");
-            assert!(!cut || row.chars().count() > 780, "{row}");
+            assert!(!words.ends_with(&text) || row.chars().count() > 780, "{row}");
         }
     }
 }

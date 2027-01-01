@@ -673,14 +673,15 @@ fn digest_line_limit(score: i64) -> usize {
 }
 
 fn job_text(line: &BoardLine) -> String {
-    let mut summary = flat(&line.summary, MAX_SIGNAL_CHARS);
-    // Reports end with their task and status, which the clip can cut.
-    if let Some(task) = line.correlation_id.as_deref()
-        && !summary.contains(task)
-        && let Some(last) = line.summary.lines().last().filter(|last| last.contains(task))
-    {
-        summary.push_str(&format!(" {last}"));
-    }
+    // A report's last line names its task and status, which the clip must not cut.
+    let report = line
+        .correlation_id
+        .as_deref()
+        .and_then(|task| crate::coordination::board::split_report_footer(&line.summary, task));
+    let summary = match report {
+        Some((body, footer)) => format!("{} {}", flat(body, MAX_SIGNAL_CHARS), flat(footer, 120)),
+        None => flat(&line.summary, MAX_SIGNAL_CHARS),
+    };
     match line.session_id.as_deref().filter(|id| !id.is_empty()) {
         Some(session) => format!("[{}](session:{session}) #{}: {summary}", line.kind, line.id),
         None => format!("{} #{}: {summary}", line.kind, line.id),
@@ -904,11 +905,20 @@ mod tests {
 
     #[test]
     fn a_clipped_report_keeps_its_task_and_status() {
-        let mut report = line(7, "reported", &format!("Done: {}\nTask: t-9 (finished)", "x".repeat(400)));
-        report.correlation_id = Some("t-9".into());
-        assert!(job_text(&report).ends_with(" Task: t-9 (finished)"));
-        report.summary = "Done: ok\nTask: t-9 (finished)".into();
-        assert_eq!(job_text(&report).matches("t-9").count(), 1);
+        let long = "x".repeat(400);
+        for (body, ids) in [
+            ("ok".to_string(), 1),
+            ("x".repeat(164), 1),
+            (long.clone(), 1),
+            (format!("t-9 is fixed {long}"), 2),
+        ] {
+            let footer = crate::coordination::board::report_footer("t-9", "finished", "Fix\nit");
+            let mut report = line(7, "reported", &format!("Done: {body}\n{footer}"));
+            report.correlation_id = Some("t-9".into());
+            let text = job_text(&report);
+            assert!(text.ends_with(" Task: t-9 (finished): Fix it"), "{text}");
+            assert_eq!(text.matches("t-9").count(), ids, "{text}");
+        }
     }
 
     #[test]

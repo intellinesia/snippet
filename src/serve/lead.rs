@@ -1417,30 +1417,16 @@ fn relay_text(
 
 /// The outcome first, then the task it is about, in a row the inbox stores uncut.
 fn outcome_row(task: &Task, status: &str, message: &str) -> String {
-    use crate::attachments::clip;
-    use crate::coordination::desk_inbox::SUMMARY_PART_CHARS;
-    let about = crate::envelope::Envelope::new("task")
+    use crate::attachments::{clip, fit};
+    use crate::envelope::{Envelope, escape_attr, escape_text};
+    let about = Envelope::new("task")
         .attr("id", &task.id)
         .attr("status", status)
-        .attr("title", clip(&task.title, 80, "…"));
-    let render = |text: &str| {
-        crate::envelope::Envelope::new("task_report")
-            .text(text)
-            .nested(&about)
-            .render()
-    };
-    let fits = |row: &String| clip(row, SUMMARY_PART_CHARS, "") == clip(row, usize::MAX, "");
-    let full = render(message);
-    if fits(&full) {
-        return full;
-    }
-    // Escaping grows the text, so measure the rendered row.
-    let head = clip(message, SUMMARY_PART_CHARS, "…");
-    (0..SUMMARY_PART_CHARS)
-        .rev()
-        .map(|room| render(&clip(&head, room, "…")))
-        .find(fits)
-        .unwrap_or_else(|| render(""))
+        .attr("title", fit(&task.title, 100, escape_attr));
+    let render = |text: &str| Envelope::new("task_report").text(text).nested(&about).render();
+    let used = clip(&render(""), usize::MAX, "").chars().count() + 1;
+    let room = crate::coordination::desk_inbox::SUMMARY_PART_CHARS.saturating_sub(used);
+    render(&fit(message, room, escape_text))
 }
 
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.

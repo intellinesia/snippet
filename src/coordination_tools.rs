@@ -5719,6 +5719,20 @@ fn overflow_refusal(route: &str, id: &str) -> String {
     }
 }
 
+/// What a report event is about, said up front so no later clip can cut it.
+fn handoff_report(db: &Store, event: &crate::coordination::desk_inbox::DeskEvent) -> String {
+    let Some(id) = event.payload["task_id"].as_str().filter(|_| event.kind == "task_report") else {
+        return String::new();
+    };
+    let title = db
+        .get_task(id)
+        .ok()
+        .flatten()
+        .map_or_else(|| id.to_string(), |t| crate::attachments::fit(&t.title, 100, str::to_string));
+    let status = event.payload["kind"].as_str().unwrap_or("unknown");
+    format!(" It reports [{title}](task:{id}) with status {status}.")
+}
+
 /// Routes an event a desk keeps deferring under cap pressure, per its overflow policy.
 async fn route_overflow(
     ctx: &ToolContext,
@@ -5731,6 +5745,7 @@ async fn route_overflow(
     if policy == "lead" {
         let thread = event.reply_thread.as_deref().or(event.thread_id.as_deref());
         let summary: String = event.summary.chars().take(HANDOFF_SUMMARY_CHARS).collect();
+        let report = handoff_report(db, event);
         let waiting = if event.payload.get("awaits_reply").and_then(Value::as_bool) == Some(true) {
             " The user is waiting."
         } else {
@@ -5740,7 +5755,7 @@ async fn route_overflow(
             .map(|t| format!(" in [thread](thread:{t})"))
             .unwrap_or_default();
         let body = format!(
-            "Overflow handoff from {agent}: its desk hit the turn cap and deferred event `{}` ({}) twice.{waiting} Please answer or route it{place}.\n\n{summary}",
+            "Overflow handoff from {agent}: its desk hit the turn cap and deferred event `{}` ({}) twice.{report}{waiting} Please answer or route it{place}.\n\n{summary}",
             event.id, event.kind
         );
         SendAgentMessage
@@ -5882,6 +5897,7 @@ async fn delegate_overflow(
         .take(60)
         .collect();
     let summary: String = event.summary.chars().take(HANDOFF_SUMMARY_CHARS).collect();
+    let report = handoff_report(db, event);
     let waiting = if event.payload.get("awaits_reply").and_then(Value::as_bool) == Some(true) {
         " The user is waiting."
     } else {
@@ -5894,7 +5910,7 @@ async fn delegate_overflow(
         .map(|t| format!(" It came from [thread](thread:{t})."))
         .unwrap_or_default();
     let description = format!(
-        "Desk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
+        "Desk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{report}{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
         event.id, event.kind
     );
     let isolation = if path.join(".git").exists() {
@@ -11700,6 +11716,46 @@ mod group_round_tool_tests {
             })
             .unwrap();
         assert_eq!(handed, 1);
+
+        let mut task = crate::coordination::Task::dispatched_to(
+            "t-over".into(), "s-over".into(), "Ship the build".into(), "d".into(), vec![],
+            crate::coordination::HandoffMode::Resume, "agent", "a", now.clone(),
+        );
+        task.thread_id = "task:t-over".into();
+        db.create_task(&task).unwrap();
+        let about = "It reports [Ship the build](task:t-over) with status done.";
+        let report = || {
+            let event = crate::coordination::desk_inbox::NewDeskEvent {
+                agent_id: "a".into(),
+                kind: "task_report".into(),
+                summary: "long ".repeat(150),
+                payload: Some(json!({"task_id": "t-over", "kind": "done"})),
+                wake: true,
+                ..Default::default()
+            };
+            db.enqueue_desk_event(&event, &now).unwrap()
+        };
+        let row = report();
+        assert!(handoff_report(&db, &row).ends_with(about));
+        defer(row.id.clone()).await.unwrap();
+        assert_eq!(defer(row.id).await.unwrap().value["data"]["routed"], "lead");
+        let handed: i64 = db
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM board_events WHERE instr(payload_json, ?1)",
+                    [about],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(handed, 1);
+
+        std::fs::create_dir_all(dir.path().join("agents").join("a")).unwrap();
+        let ctx = ctx.clone().with_lead_root(dir.path().join("lead"));
+        let out = delegate_overflow(&ctx, &db, "a", &report(), &now).await.unwrap();
+        let started = out.value["data"]["task_id"].as_str().unwrap();
+        let started = db.get_task(started).unwrap().unwrap();
+        assert!(started.description.contains(about), "{}", started.description);
     }
 
     #[tokio::test]
