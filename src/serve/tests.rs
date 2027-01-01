@@ -1828,24 +1828,27 @@ async fn a_desk_row_leads_with_the_outcome_and_keeps_its_task_when_clipped() {
     }
 }
 
+async fn stored_report(title: &str, words: &str) -> String {
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    blocker_post(&d, "rook", "setup");
+    let now = chrono::Utc::now().to_rfc3339();
+    d.store
+        .update_task_in("t1", &now, |t| {
+            t.title = title.into();
+            t.notify_once("done", words);
+        })
+        .unwrap();
+    lead::deliver_lead_reports(&d).await;
+    waking_rows(&d, "rook").remove(0).summary
+}
+
 #[tokio::test]
 async fn a_cut_at_the_edge_of_a_desk_row_fits_once_stored_and_joins_no_words() {
     let mut kept = 0;
     for size in 700..=715 {
         let marker = format!("[attached file: /{}]", "m".repeat(size - 18));
         for middle in [marker.clone(), "x".repeat(size)] {
-            let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
-            blocker_post(&d, "rook", "setup");
-            let now = chrono::Utc::now().to_rfc3339();
-            let words = format!("Done: shipped {middle} tail");
-            d.store
-                .update_task_in("t1", &now, |t| {
-                    t.title = "Ship it".into();
-                    t.notify_once("done", &words);
-                })
-                .unwrap();
-            lead::deliver_lead_reports(&d).await;
-            let row = waking_rows(&d, "rook").remove(0).summary;
+            let row = stored_report("Ship it", &format!("Done: shipped {middle} tail")).await;
             assert!(row.chars().count() <= 800, "{size}: {row}");
             assert!(row.ends_with(" <task id=\"t1\" status=\"done\" title=\"Ship it\"/> </task_report>"), "{size}: {row}");
             assert!(!row.contains("xt") && !row.contains("]t") && !row.contains("]…"), "{size}: {row}");
@@ -1854,6 +1857,28 @@ async fn a_cut_at_the_edge_of_a_desk_row_fits_once_stored_and_joins_no_words() {
         }
     }
     assert!(kept > 0, "a marker that just fits is kept");
+}
+
+#[tokio::test]
+async fn a_marker_only_the_stored_row_reveals_still_fits() {
+    let padded = |head: &str, chars: usize| format!("{head}{}", "z".repeat(chars - head.len()));
+    let big = "m".repeat(900);
+    for size in 715..=735 {
+        for (title, words) in [
+            // Folding the two spaces completes the marker.
+            ("Ship it", padded("Done: x[attached  file: /x]y", size + 1)),
+            // Leaving out the long marker joins the words around it into another.
+            ("Ship it", padded(&format!("Done: x[attached [attached file: /{big}] file: /x]y"), size + 930)),
+            // The title closes a marker the report opened.
+            ("Ship]it", padded("Done: x[attached file: /", size)),
+        ] {
+            let row = stored_report(title, &words).await;
+            assert!(row.chars().count() <= 800, "{size} {title}: {row}");
+            assert!(row.starts_with("<task_report> Done: x"), "{size} {title}: {row}");
+            assert!(row.contains("<task id=\"t1\" status=\"done\" title=\"Ship"), "{size} {title}: {row}");
+            assert!(row.ends_with("/> </task_report>"), "{size} {title}: {row}");
+        }
+    }
 }
 
 #[tokio::test]

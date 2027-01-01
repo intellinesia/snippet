@@ -1418,15 +1418,24 @@ fn relay_text(
 /// The outcome first, then the task it is about, in a row the inbox stores uncut.
 fn outcome_row(task: &Task, status: &str, message: &str) -> String {
     use crate::attachments::{clip, fit};
+    use crate::coordination::desk_inbox::SUMMARY_PART_CHARS;
     use crate::envelope::{Envelope, escape_attr, escape_text};
     let about = Envelope::new("task")
         .attr("id", &task.id)
         .attr("status", status)
         .attr("title", fit(&task.title, 100, escape_attr));
     let render = |text: &str| Envelope::new("task_report").text(text).nested(&about).render();
-    let used = clip(&render(""), usize::MAX, "").chars().count() + 1;
-    let room = crate::coordination::desk_inbox::SUMMARY_PART_CHARS.saturating_sub(used);
-    render(&fit(message, room, escape_text))
+    let stored = |row: &str| clip(row, usize::MAX, "").chars().count();
+    let mut room = SUMMARY_PART_CHARS.saturating_sub(stored(&render("")) + 1);
+    // Storing can add spaces that only show in the finished row, so measure that.
+    loop {
+        let row = render(&fit(message, room, escape_text));
+        let over = stored(&row).saturating_sub(SUMMARY_PART_CHARS);
+        if over == 0 || room == 0 {
+            return row;
+        }
+        room = room.saturating_sub(over);
+    }
 }
 
 // Desks read their task room for artifacts; Lead's workflow block would crowd out the outcome.
