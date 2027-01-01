@@ -614,7 +614,7 @@ impl App {
         // Never overwrite the config with something we can't read back — guards
         // against a serialization ordering bug silently corrupting the user's file.
         toml::from_str::<crate::config::SnippetConfig>(&toml_str)
-            .map_err(|e| format!("refusing to write config that won't round-trip: {e}"))?;
+            .map_err(|_| "refusing to write config that won't round-trip".to_string())?;
 
         std::fs::write(&self.options.config_path, toml_str)
             .map_err(|e| format!("failed to write config: {e}"))?;
