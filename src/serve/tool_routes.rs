@@ -1169,6 +1169,7 @@ mod tests {
             at.into(),
         );
         d.store.create_task(&task).unwrap();
+        d.store.caught_up("inbox-scout", &first.thread_id);
         let sent = call(
             "inbox-scout",
             "message.send",
@@ -1485,6 +1486,7 @@ mod tests {
         // Two messages coalesce into one wake.
         let (_, both) = desk.ask("And production?");
         assert_eq!(desk.ask("What about the app?").1, both);
+        desk.d.store.caught_up("inbox-scout", &desk.group);
         let (status, value) = desk.post("Both are up.", &both).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert!(value["data"]["payload"]["in_reply_to"].is_null());

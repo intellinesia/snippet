@@ -20,6 +20,8 @@ pub(crate) struct Gate {
     pub session: String,
     pub agent: String,
     pub thread: String,
+    /// The message it names, which its writer has read.
+    pub answering: Option<String>,
     /// Hand the reply back when something is new. Otherwise only report it.
     pub hold: bool,
     /// Filled for a reply that went out past messages its writer had not seen.
@@ -65,10 +67,17 @@ fn unseen(conn: &Connection, gate: &Gate) -> rusqlite::Result<Vec<CoordinationEv
                        WHERE e.thread_id=?1 AND e.actor_kind='agent' AND e.actor_id=?2 AND {SPOKEN}),0))
            AND NOT (?4 AND EXISTS(SELECT 1 FROM message_deliveries d WHERE d.event_id=e.event_id
                  AND d.recipient_id=?2 AND d.read_at IS NOT NULL))
+           AND e.event_id IS NOT ?5
          ORDER BY e.sequence"
     ))?
     .query_map(
-        params![gate.thread, gate.agent, gate.session, gate.reads_for_agent()],
+        params![
+            gate.thread,
+            gate.agent,
+            gate.session,
+            gate.reads_for_agent(),
+            gate.answering
+        ],
         event_from_row,
     )?
     .collect()
@@ -157,6 +166,12 @@ impl Store {
         through: u64,
     ) -> Result<(), StoreError> {
         self.with_connection(|conn| seen_through(conn, session, thread, through))
+    }
+
+    /// A fixture's agent has read whatever this chat holds or will hold.
+    #[cfg(test)]
+    pub(crate) fn caught_up(&self, session: &str, thread: &str) {
+        self.note_chat_seen(session, thread, u32::MAX.into()).unwrap();
     }
 
     /// The last few messages of a chat for a wake, without the ones it already

@@ -4545,6 +4545,7 @@ pub(super) mod tests {
                 })
                 .unwrap()
         };
+        store.caught_up("inbox-answerer", "direct:agent:answerer|human:local");
         let send = |to: &str, reply_to: Option<&str>, kind: Option<&str>| {
             let d = d.clone();
             let req = serde_json::from_value(json!({

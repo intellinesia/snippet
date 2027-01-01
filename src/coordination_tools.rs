@@ -1110,6 +1110,7 @@ fn catch_up_gate(
     ctx: &ToolContext,
     thread: &str,
     chat: &str,
+    answering: Option<&str>,
 ) -> Option<crate::coordination::catch_up::Gate> {
     let agent = ctx.agent_id()?;
     let session = ctx
@@ -1119,6 +1120,7 @@ fn catch_up_gate(
         session: session.to_string(),
         agent: agent.to_string(),
         thread: thread.to_string(),
+        answering: answering.map(str::to_string),
         // One hand-back per reply, whatever the reason, and none near the desk's turn cap.
         hold: !crate::plain_words::handed_back(db, agent, chat)
             && !db.desk_cap_pressure(agent).unwrap_or(false),
@@ -1925,7 +1927,7 @@ impl Tool for SendAgentMessage {
             if sender_kind == "agent" {
                 let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
                 let thread = crate::coordination::direct_thread_id(("agent", &sender_id), human);
-                gate = catch_up_gate(&db, ctx, &thread, &chat);
+                gate = catch_up_gate(&db, ctx, &thread, &chat, reply_to.as_deref());
             }
             check_words(&db, &sender_id, &chat, quoted.as_ref(), &body, choices)?;
         }
@@ -3791,7 +3793,7 @@ impl Tool for GroupThread {
                     }
                 }
                 let target = in_reply_to.and_then(|id| db.event_by_id(id).ok().flatten());
-                let mut gate = catch_up_gate(&db, ctx, thread_id, thread_id);
+                let mut gate = catch_up_gate(&db, ctx, thread_id, thread_id, in_reply_to);
                 check_words(
                     &db,
                     &agent_id,
@@ -7736,6 +7738,7 @@ mod tests {
             .unwrap();
 
         let ctx = context(dir.path(), "inbox-a").with_agent_id("a");
+        db.caught_up("inbox-a", &direct.thread_id);
         for source in [&direct, &group] {
             for (to, peer) in [("b", ("agent", "b")), ("human", human)] {
                 SendAgentMessage
@@ -8393,6 +8396,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_chosen_file_attached_in_the_original_chat_closes_a_request() {
         let owed = OwedFile::new().await;
+        owed.db.caught_up(&format!("inbox-{}", owed.owner), &owed.group);
         crate::items::bind_session(&owed.db, &owed.session, &owed.owner);
         std::fs::write(&owed.file, "two").unwrap();
         crate::artifacts::present(&owed.session, &owed.file, None, Some(&owed.artifact), None)
@@ -8549,6 +8553,7 @@ mod tests {
             .to_string();
         choose(&owed.request).await;
         choose(&second).await;
+        owed.db.caught_up(&format!("inbox-{}", owed.owner), &owed.group);
         let post = async |extra: Value| {
             let mut args = json!({"action": "post", "thread_id": owed.group, "body": format!(
                 "The report.\n<meta id=f ref=artifact:{}/{}@1 attach>", owed.session, owed.artifact
@@ -9879,6 +9884,7 @@ mod tests {
             )
             .unwrap()
             .event_id;
+        db.caught_up("busy", &group);
         let ctx = std::sync::Arc::new(context(dir.path(), "busy").with_agent_id("maker"));
         let count = |sql: String| -> i64 {
             db.with_connection(|c| c.query_row(&sql, [], |r| r.get(0)))
@@ -9994,6 +10000,7 @@ mod tests {
         .unwrap();
         db.with_connection(|c| c.execute("UPDATE tasks SET status = 'done'", []))
             .unwrap();
+        db.caught_up("inbox-maker", "direct:agent:maker|human:local");
         let mut fresh = send("human");
         fresh["idempotency_key"] = json!("k2");
         let rerouted = agent_send(&ctx, &SendAgentMessage, fresh).await.unwrap();

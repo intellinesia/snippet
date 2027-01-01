@@ -794,22 +794,17 @@ pub(super) fn desk_group_turn(
 
 // This excerpt is public conversation context, never part of human direction.
 // Prefer the actual quote to nearby text; don't substitute another message for
-// a deleted quote. Without a quote, only show the immediately preceding agent.
+// a deleted quote. What came just before is in `<chat_so_far>`.
 fn prior_group_post(
     store: &crate::coordination::Store,
     origin: &crate::coordination::types::CoordinationEvent,
 ) -> Option<crate::envelope::Envelope> {
-    let quote = origin.payload.get("in_reply_to").and_then(|v| v.as_str());
-    let prior = if let Some(id) = quote {
-        store.event_by_id(id).ok()??
-    } else {
-        // `<chat_so_far>` already has what came just before.
-        return None;
-    };
+    let quote = origin.payload.get("in_reply_to")?.as_str()?;
+    let prior = store.event_by_id(quote).ok()??;
     if prior.thread_id != origin.thread_id
         || prior.sequence >= origin.sequence
         || prior.event_type != "group_message"
-        || !(prior.actor_kind == "agent" || (quote.is_some() && prior.actor_kind == "human"))
+        || !matches!(prior.actor_kind.as_str(), "agent" | "human")
         || crate::coordination::unsend::is_unsent(&prior.payload)
         || ["auto", "reaction"]
             .iter()
@@ -832,14 +827,7 @@ fn prior_group_post(
             .attr("thread_id", &origin.thread_id)
             .attr("for_message", &origin.event_id)
             .attr("event_id", &prior.event_id)
-            .attr(
-                "relation",
-                if quote.is_some() {
-                    "quoted"
-                } else {
-                    "previous"
-                },
-            )
+            .attr("relation", "quoted")
             .attr("from", format!("{}:{}", prior.actor_kind, prior.actor_id))
             .child("excerpt", excerpt),
     )
@@ -1780,12 +1768,10 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("in_reply_to");
-        assert!(
-            prior_group_post(&db, &unquoted)
-                .unwrap()
-                .render()
-                .contains("An unrelated report")
-        );
+        assert!(prior_group_post(&db, &unquoted).is_none());
+        let (so_far, through) = db.chat_so_far("a", &thread, "").unwrap().unwrap();
+        assert!(so_far.contains("An unrelated report"), "{so_far}");
+        assert_eq!(through, request.sequence);
         unquoted.thread_id = "group:another".into();
         unquoted.payload["in_reply_to"] = serde_json::json!(quoted.event_id);
         assert!(prior_group_post(&db, &unquoted).is_none());
