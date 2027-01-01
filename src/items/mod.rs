@@ -147,7 +147,10 @@ fn pin(store: &Store, sender: &[(String, String)], item: &Input) -> Result<Pinne
         return Ok(Pinned {
             kind: "file",
             reference: format!("sha256:{stored}"),
-            title: title.unwrap_or_else(|| format!("{}.{ext}", item.id)),
+            title: title.map_or_else(
+                || format!("{}.{ext}", item.id),
+                |title| attachments::file_name(&title, name),
+            ),
             size,
         });
     }
@@ -223,6 +226,17 @@ fn stored_files(meta: &Value) -> impl Iterator<Item = (&str, &str)> {
             item["ref"].as_str()?.strip_prefix("sha256:")?,
         ))
     })
+}
+
+/// Give each file's title the ending of the file it stands for.
+pub(crate) fn name_files(meta: &mut Value) {
+    for item in meta.as_array_mut().into_iter().flatten() {
+        if item["kind"] == "file"
+            && let (Some(title), Some(file)) = (item["title"].as_str(), item["ref"].as_str())
+        {
+            item["title"] = attachments::file_name(title, file).into();
+        }
+    }
 }
 
 /// The exact artifact versions a message shows, as the file request store names them.

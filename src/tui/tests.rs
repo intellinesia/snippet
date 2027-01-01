@@ -298,7 +298,7 @@ fn usage_and_vault_panels_render_without_exposing_secrets() {
 fn sent_files_show_their_names_and_old_messages_still_read() {
     let rows = |text: &str| attachment_rows(text);
     let row = |kind: &str, name: &str| (kind.to_string(), name.to_string());
-    let sent = "see [the rows](meta:rows)\n\n[attached file — pasted text (90 lines); read it at this exact path: /m/ab.txt]\n\n[attached image — Q3.png; call view_image on this exact path to see it: /m/cd.png]";
+    let sent = "see [the rows](meta:rows)\n\n[attached file — pasted text (90 lines).txt; read it at this exact path: /m/ab.txt]\n\n[attached image — Q3.png; call view_image on this exact path to see it: /m/cd.png]";
     assert_eq!(
         rows(sent),
         [row("pasted", "90 lines"), row("image", "Q3.png")]
