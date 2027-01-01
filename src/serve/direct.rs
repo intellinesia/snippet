@@ -3244,6 +3244,9 @@ pub(super) async fn direct_send_message(
     if let Err(refused) = super::check_items(&req.body, &mut req.meta, reaction) {
         return refused;
     }
+    if let Err(refused) = super::refuse_old_files(&req.attachments) {
+        return refused;
+    }
     let from = (req.from_kind.trim(), req.from_id.trim());
     let to = (req.to_kind.trim(), req.to_id.trim());
     if from.1.is_empty() || to.1.is_empty() {
@@ -3260,7 +3263,7 @@ pub(super) async fn direct_send_message(
         Sha256::digest(serde_json::to_vec(&req).expect("a send request serializes"))
     );
     let replay = |saved: crate::coordination::types::CoordinationEvent| {
-        let changed = !super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
+        let changed = !super::repeats(&saved.payload, &fingerprint);
         if saved.actor_kind != from.0 || saved.event_type != "direct_message.sent" || changed {
             return super::idempotency_conflict();
         }
@@ -3378,8 +3381,7 @@ pub(super) async fn direct_send_message(
 
     let has_items = !req.meta.is_empty();
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(&d, from, &req.body, &req.attachments, meta).await
-    {
+    let (body, meta) = match super::prepare_body(&d, from, &req.body, meta).await {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };

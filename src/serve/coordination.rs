@@ -886,6 +886,9 @@ pub(super) async fn post_message(
     if let Err(refused) = super::check_items(&req.body, &mut req.meta, false) {
         return refused;
     }
+    if let Err(refused) = super::refuse_old_files(&req.attachments) {
+        return refused;
+    }
     let key = req
         .idempotency_key
         .as_deref()
@@ -898,7 +901,7 @@ pub(super) async fn post_message(
         Sha256::digest(serde_json::to_vec(&req).expect("a note request serializes"))
     );
     let replay = |saved: CoordinationEvent| {
-        let changed = !super::repeats(&saved.payload, &fingerprint, &req.body, &req.attachments);
+        let changed = !super::repeats(&saved.payload, &fingerprint);
         if saved.actor_kind != "human" || saved.event_type != "message.posted" || changed {
             return super::idempotency_conflict();
         }
@@ -916,15 +919,7 @@ pub(super) async fn post_message(
     }
     let has_items = !req.meta.is_empty();
     let meta = std::mem::take(&mut req.meta);
-    let (body, meta) = match super::prepare_body(
-        &d,
-        ("human", "human"),
-        &req.body,
-        &req.attachments,
-        meta,
-    )
-    .await
-    {
+    let (body, meta) = match super::prepare_body(&d, ("human", "human"), &req.body, meta).await {
         Ok(prepared) => prepared,
         Err(refused) => return refused,
     };

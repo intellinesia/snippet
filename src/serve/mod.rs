@@ -1902,9 +1902,6 @@ const ITEMS_UNSUPPORTED: &str = "Notes, files and Snippet items can't be sent he
 
 const APP_OUTDATED: &str = "Update the Snippet app to send files. Nothing was sent.";
 
-const APP_OUTDATED_REPEAT: &str =
-    "Update the Snippet app to send files. An earlier message with this id was already received.";
-
 /// Places that cannot keep items refuse them, since ignoring the field would lose a file silently.
 fn refuse_items(meta: &serde_json::Value) -> Result<(), Response> {
     if has_items(meta) {
@@ -1931,6 +1928,15 @@ fn idempotency_conflict() -> Response {
         .into_response()
 }
 
+/// Old apps' files are refused, since ignoring the field would lose them silently.
+fn refuse_old_files(files: &serde_json::Value) -> Result<(), Response> {
+    if has_items(files) {
+        // The app shows `error` as it stands, so it is words and not a code.
+        return Err(api_error(StatusCode::BAD_REQUEST, APP_OUTDATED));
+    }
+    Ok(())
+}
+
 /// Validate a send's items before anything else is looked up.
 fn check_items(
     body: &str,
@@ -1947,25 +1953,11 @@ fn check_items(
 }
 
 /// Whether a request repeats the one that saved this message.
-fn repeats(
-    saved: &serde_json::Value,
-    fingerprint: &str,
-    words: &str,
-    old_files: &serde_json::Value,
-) -> bool {
+fn repeats(saved: &serde_json::Value, fingerprint: &str) -> bool {
     // A message saved before fingerprints has nothing to compare, so its retry returns it.
-    let Some(original) = saved["request_fingerprint"].as_str() else {
-        return true;
-    };
-    if !has_items(old_files) {
-        return original == fingerprint;
-    }
-    // Only an earlier daemon saved files without items, so the send was accepted before the update.
-    has_items(&saved["attachments"])
-        && saved.get("meta").is_none()
-        && saved["body"]
-            .as_str()
-            .is_some_and(|body| body.starts_with(words.trim()))
+    saved["request_fingerprint"]
+        .as_str()
+        .is_none_or(|original| original == fingerprint)
 }
 
 /// The body to save and, when the send carries items, their pinned list.
@@ -1973,14 +1965,8 @@ async fn prepare_body(
     d: &Shared,
     sender: (&str, &str),
     body: &str,
-    old_files: &serde_json::Value,
     meta: Vec<crate::items::Input>,
 ) -> Result<(String, Option<serde_json::Value>), Response> {
-    // Refused only here, after the replay lookup, so a retry of a saved send is not told it failed.
-    if has_items(old_files) {
-        // The app shows `error` as it stands, so it is words and not a code.
-        return Err(api_error(StatusCode::BAD_REQUEST, APP_OUTDATED));
-    }
     if meta.is_empty() {
         return Ok((body.trim().to_string(), None));
     }
