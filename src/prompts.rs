@@ -14,7 +14,7 @@ pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
 /// Runtime reply guidance also reaches desks and Lead resuming with an older startup prompt.
-pub(crate) const CHAT_REPLY: &str = "Reply the way a person texts someone close. Their question first, in everyday words, shaped by what there is to say. Don't reuse your last message's opening or layout. Say where the work really stands if they could get that wrong. Hashes, branch names, test counts, paths and ids go in an attached note, unless they asked. Don't repeat an outcome already shared.";
+pub(crate) const CHAT_REPLY: &str = "Write it from where they're standing, the way you'd text a friend: what's true for them, what could catch them out, what you need from them and which way you'd go. Answer everything they asked, in words they'd use. How you got there goes in an attached note, unless they asked. Don't repeat what this chat already has, or your last message's shape.";
 pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, tell them in your own words, from their ask and not the report: what happened, where it stands and any catch that matters. Proof goes in an attached note, or stays on the task.";
 
 pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";

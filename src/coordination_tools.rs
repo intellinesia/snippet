@@ -1621,7 +1621,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 #[derive(Default)]
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Say it as you would out loud, answering the latest ask. Hashes, test counts, paths and ids go in a note on its own line: <meta id=how attach>Markdown</meta>. A file: <meta id=f ref=REF attach>, REF from present.upload.";
+pub(crate) const POST_BODY: &str = "Say what it means for them, as you'd say it out loud, answering the latest ask. How you got there goes in a note on its own line: <meta id=how attach>Markdown</meta>. A file: <meta id=f ref=REF attach>, REF from present.upload.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "Exact message ID for an answer or reaction, including a reply to its source session.";

@@ -83,7 +83,7 @@ impl BashTool {
             && (args.background || !crate::harness::desk_cap::desk_command(&args.command))
         {
             return Err(ToolError::policy(
-                "Desk shell: use snippet tool or simple read-only lookups. Delegate project work with session.create and task.start. Use quoted key=value arguments, no pipes or redirects.",
+                "Desk shell: use snippet tool or simple read-only lookups. Delegate project work with session.create and task.start. Use quoted key=value arguments, no pipes or redirects. Inside single quotes type an apostrophe as ’, since ' ends the quote.",
                 "Skipped: this kind of command runs in a work session, not on the desk.",
             ));
         }
