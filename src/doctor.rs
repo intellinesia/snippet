@@ -441,6 +441,11 @@ pub fn coordination_lines() -> Vec<String> {
             "words   {writer}: {back} messages handed back for showing codes, {anyway} sent with them anyway"
         ));
     }
+    for (session, held) in store.catch_up_totals() {
+        lines.push(format!(
+            "caught  {session}: {held} replies handed back because the chat had moved on"
+        ));
+    }
     lines
 }
 

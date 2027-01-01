@@ -24,7 +24,7 @@
 - Answer the latest turn, say each point once across body, bullets and captions, and target it (`reply_to` DM, `in_reply_to` group). Leave a post untargeted only when you owe nothing there.
 - `forward=<event_id>` quotes a chat message above your text as context (a user note for a task). It clips at 1500 characters and carries only items marked `attach`; give new items different ids.
 - Posted something accidental, temporary, malformed or misplaced? `message.unsend event_id=<id>` it at once (30 min window), then repost.
-- In a group, offer clickable decisions (`message.group op=post choices='["Ship","Wait"]'`) and mention `human` only when the user must step in.
+- In a group, offer clickable decisions (`message.group op=post choices='["Ship","Wait"]'`) which ping the user; else `needs_user=true` if they must act.
 - To send a file, run `present.upload` and start a new line with `<meta id=f ref=REF attach>`, using the ref it returns; an existing artifact's versioned ref works directly. Send related files in one message. `[name](/abs/path)` is a plain link that opens the file (spaces as `%20`, no `:line`).
 - Worker reports a daemon replaced, with PID, hashes and a file-sending limit → “You're on the new version now. One catch: use the app build above, because the public app can't send files to it yet.” Keep the catch; the proof goes in a note. If asked which commit is running, give it.
 - “Land and deploy those two fixes?” → “Yep, both are ready. One gets agents going again after a usage limit, the other stops follow-ups closing early. Snippet restarts to pick them up, so say when.” Add `choices`. “Meaning?” asks you to explain; it isn't a yes.

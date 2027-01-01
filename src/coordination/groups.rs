@@ -88,6 +88,31 @@ pub struct GroupLastMessage {
 /// Validation failures cross `with_connection` as `InvalidParameterName`
 /// and are mapped back to [`StoreError::InvalidInput`] at the boundary.
 /// Members named in `body` by id, handle or display name, as whole words.
+/// An agent's message to the user without a "human," or "@human" it opens with.
+pub(crate) fn without_human_opener(body: &str) -> std::borrow::Cow<'_, str> {
+    let text = body.trim_start();
+    let tagged = text.starts_with('@');
+    let name = text.strip_prefix('@').unwrap_or(text);
+    let rest = match name.get(..5) {
+        Some(word) if word.eq_ignore_ascii_case("human") => &name[5..],
+        _ => return body.into(),
+    };
+    let said = rest.trim_start_matches([',', ':']);
+    let addressed = said.len() < rest.len() && (tagged || rest.starts_with(','));
+    let said = said.trim_start();
+    if said.is_empty() || !(addressed || tagged && rest.starts_with(char::is_whitespace)) {
+        return body.into();
+    }
+    // Only a plain word gets its capital: a path, link or name keeps its own.
+    let word = said.split_whitespace().next().unwrap_or_default();
+    let word = word.trim_end_matches([',', '.', ':', ';', '?', '!']);
+    if !word.chars().all(|c| c.is_lowercase() || c == '\'' || c == '\u{2019}') {
+        return said.into();
+    }
+    let first = said.chars().next().map_or(0, char::len_utf8);
+    format!("{}{}", said[..first].to_uppercase(), &said[first..]).into()
+}
+
 /// Whether an agent's post mentions the user: `human` in `mentions` (with or
 /// without a leading @), or `@human` in the text.
 pub(crate) fn mentions_human(body: &str, mentions: &[String]) -> bool {
@@ -1014,6 +1039,7 @@ impl Store {
         idempotency_key: &str,
         created_at: &str,
         extra: Option<serde_json::Value>,
+        gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
         self.post_group_message_inner(
             thread_id,
@@ -1025,6 +1051,7 @@ impl Store {
             created_at,
             extra,
             true,
+            gate,
         )
     }
 
@@ -1077,6 +1104,7 @@ impl Store {
             idempotency_key,
             created_at,
             extra,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -1104,6 +1132,7 @@ impl Store {
             created_at,
             extra,
             false,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -1120,7 +1149,15 @@ impl Store {
         created_at: &str,
         extra: Option<serde_json::Value>,
         wake_agents: bool,
+        mut gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
+        if let Some(gate) = &mut gate {
+            gate.reply = Some(serde_json::json!({
+                "group": thread_id, "from_kind": actor.0, "from": actor.1, "body": body,
+                "mentions": mentions, "in_reply_to": in_reply_to, "key": idempotency_key,
+                "extra": extra,
+            }));
+        }
         let event_id = uuid::Uuid::new_v4().to_string();
         let after = |secs: i64| {
             chrono::DateTime::parse_from_rfc3339(created_at)
@@ -1142,6 +1179,10 @@ impl Store {
         if actor.0 == "agent" && mentions_human(body, mentions) {
             stored.push("human".into());
         }
+        let body: &str = &match actor.0 {
+            "agent" => without_human_opener(body),
+            _ => body.into(),
+        };
         let mut payload = serde_json::json!({
             "body": body,
             "mentions": stored,
@@ -1224,6 +1265,12 @@ impl Store {
                 params![thread_id, actor.1, idempotency_key], event_from_row,
             ).optional()? {
                 return Ok((existing, false));
+            }
+            if let Some(gate) = &mut gate
+                && let Some(moved_on) = super::catch_up::check(&tx, gate)?
+            {
+                tx.commit()?;
+                return Err(moved_on);
             }
             if let Some(post_id) = in_reply_to {
                 let kind: Option<String> = tx
@@ -1438,6 +1485,12 @@ impl Store {
                         AND status='open' AND lead_acked_at IS NULL AND latest_event_id=?4",
                         params![thread_id,actor.1,stamp,target])?;
                 }
+                if actor.0 == "agent" && event.payload["reply_stage"] == "clarification" {
+                    super::asks::settle_asked_back(&tx, actor.1, target, &stamp)?;
+                }
+            }
+            if let Some(gate) = gate {
+                super::catch_up::sent(&tx, gate)?;
             }
             tx.commit()?;
             Ok((saved, true))
@@ -2493,6 +2546,23 @@ mod tests {
         assert!(!mentions_human("@humans assemble", &none));
         assert!(!mentions_human("mail me@human.com", &none));
         assert!(!mentions_human("the humanist view", &none));
+    }
+
+    #[test]
+    fn a_post_loses_only_a_human_it_opens_with() {
+        for (wrote, saved) in [
+            ("human, one decision first", "One decision first"),
+            ("@human which one?", "Which one?"),
+            ("Human, `main` moved", "`main` moved"),
+            ("@human: src/a.rs moved", "src/a.rs moved"),
+            ("human review is due", "human review is due"),
+            ("human: a label", "human: a label"),
+            ("@humans assemble", "@humans assemble"),
+            ("Needs human, not agent", "Needs human, not agent"),
+            ("@human", "@human"),
+        ] {
+            assert_eq!(without_human_opener(wrote), saved);
+        }
     }
 
     fn worker(id: &str) -> Agent {

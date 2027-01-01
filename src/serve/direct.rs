@@ -1025,7 +1025,7 @@ pub(super) fn run_desk_fallbacks(
 
 const DESK_HOLD_MAX_SECS: i64 = 60;
 
-const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Answer in that thread now if you can; otherwise post one natural line before lookup, dispatch or action, unless you already did or they asked to hear only when done. A group post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. Target the exact ask throughout: reply_to in a DM (interim kind=status without re), in_reply_to with reply_stage=status, clarification or answer in a group. Only the answer settles it, but an untargeted group post can close it early. Then do the work and post the real answer, reading the last few messages first only if it needs earlier context. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
+const USER_WAITING_NOTE: &str = "user_waiting: the user is waiting on these. Read the chat first (read.thread, or read.agent peer=human) and pass its tip= with the post. Answer in that thread now if you can; otherwise post one natural line before lookup, dispatch or action, unless you already did or they asked to hear only when done. A group post squarely in another member's scope may instead be assigned (event.release assign=) with no post of yours: they answer first. Target the exact ask throughout: reply_to in a DM (interim kind=status without re), in_reply_to with reply_stage=status, clarification or answer in a group. Only the answer settles it, but an untargeted group post can close it early. Then do the work and post the real answer. Write a chat reply, not a ticket or a worker brief: no routing or queue mechanics, and never imply something is done before it is.";
 
 fn awaits_user_reply(event: &crate::coordination::desk_inbox::DeskEvent) -> bool {
     event.resolved_at.is_none()
@@ -1516,6 +1516,10 @@ pub(crate) async fn restart_continuation(d: Shared) {
     let cutoff = cutoff_dt.to_rfc3339();
     let cutoff_unix = cutoff_dt.timestamp();
 
+    let held = d.store.note_held_replies_cut_off().unwrap_or_else(|error| {
+        eprintln!("[restart] held replies: {error}");
+        Vec::new()
+    });
     let mut resumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     match d.store.restart_interrupted_resumable(&cutoff, cutoff_unix) {
         Ok(resumable) => {
@@ -1564,6 +1568,12 @@ pub(crate) async fn restart_continuation(d: Shared) {
         Err(error) => {
             eprintln!("[restart] resumable sessions query failed: {error}");
         }
+    }
+
+    // A resumed turn sends its own version, or leaves this for its end.
+    for session in held.iter().filter(|id| !resumed.contains(*id)) {
+        d.store
+            .settle_held_replies(session, crate::coordination::catch_up::TurnEnd::CutOff);
     }
 
     if let Ok(hits) = d.store.restart_interrupted_sessions() {
@@ -3428,8 +3438,7 @@ pub(super) async fn direct_send_message(
         origin,
         None,
         None,
-        extra,
-    ) {
+        extra, None) {
         Ok((saved, false)) => replay(saved),
         Ok((saved, true)) => {
             let _ = d.coordination_events.send(saved.clone());
@@ -4519,6 +4528,7 @@ pub(super) mod tests {
                 })
                 .unwrap()
         };
+        store.without_tips();
         let send = |to: &str, reply_to: Option<&str>, kind: Option<&str>| {
             let d = d.clone();
             let req = serde_json::from_value(json!({
@@ -7861,7 +7871,7 @@ pub(super) mod tests {
             "{text}"
         );
         assert!(
-            text.contains("reading the last few messages first only if it needs earlier context"),
+            text.contains("Read the chat first"),
             "{text}"
         );
     }

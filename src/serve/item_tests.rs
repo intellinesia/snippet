@@ -701,8 +701,7 @@ async fn a_send_whose_file_vanishes_before_saving_leaves_no_message() {
         None,
         None,
         None,
-        extra,
-    );
+        extra, None);
     assert!(sent.is_err());
     let rows: i64 = d
         .store
@@ -869,8 +868,7 @@ async fn a_forward_carries_words_and_attached_items_that_outlive_the_original() 
             None,
             None,
             None,
-            extra,
-        )
+            extra, None)
         .unwrap();
     d.store
         .unsend_message(

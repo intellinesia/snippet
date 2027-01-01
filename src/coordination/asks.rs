@@ -330,6 +330,17 @@ fn settled_elsewhere(conn: &Connection, ask: &Ask) -> rusqlite::Result<Option<&'
     )? {
         return Ok(Some("owner_noop"));
     }
+    // The owner read it and chose to say nothing.
+    if ask.state == AskState::Unseen && yes(&format!("{WAKE} AND di.resolution='noop'"))? {
+        let (thread, sequence): (String, i64) = conn.query_row(
+            "SELECT thread_id,sequence FROM board_events WHERE event_id=?1",
+            [&ask.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if super::catch_up::has_read(conn, &ask.owner, &thread, sequence)? {
+            return Ok(Some("read"));
+        }
+    }
     if ask.state == AskState::Unseen
         && yes(&format!(
             "{WAKE} AND di.resolution IN ('noop','ack') AND EXISTS(SELECT 1 FROM board_events e
@@ -700,6 +711,93 @@ impl Store {
             .map(|n| n == 1)
         })
     }
+}
+
+/// Whether the desk has replied, in any form, to every user message this chat
+/// event stands for. False for other events.
+pub(super) fn taken_up(conn: &Connection, inbox: &str) -> rusqlite::Result<bool> {
+    let Some((desk, dm)) = conn
+        .prepare_cached("SELECT agent_id,kind='dm' FROM desk_inbox WHERE id=?1 AND kind IN ('dm','group')")?
+        .query_row([inbox], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let asked = event_origins(conn, &desk, inbox)?;
+    for message in &asked {
+        let (thread, sequence): (String, i64) = conn.query_row(
+            "SELECT thread_id,sequence FROM board_events WHERE event_id=?1",
+            [message],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let replied = if dm {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM board_events WHERE thread_id=?1 AND sequence>?2
+                   AND event_type='direct_message.sent' AND actor_kind='agent' AND actor_id=?3
+                   AND json_extract(payload_json,'$.auto') IS NULL
+                   AND json_extract(payload_json,'$.reaction') IS NULL
+                   AND json_extract(payload_json,'$.unsent') IS NULL
+                   AND COALESCE(json_extract(payload_json,'$.system'),0)=0)",
+            )?
+            .query_row(params![thread, sequence, desk], |r| r.get(0))?
+        } else {
+            state_of(conn, &thread, sequence, message)?.is_some_and(|s| s != AskState::Unseen)
+        };
+        if !replied {
+            return Ok(false);
+        }
+    }
+    Ok(!asked.is_empty())
+}
+
+fn state_of(
+    conn: &Connection,
+    thread: &str,
+    sequence: i64,
+    message: &str,
+) -> rusqlite::Result<Option<AskState>> {
+    let asks = thread_asks(conn, thread, sequence)?;
+    Ok(asks.into_iter().find(|a| a.id == message).map(|a| a.state))
+}
+
+/// The desk asked the user back, so its events for those messages are done: the
+/// user's answer is a new one.
+pub(super) fn settle_asked_back(
+    conn: &Connection,
+    desk: &str,
+    target: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let open: Vec<String> = conn
+        .prepare_cached(
+            "SELECT d.id FROM desk_inbox d JOIN loose_origins o ON o.inbox_id=d.id
+             WHERE o.message_id=?1 AND d.agent_id=?2 AND d.kind IN ('group','round')
+               AND d.delivered_at IS NOT NULL AND d.resolved_at IS NULL",
+        )?
+        .query_map([target, desk], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in open {
+        let mut waiting = true;
+        for message in event_origins(conn, desk, &id)? {
+            let (thread, sequence): (String, i64) = conn.query_row(
+                "SELECT thread_id,sequence FROM board_events WHERE event_id=?1",
+                [&message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            waiting &= matches!(
+                state_of(conn, &thread, sequence, &message)?,
+                Some(AskState::WaitingOnUser | AskState::Closed(_))
+            );
+        }
+        if waiting {
+            conn.execute(
+                "UPDATE desk_inbox SET resolved_at=?2,resolution='ack',settled_via='message.group',updated_at=?2
+                 WHERE id=?1",
+                params![id, now],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn sole_origin(

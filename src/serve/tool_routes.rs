@@ -1169,6 +1169,7 @@ mod tests {
             at.into(),
         );
         d.store.create_task(&task).unwrap();
+        d.store.without_tips();
         let sent = call(
             "inbox-scout",
             "message.send",
@@ -1244,6 +1245,7 @@ mod tests {
                 &now,
             )
             .unwrap();
+        d.store.without_tips();
         let app = test_router(d.clone());
         for (stage, body) in [
             ("status", "Checking the release now."),
@@ -1275,6 +1277,7 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let d = daemon_with_disk_store(dir.path());
+            d.store.without_tips();
             d.store
                 .create_agent(&crate::coordination::types::Agent {
                     id: "scout".into(),
@@ -1485,6 +1488,7 @@ mod tests {
         // Two messages coalesce into one wake.
         let (_, both) = desk.ask("And production?");
         assert_eq!(desk.ask("What about the app?").1, both);
+        desk.d.store.without_tips();
         let (status, value) = desk.post("Both are up.", &both).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert!(value["data"]["payload"]["in_reply_to"].is_null());
@@ -1545,6 +1549,7 @@ mod tests {
                 at,
             )
             .unwrap();
+        d.store.without_tips();
         let app = test_router(d.clone());
         let send = |args: Value| {
             let app = app.clone();

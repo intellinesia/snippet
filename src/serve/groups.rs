@@ -506,8 +506,7 @@ async fn post_group(
             in_reply_to,
             &key,
             &now,
-            Some(serde_json::Value::Object(extra)),
-        )
+            Some(serde_json::Value::Object(extra)), None)
     };
     match posted {
         Ok((saved, created)) => {
@@ -575,6 +574,7 @@ fn group_message_envelope(
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
+        .filter(|name| *name != "human")
         .collect();
     let member_line: Vec<String> = members
         .iter()

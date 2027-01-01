@@ -180,7 +180,7 @@ pub fn check(
         }
     }
     Err(format!(
-        "Not sent yet: the words show {}. Read it once as someone who wasn't there for the work, say what it means for them, and put the exact text in a note on its own line: <meta id=details title=\"Details\" attach>Markdown</meta>. If they asked for it or have to type it, send it again as it is; your next message here goes out either way.",
+        "Not sent yet: the words show {}. Read it once as someone who wasn't there for the work, say what it means for them, and put the exact text in a note on its own line: <meta id=details title=\"Details\" attach>Markdown</meta>. If they asked for it or have to type it, send it again as it is; the words won't stop it twice.",
         shown.join(", ")
     ))
 }
