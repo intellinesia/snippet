@@ -214,7 +214,37 @@ impl CodingHarness {
             return Ok(());
         }
         state.updated_at = Utc::now().to_rfc3339();
+        self.keep_reply_items(state);
         self.persist_to_store(state).await
+    }
+
+    /// Pin what this turn's typed replies carry while their sources are still there.
+    fn keep_reply_items(&self, state: &HarnessState) {
+        if self.context.lane_origin().is_some() {
+            return;
+        }
+        let replies = state
+            .events
+            .iter()
+            .rev()
+            .take_while(|e| !matches!(e, HarnessEvent::UserInput { .. }))
+            .filter_map(|e| match e {
+                HarnessEvent::AssistantText { text, .. } if text.contains("<meta") => Some(text),
+                _ => None,
+            });
+        for text in replies {
+            let (Some(session), Ok(store)) = (self.session_id(), self.context.store()) else {
+                return;
+            };
+            let sender: Vec<_> = self
+                .context
+                .agent_id()
+                .map(|id| ("agent".to_string(), id.to_string()))
+                .into_iter()
+                .chain([("session".to_string(), session.clone())])
+                .collect();
+            crate::items::keep_reply(&store, &sender, &session, text);
+        }
     }
 
     /// List sort uses the store's `last_active` — bump when a human or agent

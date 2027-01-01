@@ -7,7 +7,7 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Refusal, list, sources, stored_files, stored_path, visible_words};
+use super::{Input, Refusal, list, sources, stored_files, stored_path, visible_words};
 use crate::coordination::Store;
 
 /// Canvases share the place column with sessions, whose ids never hold a colon.
@@ -179,6 +179,100 @@ pub(crate) fn meta_in(store: &Store, session: &str, id: &str) -> Option<Value> {
     serde_json::from_str(&meta).ok()
 }
 
+/// A reply typed in a session keeps its tags in the transcript, where its writer reads
+/// them back. What it carries is kept under an id made from the reply itself.
+fn reply_items(text: &str) -> Option<(String, String, Vec<Input>)> {
+    if !text.contains("<meta") {
+        return None;
+    }
+    let (words, items) = super::parse_tags(text).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(text.trim().as_bytes());
+    let id = uuid::Uuid::from_slice(&hash[..16]).ok()?;
+    Some((format!("sm-{id}"), words.trim().to_string(), items))
+}
+
+/// Pin the items of a typed reply, once per session.
+pub(crate) fn keep_reply(store: &Store, sender: &[(String, String)], session: &str, text: &str) {
+    let Some((id, words, items)) = reply_items(text) else {
+        return;
+    };
+    if meta_in(store, session, &id).is_some() {
+        return;
+    }
+    let canonical = crate::conversations::canonical_session_id(session);
+    let kept = super::prepare(store, sender, &words, &items).and_then(|(_, meta)| {
+        store
+            .with_connection(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                // Another session, such as the one this was forked from, can hold the same reply.
+                let known = tx.execute(
+                    "INSERT OR IGNORE INTO item_message_places(message_id, session_id)
+                     SELECT id, ?2 FROM item_messages WHERE id = ?1",
+                    [&id, &canonical],
+                )?;
+                if known == 0 {
+                    record_message(&tx, &id, &canonical, &meta)?;
+                }
+                tx.commit()
+            })
+            .map_err(unsaved)
+    });
+    if let Err(error) = kept {
+        eprintln!("[items] a typed reply's items were not kept: {error}");
+    }
+}
+
+/// A typed reply without its tags, for a preview or a notification.
+pub(crate) fn reply_words(text: &str) -> String {
+    reply_items(text).map_or_else(|| text.to_string(), |(_, words, _)| visible_words(&words))
+}
+
+/// A typed reply for a reader that can't open items: each note stands under the words.
+pub(crate) fn reply_text(text: &str, meta: Option<&Value>) -> String {
+    let Some((_, words, items)) = reply_items(text) else {
+        return text.to_string();
+    };
+    let linked = super::input::links(&words);
+    let mut out = visible_words(&words);
+    for item in &items {
+        if !item.attach && !linked.iter().any(|id| id.eq_ignore_ascii_case(&item.id)) {
+            continue;
+        }
+        let kept = meta
+            .and_then(Value::as_array)
+            .and_then(|kept| kept.iter().find(|k| k["id"] == item.id));
+        let title = kept
+            .and_then(|k| k["title"].as_str())
+            .or(item.title.as_deref())
+            .unwrap_or(&item.id)
+            .replace(['[', ']', '\n'], " ");
+        let shown = match (&item.md, kept.and_then(|k| k["ref"].as_str())) {
+            (Some(note), _) => format!("**{title}**\n\n{}", visible_words(note.trim())),
+            (None, Some(reference)) => match reference.strip_prefix("sha256:") {
+                Some(name) => stored_path(name)
+                    .map(|path| {
+                        format!(
+                            "[{title}]({})",
+                            path.display().to_string().replace(' ', "%20")
+                        )
+                    })
+                    .unwrap_or_else(|| format!("{title} (no longer available)")),
+                None => format!("[{title}]({reference})"),
+            },
+            (None, None) => format!("{title} (no longer available)"),
+        };
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&shown);
+    }
+    out
+}
+
 /// Show each entry's items as `message_id` and `meta` instead of the agent's block.
 pub(crate) fn show_items<'a>(
     store: &Store,
@@ -186,6 +280,25 @@ pub(crate) fn show_items<'a>(
     entries: impl IntoIterator<Item = &'a mut Value>,
 ) {
     for entry in entries {
+        if entry["kind"] == "assistant_text" {
+            let reply = entry["text"]
+                .as_str()
+                .and_then(|text| Some((text.to_string(), reply_items(text)?)));
+            if let Some((text, (id, words, _))) = reply {
+                // A fork shows a reply it never wrote, so it keeps its own hold on the notes.
+                let sender = [("session".to_string(), session.to_string())];
+                keep_reply(store, &sender, session, &text);
+                let meta = meta_in(store, session, &id);
+                entry["text"] = json!(reply_text(&text, meta.as_ref()));
+                if let Some(meta) = meta {
+                    // `text` holds everything for an app that can't open items yet.
+                    entry["words"] = json!(words);
+                    entry["message_id"] = json!(id);
+                    entry["meta"] = meta;
+                }
+            }
+            continue;
+        }
         let Some(text) = entry["text"]
             .as_str()
             .filter(|_| matches!(entry["kind"].as_str(), None | Some("user_input" | "steer")))

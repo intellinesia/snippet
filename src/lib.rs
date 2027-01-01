@@ -54,6 +54,7 @@ pub mod mission_tools;
 pub mod openai;
 pub mod ownership;
 pub mod page_still;
+pub mod plain_words;
 pub mod output_handles;
 pub mod profiles;
 pub mod progress;

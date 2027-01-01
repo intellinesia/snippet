@@ -324,7 +324,7 @@ impl StreamBuffer {
             .lock()
             .map(|buf| {
                 buf.text_visible
-                    .then(|| buf.text.clone())
+                    .then(|| crate::items::streaming_words(&buf.text))
                     .unwrap_or_default()
             })
             .unwrap_or_default()

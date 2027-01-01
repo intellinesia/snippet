@@ -5,6 +5,8 @@
 //! is appended only when it applies, so an absent capability costs no tokens.
 
 pub const HARNESS_CORE: &str = include_str!("../prompts/harness_core.md");
+/// How every seat that talks to the user writes. Sent again when a runtime may have lost it.
+pub const WRITING_LAYER: &str = include_str!("../prompts/writing_layer.md");
 pub const CODING_AGENT_LAYER: &str = include_str!("../prompts/coding_agent_layer.md");
 pub const WORK_SESSION_LAYER: &str = include_str!("../prompts/work_session_layer.md");
 pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
@@ -12,8 +14,8 @@ pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
 /// Runtime reply guidance also reaches desks and Lead resuming with an older startup prompt.
-pub(crate) const CHAT_REPLY: &str = "Answer the latest message first, in plain sentences and the reader's words. Say each point once. Keep what changes what they do, decide or trust, including whether work is written, merged, released or running. Give exact details when asked; otherwise proof stays on the task. Label the primary link. Don't repeat an outcome already shared.";
-pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, answer from their ask, not the report: the result, its actual state and any limit that matters. Keep proof on the task unless asked.";
+pub(crate) const CHAT_REPLY: &str = "Reply the way a person texts someone close. Their question first, in everyday words, shaped by what there is to say. Don't reuse your last message's opening or layout. Say where the work really stands if they could get that wrong. Hashes, branch names, test counts, paths and ids go in an attached note, unless they asked. Don't repeat an outcome already shared.";
+pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, tell them in your own words, from their ask and not the report: what happened, where it stands and any catch that matters. Proof goes in an attached note, or stays on the task.";
 
 pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";
 pub(crate) const TICKET_TEXT: &str = "Issue, not a chat reply: outcome, why, scope and how to verify. State each limit once. Keep exact requirements and links; use sections only when useful.";
@@ -142,6 +144,7 @@ pub fn coding_prompt(context: &PromptContext) -> String {
     let mut parts = vec![
         CODING_AGENT_LAYER.trim().to_string(),
         HARNESS_CORE.trim().to_string(),
+        WRITING_LAYER.trim().to_string(),
     ];
     parts.extend(context.conditional_layers());
     parts.join("\n\n")
@@ -164,6 +167,7 @@ pub fn conversation_prompt(context: &PromptContext) -> String {
     let mut parts = vec![
         CODING_AGENT_LAYER.trim().to_string(),
         HARNESS_CORE.trim().to_string(),
+        WRITING_LAYER.trim().to_string(),
     ];
     parts.extend(context.conditional_layers());
     parts.push(work_session_layer(context));
@@ -176,12 +180,12 @@ pub fn coding_system_prompt() -> String {
     coding_prompt(&PromptContext::default())
 }
 
-/// The prompt for an agent's desk: the harness core and the desk layer only.
+/// The prompt for an agent's desk: the harness core, how to write, and the desk layer only.
 ///
 /// No [`CODING_AGENT_LAYER`] (it claims a full shell and filesystem the desk
 /// does not have) and no workspace memory or vault layers.
 pub fn coordination_prompt(_context: &PromptContext) -> String {
-    [HARNESS_CORE.trim(), DESK_LAYER.trim()].join("\n\n")
+    [HARNESS_CORE.trim(), WRITING_LAYER.trim(), DESK_LAYER.trim()].join("\n\n")
 }
 
 /// Budget only optional file contents, never the seat's tool/permission rules or user messages.
@@ -260,11 +264,12 @@ pub fn lead_system_prompt() -> String {
     // Control advertise as a general engineer and skip list_sessions.
     let brief = lead_brief_context(&crate::mission_autonomy::read_brief(), false);
     if brief.trim().is_empty() {
-        [HARNESS_CORE.trim(), LEAD_LAYER.trim()].join("\n\n")
+        [HARNESS_CORE.trim(), WRITING_LAYER.trim(), LEAD_LAYER.trim()].join("\n\n")
     } else {
         format!(
-            "{}\n\n{}\n\n## Your brief (as of this session's start)\n\n{}",
+            "{}\n\n{}\n\n{}\n\n## Your brief (as of this session's start)\n\n{}",
             HARNESS_CORE.trim(),
+            WRITING_LAYER.trim(),
             LEAD_LAYER.trim(),
             brief.trim()
         )

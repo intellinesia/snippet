@@ -436,6 +436,11 @@ pub fn coordination_lines() -> Vec<String> {
             if stale { " STALE" } else { "" }
         ));
     }
+    for (writer, back, anyway) in crate::plain_words::totals(&store) {
+        lines.push(format!(
+            "words   {writer}: {back} messages handed back for showing codes, {anyway} sent with them anyway"
+        ));
+    }
     lines
 }
 

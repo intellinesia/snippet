@@ -109,6 +109,8 @@ struct CliSession {
     mark: String,
     tokens: u64,
     compactions: u64,
+    /// Which wording of the writing rules this conversation last got.
+    rules: String,
 }
 
 impl CliSession {
@@ -127,6 +129,7 @@ impl CliSession {
             .unwrap_or(0);
         let (mut forking, mut mark, mut tokens, mut compactions) =
             (false, String::new(), 0u64, 0u64);
+        let mut rules = String::new();
         for line in lines {
             let line = line.trim();
             if line == "fork" {
@@ -137,6 +140,8 @@ impl CliSession {
                 tokens = v.parse().unwrap_or(0);
             } else if let Some(v) = line.strip_prefix("c=") {
                 compactions = v.parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("r=") {
+                rules = v.to_string();
             }
         }
         let fresh = |id: Option<String>| Self {
@@ -150,6 +155,7 @@ impl CliSession {
             mark: String::new(),
             tokens: 0,
             compactions: 0,
+            rules: String::new(),
         };
         let session = match (kind, existing) {
             (_, Some(id)) => Self {
@@ -163,6 +169,7 @@ impl CliSession {
                 mark,
                 tokens,
                 compactions,
+                rules,
             },
             (CliKind::ClaudeCode, None) => fresh(Some(uuid::Uuid::new_v4().to_string())),
             (CliKind::Antigravity | CliKind::Devin, None) => fresh(None),
@@ -189,8 +196,8 @@ impl CliSession {
                 let _ = std::fs::write(
                     file,
                     format!(
-                        "{id}\n{}{flag}\nm={}\nt={}\nc={}",
-                        self.synced, self.mark, self.tokens, self.compactions
+                        "{id}\n{}{flag}\nm={}\nt={}\nc={}\nr={}",
+                        self.synced, self.mark, self.tokens, self.compactions, self.rules
                     ),
                 );
             }
@@ -235,8 +242,38 @@ impl CliSession {
         self.mark.clear();
         self.tokens = 0;
         self.compactions = 0;
+        self.rules.clear();
         self.save();
     }
+
+    /// The writing rules to send with the next message. An ACP runtime reads its rule files
+    /// when a conversation opens and may summarise them away later, so they go again after
+    /// a compaction and when a new build changed the wording.
+    fn due_rules(&self, state: &HarnessState) -> Option<String> {
+        let rules = crate::prompts::WRITING_LAYER.trim();
+        let writes_to_user = state.messages.iter().any(
+            |m| matches!(m, HarnessMessage::System { content } if content.contains(rules)),
+        );
+        (self.kind.is_acp()
+            && self.synced > 0
+            && writes_to_user
+            && self.rules != rules_mark())
+        .then(|| {
+            format!("How you write to the user. This replaces any earlier wording you remember.\n\n{rules}")
+        })
+    }
+
+    fn forget_rules(&mut self) {
+        self.rules.clear();
+        self.save();
+    }
+}
+
+/// Names the current wording of the writing rules.
+fn rules_mark() -> String {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(crate::prompts::WRITING_LAYER.trim()));
+    hash[..16].to_string()
 }
 
 const ACP_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -560,6 +597,15 @@ impl CliParse {
             self.silent_compaction = true;
         }
         self.prev_prompt_tokens = current;
+    }
+
+    /// The size to compare the next report with, in the unit this runtime reports.
+    fn context_size(&self, kind: CliKind, state: &HarnessState) -> u64 {
+        if kind.is_acp() {
+            self.prev_prompt_tokens
+        } else {
+            state.last_prompt_tokens
+        }
     }
 }
 
@@ -4076,6 +4122,8 @@ impl CodingHarness {
         let mut parse = CliParse {
             served,
             envelope_marker: crate::antigravity::envelope_marker(&mcp_url),
+            // A compaction can happen across a restart, so measure from the saved size.
+            prev_prompt_tokens: if kind.is_acp() { session.tokens } else { 0 },
             ..Default::default()
         };
         let mut pending_approval: Option<McpCall> = None;
@@ -4397,6 +4445,7 @@ impl CodingHarness {
                         reminder.push(self.workspace_snapshot(kind, &profile, bridge_mode));
                     }
                     reminder.extend(mode_notice.take());
+                    reminder.extend(session.due_rules(&state));
                     if note != last_task_note {
                         reminder.push(if note.is_empty() {
                             "You have no open task now.".to_string()
@@ -4502,10 +4551,15 @@ impl CodingHarness {
                         }
                     }
                     if write_ok {
+                        let rules = rules_mark();
+                        if session.rules != rules {
+                            session.rules = rules;
+                            session.save();
+                        }
                         session.mark_synced(
                             &state.messages,
                             state.compactions,
-                            state.last_prompt_tokens,
+                            parse.context_size(kind, &state),
                         );
                     }
                 }
@@ -4803,6 +4857,21 @@ impl CodingHarness {
                         LoopInput::Compact => {
                             if kind == CliKind::ClaudeCode {
                                 compact_wanted = true;
+                            } else {
+                                // These runtimes compact on their own. Asking for it still
+                                // refreshes what they may have lost.
+                                session.forget_rules();
+                                last_task_note.clear();
+                                last_vault_line.clear();
+                                need_snapshot = true;
+                                state.events.push(HarnessEvent::SystemDecision {
+                                    step: "rules_refreshed".to_string(),
+                                    reasoning: format!(
+                                        "{} compacts on its own when it runs low on room. The current writing rules go with the next message.",
+                                        kind.label()
+                                    ),
+                                });
+                                self.persist(&mut state, &lanes).await?;
                             }
                         }
                         LoopInput::ContinueLean => {
@@ -4957,6 +5026,7 @@ impl CodingHarness {
                                 }
                             };
                             if std::mem::take(&mut parse.silent_compaction) {
+                                session.forget_rules();
                                 last_task_note.clear();
                                 last_vault_line.clear();
                                 need_snapshot = true;
@@ -5139,7 +5209,7 @@ impl CodingHarness {
                                         }
                                     }
                                 }
-                                session.mark_synced(&state.messages, state.compactions, state.last_prompt_tokens);
+                                session.mark_synced(&state.messages, state.compactions, parse.context_size(kind, &state));
                                 if state.pending_question.is_some() {
                                     transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
                                 }
@@ -5449,7 +5519,7 @@ impl CodingHarness {
                                 let _ = call.reply.send(value);
                             }));
                         }
-                        "ask_user" => match parse_ask_user(&call.arguments) {
+                        "ask_user" => match self.question_card(&state, &call.arguments) {
                             Ok(questions) => {
                                 self.record_outdated_question(&mut state, "human", "app");
                                 state.pending_question = Some(questions.clone());
@@ -6623,6 +6693,7 @@ done
             },
             tokens: if existing.is_some() { 150_000 } else { 0 },
             compactions: if existing.is_some() { 19 } else { 0 },
+            rules: String::new(),
         }
     }
 

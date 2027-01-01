@@ -168,8 +168,10 @@ async fn build_agent_from_prompt(
         Ok(character) => character,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
-    if !d.store.has_conversation(lead::SESSION_ID).unwrap_or(false) {
-        return api_error(StatusCode::CONFLICT, "open Lead before building an agent");
+    if !d.store.has_conversation(lead::SESSION_ID).unwrap_or(false)
+        && let Err(error) = open_lead(&d, None).await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, error);
     }
     let session_id = crate::lead::SESSION_ID;
     let task_id = uuid::Uuid::new_v4().to_string();

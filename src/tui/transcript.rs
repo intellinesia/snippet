@@ -444,7 +444,8 @@ pub(super) fn event_lines(event: &HarnessEvent, width: usize) -> Vec<Line<'stati
             }
         }
         HarnessEvent::AssistantText { text, .. } => {
-            indent_block(render_prose(text, width.saturating_sub(SPINE)), SPINE)
+            let text = crate::items::reply_text(text, None);
+            indent_block(render_prose(&text, width.saturating_sub(SPINE)), SPINE)
         }
         HarnessEvent::Retired | HarnessEvent::TurnChanges { .. } => Vec::new(),
         HarnessEvent::PlanUpdated { steps, explanation } => {
