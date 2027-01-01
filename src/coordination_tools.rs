@@ -1728,6 +1728,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 #[derive(Default)]
 pub struct SendAgentMessage;
 
+const CHOICES: &str = "Answer buttons. Each label is two or three plain words that say what happens, like \"Restart now\" or \"Not yet\"; details go in the message.";
 pub(crate) const POST_BODY: &str = "Say what it means for them, as you'd say it out loud, answering the latest ask. How you got there goes in a note on its own line: <meta id=how attach>Markdown</meta>. A file: <meta id=f ref=REF attach>, REF from present.upload.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
@@ -1751,7 +1752,7 @@ impl Tool for SendAgentMessage {
                     "reaction":{"type":"string","enum":["check","eyes","thumbs_up","question","thinking"]},
                     "forward":{"type":"string","description":"Quote this message ID above the body (1,500 chars; attached items kept)."},
                     "question_task":{"type":"string","description":"Desk question to human only: id of your open task this answer would unblock."},
-                    "choices":{"type":"array","items":{"type":"string"}}
+                    "choices":{"type":"array","items":{"type":"string"},"description":CHOICES}
                 }),
                 &["to"],
             ),
@@ -3679,7 +3680,7 @@ impl Tool for GroupThread {
                     "in_reply_to": {"type": "string"},
                     "tip": {"type": "string", "description": TIP},
                     "reply_stage": {"type":"string", "enum":["status","clarification","answer"], "description":"Only answer settles the ask. Omit for reactions."},
-                    "choices": {"type": "array", "items": {"type": "string"}},
+                    "choices": {"type": "array", "items": {"type": "string"}, "description": CHOICES},
                     "needs_user": {"type": "boolean"},
                     "reaction": {"type": "string"},
                     "idempotency_key": {"type": "string"},
