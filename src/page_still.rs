@@ -42,8 +42,43 @@ const SCRIPT_BUDGET_MS: u32 = 3000;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How much of the end of the browser's error output is kept while it runs.
 const STDERR_KEPT: usize = 8 * 1024;
-/// How much of it goes into a render's error.
-const STDERR_SHOWN: usize = 400;
+/// What a render's error may quote from it. The page can write there too and
+/// fake any log line, so only these exact words are ever passed on.
+const BROWSER_FAULTS: &[&str] = &[
+    "error while loading shared libraries",
+    "No usable sandbox",
+    "Running as root without --no-sandbox is not supported",
+    "Missing X server or $DISPLAY",
+    "No space left on device",
+];
+const NET_ERRORS: &[&str] = &[
+    "net::ERR_ABORTED",
+    "net::ERR_ACCESS_DENIED",
+    "net::ERR_ADDRESS_UNREACHABLE",
+    "net::ERR_BLOCKED_BY_ADMINISTRATOR",
+    "net::ERR_BLOCKED_BY_CLIENT",
+    "net::ERR_BLOCKED_BY_RESPONSE",
+    "net::ERR_CONNECTION_ABORTED",
+    "net::ERR_CONNECTION_CLOSED",
+    "net::ERR_CONNECTION_FAILED",
+    "net::ERR_CONNECTION_REFUSED",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_CONNECTION_TIMED_OUT",
+    "net::ERR_EMPTY_RESPONSE",
+    "net::ERR_FAILED",
+    "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+    "net::ERR_INSUFFICIENT_RESOURCES",
+    "net::ERR_INTERNET_DISCONNECTED",
+    "net::ERR_INVALID_URL",
+    "net::ERR_NAME_NOT_RESOLVED",
+    "net::ERR_NETWORK_ACCESS_DENIED",
+    "net::ERR_NETWORK_CHANGED",
+    "net::ERR_OUT_OF_MEMORY",
+    "net::ERR_PROXY_CONNECTION_FAILED",
+    "net::ERR_TIMED_OUT",
+    "net::ERR_TUNNEL_CONNECTION_FAILED",
+    "net::ERR_UNSAFE_PORT",
+];
 
 /// What a page may load: only the one-off server's own files and inline code.
 pub const STILL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
@@ -228,13 +263,13 @@ pub fn browser_args(profile: &Path, shot: &Path, url: &str) -> Vec<String> {
 
 /// The end of a browser's error output, read as it runs so it never blocks.
 struct StderrTail {
-    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+    kept: Arc<Mutex<Vec<u8>>>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl StderrTail {
     fn read(mut from: impl Read + Send + 'static) -> Self {
-        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+        let kept = Arc::new(Mutex::new(Vec::new()));
         let sink = kept.clone();
         let thread = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -243,18 +278,15 @@ impl StderrTail {
                     break;
                 }
                 let mut kept = sink.lock().unwrap();
-                kept.0.extend_from_slice(&buf[..n]);
-                let over = kept.0.len().saturating_sub(STDERR_KEPT);
-                if over > 0 {
-                    kept.0.drain(..over);
-                    kept.1 = true;
-                }
+                kept.extend_from_slice(&buf[..n]);
+                let over = kept.len().saturating_sub(STDERR_KEPT);
+                kept.drain(..over);
             }
         });
         Self { kept, thread }
     }
 
-    /// `what`, followed by what the browser last said, if anything.
+    /// `what`, followed by the known faults the browser last named, if any.
     fn explain(self, what: String) -> String {
         // A helper process can outlive the browser and hold the pipe open, so
         // the wait for its end is short.
@@ -262,40 +294,41 @@ impl StderrTail {
         while !self.thread.is_finished() && started.elapsed() < Duration::from_millis(500) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let kept = self.kept.lock().unwrap();
-        let said = browser_said(&kept.0, kept.1);
-        if said.is_empty() {
+        let faults = known_faults(&self.kept.lock().unwrap());
+        if faults.is_empty() {
             what
         } else {
-            format!("{what}: {said}")
+            format!("{what}: {}", faults.join(", "))
         }
     }
 }
 
-/// The last few lines of a browser's error output on one line, without what
-/// the page itself logged. `cut` says the start of `raw` is missing.
-fn browser_said(raw: &[u8], cut: bool) -> String {
+/// The last three different known faults in a browser's error output, in order.
+fn known_faults(raw: &[u8]) -> Vec<&'static str> {
     let text = String::from_utf8_lossy(raw);
-    // A page's message can span lines; only the next log header ends it.
-    let mut from_page = cut;
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        let header = line.strip_prefix('[').and_then(|l| l.split(']').next());
-        if let Some(h) = header.filter(|h| {
-            [":INFO:", ":WARNING:", ":ERROR:", ":FATAL:"]
-                .iter()
-                .any(|level| h.contains(level))
-        }) {
-            from_page = h.contains(":CONSOLE");
-        }
-        let line: String = line.chars().filter(|c| !c.is_control()).collect();
-        if !from_page && !line.trim().is_empty() {
-            lines.push(line.trim().to_string());
+    let mut found: Vec<(usize, &'static str)> = BROWSER_FAULTS
+        .iter()
+        .filter_map(|f| Some((text.rfind(f)?, *f)))
+        .collect();
+    for (at, _) in text.match_indices("net::ERR_") {
+        let code = &text[at + "net::".len()..];
+        let end = code
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(code.len());
+        let known = NET_ERRORS
+            .iter()
+            .find(|e| e.strip_prefix("net::") == Some(&code[..end]));
+        found.push((at, known.copied().unwrap_or("another net error")));
+    }
+    found.sort_unstable();
+    let mut last = Vec::new();
+    for (_, fault) in found.into_iter().rev() {
+        if last.len() < 3 && !last.contains(&fault) {
+            last.push(fault);
         }
     }
-    let said = lines[lines.len().saturating_sub(3)..].join(" | ");
-    let over = said.chars().count().saturating_sub(STDERR_SHOWN);
-    said.chars().skip(over).collect()
+    last.reverse();
+    last
 }
 
 /// Take the still: copy the version, serve the copy, run the browser, scale
@@ -653,37 +686,51 @@ mod tests {
         };
         let e = run("echo 'Page load failed: net::ERR_FAILED' >&2");
         assert!(e.starts_with("the browser made no picture"), "{e}");
-        assert!(e.ends_with(": Page load failed: net::ERR_FAILED"), "{e}");
+        assert!(e.ends_with("): net::ERR_FAILED"), "{e}");
         // The sleep keeps the pipe open after the shell is stopped.
         let started = Instant::now();
-        let e = run("echo 'stuck here' >&2; sleep 6; :");
-        assert_eq!(e, "the browser took too long: stuck here");
+        let e = run("echo 'FATAL: No usable sandbox! page words' >&2; sleep 6; :");
+        assert_eq!(e, "the browser took too long: No usable sandbox");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
-    fn the_browsers_words_are_short_and_leave_out_the_pages() {
-        let log = b"[1:1:ERROR:a.cc:1] kept\n[1:1:INFO:CONSOLE:3] \"secret one\n[secret two]\", source: x\n[1:1:ERROR:b.cc:2] also \x1b[31mkept\n";
-        let said = browser_said(log, false);
+    fn a_render_error_names_known_faults_and_never_the_pages_words() {
+        let explain = |log: String| {
+            let tail = StderrTail::read(std::io::Cursor::new(log.into_bytes()));
+            let kept = tail.kept.clone();
+            let e = tail.explain("failed".into());
+            assert!(kept.lock().unwrap().len() <= STDERR_KEPT);
+            e
+        };
+        let noise = "é dbus noise\n".repeat(STDERR_KEPT);
+        let fault = "Page load failed: net::ERR_FAILED\n";
+        // A page's message can fake a log header on its next line.
+        let faked = "[1:1:INFO:CONSOLE:3] \"a\n[1:1:ERROR:a.cc:1] private page text\", source: x\n";
+        let long = format!(
+            "[1:1:INFO:CONSOLE:3] \"{}\n[1:1:ERROR:a.cc:1] private page text\"\n",
+            "private ".repeat(STDERR_KEPT)
+        );
+        assert_eq!(explain(faked.into()), "failed");
+        assert_eq!(explain(long.clone()), "failed");
+        assert_eq!(explain(noise.clone()), "failed");
+        for before in [faked, &long, &noise] {
+            assert_eq!(
+                explain(format!("{before}{fault}")),
+                "failed: net::ERR_FAILED"
+            );
+        }
         assert_eq!(
-            said,
-            "[1:1:ERROR:a.cc:1] kept | [1:1:ERROR:b.cc:2] also [31mkept"
+            explain("net::ERR_PRIVATE_WORDS net::ERR_FAILED_PRIVATELY".into()),
+            "failed: another net error"
         );
         assert_eq!(
-            browser_said(b"secret two\n[1:1:ERROR:c] x", true),
-            "[1:1:ERROR:c] x"
+            explain(
+                "net::ERR_ABORTED net::ERR_FAILED net::ERR_TIMED_OUT net::ERR_FAILED net::ERR_INVALID_URL"
+                    .into()
+            ),
+            "failed: net::ERR_TIMED_OUT, net::ERR_FAILED, net::ERR_INVALID_URL"
         );
-
-        let mut long = "é".repeat(STDERR_KEPT * 4).into_bytes();
-        long.extend_from_slice(b"\n[1:1:ERROR:d] ");
-        long.extend_from_slice("y".repeat(STDERR_SHOWN * 2).as_bytes());
-        long.extend_from_slice(b" end");
-        let tail = StderrTail::read(std::io::Cursor::new(long));
-        let kept = tail.kept.clone();
-        let e = tail.explain("failed".into());
-        assert!(kept.lock().unwrap().0.len() <= STDERR_KEPT);
-        assert_eq!(e.chars().count(), "failed: ".len() + STDERR_SHOWN);
-        assert!(e.ends_with("y end"), "{e}");
     }
 
     #[test]
