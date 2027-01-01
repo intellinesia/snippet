@@ -384,16 +384,22 @@ pub fn fit(text: &str, max: usize, escape: fn(&str) -> String) -> String {
     if cost(&whole) <= max {
         return whole;
     }
-    let (mut out, mut left, mut at) = (String::new(), max.saturating_sub(1), 0);
+    // `clip` puts a space after a marker, so an ellipsis there takes two.
+    let cut = |out: &str| {
+        let out = out.trim_end();
+        format!("{out}{}…", if out.ends_with(']') { " " } else { "" })
+    };
+    let (mut out, mut left, mut at) = (String::new(), max.saturating_sub(2), 0);
     let end = (text.len(), text.len());
     for (start, close) in marker_spans(text).into_iter().chain([end]) {
         for word in text[at..start].split_whitespace() {
             let gap = usize::from(!out.is_empty());
             if gap + cost(word) > left {
-                if gap < left {
-                    out.push_str(&" "[..gap]);
-                    left -= gap;
+                if gap >= left {
+                    return cut(&out);
                 }
+                out.push_str(&" "[..gap]);
+                left -= gap;
                 for c in word.chars() {
                     let Some(rest) = left.checked_sub(cost(c.encode_utf8(&mut [0; 4]))) else {
                         break;
@@ -401,7 +407,7 @@ pub fn fit(text: &str, max: usize, escape: fn(&str) -> String) -> String {
                     left = rest;
                     out.push(c);
                 }
-                return format!("{}…", out.trim_end());
+                return cut(&out);
             }
             out.push_str(&" "[..gap]);
             out.push_str(word);
@@ -416,7 +422,7 @@ pub fn fit(text: &str, max: usize, escape: fn(&str) -> String) -> String {
         }
         at = close;
     }
-    format!("{out}…")
+    cut(&out)
 }
 
 pub fn stamp(payload: &mut Value) {

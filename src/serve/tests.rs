@@ -1829,6 +1829,34 @@ async fn a_desk_row_leads_with_the_outcome_and_keeps_its_task_when_clipped() {
 }
 
 #[tokio::test]
+async fn a_cut_at_the_edge_of_a_desk_row_fits_once_stored_and_joins_no_words() {
+    let mut kept = 0;
+    for size in 700..=715 {
+        let marker = format!("[attached file: /{}]", "m".repeat(size - 18));
+        for middle in [marker.clone(), "x".repeat(size)] {
+            let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+            blocker_post(&d, "rook", "setup");
+            let now = chrono::Utc::now().to_rfc3339();
+            let words = format!("Done: shipped {middle} tail");
+            d.store
+                .update_task_in("t1", &now, |t| {
+                    t.title = "Ship it".into();
+                    t.notify_once("done", &words);
+                })
+                .unwrap();
+            lead::deliver_lead_reports(&d).await;
+            let row = waking_rows(&d, "rook").remove(0).summary;
+            assert!(row.chars().count() <= 800, "{size}: {row}");
+            assert!(row.ends_with(" <task id=\"t1\" status=\"done\" title=\"Ship it\"/> </task_report>"), "{size}: {row}");
+            assert!(!row.contains("xt") && !row.contains("]t") && !row.contains("]…"), "{size}: {row}");
+            assert_eq!(row.contains("[attached"), row.contains(&marker), "{size}: {row}");
+            kept += usize::from(row.contains(&format!("{marker} …")));
+        }
+    }
+    assert!(kept > 0, "a marker that just fits is kept");
+}
+
+#[tokio::test]
 async fn blocker_notices_and_relays_list_the_items_a_post_carries() {
     use crate::coordination::types::AgentStatus;
     for report_first in [false, true] {

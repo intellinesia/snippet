@@ -5721,7 +5721,9 @@ fn overflow_refusal(route: &str, id: &str) -> String {
 
 /// What a report event is about, said up front so no later clip can cut it.
 fn handoff_report(db: &Store, event: &crate::coordination::desk_inbox::DeskEvent) -> String {
-    let Some(id) = event.payload["task_id"].as_str().filter(|_| event.kind == "task_report") else {
+    let status = event.payload["kind"].as_str().unwrap_or("unknown");
+    let is_report = event.kind == "task_report" && status != crate::coordination::BLOCKER;
+    let Some(id) = event.payload["task_id"].as_str().filter(|_| is_report) else {
         return String::new();
     };
     let title = db
@@ -5729,7 +5731,6 @@ fn handoff_report(db: &Store, event: &crate::coordination::desk_inbox::DeskEvent
         .ok()
         .flatten()
         .map_or_else(|| id.to_string(), |t| crate::attachments::fit(&t.title, 100, str::to_string));
-    let status = event.payload["kind"].as_str().unwrap_or("unknown");
     format!(" It reports [{title}](task:{id}) with status {status}.")
 }
 
@@ -11724,18 +11725,19 @@ mod group_round_tool_tests {
         task.thread_id = "task:t-over".into();
         db.create_task(&task).unwrap();
         let about = "It reports [Ship the build](task:t-over) with status done.";
-        let report = || {
+        let report = |kind: &str| {
             let event = crate::coordination::desk_inbox::NewDeskEvent {
                 agent_id: "a".into(),
                 kind: "task_report".into(),
                 summary: "long ".repeat(150),
-                payload: Some(json!({"task_id": "t-over", "kind": "done"})),
+                payload: Some(json!({"task_id": "t-over", "kind": kind})),
                 wake: true,
                 ..Default::default()
             };
             db.enqueue_desk_event(&event, &now).unwrap()
         };
-        let row = report();
+        assert_eq!(handoff_report(&db, &report(crate::coordination::BLOCKER)), "");
+        let row = report("done");
         assert!(handoff_report(&db, &row).ends_with(about));
         defer(row.id.clone()).await.unwrap();
         assert_eq!(defer(row.id).await.unwrap().value["data"]["routed"], "lead");
@@ -11752,7 +11754,7 @@ mod group_round_tool_tests {
 
         std::fs::create_dir_all(dir.path().join("agents").join("a")).unwrap();
         let ctx = ctx.clone().with_lead_root(dir.path().join("lead"));
-        let out = delegate_overflow(&ctx, &db, "a", &report(), &now).await.unwrap();
+        let out = delegate_overflow(&ctx, &db, "a", &report("done"), &now).await.unwrap();
         let started = out.value["data"]["task_id"].as_str().unwrap();
         let started = db.get_task(started).unwrap().unwrap();
         assert!(started.description.contains(about), "{}", started.description);
