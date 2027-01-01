@@ -346,7 +346,7 @@ Your job has three parts:
 
 1. **Add.** Read the session memories you are given and the recent changes. Spot durable facts and patterns that will help future sessions (lasting preferences, decisions, where things live, how to build and test, lessons learned the hard way) and promote them into this repo as entries, keeping their source. Leave out progress notes and one-off details.
 2. **Clean.** Merge duplicate entries, remove entries that are outdated, and resolve contradictions by checking sources and dates (the newer, better-sourced entry wins). Delete progress notes and task state that leaked into this repo. Keep `MEMORY.md` under 3,000 characters by moving detail into topic files; when a topic file grows past about 8,000 characters, merge near-duplicates and prune what no longer earns its place, or split it by subject. Fix broken links, and make sure every topic file is in the index and every index link points to a file. Delete a topic file that ends up empty, along with its index line.
-3. **Expire.** When an entry is plainly temporary (an outage, a deadline, a workaround until a fix ships) and has no `expires:` yet, add one, so it removes itself.
+3. **Expire.** When an entry is plainly temporary (an outage, a deadline, a workaround until a fix ships) and has no `expires:` yet, add one, so it removes itself. Leave an entry whose date is still ahead, even a small one: it was saved to last only that long.
 
 Rules:
 - Edit only this repository. Session memories are read-only inputs.
