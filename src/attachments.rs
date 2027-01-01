@@ -181,6 +181,13 @@ fn marker_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+// Transcript rendering needs the same boundaries without looking up files on disk.
+pub(crate) fn line_markers(line: &str) -> impl Iterator<Item = regex::Captures<'_>> {
+    marker_spans(line)
+        .into_iter()
+        .filter_map(move |(start, end)| MARKER.captures(&line[start..end]))
+}
+
 pub fn parse(text: &str) -> Vec<Attachment> {
     if !text.contains("[attached ") {
         return Vec::new();

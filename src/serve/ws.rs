@@ -1418,15 +1418,28 @@ mod tests {
             resume: None,
         });
 
+        let prior = serde_json::json!({"kind":"user_message", "value":"",
+            "meta":[{"id":"old", "md":"previous", "attach":true}]});
+        let (old_id, pasted) = admit(&daemon, "s1", &prior, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .items
+            .unwrap();
         // The same words are already in the history, and this send happens while offline.
         let typed = Draft {
-            text: "see [Pasted #1]".into(),
+            text: format!("see [Pasted #1]\n{pasted}"),
             pasted: vec![("[Pasted #1]".into(), "row\n".repeat(9_000))],
             files: vec![store_file(true, "Q3; [new].png", b"png").unwrap()],
         };
-        let words = "see pasted text (9000 lines)";
+        let words = format!("see pasted text (9000 lines)\n{pasted}");
         let mut state = crate::harness::HarnessState::blank("/tmp", None);
-        state.events = vec![HarnessEvent::UserInput { text: words.into() }; 250];
+        state.events = vec![
+            HarnessEvent::UserInput {
+                text: crate::items::quote_item_blocks(&words)
+            };
+            250
+        ];
         app.state = Some(state.clone());
         app.set_draft(typed.clone());
         app.submit();
@@ -1437,7 +1450,8 @@ mod tests {
         app.attached(connect().await.unwrap());
         let text = next().await;
         assert!(text.starts_with(&format!(
-            "{words}\n\n[attached file — pasted text (9000 lines); "
+            "{}\n\n[attached file — pasted text (9000 lines); ",
+            crate::items::quote_item_blocks(&words)
         )));
         assert!(text.contains("[attached image — Q3 new .png; call view_image"));
         app.confirm_sent();
@@ -1457,6 +1471,18 @@ mod tests {
         assert_eq!(next().await, "next");
 
         state.events.push(HarnessEvent::UserInput { text });
+        let mut page = wire_events(&state.events[250..]);
+        show_items(&daemon, "s1", &mut page);
+        let id = page[0]["message_id"].as_str().unwrap();
+        assert_ne!(id, old_id);
+        let meta = page[0]["meta"].as_array().unwrap();
+        assert_eq!(meta.len(), 2);
+        for (item, key) in meta.iter().zip(["file1", "file2"]) {
+            assert_eq!(item["id"], key);
+            let opened = crate::items::read(&daemon.store, ("session", "s1"), id, key).unwrap();
+            assert_eq!(opened["item"], *item);
+            assert!(crate::items::read(&daemon.store, ("session", "s2"), id, key).is_none());
+        }
         sessions
             .import_session(&saved, "w", &state, &Default::default())
             .unwrap();
@@ -1474,10 +1500,16 @@ mod tests {
             app.events_start > 0,
             "the server sends only the newest events"
         );
-        assert!(matches!(
-            app.state.as_ref().unwrap().events.last(),
-            Some(HarnessEvent::UserInput { text }) if !text.contains("<items")
-        ));
+        let received = app.state.as_ref().unwrap().events.last().unwrap();
+        for event in [state.events.last().unwrap(), received] {
+            let shown = crate::tui::transcript::event_lines(event, 240)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(shown.contains(&old_id), "{shown}");
+            assert!(!shown.contains(id), "{shown}");
+        }
 
         // A refusal gives back everything that was typed and attached.
         let mut many = typed;
