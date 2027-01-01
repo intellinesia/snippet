@@ -5,8 +5,8 @@ mod input;
 mod session;
 mod sources;
 
-pub(crate) use input::MAX_TITLE_CHARS;
 pub use input::{Input, Refusal, normalize, parse_tags, visible_words};
+pub(crate) use input::{MAX_TITLE_CHARS, streaming_words};
 pub(crate) use session::*;
 #[cfg(test)]
 pub(crate) use sources::tests::bind_session;

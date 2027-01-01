@@ -484,6 +484,26 @@ pub fn parse_ask_user(arguments: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Everything a question card shows the user.
+pub(crate) fn question_words(rendered: &Value) -> String {
+    let mut out: Vec<&str> = rendered["context"].as_str().into_iter().collect();
+    for question in rendered["questions"].as_array().into_iter().flatten() {
+        out.extend(question["text"].as_str());
+        for choice in question["answer_kind"]["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            out.extend(
+                ["label", "description"]
+                    .iter()
+                    .filter_map(|key| choice[*key].as_str()),
+            );
+        }
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

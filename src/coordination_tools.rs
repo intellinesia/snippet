@@ -1104,6 +1104,30 @@ fn split_items(body: &str) -> Result<(String, Vec<crate::items::Input>), ToolErr
     Ok((words.to_string(), items))
 }
 
+/// Hand a message the user will read back once when its words show codes.
+fn check_words(
+    db: &Store,
+    writer: &str,
+    chat: &str,
+    answering: Option<&CoordinationEvent>,
+    body: &str,
+    choices: &[String],
+) -> Result<(), ToolError> {
+    let words = |event: &CoordinationEvent| {
+        event.payload["body"]
+            .as_str()
+            .filter(|_| event.actor_kind == "human")
+            .map(str::to_string)
+    };
+    let asked = answering.and_then(words).or_else(|| {
+        let recent = db.recent_events_for_thread(chat, 20).ok()?;
+        recent.iter().rev().find_map(words)
+    });
+    let said = [&[body.to_string()], choices].concat().join("\n");
+    crate::plain_words::check(db, writer, chat, &said, asked.as_deref().unwrap_or_default())
+        .map_err(ToolError::msg)
+}
+
 /// Tell the sender which file request its message closed.
 fn note_closed_request(db: &Store, sent: &CoordinationEvent, out: &mut Value) {
     if sent.payload["meta"].is_array()
@@ -1597,7 +1621,7 @@ fn reply_session_for_agent(db: &Store, agent_id: &str, human_id: &str) -> Option
 #[derive(Default)]
 pub struct SendAgentMessage;
 
-pub(crate) const POST_BODY: &str = "Answer the latest ask in the reader's words. Keep what changes what they do or trust; proof stays on the ticket. Send a file or note as a tag starting its own line: <meta id=f ref=REF attach>, REF from present.upload, never a path.";
+pub(crate) const POST_BODY: &str = "Say it as you would out loud, answering the latest ask. Hashes, test counts, paths and ids go in a note on its own line: <meta id=how attach>Markdown</meta>. A file: <meta id=f ref=REF attach>, REF from present.upload.";
 const FORWARD_MAX_CHARS: usize = 1500;
 pub(crate) const REACTION_TARGET: &str =
     "Exact message ID for an answer or reaction, including a reply to its source session.";
@@ -1863,6 +1887,19 @@ impl Tool for SendAgentMessage {
                     "unknown session `{to_id}`. Copy the `reply_to` value from the envelope as written, in full: it names the session the sender is reading."
                 )));
             }
+        }
+        let user_reads = requested_kind == "human"
+            || quoted
+                .as_ref()
+                .is_some_and(|e| requested_kind == "session" && e.actor_kind == "human");
+        if user_reads && reaction.is_none() {
+            let chat = if to_kind == "human" {
+                crate::coordination::direct_thread_id((sender_kind, &sender_id), (to_kind, to_id))
+            } else {
+                format!("session:{to_id}")
+            };
+            let choices = args.choices.as_deref().unwrap_or_default();
+            check_words(&db, &sender_id, &chat, quoted.as_ref(), &body, choices)?;
         }
         let (body, meta) = pin_items(&db, ctx, body, items).await?;
         if to_kind == "session"
@@ -3720,6 +3757,15 @@ impl Tool for GroupThread {
                         ));
                     }
                 }
+                let target = in_reply_to.and_then(|id| db.event_by_id(id).ok().flatten());
+                check_words(
+                    &db,
+                    &agent_id,
+                    thread_id,
+                    target.as_ref(),
+                    &body,
+                    choices.as_deref().unwrap_or_default(),
+                )?;
                 if let Some(c) = choices {
                     extra.insert("choices".into(), json!(c));
                 }

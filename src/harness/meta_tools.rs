@@ -1,6 +1,28 @@
 use super::*;
 
 impl CodingHarness {
+    /// A question card, handed back once when its words show codes.
+    pub(super) fn question_card(
+        &self,
+        state: &HarnessState,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        let card = parse_ask_user(arguments)?;
+        if self.context.store_path().is_none() {
+            return Ok(card);
+        }
+        let (Some(session), Ok(store)) = (self.session_id(), self.context.store()) else {
+            return Ok(card);
+        };
+        let words = crate::meta::question_words(&card);
+        // An envelope is the service's text, and what it mentions was not asked for.
+        let asked = latest_user_input(state)
+            .filter(|text| !text.trim_start().starts_with('<'))
+            .unwrap_or_default();
+        crate::plain_words::check(&store, &session, "ask_user", &words, &asked)?;
+        Ok(card)
+    }
+
     pub(super) fn dispatch_meta(
         &self,
         state: &mut HarnessState,
@@ -193,7 +215,7 @@ impl CodingHarness {
                     MetaControl::Continue,
                 )
             }
-            "ask_user" => match parse_ask_user(arguments) {
+            "ask_user" => match self.question_card(state, arguments) {
                 Ok(rendered) => {
                     let prompt_text = first_question_text(&rendered)
                         .or_else(|| {

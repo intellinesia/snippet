@@ -1388,7 +1388,7 @@ impl Store {
                 params![id],
                 |row| row.get::<_, Option<String>>(0),
             ).optional().map(Option::flatten)?;
-            Ok(text.map(|t| clip_keeping_lines(&t, 700)).filter(|t| !t.is_empty()))
+            Ok(text.map(|t| clip_keeping_lines(&crate::items::reply_words(&t), 700)).filter(|t| !t.is_empty()))
         })
     }
 

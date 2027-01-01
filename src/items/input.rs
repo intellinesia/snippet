@@ -105,7 +105,7 @@ pub fn links(text: &str) -> Vec<String> {
         .collect()
 }
 
-// Off until the installed apps can open items; the send tools then call it.
+/// The words an agent wrote, and the items it put beside them as tags.
 pub fn parse_tags(body: &str) -> Result<(String, Vec<Input>), Refusal> {
     let (body, mut items, lines) = extract_tags(body)?;
     normalize_impl(&body, &mut items, Some(&lines))?;
@@ -693,7 +693,38 @@ fn extract_tags(text: &str) -> Result<(String, Vec<Input>, Vec<usize>), Refusal>
         }
     }
     body.push_str(&text[cursor..]);
-    Ok((body, items, lines))
+    match misplaced_tag(text, &body) {
+        Some(refusal) => Err(refusal),
+        None => Ok((body, items, lines)),
+    }
+}
+
+/// An item tag left in the words would be sent as text, and its note would be lost.
+/// HTML such as `<meta charset=utf-8>` has no `id` or `ref`, and code is left alone.
+fn misplaced_tag(text: &str, body: &str) -> Option<Refusal> {
+    let mask = code_mask(body);
+    let pos = (0..body.len()).find(|&pos| {
+        !mask[pos]
+            && (closing_end_at(body, pos).is_some()
+                || meta_open_at(body, pos)
+                    && parse_opening(body, pos, 1).is_ok_and(|opening| {
+                        ["id", "ref"]
+                            .iter()
+                            .any(|name| opening.attributes.contains_key(*name))
+                    }))
+    })?;
+    let rest = &body[pos..];
+    let shown = &rest[..rest.find(['>', '\n']).map_or(rest.len(), |end| end + 1)];
+    let line = text
+        .find(shown)
+        .map_or(1, |at| line_number(text, at));
+    Some(Refusal {
+        line: Some(line),
+        ..Refusal::new(
+            "misplaced_tag",
+            "a `<meta>` tag only works at the very start of its own line, with its `</meta>` after the note. Take away any indent, bullet or words before it, or put it in backticks to show it as text",
+        )
+    })
 }
 
 fn parse_item_tag(
@@ -1061,6 +1092,15 @@ fn tag_shell(text: &str, start: usize) -> Option<TagShell> {
         pos += 1;
     }
     None
+}
+
+/// A reply while it is being written: an item tag stays hidden from its first letter.
+pub(crate) fn streaming_words(text: &str) -> String {
+    if text.contains('<') {
+        stream_visible(text, false)
+    } else {
+        text.to_string()
+    }
 }
 
 fn stream_visible(text: &str, finish: bool) -> String {
