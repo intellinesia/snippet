@@ -39,7 +39,9 @@ pub enum Setter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportTo {
+    /// Whoever keeps the schedule: the agent's desk, or the desk managing the session.
     #[default]
+    Owner,
     Lead,
     User,
     TaskRoom,
@@ -66,7 +68,7 @@ fn yes() -> bool {
 impl Default for ReportPolicy {
     fn default() -> Self {
         Self {
-            to: ReportTo::Lead,
+            to: ReportTo::Owner,
             task_id: None,
             group: None,
             only_on_change: true,
@@ -536,12 +538,22 @@ pub fn route(
     Some(policy.to)
 }
 
+/// Lead used to be the default, so a schedule an agent keeps for itself never chose it.
+pub fn destination(wake: &WakePolicy) -> ReportTo {
+    let own = wake.set_by == Setter::Owner && wake.owner_kind != OwnerKind::Lead;
+    match wake.report.to {
+        ReportTo::Lead if own => ReportTo::Owner,
+        to => to,
+    }
+}
+
 pub fn goal_addendum(
     policy: &WakePolicy,
     last_result: Option<&str>,
     last_run_at: Option<u64>,
 ) -> String {
-    let dest = match policy.report.to {
+    let dest = match destination(policy) {
+        ReportTo::Owner => "your desk".to_string(),
         ReportTo::Lead => "Lead".to_string(),
         ReportTo::User => "the user as a notification".to_string(),
         ReportTo::TaskRoom => format!(
@@ -593,7 +605,7 @@ pub fn view(job: &RecurringJob, runs_last_day: u32, last_status: Option<&str>) -
             _ => None,
         }),
         "utc_offset_minutes": wake.and_then(|w| w.utc_offset_minutes),
-        "report": wake.map(|w| &w.report),
+        "report": wake.map(|w| ReportPolicy { to: destination(w), ..w.report.clone() }),
         "set_by": wake.map(|w| w.set_by),
         "max_runs_per_day": wake.map(|w| w.max_runs_per_day),
         "runs_last_day": runs_last_day,
@@ -828,7 +840,7 @@ impl Tool for WakeScheduleTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "wake_schedule".into(),
-            description: "Show, set or clear a recurring wake: each run gives the owner the brief as a goal, and its complete_goal summary is reported (to Lead by default, only on change). Schedule: `every 30m` (15m minimum), `daily 09:00`, `weekdays 09:00`, `mon,thu 18:00`, or one-off `at 14:00` / `in 30m`, in the user's local time, not UTC. Lead passes agent_id (an agent or a session id) to manage another's; its show without agent_id lists every schedule, and clear takes an id from that list.".into(),
+            description: "Show, set or clear a recurring wake: each run gives the owner the brief as a goal, and its complete_goal summary is reported (to the owner's desk by default, only on change). Schedule: `every 30m` (15m minimum), `daily 09:00`, `weekdays 09:00`, `mon,thu 18:00`, or one-off `at 14:00` / `in 30m`, in the user's local time, not UTC. Lead passes agent_id (an agent or a session id) to manage another's; its show without agent_id lists every schedule, and clear takes an id from that list.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -842,7 +854,7 @@ impl Tool for WakeScheduleTool {
                     "enabled": {"type": "boolean"},
                     "quiet_start": {"type": "string", "description": "HH:MM; empty clears."},
                     "quiet_end": {"type": "string", "description": "HH:MM; empty clears."},
-                    "report_to": {"type": "string", "enum": ["lead", "user", "task_room", "group", "none"]},
+                    "report_to": {"type": "string", "enum": ["owner", "lead", "user", "task_room", "group", "none"]},
                     "task_id": {"type": "string", "description": "For report_to task_room."},
                     "group": {"type": "string", "description": "For report_to group: its thread id."},
                     "only_on_change": {"type": "boolean", "description": "Default true."}
@@ -934,6 +946,11 @@ impl Tool for WakeScheduleTool {
             "set" => {
                 let store = recurring::store_at(&root).map_err(ToolError::msg)?;
                 let kind = resolve_owner(&store, &owner).map_err(ToolError::msg)?;
+                if setter == Setter::Owner && args.report_to == Some(ReportTo::Lead) {
+                    return Err(ToolError::msg(
+                        "Lead only joins work the user brings it into. Report to owner, user, task_room or group; the user can pick Lead in the schedule's settings.",
+                    ));
+                }
                 let report = if args.report_to.is_some()
                     || args.task_id.is_some()
                     || args.group.is_some()
@@ -1469,21 +1486,21 @@ mod tests {
         let p = ReportPolicy::default();
         assert_eq!(
             route(&p, "completed", "Two new mentions", Some("One mention")),
-            Some(ReportTo::Lead)
+            Some(ReportTo::Owner)
         );
         assert_eq!(route(&p, "completed", "NO_CHANGE: still quiet", None), None);
         assert_eq!(
             route(&p, "completed", "one  mention", Some("One mention")),
             None
         );
-        assert_eq!(route(&p, "paused", "NO_CHANGE", None), Some(ReportTo::Lead));
+        assert_eq!(route(&p, "paused", "NO_CHANGE", None), Some(ReportTo::Owner));
         let always = ReportPolicy {
             only_on_change: false,
             ..ReportPolicy::default()
         };
         assert_eq!(
             route(&always, "completed", "NO_CHANGE", None),
-            Some(ReportTo::Lead)
+            Some(ReportTo::Owner)
         );
         let silent = ReportPolicy {
             to: ReportTo::None,
@@ -1508,7 +1525,7 @@ mod tests {
         job.last_run_at = Some(T0);
         let goal = job.render_goal(None).unwrap();
         assert!(goal.contains("Check the X mentions"));
-        assert!(goal.contains("goes to Lead"));
+        assert!(goal.contains("goes to your desk"));
         assert!(goal.contains(NO_CHANGE));
         assert!(
             goal.contains("Last run (2026-10-31 18:30): Three mentions"),
@@ -1561,7 +1578,7 @@ mod tests {
         assert_eq!(v["quiet_hours"], json!({"start": "22:00", "end": "08:00"}));
         assert_eq!(
             v["report"],
-            json!({"to": "lead", "task_id": null, "group": null, "only_on_change": true})
+            json!({"to": "owner", "task_id": null, "group": null, "only_on_change": true})
         );
         assert_eq!(v["runs_last_day"], 2);
         assert_eq!(limits()["min_interval_secs"]["agent"], 900);

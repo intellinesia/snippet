@@ -73,7 +73,7 @@ pub(super) fn envelope_card(text: &str) -> Option<Card> {
         return Some(Card {
             glyph: "◆",
             tone: accent(),
-            kind: "Task from Lead".into(),
+            kind: "Task".into(),
             reference: (!id.is_empty()).then(|| short(&id)),
             status: "New task".into(),
             title: Some(if title.is_empty() {

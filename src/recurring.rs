@@ -85,6 +85,7 @@ pub(crate) fn settled_attempt(state: &HarnessState) -> Option<(i64, &'static str
         .unwrap_or_default()
         .trim()
         .to_string();
+    let summary = crate::items::reply_words(&summary);
     Some((id, status, summary))
 }
 
@@ -526,11 +527,16 @@ impl RecurringJob {
         if self.report_group.is_some() {
             out.push_str(" The recorded outcome also goes to the configured group.");
         }
-        use crate::agent_wakes::ReportTo;
+        use crate::agent_wakes::{OwnerKind, ReportTo};
         match (
-            self.wake.as_ref().map(|wake| wake.report.to),
+            self.wake.as_ref().map(crate::agent_wakes::destination),
             self.report_group.is_some(),
         ) {
+            (Some(ReportTo::Owner), false)
+                if self.wake.as_ref().is_some_and(|w| w.owner_kind == OwnerKind::Agent) =>
+            {
+                out.push_str(" Only you read this one: if the user needs to know or decide something, message them yourself, in plain words.")
+            }
             (Some(ReportTo::User), true) => out.push_str(" The summary is used in both a phone notification and group chat: one or two lines on what changed and any action needed; leave out private details."),
             (Some(ReportTo::User), false) => out.push_str(" Write a phone notification preview: one or two lines on what changed and any action needed; leave out private details."),
             (Some(ReportTo::Group), _) | (_, true) => out.push_str(" Write this for the group chat: what the room needs to know or do, not a run log."),

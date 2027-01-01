@@ -258,7 +258,7 @@ async fn watch_run(daemon: Shared, job: recurring::RecurringJob, run_id: i64) {
                 report_wake(&daemon, &job, wake, run_id, &status, &summary, previous).await
             }
             None => {
-                report_run_to_lead(&daemon, &job.title, &job.session_id, &status, &summary).await
+                report_run(&daemon, &job.title, &job.session_id, &status, &summary).await
             }
         };
         let same_group = job.report_group.as_deref().is_some_and(|thread| {
@@ -371,24 +371,22 @@ async fn report_wake(
     } else {
         job.title.trim()
     };
+    let to = match to {
+        ReportTo::Lead => crate::agent_wakes::destination(wake),
+        to => to,
+    };
     match to {
         ReportTo::None => Ok("none".into()),
+        ReportTo::Owner => {
+            let text = wake_report(job, wake, status, summary);
+            report_to_owner(daemon, &job.session_id, label, (status, summary), text).await
+        }
         ReportTo::User => match crate::mission_autonomy::ping(label, summary, "update") {
             Ok(sent) => Ok(format!("user: {sent}")),
             Err(error) => Err(format!("user: {error}")),
         },
         ReportTo::Lead => {
-            let text = crate::envelope::Envelope::new("agent_wake_report")
-                .attr("owner", &wake.owner)
-                .attr("schedule", job.schedule.display().to_string())
-                .attr("session_id", &job.session_id)
-                .attr("status", status.to_string())
-                .child("summary", &summary)
-                .child(
-                    "instructions",
-                    "A scheduled wake finished. No reply is expected.",
-                )
-                .render();
+            let text = wake_report(job, wake, status, summary);
             super::lead::wake_lead(daemon, text)
                 .await
                 .map(|_| "lead".into())
@@ -426,6 +424,55 @@ async fn report_wake(
     }
 }
 
+fn wake_report(
+    job: &recurring::RecurringJob,
+    wake: &crate::agent_wakes::WakePolicy,
+    status: &str,
+    summary: &str,
+) -> String {
+    crate::envelope::Envelope::new("agent_wake_report")
+        .attr("owner", &wake.owner)
+        .attr("schedule", job.schedule.display().to_string())
+        .attr("session_id", &job.session_id)
+        .attr("status", status.to_string())
+        .child("summary", summary)
+        .child(
+            "instructions",
+            "A scheduled wake finished. No reply is expected.",
+        )
+        .render()
+}
+
+/// Tell the desk that keeps a schedule how its run went. A run in the desk itself already ends
+/// where its owner reads, so only a failure is raised there. A session the user leads has no
+/// desk, and a failure there goes to the user.
+async fn report_to_owner(
+    daemon: &Shared,
+    session_id: &str,
+    label: &str,
+    (status, summary): (&str, &str),
+    text: String,
+) -> Result<String, String> {
+    let to = match crate::coordination::origin::managing_desk(&daemon.store, session_id) {
+        Some(desk) => {
+            super::direct::ensure_agent_inbox(daemon, &desk).await?;
+            crate::session::inbox_session_id(&desk)
+        }
+        None if status == "completed" => return Ok("owner: in its own session".into()),
+        None if crate::session::is_inbox_session_id(session_id) => session_id.to_string(),
+        None => {
+            return crate::mission_autonomy::ping(label, summary, "blocked")
+                .map(|sent| format!("user: {sent}"))
+                .map_err(|error| format!("user: {error}"));
+        }
+    };
+    daemon
+        .deliver_wake(&to, LoopInput::UserMessage(text))
+        .await
+        .map(|_| format!("owner: {to}"))
+        .map_err(|error| format!("owner: {error}"))
+}
+
 fn post_to_task_room(
     daemon: &Shared,
     wake: &crate::agent_wakes::WakePolicy,
@@ -441,8 +488,6 @@ fn post_to_task_room(
     Ok(())
 }
 
-/// A plain recurring run's outcome for Lead. Completed runs are
-/// noted for the next wake; others open a turn. Only while automated wakes are on.
 /// Posts the run's outcome to the job's group, waking nobody: the run itself
 /// names whoever it hands work to.
 async fn report_run_to_group(
@@ -512,21 +557,39 @@ async fn post_run_card(
     Ok(format!("group: {thread}"))
 }
 
-async fn report_run_to_lead(
+/// A plain recurring run's outcome, for the desk that manages its session. With no desk it
+/// goes to Lead while automated wakes are on: completed runs wait for the next wake, others
+/// open a turn.
+async fn report_run(
     daemon: &Shared,
     title: &str,
     session_id: &str,
     status: &str,
     summary: &str,
 ) -> Result<String, String> {
-    if !crate::mission_autonomy::is_on() {
-        return Ok("none: automated wakes off".into());
-    }
     let label = if title.trim().is_empty() {
         "untitled job"
     } else {
         title.trim()
     };
+    let report = || {
+        crate::envelope::Envelope::new("recurring_run_report")
+            .attr("job", label)
+            .attr("session_id", session_id)
+            .attr("status", status.to_string())
+            .child("summary", summary.trim())
+            .child(
+                "instructions",
+                "Recurring run report. The report is the run's outcome; no reply is expected.",
+            )
+            .render()
+    };
+    if crate::coordination::origin::managing_desk(&daemon.store, session_id).is_some() {
+        return report_to_owner(daemon, session_id, label, (status, summary), report()).await;
+    }
+    if !crate::mission_autonomy::is_on() {
+        return Ok("none: automated wakes off".into());
+    }
     if status == "completed" {
         let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let line: String = line.chars().take(240).collect();
@@ -538,17 +601,7 @@ async fn report_run_to_lead(
         })?;
         return Ok("lead: next wake".into());
     }
-    let text = crate::envelope::Envelope::new("recurring_run_report")
-        .attr("job", label)
-        .attr("session_id", session_id)
-        .attr("status", status.to_string())
-        .child("summary", summary.trim())
-        .child(
-            "instructions",
-            "Recurring run report. The report is the run's outcome; no reply is expected.",
-        )
-        .render();
-    super::lead::wake_lead(daemon, text)
+    super::lead::wake_lead(daemon, report())
         .await
         .map(|_| "lead".into())
         .map_err(|error| format!("lead: {error}"))

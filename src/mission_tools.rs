@@ -1737,7 +1737,7 @@ impl Tool for PingUser {
             description: "Send the user a phone notification. During quiet hours a non-urgent ping is held until morning; kind urgent is delivered. Write it as an alert, not as the full chat reply or proof that a result arrived.".into(),
             input_schema: schema(json!({
                 "title": {"type": "string", "description": "Short headline the notification shows, under 60 characters."},
-                "message": {"type": "string", "description": "Lock-screen preview: what happened and any action needed. A line or two, no private detail."},
+                "message": {"type": "string", "description": "Lock-screen preview: what happened and any action needed. A line or two in plain words, with no hash, test count, path or private detail."},
                 "kind": {"type": "string", "enum": ["decision", "done", "blocked", "update", "urgent"]}
             }), &["title", "message"]),
         }
@@ -4777,7 +4777,7 @@ impl Tool for RetryMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "retry_mission_task".into(),
-            description: "Re-queue a blocked, failed, or stuck in-progress Lead task (rate limit, dispatch error, a worker that stopped without reporting). The task is delivered to its session again. Does not create a new task. Refuses done/cancelled work. profile moves the worker onto another model.".into(),
+            description: "Re-queue a blocked, failed, or stuck in-progress task (rate limit, dispatch error, a worker that stopped without reporting). The task is delivered to its session again. Does not create a new task. Refuses done/cancelled work. profile moves the worker onto another model.".into(),
             input_schema: mutation_schema(json!({"task_id":{"type":"string"}, "profile":{"type":"string","description":"optional; an inference profile named exactly as snippet tool list_profiles returns it. The worker session restarts on that model."}}), &["task_id"]),
         }
     }
@@ -4841,7 +4841,7 @@ impl Tool for CancelMissionTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "cancel_mission_task".into(),
-            description: "Cancel an open or failed Lead task with a reason. A session working it is stopped and told why; tasks waiting on it start, told it was cancelled. When refiling, pass the new task's id as superseded_by. Refuses done work.".into(),
+            description: "Cancel an open or failed task with a reason. A session working it is stopped and told why; tasks waiting on it start, told it was cancelled. When refiling, pass the new task's id as superseded_by. Refuses done work.".into(),
             input_schema: mutation_schema(json!({"task_id":{"type":"string"}, "reason":{"type":"string","description":"why; stored as the task's result"}, "superseded_by":{"type":"string","description":"optional; id of the task that replaces this one"}}), &["task_id", "reason"]),
         }
     }
@@ -5784,7 +5784,7 @@ pub(crate) fn checklist_reporter(ctx: &ToolContext) -> Option<&str> {
 #[async_trait]
 impl Tool for ReportMissionTask {
     fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition { name: "report_mission_task".into(), description: "Report a Lead task's completion, failure, or blocker. Use only for the <lead_task> envelope delivered to this session. A done report has three short parts. Open `done` with the outcome in one plain sentence; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, read the latest revision after every item is done and include it in the done report."}, "scope":{"type":"string","description":"done: one line; what changed from the brief and why, or as briefed"}, "done":{"type":"string","description":"done: the outcome first, readable on its own, then changes and what is still open"}, "how":{"type":"string","description":"done: checks and evidence links; what wasn't verified"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
+        NativeToolDefinition { name: "report_mission_task".into(), description: "Report the completion, failure or blocker of the task delivered to this session (its `<lead_task>` envelope) to the task's owner. A done report has three short parts. Open `done` with the outcome in one plain sentence; a task with a reviewer goes to review before it completes.".into(), input_schema: schema(json!({"task_id":{"type":"string"}, "status":{"type":"string","enum":["done","blocked","failed"]}, "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, read the latest revision after every item is done and include it in the done report."}, "scope":{"type":"string","description":"done: one line; what changed from the brief and why, or as briefed"}, "done":{"type":"string","description":"done: the outcome first, readable on its own, then changes and what is still open"}, "how":{"type":"string","description":"done: checks and evidence links; what wasn't verified"}, "summary":{"type":"string","description":"blocked or failed: on what, and what would unblock it"}, "artifacts":{"type":"array","items":{"type":"string"}}}), &["task_id","status"]) }
     }
     async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
         let args: ReportArgs = serde_json::from_value(arguments)?;
@@ -5794,7 +5794,7 @@ impl Tool for ReportMissionTask {
         // binding. Any other session is rejected.
         let Some(caller) = ctx.durable_session_id() else {
             return Err(ToolError::msg(
-                "this session is not bound to a Lead task; task.report is only available to dispatched task sessions",
+                "this session has no dispatched task; task.report is only available to dispatched task sessions",
             ));
         };
         let status = match args.status.as_str() {
