@@ -88,6 +88,31 @@ pub struct GroupLastMessage {
 /// Validation failures cross `with_connection` as `InvalidParameterName`
 /// and are mapped back to [`StoreError::InvalidInput`] at the boundary.
 /// Members named in `body` by id, handle or display name, as whole words.
+/// An agent's message to the user without a "human," or "@human" it opens with.
+pub(crate) fn without_human_opener(body: &str) -> std::borrow::Cow<'_, str> {
+    let text = body.trim_start();
+    let tagged = text.starts_with('@');
+    let name = text.strip_prefix('@').unwrap_or(text);
+    let rest = match name.get(..5) {
+        Some(word) if word.eq_ignore_ascii_case("human") => &name[5..],
+        _ => return body.into(),
+    };
+    let said = rest.trim_start_matches([',', ':']);
+    let addressed = said.len() < rest.len() && (tagged || rest.starts_with(','));
+    let said = said.trim_start();
+    if said.is_empty() || !(addressed || tagged && rest.starts_with(char::is_whitespace)) {
+        return body.into();
+    }
+    // Only a plain word gets its capital: a path, link or name keeps its own.
+    let word = said.split_whitespace().next().unwrap_or_default();
+    let word = word.trim_end_matches([',', '.', ':', ';', '?', '!']);
+    if !word.chars().all(|c| c.is_lowercase() || c == '\'' || c == '\u{2019}') {
+        return said.into();
+    }
+    let first = said.chars().next().map_or(0, char::len_utf8);
+    format!("{}{}", said[..first].to_uppercase(), &said[first..]).into()
+}
+
 /// Whether an agent's post mentions the user: `human` in `mentions` (with or
 /// without a leading @), or `@human` in the text.
 pub(crate) fn mentions_human(body: &str, mentions: &[String]) -> bool {
@@ -1154,6 +1179,10 @@ impl Store {
         if actor.0 == "agent" && mentions_human(body, mentions) {
             stored.push("human".into());
         }
+        let body: &str = &match actor.0 {
+            "agent" => without_human_opener(body),
+            _ => body.into(),
+        };
         let mut payload = serde_json::json!({
             "body": body,
             "mentions": stored,
@@ -2517,6 +2546,23 @@ mod tests {
         assert!(!mentions_human("@humans assemble", &none));
         assert!(!mentions_human("mail me@human.com", &none));
         assert!(!mentions_human("the humanist view", &none));
+    }
+
+    #[test]
+    fn a_post_loses_only_a_human_it_opens_with() {
+        for (wrote, saved) in [
+            ("human, one decision first", "One decision first"),
+            ("@human which one?", "Which one?"),
+            ("Human, `main` moved", "`main` moved"),
+            ("@human: src/a.rs moved", "src/a.rs moved"),
+            ("human review is due", "human review is due"),
+            ("human: a label", "human: a label"),
+            ("@humans assemble", "@humans assemble"),
+            ("Needs human, not agent", "Needs human, not agent"),
+            ("@human", "@human"),
+        ] {
+            assert_eq!(without_human_opener(wrote), saved);
+        }
     }
 
     fn worker(id: &str) -> Agent {

@@ -574,6 +574,7 @@ fn group_message_envelope(
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
+        .filter(|name| *name != "human")
         .collect();
     let member_line: Vec<String> = members
         .iter()

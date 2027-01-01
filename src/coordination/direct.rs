@@ -813,6 +813,10 @@ impl Store {
                 "extra": extra,
             }));
         }
+        let body: &str = &match (sender.0, recipient.0) {
+            (from, "human") if from != "human" => super::groups::without_human_opener(body),
+            _ => body.into(),
+        };
         let thread_id = extra
             .remove("target_thread")
             .and_then(|v| v.as_str().map(str::to_string))

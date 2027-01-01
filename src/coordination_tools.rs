@@ -1462,8 +1462,24 @@ fn flatten_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value 
     out
 }
 
+/// Agents see a ping of the user as the argument that asks for one, not as a name to type.
+fn show_needs_user(event: &mut Value) {
+    let Some(payload) = event.get_mut("payload").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(mentions) = payload.get_mut("mentions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let named = mentions.len();
+    mentions.retain(|m| m != "human");
+    if mentions.len() < named {
+        payload.insert("needs_user".into(), json!(true));
+    }
+}
+
 fn raw_event_detail(event: &CoordinationEvent, detail: ReadDetail) -> Value {
     let mut out = json!(event);
+    show_needs_user(&mut out);
     if detail != ReadDetail::Compact {
         return out;
     }
@@ -3649,7 +3665,7 @@ impl Tool for GroupThread {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "group_thread".into(),
-            description: "Group threads: several agents and the human taking turns like colleagues. A post wakes whom it names (mention or name in text); one naming nobody goes to the lead, then to all with any replies. An agent's first post after the human's reaches the other agents mid-turn; later ones reach only whom they name. `human` in `mentions`, never in the body, pings the user's phone. Actions: create {title, members, lead?}, list, read {thread_id, after_sequence?, limit?}, post {thread_id, body, mentions?, in_reply_to?, choices?, reaction? (with in_reply_to, no body)}, set_lead {thread_id, agent}, add_member {thread_id, agent}. An aside to the human is a normal DM whose body starts 'From the <title> group: '.".into(),
+            description: "Group threads: several agents and the user taking turns like colleagues. A post wakes whom it names (mention or name in text); one naming nobody goes to the lead, then to all with any replies. An agent's first post after the user's reaches the other agents mid-turn; later ones reach only whom they name. `choices` pings the user's phone; without them, needs_user=true does, when they must answer or step in. Actions: create {title, members, lead?}, list, read {thread_id, after_sequence?, limit?}, post {thread_id, body, mentions?, in_reply_to?, choices?, needs_user?, reaction? (with in_reply_to, no body)}, set_lead {thread_id, agent}, add_member {thread_id, agent}. An aside to the user is a normal DM whose body starts 'From the <title> group: '.".into(),
             input_schema: schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "list", "read", "post", "set_lead", "add_member"]},
@@ -3664,6 +3680,7 @@ impl Tool for GroupThread {
                     "tip": {"type": "string", "description": TIP},
                     "reply_stage": {"type":"string", "enum":["status","clarification","answer"], "description":"Only answer settles the ask. Omit for reactions."},
                     "choices": {"type": "array", "items": {"type": "string"}},
+                    "needs_user": {"type": "boolean"},
                     "reaction": {"type": "string"},
                     "idempotency_key": {"type": "string"},
                     "after_sequence": {"type": "integer"},
@@ -3836,6 +3853,7 @@ impl Tool for GroupThread {
                     });
                 let posted = |event: &CoordinationEvent| {
                     let mut out = json!(event);
+                    show_needs_user(&mut out);
                     note_closed_request(&db, event, &mut out);
                     ToolResult::success(out)
                 };
@@ -3894,7 +3912,11 @@ impl Tool for GroupThread {
                 }
                 check_body_newlines(&body)?;
                 let choices = parse_group_choices(&arguments)?;
-                let mentions = string_list(&arguments, "mentions");
+                let mut mentions = string_list(&arguments, "mentions");
+                // Stored as a mention of `human`, which is what the app and its alerts read.
+                if choices.is_some() || arguments["needs_user"].as_bool() == Some(true) {
+                    mentions.push("human".into());
+                }
                 let stage = arguments.get("reply_stage").filter(|v| !v.is_null());
                 let mut extra = serde_json::Map::new();
                 match (in_reply_to, stage.and_then(Value::as_str)) {
@@ -11044,6 +11066,32 @@ mod group_round_tool_tests {
         let key = Uuid::new_v4().to_string();
         db.post_group_message(group, ("human", "human"), body, &[], None, &key, &now_rfc3339())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn buttons_or_needs_user_ping_the_user_and_agents_never_see_the_tag() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, group) = setup(root.path());
+        db.without_tips();
+        let a = desk(root.path(), "a");
+        let post = |extra: Value| {
+            let mut args = json!({"thread_id": group, "body": "human, restart now?"});
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            args
+        };
+        for (extra, pings) in [
+            (json!({"choices": ["Restart", "Wait"]}), true),
+            (json!({"needs_user": true}), true),
+            (json!({"mentions": ["human"]}), true),
+            (json!({}), false),
+        ] {
+            let out = say(&a, post(extra)).await.unwrap();
+            assert!(!out.to_string().contains("\"mentions\":[\"human\"]"), "{out}");
+            let id = out["data"]["event_id"].as_str().unwrap();
+            let saved = db.event_by_id(id).unwrap().unwrap().payload;
+            assert_eq!(saved["body"], "Restart now?");
+            assert_eq!(saved["mentions"] == json!(["human"]), pings, "{saved}");
+        }
     }
 
     fn tip_in(refusal: &str) -> String {
