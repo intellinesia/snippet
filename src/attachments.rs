@@ -380,8 +380,8 @@ pub fn clip(text: &str, max: usize, ellipsis: &str) -> String {
 /// A marker that does not fit is left out whole.
 pub fn fit(text: &str, max: usize, escape: fn(&str) -> String) -> String {
     let cost = |text: &str| escape(text).chars().count();
-    // Folding spaces can complete a marker, so fold before looking for them.
-    let text = &text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Folding prose can complete a marker, so fold, then look again. Paths keep their spaces.
+    let text = &clip(text, usize::MAX, "");
     let whole = clip(text, usize::MAX, "");
     if cost(&whole) <= max {
         return whole;

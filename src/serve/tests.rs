@@ -1882,6 +1882,16 @@ async fn a_marker_only_the_stored_row_reveals_still_fits() {
 }
 
 #[tokio::test]
+async fn a_desk_row_keeps_the_spaces_in_an_attached_path() {
+    let marker = "[attached file — a  b.pdf; read it at this exact path: /u/a  b.pdf]";
+    for tail in [String::new(), " tail".repeat(300)] {
+        let row = stored_report("Ship it", &format!("Done:  shipped\n{marker}{tail}")).await;
+        assert!(row.starts_with(&format!("<task_report> Done: shipped {marker} ")), "{row}");
+        assert!(row.ends_with("/> </task_report>") && row.chars().count() <= 800, "{row}");
+    }
+}
+
+#[tokio::test]
 async fn blocker_notices_and_relays_list_the_items_a_post_carries() {
     use crate::coordination::types::AgentStatus;
     for report_first in [false, true] {
