@@ -1344,7 +1344,7 @@ impl Daemon {
 
 /// How the daemon is reached from outside the box.
 pub enum Tunnel {
-    /// Use whatever is already set up: Tailscale, then cloudflared, else local only.
+    /// Try private Tailscale Serve, otherwise stay local.
     Auto { ts_port: u16 },
     /// A cloudflared quick tunnel (random public HTTPS URL, no account).
     Cloudflare,
