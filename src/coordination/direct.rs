@@ -688,6 +688,7 @@ impl Store {
             None,
             None,
             extra,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -714,6 +715,7 @@ impl Store {
             origin_lane,
             about_task,
             serde_json::Map::new(),
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -742,6 +744,7 @@ impl Store {
             origin_lane,
             about_task,
             extra,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -799,6 +802,7 @@ impl Store {
         origin_lane: Option<&str>,
         about_task: Option<&str>,
         mut extra: serde_json::Map<String, serde_json::Value>,
+        gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
         let thread_id = extra
             .remove("target_thread")
@@ -809,7 +813,7 @@ impl Store {
         let sender_ref = actor_ref(sender.0, sender.1);
         let recipient_ref = actor_ref(recipient.0, recipient.1);
 
-        let (saved, created) = self.with_connection(|db| {
+        let (saved, created) = self.with_connection_store(|db| {
             let conn = db.unchecked_transaction()?;
             conn.execute(
                 "INSERT OR IGNORE INTO board_threads (id, scope, subject_id, title, created_at)
@@ -822,6 +826,12 @@ impl Store {
                      VALUES (?1, ?2, ?3)",
                     params![thread_id, id, kind],
                 )?;
+            }
+            if let Some(gate) = gate
+                && let Some(moved_on) = super::catch_up::check(&conn, gate)?
+            {
+                conn.commit()?;
+                return Err(moved_on);
             }
             let event = CoordinationEvent {
                 event_id: uuid::Uuid::new_v4().to_string(),

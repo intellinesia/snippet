@@ -3372,6 +3372,12 @@ impl CodingHarness {
         Some((store, key))
     }
 
+    fn mark_read(&self, unread: &mut Vec<String>) {
+        for text in unread.drain(..) {
+            crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
+        }
+    }
+
     fn mark_desk_cap_pressure(&self, session_key: &str, on: bool) {
         let Some(path) = self.context.store_path() else {
             return;
@@ -4100,6 +4106,7 @@ impl CodingHarness {
         .map_err(ToolError::msg)?;
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<CliLine>();
         let mut process: Option<CliProcess> = None;
+        let mut unread: Vec<String> = Vec::new();
         let mut account_limit: Option<i64> = None;
         let mut error_class: Option<crate::routing::ErrorClass> = None;
         let mut generation = 0u64;
@@ -4582,6 +4589,9 @@ impl CodingHarness {
             if held && at_boundary {
                 self.persist(&mut state, &lanes).await?;
             }
+            if state.status != HarnessStatus::Running || process.is_none() {
+                self.mark_read(&mut unread);
+            }
             self.parking.at_boundary(&input_rx, at_boundary);
             self.parking.park(
                 &input_rx,
@@ -4682,7 +4692,12 @@ impl CodingHarness {
                                 continue;
                             }
                             self.note_received(source.as_ref());
-                            crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
+                            // A call already being written hasn't seen this; its result brings it.
+                            if state.status == HarnessStatus::Running && process.is_some() {
+                                unread.push(text.clone());
+                            } else {
+                                crate::coordination::envelope_consumed(self.session_id().as_deref(), &text);
+                            }
                             if state.pending_question.is_some() {
                                 let mid_turn = state.status == HarnessStatus::Running && process.is_some();
                                 transition(&mut state, HarnessStatus::WaitingForInput, Some(StatusWhy::Question));
@@ -5216,6 +5231,7 @@ impl CodingHarness {
                                 if kind == CliKind::Antigravity {
                                     crate::antigravity::refresh_quota_if_stale(300);
                                 }
+                                self.mark_read(&mut unread);
                                 let leftover: Vec<String> = steers.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                                 if !leftover.is_empty() {
                                     outbox.push(leftover.join("\n\n"));
@@ -5671,6 +5687,9 @@ impl CodingHarness {
                 }
                 Some(()) = running.next(), if !running.is_empty() => {
                     self.parking.wake().await;
+                    if running.is_empty() {
+                        self.mark_read(&mut unread);
+                    }
                     last_heard = tokio::time::Instant::now();
                     result_settles = last_heard + RESULT_SETTLE;
                     if let Ok(mut log) = inner_log.lock() {

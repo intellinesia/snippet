@@ -258,8 +258,7 @@ async fn a_file_send_accepted_before_the_update_replays_and_a_changed_one_confli
             None,
             "group-post:old",
             NOW,
-            Some(json!({"request_fingerprint": "from the earlier daemon"})),
-        )
+            Some(json!({"request_fingerprint": "from the earlier daemon"})), None)
         .unwrap()
         .0;
     let mut note_saved = direct_saved.clone();
@@ -752,8 +751,7 @@ async fn a_send_whose_file_vanishes_before_saving_leaves_no_message() {
         None,
         None,
         None,
-        extra,
-    );
+        extra, None);
     assert!(sent.is_err());
     let rows: i64 = d
         .store
@@ -920,8 +918,7 @@ async fn a_forward_carries_words_and_attached_items_that_outlive_the_original() 
             None,
             None,
             None,
-            extra,
-        )
+            extra, None)
         .unwrap();
     d.store
         .unsend_message(

@@ -1014,6 +1014,7 @@ impl Store {
         idempotency_key: &str,
         created_at: &str,
         extra: Option<serde_json::Value>,
+        gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
         self.post_group_message_inner(
             thread_id,
@@ -1025,6 +1026,7 @@ impl Store {
             created_at,
             extra,
             true,
+            gate,
         )
     }
 
@@ -1077,6 +1079,7 @@ impl Store {
             idempotency_key,
             created_at,
             extra,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -1104,6 +1107,7 @@ impl Store {
             created_at,
             extra,
             false,
+            None,
         )
         .map(|(event, _)| event)
     }
@@ -1120,6 +1124,7 @@ impl Store {
         created_at: &str,
         extra: Option<serde_json::Value>,
         wake_agents: bool,
+        gate: Option<&mut super::catch_up::Gate>,
     ) -> Result<(CoordinationEvent, bool), StoreError> {
         let event_id = uuid::Uuid::new_v4().to_string();
         let after = |secs: i64| {
@@ -1224,6 +1229,12 @@ impl Store {
                 params![thread_id, actor.1, idempotency_key], event_from_row,
             ).optional()? {
                 return Ok((existing, false));
+            }
+            if let Some(gate) = gate
+                && let Some(moved_on) = super::catch_up::check(&tx, gate)?
+            {
+                tx.commit()?;
+                return Err(moved_on);
             }
             if let Some(post_id) = in_reply_to {
                 let kind: Option<String> = tx
@@ -1437,6 +1448,9 @@ impl Store {
                     tx.execute("UPDATE group_rounds SET lead_acked_at=?3 WHERE thread_id=?1 AND lead_agent=?2
                         AND status='open' AND lead_acked_at IS NULL AND latest_event_id=?4",
                         params![thread_id,actor.1,stamp,target])?;
+                }
+                if actor.0 == "agent" && event.payload["reply_stage"] == "clarification" {
+                    super::asks::settle_asked_back(&tx, actor.1, target, &stamp)?;
                 }
             }
             tx.commit()?;

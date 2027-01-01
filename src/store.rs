@@ -372,6 +372,7 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::conversations::ensure_schema(connection)?;
     crate::app_schema::ensure(connection)?;
     crate::plain_words::ensure(connection)?;
+    crate::coordination::catch_up::ensure(connection)?;
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;
     crate::reflection::ensure_schema(connection)?;

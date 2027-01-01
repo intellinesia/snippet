@@ -1104,6 +1104,28 @@ fn split_items(body: &str) -> Result<(String, Vec<crate::items::Input>), ToolErr
     Ok((words.to_string(), items))
 }
 
+/// What this reply has to be caught up with. None when it isn't an agent's.
+fn catch_up_gate(
+    db: &Store,
+    ctx: &ToolContext,
+    thread: &str,
+    chat: &str,
+) -> Option<crate::coordination::catch_up::Gate> {
+    let agent = ctx.agent_id()?;
+    let session = ctx
+        .durable_session_id()
+        .or(ctx.lane_origin().map(|(session, _)| session))?;
+    Some(crate::coordination::catch_up::Gate {
+        session: session.to_string(),
+        agent: agent.to_string(),
+        thread: thread.to_string(),
+        // One hand-back per reply, whatever the reason, and none near the desk's turn cap.
+        hold: !crate::plain_words::handed_back(db, agent, chat)
+            && !db.desk_cap_pressure(agent).unwrap_or(false),
+        missed: None,
+    })
+}
+
 /// Hand a message the user will read back once when its words show codes.
 fn check_words(
     db: &Store,
@@ -1892,6 +1914,7 @@ impl Tool for SendAgentMessage {
             || quoted
                 .as_ref()
                 .is_some_and(|e| requested_kind == "session" && e.actor_kind == "human");
+        let mut gate = None;
         if user_reads && reaction.is_none() {
             let chat = if to_kind == "human" {
                 crate::coordination::direct_thread_id((sender_kind, &sender_id), (to_kind, to_id))
@@ -1899,6 +1922,11 @@ impl Tool for SendAgentMessage {
                 format!("session:{to_id}")
             };
             let choices = args.choices.as_deref().unwrap_or_default();
+            if sender_kind == "agent" {
+                let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+                let thread = crate::coordination::direct_thread_id(("agent", &sender_id), human);
+                gate = catch_up_gate(&db, ctx, &thread, &chat);
+            }
             check_words(&db, &sender_id, &chat, quoted.as_ref(), &body, choices)?;
         }
         let (body, meta) = pin_items(&db, ctx, body, items).await?;
@@ -1968,6 +1996,9 @@ impl Tool for SendAgentMessage {
         }
         if let Some((_, print)) = &request {
             extra.insert("request_fingerprint".into(), json!(print));
+        }
+        if let Some(gate) = &mut gate {
+            gate.hold &= !matches!(urgency, crate::coordination::typed::Urgency::Urgent);
         }
         let desk_to_user = to_kind == "human" && sender_is_desk;
         if has_unmatched_session_quote {
@@ -2080,8 +2111,7 @@ impl Tool for SendAgentMessage {
                 origin.as_deref(),
                 ctx.lane_origin().map(|(_, lane)| lane),
                 about_task.as_deref(),
-                extra,
-            )
+                extra, gate.as_mut())
             .map_err(|e| match e {
                 StoreError::Refused(refusal) => ToolError::Actionable(refusal),
                 other => ToolError::msg(format!("send message: {other}")),
@@ -2095,6 +2125,9 @@ impl Tool for SendAgentMessage {
             "event": saved,
         }));
         let mut res = receipt(&saved);
+        if let Some(missed) = gate.and_then(|g| g.missed) {
+            res["said_meanwhile"] = json!(missed);
+        }
         if desk_to_user && reaction.is_none() && body.chars().count() > 400 {
             res["hint"] =
                 json!("Long DM (>400 chars); keep user DMs to 1-2 lines + link/artifact.");
@@ -3758,6 +3791,7 @@ impl Tool for GroupThread {
                     }
                 }
                 let target = in_reply_to.and_then(|id| db.event_by_id(id).ok().flatten());
+                let mut gate = catch_up_gate(&db, ctx, thread_id, thread_id);
                 check_words(
                     &db,
                     &agent_id,
@@ -3786,8 +3820,7 @@ impl Tool for GroupThread {
                         in_reply_to,
                         &key,
                         &now_rfc3339(),
-                        extra,
-                    )
+                        extra, gate.as_mut())
                     .map_err(|e| crate::actionable::store_tool_error(e, "post to group", None))?;
                 if created {
                     crate::session::emit_device_event(json!({
@@ -3797,7 +3830,11 @@ impl Tool for GroupThread {
                 } else {
                     same_request(&event, request.as_ref())?;
                 }
-                Ok(posted(&event))
+                let mut out = posted(&event);
+                if let Some(missed) = gate.and_then(|g| g.missed) {
+                    out.value["said_meanwhile"] = json!(missed);
+                }
+                Ok(out)
             }
             "set_lead" => {
                 let thread_id = arguments
@@ -10854,6 +10891,142 @@ mod group_round_tool_tests {
             )
             .unwrap();
         (db, group.id)
+    }
+
+    async fn say(ctx: &ToolContext, mut args: Value) -> Result<Value, String> {
+        args["action"] = json!("post");
+        GroupThread
+            .execute(ctx, args)
+            .await
+            .map(|out| out.value)
+            .map_err(|e| e.to_string())
+    }
+
+    fn user_says(db: &Store, group: &str, body: &str) -> CoordinationEvent {
+        let key = Uuid::new_v4().to_string();
+        db.post_group_message(group, ("human", "human"), body, &[], None, &key, &now_rfc3339())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reply_written_before_new_messages_comes_back_once_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, g) = setup(dir.path());
+        let a = desk(dir.path(), "a");
+        let ask = user_says(&db, &g, "can we drop the blue icon?");
+        db.mark_group_seen("a", &[ask.event_id.clone()], "t").unwrap();
+        let status = json!({"thread_id": g, "in_reply_to": ask.event_id, "reply_stage": "status", "body": "Taking the icon out now."});
+        say(&a, status).await.expect("it saw the only message");
+        say(&a, json!({"thread_id": g, "body": "Halfway there."}))
+            .await
+            .expect("its own post is not news");
+
+        let stop = user_says(&db, &g, "wait, keep the icon");
+        let done = json!({"thread_id": g, "in_reply_to": ask.event_id, "reply_stage": "answer", "body": "The icon is gone."});
+        let before = board_count(&db, &g);
+        let held = say(&a, done.clone()).await.unwrap_err();
+        assert!(held.contains("wait, keep the icon") && held.contains(&stop.event_id), "{held}");
+        assert!(!held.contains("drop the blue icon"), "{held}");
+        assert_eq!(board_count(&db, &g), before, "nothing was posted");
+
+        // A busy chat can't hold it twice, and the receipt says what it missed.
+        user_says(&db, &g, "and thanks");
+        let sent = say(&a, done).await.expect("the next one always goes out");
+        assert!(sent["said_meanwhile"].as_str().unwrap().contains("and thanks"));
+        say(&a, json!({"thread_id": g, "body": "Anything else for the header?"}))
+            .await
+            .expect("nothing new since");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_agents_answering_at_once_the_second_sees_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, g) = setup(dir.path());
+        let ask = user_says(&db, &g, "is the build green?");
+        let mut runs = Vec::new();
+        for id in ["a", "b"] {
+            db.note_chat_seen(&format!("inbox-{id}"), &g, ask.sequence).unwrap();
+            let ctx = desk(dir.path(), id);
+            let args = json!({"thread_id": g, "in_reply_to": ask.event_id, "reply_stage": "answer", "body": format!("Green, says {id}.")});
+            runs.push(tokio::spawn(async move { say(&ctx, args).await }));
+        }
+        let (mut sent, mut held) = (0, String::new());
+        for run in runs {
+            match run.await.unwrap() {
+                Ok(_) => sent += 1,
+                Err(error) => held = error,
+            }
+        }
+        assert_eq!(sent, 1);
+        assert!(held.contains("Green, says"), "{held}");
+    }
+
+    #[tokio::test]
+    async fn a_direct_reply_waits_for_new_messages_but_an_urgent_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = setup(dir.path());
+        let a = desk(dir.path(), "a");
+        let send = |body: &str| {
+            let key = Uuid::new_v4().to_string();
+            db.send_direct_message(("human", "local"), ("agent", "a"), body, &key, &now_rfc3339())
+                .unwrap()
+        };
+        let reply = |args: Value| {
+            let a = a.clone();
+            async move { SendAgentMessage.execute(&a, args).await.map(|r| r.value) }
+        };
+        let first = send("book the 9am slot");
+        db.mark_direct_read_event(&first.event_id, "t").unwrap();
+        send("make it 10 instead");
+        let booked = json!({"to": "human", "body": "Booked you in for 9."});
+        let held = reply(booked.clone()).await.unwrap_err().to_string();
+        assert!(held.contains("make it 10 instead") && !held.contains("book the 9am"), "{held}");
+        reply(booked).await.expect("then it goes out");
+        send("great");
+        let warning = json!({"to": "human", "body": "The disk is full, stop the import.", "urgency": "urgent"});
+        let sent = reply(warning).await.expect("an urgent message never waits");
+        assert!(sent.to_string().contains("great"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_restart_shows_only_messages_the_desk_never_replied_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, g) = setup(dir.path());
+        let a = desk(dir.path(), "a");
+        let shown = |event: &CoordinationEvent| {
+            let row = crate::coordination::desk_inbox::NewDeskEvent {
+                agent_id: "a".into(),
+                kind: "group".into(),
+                thread_id: Some(g.clone()),
+                summary: format!("[ops] human [msg:{}]: hi", event.event_id),
+                payload: Some(json!({"origin_message_id": event.event_id, "open_thread_eligible": true})),
+                wake: true,
+                ..Default::default()
+            };
+            let row = db.enqueue_desk_event(&row, &now_rfc3339()).unwrap();
+            db.mark_desk_events_presented(&[row.id.clone()], &now_rfc3339()).unwrap();
+            db.mark_group_seen("a", &[event.event_id.clone()], "t").unwrap();
+            row.id
+        };
+        let open = |id: &str| db.get_desk_event("a", id).unwrap().unwrap();
+        let reply = |to: &CoordinationEvent, stage: &str, body: &str| {
+            json!({"thread_id": g, "in_reply_to": to.event_id, "reply_stage": stage, "body": body})
+        };
+
+        let icon = user_says(&db, &g, "can we remove the icon?");
+        let icon_row = shown(&icon);
+        say(&a, reply(&icon, "status", "Taking it out now.")).await.unwrap();
+        assert_eq!(db.requeue_inflight_desk_events().unwrap(), 0, "already being handled");
+        assert!(open(&icon_row).resolved_at.is_none(), "the result is still owed");
+        say(&a, reply(&icon, "clarification", "It's out. Merge now, or wait for the batch?"))
+            .await
+            .unwrap();
+        assert!(open(&icon_row).resolved_at.is_some(), "the next move is the user's");
+
+        let next = user_says(&db, &g, "and the title?");
+        let next_row = shown(&next);
+        assert_eq!(db.requeue_inflight_desk_events().unwrap(), 1, "nobody replied yet");
+        assert!(open(&next_row).presented_at.is_none());
     }
 
     fn board_count(db: &Store, thread: &str) -> usize {

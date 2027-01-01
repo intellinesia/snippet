@@ -513,8 +513,7 @@ async fn post_group(
             in_reply_to,
             &key,
             &now,
-            Some(serde_json::Value::Object(extra)),
-        )
+            Some(serde_json::Value::Object(extra)), None)
     };
     match posted {
         Ok((saved, created)) => {
@@ -804,10 +803,8 @@ fn prior_group_post(
     let prior = if let Some(id) = quote {
         store.event_by_id(id).ok()??
     } else {
-        store
-            .events_before(&origin.thread_id, origin.sequence, 1)
-            .ok()?
-            .pop()?
+        // `<chat_so_far>` already has what came just before.
+        return None;
     };
     if prior.thread_id != origin.thread_id
         || prior.sequence >= origin.sequence

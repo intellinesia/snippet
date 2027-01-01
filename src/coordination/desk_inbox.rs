@@ -761,15 +761,29 @@ impl Store {
     }
 
     /// On daemon startup, clear `presented_at` on unresolved waking events that
-    /// were in-flight when the previous daemon stopped so they re-deliver.
+    /// were in-flight when the previous daemon stopped so they re-deliver. A chat
+    /// the desk already replied in stays as it was: shown again, it reads as new.
     pub fn requeue_inflight_desk_events(&self) -> Result<usize, StoreError> {
         self.with_connection(|conn| {
-            conn.execute(
-                "UPDATE desk_inbox SET presented_at = NULL
-                 WHERE resolved_at IS NULL AND presented_at IS NOT NULL
-                   AND deadline_at IS NULL AND wake = 1",
-                [],
-            )
+            let tx = conn.unchecked_transaction()?;
+            let inflight: Vec<String> = tx
+                .prepare(
+                    "SELECT id FROM desk_inbox WHERE resolved_at IS NULL
+                       AND presented_at IS NOT NULL AND deadline_at IS NULL AND wake = 1",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut requeued = 0;
+            for id in inflight {
+                if !super::asks::taken_up(&tx, &id)? {
+                    requeued += tx.execute(
+                        "UPDATE desk_inbox SET presented_at = NULL WHERE id = ?1",
+                        [&id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(requeued)
         })
     }
 

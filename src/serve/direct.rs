@@ -1397,6 +1397,9 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
                 envelope =
                     crate::envelope::insert_before_child(&envelope, "event", &context.render());
             }
+            if let Some(so_far) = chat_so_far(&d.store, &batch) {
+                envelope = crate::envelope::insert_before_child(&envelope, "event", &so_far);
+            }
             let now_state =
                 crate::progress::desk_state_render_excluding(&d.store, &batch.agent_id, &batch_ids);
             envelope =
@@ -1433,6 +1436,32 @@ pub(super) async fn present_desk_batches(d: &Shared, now: &str) {
         }
         log_unread(d, &batch, now);
     }
+}
+
+/// Where the group stands, for a wake about one group. A wake that touches
+/// several chats carries none of them; the check on each reply covers those.
+fn chat_so_far(
+    store: &crate::store::Store,
+    batch: &crate::coordination::desk_inbox::DeskBatch,
+) -> Option<String> {
+    let mut places = batch.events.iter().map(|e| {
+        let thread = e.thread_id.as_deref();
+        e.reply_thread.as_deref().or(thread)
+    });
+    let thread = places.next()??;
+    if !thread.starts_with("group:") || places.any(|other| other != Some(thread)) {
+        return None;
+    }
+    let carried: String = batch.events.iter().map(|e| e.summary.as_str()).collect();
+    let (lines, through) = store
+        .chat_so_far(&batch.agent_id, thread, &carried)
+        .inspect_err(|error| eprintln!("[desk events] chat so far: {error}"))
+        .ok()??;
+    let envelope = crate::envelope::Envelope::new("chat_so_far")
+        .attr("thread_id", thread)
+        .attr("through", through.to_string())
+        .child("recent", lines);
+    Some(envelope.render())
 }
 
 /// Counts behind the unread list at this steer, for measuring it. Never text.
@@ -3426,8 +3455,7 @@ pub(super) async fn direct_send_message(
         origin,
         None,
         None,
-        extra,
-    ) {
+        extra, None) {
         Ok((saved, false)) => replay(saved),
         Ok((saved, true)) => {
             let _ = d.coordination_events.send(saved.clone());

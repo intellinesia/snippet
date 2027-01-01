@@ -50,6 +50,15 @@ fn desk_event_msg_ids(text: &str) -> Vec<String> {
     ids
 }
 
+/// The chat a wake brought up to date, and the newest message it reached. Only
+/// the service's own tag counts: one inside a message is escaped.
+fn chat_so_far(text: &str) -> Option<(String, u64)> {
+    let tag = &text[text.find("<chat_so_far ")?..];
+    let thread = crate::envelope::attr(tag, "thread_id")?;
+    let through = crate::envelope::attr(tag, "through")?.parse().ok()?;
+    Some((thread, through))
+}
+
 /// The agent a session reads for: Lead, or the agent behind an inbox session.
 fn session_agent(session_id: &str) -> Option<&str> {
     if session_id == crate::lead::SESSION_ID {
@@ -89,6 +98,11 @@ pub fn envelope_consumed(session_id: Option<&str>, text: &str) -> bool {
     let Some(store) = crate::session::store_for_sessions() else {
         return false;
     };
+    if let (Some(session), Some((thread, through))) = (session_id, chat_so_far(text))
+        && let Err(error) = store.note_chat_seen(session, &thread, through)
+    {
+        eprintln!("[catch up] {session}: {error}");
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let mut marked = false;
     for event_id in direct {

@@ -185,6 +185,21 @@ pub fn check(
     ))
 }
 
+/// Whether the writer's last message here was handed back, so the next one must go out.
+pub fn handed_back(store: &Store, writer: &str, chat: &str) -> bool {
+    let since = chrono::Utc::now().timestamp() - REWRITE_SECS;
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_checks
+                 WHERE writer = ?1 AND chat = ?2 AND handed_back_at > ?3)",
+                params![writer, chat, since],
+                |row| row.get(0),
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// How often messages came back, and how often codes still went out.
 pub fn totals(store: &Store) -> Vec<(String, u64, u64)> {
     store

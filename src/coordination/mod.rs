@@ -11,6 +11,7 @@ mod asks;
 pub mod attention;
 pub(crate) mod blockers;
 pub mod board;
+pub(crate) mod catch_up;
 pub mod checklist;
 pub(crate) mod checklist_notice;
 mod consumed;
