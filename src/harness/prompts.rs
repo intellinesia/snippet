@@ -36,7 +36,7 @@ pub(super) const SUMMARY_SECTIONS: &[(&str, &str, bool)] = &[
     ),
 ];
 
-pub(super) const REFLECTION_INSTRUCTION: &str = r#"This request is finished. This turn curates your durable memory from the conversation; no tools are called and the work is not continued. Output is only one JSON object, {"changes": [...]}; {"changes": []} means nothing durable came out of it. Things this session created that are no longer needed (worktrees, branches, processes, files) belong in a project entry that expires in a week, so the next session can remove them.
+pub(super) const REFLECTION_INSTRUCTION: &str = r#"This request is finished. This turn curates your durable memory from the conversation; no tools are called and the work is not continued. Output is only one JSON object, {"changes": [...]}; {"changes": []} means nothing worth keeping came out of it. Something true only for a while counts when the next session would need it: give it `expires`, usually a few days out. Things this session created that are no longer needed (worktrees, branches, processes, files) belong in a project entry that expires in a week, so the next session can remove them.
 
 Each change: {"scope": "global|project|agent", "file": "MEMORY.md or a topic path such as build or architecture/harness", "op": "add|replace|remove", "entry": "one-line entry (add, replace)", "match": "text in exactly one existing entry of that file (replace, remove)", "expires": "optional YYYY-MM-DD for something true only for a while"}.
 
@@ -52,7 +52,7 @@ Memory is shown below by each repo's MEMORY.md, whose index names its topic file
 pub(super) fn memory_reflector_tools() -> Vec<crate::llm::NativeToolDefinition> {
     vec![crate::llm::NativeToolDefinition {
         name: "update_memory".to_string(),
-        description: "Apply small changes to the memory repos. Send an empty changes list when nothing durable came out of the task.".to_string(),
+        description: "Apply small changes to the memory repos. Send an empty changes list when nothing worth keeping came out of the task.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -107,7 +107,7 @@ role = "you compact a coding agent's conversation: what lasts goes to memory, th
 stakes = "the raw messages are archived and dropped. The summary is re-sent on every later turn, so every line costs; memory files cost nothing until read"
 
 [memory]  # when update_memory is offered
-first = "update_memory, called before the summary, saves what holds beyond this conversation (a user preference, how this repository builds, a decision and why, an agent technique) to the global, project or agent scope"
+first = "update_memory, called before the summary, saves what holds beyond this conversation (a user preference, how this repository builds, a decision and why, an agent technique, or something true only for a while, with `expires`) to the global, project or agent scope"
 working_state = "this conversation's own working state (the plan, findings, exact error strings) is not memory: it stays in the summary"
 index = "each repo is shown by its MEMORY.md, whose index names its topic files and what they hold; read_memory opens a topic file"
 one_place = "an entry the conversation changed is replaced, not duplicated; entries it proved stale or wrong are removed"
