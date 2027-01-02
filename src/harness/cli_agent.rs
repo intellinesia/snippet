@@ -249,15 +249,12 @@ impl CliSession {
     /// The writing rules to send with the next message. An ACP runtime reads its rule files
     /// when a conversation opens and may summarise them away later, so they go again after
     /// a compaction and when a new build changed the wording.
-    fn due_rules(&self, state: &HarnessState) -> Option<String> {
-        let rules = crate::prompts::WRITING_LAYER.trim();
-        let writes_to_user = state.messages.iter().any(
-            |m| matches!(m, HarnessMessage::System { content } if content.contains(rules)),
-        );
+    fn due_rules(&self, messages: &[HarnessMessage]) -> Option<String> {
+        let rules = writing_rules(messages);
         (self.kind.is_acp()
             && self.synced > 0
-            && writes_to_user
-            && self.rules != rules_mark())
+            && !rules.is_empty()
+            && self.rules != rules_mark(&rules))
         .then(|| {
             format!("How you write to the user. This replaces any earlier wording you remember.\n\n{rules}")
         })
@@ -269,10 +266,26 @@ impl CliSession {
     }
 }
 
-/// Names the current wording of the writing rules.
-fn rules_mark() -> String {
+/// The writing rules this seat's own prompt carries.
+fn writing_rules(messages: &[HarnessMessage]) -> String {
+    [
+        crate::prompts::WRITING_LAYER.trim(),
+        crate::prompts::TASK_WRITING_LAYER.trim(),
+    ]
+    .into_iter()
+    .filter(|rules| {
+        messages
+            .iter()
+            .any(|m| matches!(m, HarnessMessage::System { content } if content.contains(rules)))
+    })
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+/// Names a wording of the writing rules.
+fn rules_mark(rules: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hash = format!("{:x}", Sha256::digest(crate::prompts::WRITING_LAYER.trim()));
+    let hash = format!("{:x}", Sha256::digest(rules));
     hash[..16].to_string()
 }
 
@@ -4444,7 +4457,7 @@ impl CodingHarness {
                         reminder.push(self.workspace_snapshot(kind, &profile, bridge_mode));
                     }
                     reminder.extend(mode_notice.take());
-                    reminder.extend(session.due_rules(&state));
+                    reminder.extend(session.due_rules(&state.messages));
                     if note != last_task_note {
                         reminder.push(if note.is_empty() {
                             "You have no open task now.".to_string()
@@ -4550,7 +4563,7 @@ impl CodingHarness {
                         }
                     }
                     if write_ok {
-                        let rules = rules_mark();
+                        let rules = rules_mark(&writing_rules(&state.messages));
                         if session.rules != rules {
                             session.rules = rules;
                             session.save();
@@ -5518,7 +5531,7 @@ impl CodingHarness {
                                 let _ = call.reply.send(value);
                             }));
                         }
-                        "ask_user" => match self.question_card(&state, &call.arguments) {
+                        "ask_user" => match parse_ask_user(&call.arguments) {
                             Ok(questions) => {
                                 self.record_outdated_question(&mut state, "human", "app");
                                 state.pending_question = Some(questions.clone());
@@ -6675,6 +6688,24 @@ while IFS= read -r line; do
   esac
 done
 "#;
+
+    /// An open Devin chat never rereads its rule file, so new wording has to be sent to it.
+    #[test]
+    fn an_open_devin_desk_is_sent_new_wording_for_messages_and_tasks() {
+        let ctx = crate::prompts::PromptContext::default();
+        let seat = |prompt: String| [HarnessMessage::System { content: prompt }];
+        let desk = seat(crate::prompts::coordination_prompt(&ctx));
+        let mut session = acp_session("desk-rules", Some("chat-1"));
+        session.synced = 4;
+        session.rules = rules_mark("the last build's wording");
+        let sent = session.due_rules(&desk).unwrap();
+        assert!(sent.contains("## Talking to the user") && sent.contains("## Writing a task"));
+        session.rules = rules_mark(&writing_rules(&desk));
+        assert!(session.due_rules(&desk).is_none());
+        // A work session starts no tasks of its own this way.
+        let work = seat(crate::prompts::conversation_prompt(&ctx));
+        assert!(!session.due_rules(&work).unwrap().contains("## Writing a task"));
+    }
 
     fn acp_session(key: &str, existing: Option<&str>) -> CliSession {
         CliSession {
