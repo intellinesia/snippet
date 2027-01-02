@@ -2332,6 +2332,23 @@ for line in sys.stdin:
         emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800,
             "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": 4102444800}}})
         fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:sparse" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected"})
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:rejected-overload" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800})
+        fail(529, "server_error", "Overloaded")
+    elif "turn:rejected-billing" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800})
+        fail(None, "billing_error", "Credit balance is too low")
+    elif "turn:code-only" in line:
+        fail(None, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:code-auth" in line:
+        fail(None, "authentication_failed", "Please run /login")
+    elif "turn:recovered" in line:
+        emit("assistant", error="rate_limit", message={"role": "assistant", "content": []})
+        emit("assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Back"}]})
+        emit("result", subtype="error_during_execution", is_error=True)
     elif "turn:bare" in line:
         fail(429, "rate_limit", "You've hit your 5-hour limit")
     elif "turn:overloaded" in line:
@@ -2407,8 +2424,14 @@ for line in sys.stdin:
             for (turn, expected) in [
                 ("turn:event", limit.clone()),
                 ("turn:overloaded", StatusWhy::TurnEnd),
-                ("turn:bare", limit),
+                ("turn:bare", limit.clone()),
                 ("turn:billing", StatusWhy::Billing),
+                ("turn:sparse", limit.clone()),
+                ("turn:rejected-overload", StatusWhy::TurnEnd),
+                ("turn:code-only", limit.clone()),
+                ("turn:rejected-billing", StatusWhy::Billing),
+                ("turn:recovered", StatusWhy::TurnEnd),
+                ("turn:code-auth", StatusWhy::Auth),
                 ("turn:fine", StatusWhy::TurnEnd),
                 ("turn:auth", StatusWhy::Auth),
             ] {
