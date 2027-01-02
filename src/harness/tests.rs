@@ -2345,6 +2345,10 @@ for line in sys.stdin:
         emit("rate_limit_event", rate_limit_info={"status": "rejected",
             "unifiedWindows": {"five_hour": None, "seven_day": {"utilization": 0.4, "resetsAt": 4102448400}}})
         fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:null-reset" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected",
+            "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": None}}})
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
     elif "turn:sparse" in line:
         emit("rate_limit_event", rate_limit_info={"status": "rejected"})
         fail(429, "rate_limit", "You've hit your 5-hour limit")
@@ -2474,6 +2478,7 @@ for line in sys.stdin:
                 ("turn:code-auth", StatusWhy::Auth),
                 ("turn:partial", limit.clone()),
                 ("turn:fine", StatusWhy::TurnEnd),
+                ("turn:null-reset", limit.clone()),
                 ("turn:auth", StatusWhy::Auth),
             ] {
                 tx.send(LoopInput::UserMessage(turn.into())).unwrap();

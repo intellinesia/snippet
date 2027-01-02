@@ -5055,12 +5055,21 @@ impl CodingHarness {
                                 if let (Some(account), Some(snapshot)) = (account.as_deref(), state.rate_limit.as_ref())
                                     && (snapshot.primary.is_some() || snapshot.secondary.is_some())
                                 {
-                                    // A window the event leaves out must not erase the account's known reset.
+                                    // A window or reset the event leaves out must not erase the account's known reset.
                                     let now = chrono::Utc::now().timestamp();
+                                    let merge = |fresh: Option<crate::llm::RateLimitWindow>, known: Option<crate::llm::RateLimitWindow>| {
+                                        match (fresh, known.filter(|w| w.resets_at > now)) {
+                                            (Some(mut fresh), Some(known)) if fresh.resets_at <= 0 => {
+                                                fresh.resets_at = known.resets_at;
+                                                Some(fresh)
+                                            }
+                                            (fresh, known) => fresh.or(known),
+                                        }
+                                    };
                                     let known = crate::accounts::usage("claude-code", account).unwrap_or_default();
                                     let mut snapshot = snapshot.clone();
-                                    snapshot.primary = snapshot.primary.or(known.primary.filter(|w| w.resets_at > now));
-                                    snapshot.secondary = snapshot.secondary.or(known.secondary.filter(|w| w.resets_at > now));
+                                    snapshot.primary = merge(snapshot.primary, known.primary);
+                                    snapshot.secondary = merge(snapshot.secondary, known.secondary);
                                     crate::accounts::record_usage("claude-code", account, &snapshot);
                                 }
                                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
