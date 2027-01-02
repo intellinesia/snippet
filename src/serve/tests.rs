@@ -2953,8 +2953,13 @@ async fn agent_character_route_validates_and_resolves_defaults() {
     let custom = create_agent(State(d.clone()), Json(custom_req)).await;
     assert_eq!(custom.status(), StatusCode::CREATED);
 
+    let mut new_req = create_agent_req("new-char");
+    new_req.character = Some("47".into());
+    let new = create_agent(State(d.clone()), Json(new_req)).await;
+    assert_eq!(new.status(), StatusCode::CREATED);
+
     let mut invalid_req = create_agent_req("bad-char");
-    invalid_req.character = Some("47".into());
+    invalid_req.character = Some("59".into());
     let invalid_create = create_agent(State(d.clone()), Json(invalid_req)).await;
     assert_eq!(invalid_create.status(), StatusCode::BAD_REQUEST);
 
@@ -2974,9 +2979,17 @@ async fn agent_character_route_validates_and_resolves_defaults() {
     assert_eq!(by_id.get("lead").map(String::as_str), Some("14"));
     assert_eq!(by_id.get("snippet").map(String::as_str), Some("01"));
     assert_eq!(by_id.get("custom-char").map(String::as_str), Some("07"));
+    assert_eq!(by_id.get("new-char").map(String::as_str), Some("47"));
+    for id in 47..=58 {
+        let id = format!("{id:02}");
+        assert_eq!(
+            agent_routes::normalize_agent_character(Some(&id)),
+            Ok(Some(id.clone()))
+        );
+    }
 
     // Invalid character values are rejected.
-    for bad in ["00", "47", "1", "abc", "-1"] {
+    for bad in ["00", "59", "1", "abc", "-1"] {
         let resp = set_agent_character(
             State(d.clone()),
             axum::extract::Path("snippet".into()),
@@ -2993,7 +3006,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
         State(d.clone()),
         axum::extract::Path("snippet".into()),
         Json(AgentCharacterReq {
-            character: Some("46".into()),
+            character: Some("58".into()),
         }),
     )
     .await;
@@ -3007,7 +3020,7 @@ async fn agent_character_route_validates_and_resolves_defaults() {
         .find(|v| v["id"] == "snippet")
         .and_then(|v| v["character"].as_str())
         .unwrap();
-    assert_eq!(snippet_char, "46");
+    assert_eq!(snippet_char, "58");
 
     let cleared = set_agent_character(
         State(d.clone()),

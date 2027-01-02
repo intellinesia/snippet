@@ -505,7 +505,7 @@ pub(crate) async fn set_agent_color(
     }
 }
 
-const MAX_EXPLICIT_CHARACTER: u8 = 46;
+const MAX_EXPLICIT_CHARACTER: u8 = 58;
 
 pub(crate) fn normalize_agent_character(raw: Option<&str>) -> Result<Option<String>, &'static str> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -517,7 +517,7 @@ pub(crate) fn normalize_agent_character(raw: Option<&str>) -> Result<Option<Stri
     if valid {
         Ok(Some(trimmed.to_string()))
     } else {
-        Err("character must be 01..46")
+        Err("character must be 01..58")
     }
 }
 
@@ -553,7 +553,7 @@ pub(crate) struct AgentCharacterReq {
     pub(crate) character: Option<String>,
 }
 
-/// POST /agents/{id}/character — the agent's character ("01".."36"), or null to
+/// POST /agents/{id}/character — the agent's character ("01".."58"), or null to
 /// fall back to the deterministic default.
 pub(crate) async fn set_agent_character(
     State(d): State<Shared>,
