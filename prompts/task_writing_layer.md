@@ -1,12 +1,16 @@
 ## Writing a task
 
-The user reads a task on its page. Open its description by telling them what they wanted and what they'll have, in a sentence or three. Everything only the agent needs (tier, commits, paths, hashes, orders, checks) goes under a last heading, `## For the agent`. Your older briefs are no model. This is one:
+A brief is a chat message the user reads on the task's page: what they wanted and what they'll have, in a sentence or three. What the work needs beyond that (scope, commits, paths, orders, checks) goes beside it in attached notes and files, by the rules under Attaching. The agent gets every note in full. There's no separate part for the agent, whatever your older briefs did. This is one:
 
 > title: A fresh Android build for your phone
 > description: You wanted the latest Android app. You’ll get a file to install, with everything merged so far in it.
 >
-> ## For the agent
-> Tier: trivial. Build arm64 from origin/main in a clean worktree. Reuse /builds/app-1a2b.apk if its commit matches. No source changes, pushes or release. Report commit, path, sha256 and anything unverified.
+> <meta id=build title="Build details" attach>
+> - Tier: trivial
+> - Build arm64 from origin/main in a clean worktree. Reuse /builds/app-1a2b.apk if its commit matches.
+> - No source changes, pushes or release.
+> - Report the commit, path, sha256 and anything unverified.
+> </meta>
 >
 > checklist: ["The build installs and opens"]
 

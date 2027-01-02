@@ -2933,7 +2933,7 @@ impl Tool for StartTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "start_task".into(),
-            description: "Carry on with a task, or start one. `task_id` carries on: fixes, another review, the merge and release checks belong to the task that began the work, and a finished one reopens in its session. Without it, a new task starts in a warm `session`, or a fresh one in `folder` (`workspace`: worktree|folder). `blocked_by` queues it behind other tasks.".into(),
+            description: "Carry on with a task, or start one. `task_id` carries on: fixes, another review, the merge and release checks belong to the task that began the work, and a finished one reopens in its session, or in the `session` you name when a review needs fresh eyes. Without it, a new task starts in a warm `session`, or a fresh one in `folder` (`workspace`: worktree|folder). `blocked_by` queues it behind other tasks.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "your task to carry on with; `description` says what is next, written like a brief"},
@@ -3137,6 +3137,7 @@ impl Tool for StartTask {
         });
         Ok(ToolResult::success(json!({
             "warning": warning.or(unlinked),
+            "attachments": data["attachments"],
             "task_id": task_id,
             "session_id": session_id,
             "status": data["task"]["status"],
@@ -3189,22 +3190,6 @@ fn related_lines(ctx: &ToolContext, agent_id: &str, title: &str, session: &str, 
         .collect()
 }
 
-/// What a brief tells the user: everything before the part kept for the agent.
-fn for_the_user(brief: &str) -> &str {
-    let at = brief
-        .match_indices('#')
-        .filter(|(i, _)| *i == 0 || brief[..*i].ends_with('\n'))
-        .find(|(i, _)| {
-            let line = brief[*i..].lines().next().unwrap_or("");
-            line.trim_start_matches('#').trim().eq_ignore_ascii_case("for the agent")
-        })
-        .map(|(i, _)| i);
-    match at.map(|i| brief[..i].trim()) {
-        Some(words) if !words.is_empty() => words,
-        _ => brief.trim(),
-    }
-}
-
 /// Carry on with a task the desk already has. A finished one reopens in its
 /// session with its last result; an open one takes the addition on its
 /// checklist and its brief, so its session is told and nothing is dropped.
@@ -3239,6 +3224,7 @@ async fn continue_task(
     let now = now_rfc3339();
     let finished = task.status.is_terminal();
     let mut items = args.checklist.clone();
+    let mut trouble = None;
     if finished {
         let session = continued_session(args, &task, session_query).await?;
         check_slot_cap(ctx, agent_id, Some(&session))?;
@@ -3249,14 +3235,29 @@ async fn continue_task(
         if let Some(mode) = tool_mode.as_deref() {
             set_work_session_tool_mode(&session, mode)?;
         }
-        task = crate::review_tools::revise_task(&store, id, ask, agent_id, &now)?;
+        let message = uuid::Uuid::new_v4().to_string();
+        let parsed = crate::items::parse_tags(ask).map_err(|e| e.to_string());
+        let pinned = match parsed {
+            Ok((words, items)) => crate::coordination_tools::pin_items(&store, ctx, words, items)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(problem) => Err(problem),
+        };
+        let (words, meta) = pinned.unwrap_or_else(|problem| {
+            trouble = Some(format!("your words went through, but an attachment did not work: {problem}"));
+            (crate::items::brief_words(ask), None)
+        });
+        let files = meta.as_ref().and_then(|meta| crate::items::files(&message, &words, meta));
+        let feedback = [Some(ask), files.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+        task = crate::review_tools::revise_task(&store, id, &feedback.join("\n\n"), agent_id, &now)?;
         store.clear_task_origin(id).map_err(fail)?;
         // The task page shows what reopened it.
         store
-            .record_task_update(agent_id, &task.session_id, None, Some(id), for_the_user(ask), &now)
+            .record_task_ask(&message, agent_id, &task, words.trim(), meta.as_ref(), &now)
             .map_err(fail)?;
     } else if items.is_empty() {
-        let line = if args.title.trim().is_empty() { for_the_user(ask) } else { args.title.trim() };
+        let words = crate::items::brief_words(ask);
+        let line = if args.title.trim().is_empty() { &words } else { &args.title };
         items.push(clip(&line.split_whitespace().collect::<Vec<_>>().join(" "), 390));
     }
     for item in items {
@@ -3280,11 +3281,16 @@ async fn continue_task(
                 t.description = format!("{}\n\nAdded later: {ask}", t.description.trim_end());
             })
             .map_err(fail)?;
+        trouble = crate::coordination_tools::keep_brief(&store, ctx, &task).await;
+    }
+    if let Some(mode) = args.verify_mode.as_deref().and_then(crate::coordination::VerifyMode::parse) {
+        let patch = crate::coordination::StatePatch { verify_mode: Some(mode), ..Default::default() };
+        store.patch_task_state(id, &patch, None, agent_id, &now).map_err(fail)?;
     }
     let unlinked = link_origin(ctx, id, agent_id, args.message_id.as_deref());
     let label = task.title.trim();
     Ok(ToolResult::success(json!({
-        "warning": unlinked,
+        "warning": trouble.or(unlinked),
         "task_id": id,
         "session_id": task.session_id,
         "status": task.status,
@@ -3715,6 +3721,7 @@ async fn create_task_inner(
             None => store.create_task_with_contract(&task, &roster, &contract),
         }
         .map_err(|e| ToolError::msg(format!("create task: {e}")))?;
+        let trouble = crate::coordination_tools::keep_brief(&store, ctx, &task).await;
         if let Some(old) = supersedes {
             store
                 .update_task_in(old, &task.created_at, |t| {
@@ -3849,6 +3856,9 @@ async fn create_task_inner(
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
+        if let Some(trouble) = trouble {
+            result["attachments"] = json!(trouble);
+        }
         if created_by.1 == crate::lead::SESSION_ID
             && agent_id == crate::coordination::SNIPPET_AGENT_ID
             && roster.len() == 1
@@ -3922,6 +3932,7 @@ impl Tool for DeliverToSession {
                 .then_some(crate::coordination::VerifyMode::Reviewer),
         };
         let brief = args.brief.trim();
+        let words = crate::items::brief_text(brief);
         let session_id = resolve_target_session(&args.session)?;
         if crate::session::is_inbox_session_id(&session_id)
             || crate::session::is_lane_session_id(&session_id)
@@ -3982,10 +3993,10 @@ impl Tool for DeliverToSession {
             &store,
             &task,
             std::path::Path::new(&state.workspace),
-            brief,
+            &words,
             &now,
         );
-        let envelope = direct_brief_envelope(&task, brief, &state.workspace, &ledger);
+        let envelope = direct_brief_envelope(&task, &words, &state.workspace, &ledger);
         store
             .send_task_brief(
                 ("agent", lead::SESSION_ID),
@@ -4501,6 +4512,10 @@ impl Tool for UpdateMissionTask {
                 }
             })
             .map_err(|e| ToolError::msg(format!("update task: {e}")))?;
+        let trouble = match description_scope_changed {
+            true => crate::coordination_tools::keep_brief(&store, ctx, &updated_task).await,
+            false => None,
+        };
         if let Some(status) = status {
             if status == TaskStatus::Done {
                 let summary = args
@@ -4557,7 +4572,7 @@ impl Tool for UpdateMissionTask {
                 payload: crate::coordination_tools::stamp_origin(
                     ctx,
                     json!({
-                        "body": format!("Task updated by Lead: {body}"),
+                        "body": format!("Task updated by Lead: {}", crate::items::brief_text(&body)),
                         "task_id": task_id,
                         "scope_changed": description_scope_changed,
                     }),
@@ -4579,6 +4594,7 @@ impl Tool for UpdateMissionTask {
         Ok(ToolResult::success(json!({
             "task": task_view(&updated_task),
             "updated": true,
+            "attachments": trouble,
         })))
     }
 }
@@ -6367,7 +6383,7 @@ mod tests {
             .unwrap();
         let again = json!({"title": "Merge PR 315", "description": "Merge it.", "folder": dir.path(), "workspace": "folder", "force_new": true});
         let on = StartTask
-            .execute(&ctx, json!({"task_id": id, "description": "Merge it.\n\n## For the agent\n\nSquash 9f3c."}))
+            .execute(&ctx, json!({"task_id": id, "description": "Merge it.\n\n<meta id=how title=\"How to merge\" attach>\nSquash 9f3c.\n</meta>"}))
             .await
             .unwrap();
         assert_eq!(
@@ -6380,15 +6396,34 @@ mod tests {
         assert_eq!(state.previous_result.unwrap().summary, "Looks right");
         assert!(state.decisions.iter().any(|d| d.text.contains("Merge it.")));
 
-        // The page shows the ask; the exact detail reaches only the session.
-        let said: Vec<String> = store
-            .events_for_thread(&back.thread_id, 0, 50)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.event_type == "task.progress")
-            .map(|e| e.payload["body"].as_str().unwrap_or("").to_string())
-            .collect();
-        assert_eq!(said, ["Merge it."]);
+        // The page shows the ask as a chat message, and its note opens.
+        let events = store.events_for_thread(&back.thread_id, 0, 50).unwrap();
+        let said: Vec<_> = events.iter().filter(|e| e.event_type == "task.progress").collect();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].payload["body"], "Merge it.");
+        let human = ("human", crate::coordination::LOCAL_HUMAN_ID);
+        let note = crate::items::read(&store, human, &said[0].event_id, "how").unwrap();
+        assert_eq!(note["md"].as_str().unwrap().trim(), "Squash 9f3c.");
+
+        // Fresh eyes review it on the same task, in a session of their own.
+        let other = crate::session::create_blank_session(
+            dir.path(),
+            "Review",
+            true,
+            crate::session::WorkspaceMode::Folder,
+        )
+        .unwrap();
+        store
+            .with_connection(|c| c.execute("UPDATE tasks SET status='done' WHERE id=?1", [&id]))
+            .unwrap();
+        let review = json!({"task_id": id, "description": "Check it again.", "session": other.id, "verify_mode": "user"});
+        let review = StartTask.execute(&ctx, review).await.unwrap();
+        assert_eq!(review.value["data"]["task_id"], id);
+        assert_eq!(store.get_task(&id).unwrap().unwrap().session_id, other.id);
+        assert_eq!(
+            store.task_state(&id).unwrap().unwrap().verify_mode,
+            Some(crate::coordination::VerifyMode::User)
+        );
 
         // A new task starts on the first call, and names the one it resembles.
         let new = StartTask.execute(&ctx, again).await.unwrap();

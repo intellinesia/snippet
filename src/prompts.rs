@@ -20,7 +20,7 @@ pub(crate) const CHAT_REPLY: &str = "Write it from where they're standing, the w
 pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, tell them in your own words, from their ask and not the report: what happened, where it stands and any catch that matters. Proof goes in an attached note, or stays on the task.";
 
 pub(crate) const TICKET_TITLE: &str = "The result in the user's own words, short and searchable.";
-pub(crate) const TICKET_TEXT: &str = "First tell the user, in a sentence or three, what they wanted and what they'll have. Then `## For the agent`: scope, exact requirements, paths, links, how to verify, each once.";
+pub(crate) const TICKET_TEXT: &str = "A chat message to the user: what they wanted and what they'll have, in a sentence or three. Scope, exact requirements, paths, links and how to verify go in attached `<meta>` notes, each once.";
 pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");

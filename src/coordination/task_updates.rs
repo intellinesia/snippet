@@ -174,6 +174,25 @@ impl Store {
         Ok(id)
     }
 
+    /// Put a desk's next ask on the task, as the chat message it is.
+    pub(crate) fn record_task_ask(
+        &self,
+        event_id: &str,
+        agent: &str,
+        task: &super::Task,
+        words: &str,
+        meta: Option<&serde_json::Value>,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let mut event = update_event(agent, &task.session_id, None, Some(&task.id), words, event_id, now);
+        event.event_id = event_id.to_string();
+        if let Some(meta) = meta {
+            event.payload["meta"] = meta.clone();
+        }
+        announce(self.append_event(&event)?);
+        Ok(())
+    }
+
     /// A plan-changing observation is an update on the task that also wakes the
     /// owning desk, not the requester. Update and wake commit together.
     pub(crate) fn record_plan_finding(

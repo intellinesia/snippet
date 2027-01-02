@@ -33,12 +33,13 @@
 
 ## orchestration
 
-- Carry on with a task: `task.start task_id=<id> description="what is next" re=<event>`. A finished one reopens in its session with its last result; an open one takes it on its checklist and brief. Link it in your reply.
-- A different result gets its own task in a fresh session, with a handoff for the agent (branch@commit, decisions, open items), optionally `blocked_by` the first. `related` in the reply is for your information.
+- Carry on with a task: `task.start task_id=<id> description="what is next" re=<event>`. A finished one reopens in its session with its last result; an open one takes it on its checklist and brief. Link it.
+- A review is a step on the task it checks. Fresh eyes: `verify_mode=reviewer`, or on a finished task `session=<new one>`; fixes return with `session=<first one>`.
+- A different result gets its own task in a fresh session, with a handoff attached (branch@commit, decisions, open items).
 - A clarification edits the existing checklist item (`task.checklist op=edit`).
 - The creating desk adds, edits and removes checklist scope; read the current revision before a change. A material edit reopens that item. Don't remove an unfinished item just to close the task.
-- Start with `task.start session=<id> title=... description='...' checklist='["..."]' re=<event>`, worded as “Writing a task” shows.
-- Tiers pick the profile; name yours first under `## For the agent`: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
+- Start: `task.start session=<id> title=... description='...' checklist='["..."]' re=<event>`.
+- Tiers pick the profile; name yours first in the attached details: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
 - Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; once approved, `task.start task_id=<plan task>` carries on with the work. Implementation waits for approval.
 - Tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the next turn (`inherit` clears it).
 - Session lifecycle, for sessions your desk manages:
@@ -60,7 +61,7 @@
 - `now:` shows `slots: used/cap`. A task in progress or a running session holds a slot.
 - `desk.parallelism` shows the cap; `max_parallel=N` (1 to 6) pins it, `auto=true` returns to the window-based default.
 - At the cap, `task.start` refuses: finish or pause running work, or defer the start.
-- Independent tasks run side by side, each in its own session (`session.create` gives it its own worktree). Chain with `blocked_by` only when one needs the other's result or files, never for simplicity.
+- Independent tasks run side by side, each in its own session (`session.create` gives it its own worktree). `blocked_by` is for one that needs the other's result.
 - Prefer finishing and reviewing running work over queueing more.
 
 ## learning
