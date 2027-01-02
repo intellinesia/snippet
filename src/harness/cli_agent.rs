@@ -4114,6 +4114,7 @@ impl CodingHarness {
         let mut process: Option<CliProcess> = None;
         let mut account_limit: Option<i64> = None;
         let mut error_class: Option<crate::routing::ErrorClass> = None;
+        let mut assistant_error: Option<String> = None;
         let mut generation = 0u64;
         let session_key = self.session_id().unwrap_or_else(|| "main".to_string());
         let mut session = CliSession::open(kind, &session_key, self.config.resume);
@@ -4385,6 +4386,9 @@ impl CodingHarness {
                 }
                 if process.is_none() {
                     generation += 1;
+                    account_limit = None;
+                    error_class = None;
+                    assistant_error = None;
                     match self
                         .spawn_cli(
                             &profile,
@@ -5048,20 +5052,39 @@ impl CodingHarness {
                             {
                                 let info = event.get("rate_limit_info");
                                 let account = process.as_ref().and_then(|p| p.account.clone());
-                                if let (Some(account), Some(snapshot)) = (account.as_deref(), state.rate_limit.as_ref()) {
-                                    crate::accounts::record_usage("claude-code", account, snapshot);
+                                if let (Some(account), Some(snapshot)) = (account.as_deref(), state.rate_limit.as_ref())
+                                    && (snapshot.primary.is_some() || snapshot.secondary.is_some())
+                                {
+                                    // A window or reset the event leaves out must not erase the account's known reset.
+                                    let now = chrono::Utc::now().timestamp();
+                                    let merge = |fresh: Option<crate::llm::RateLimitWindow>, known: Option<crate::llm::RateLimitWindow>| {
+                                        match (fresh, known.filter(|w| w.resets_at > now)) {
+                                            (Some(mut fresh), Some(known)) if fresh.resets_at <= 0 => {
+                                                fresh.resets_at = known.resets_at;
+                                                Some(fresh)
+                                            }
+                                            (fresh, known) => fresh.or(known),
+                                        }
+                                    };
+                                    let known = crate::accounts::usage("claude-code", account).unwrap_or_default();
+                                    let mut snapshot = snapshot.clone();
+                                    snapshot.primary = merge(snapshot.primary, known.primary);
+                                    snapshot.secondary = merge(snapshot.secondary, known.secondary);
+                                    crate::accounts::record_usage("claude-code", account, &snapshot);
                                 }
                                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
                                     let code = info.and_then(|i| i.get("errorCode")).and_then(Value::as_str);
                                     let resets_at = info
                                         .and_then(|i| i.get("resetsAt"))
-                                        .and_then(Value::as_i64);
+                                        .and_then(Value::as_i64)
+                                        .filter(|at| *at > 0)
+                                        .or(account_limit.filter(|at| *at > 0));
                                     match crate::routing::classify_with_reset(
                                         Some(429), code, false, "", resets_at,
                                     ) {
                                         crate::routing::ErrorClass::Billing => error_class = Some(crate::routing::ErrorClass::Billing),
                                         crate::routing::ErrorClass::Limit => {
-                                            if resets_at.is_some_and(|at| at > 0)
+                                            if resets_at.is_some()
                                                 && error_class == Some(crate::routing::ErrorClass::Billing)
                                             {
                                                 error_class = None;
@@ -5071,6 +5094,11 @@ impl CodingHarness {
                                         class => error_class = Some(class),
                                     }
                                 }
+                            }
+                            if kind == CliKind::ClaudeCode
+                                && event.get("type").and_then(Value::as_str) == Some("assistant")
+                            {
+                                assistant_error = event.get("error").and_then(Value::as_str).map(str::to_string);
                             }
                             if kind == CliKind::ClaudeCode
                                 && event.get("type").and_then(Value::as_str) == Some("assistant")
@@ -5095,20 +5123,24 @@ impl CodingHarness {
                                 && kind == CliKind::ClaudeCode
                                 && event.get("is_error").and_then(Value::as_bool) == Some(true)
                                 && error_class.is_none()
-                                && let Some(status) = event.get("api_error_status").and_then(Value::as_u64)
                             {
-                                let code = event.get("error").and_then(Value::as_str);
-                                let reset_hint = account_limit.filter(|at| *at > 0);
-                                match crate::routing::classify_with_reset(
-                                    Some(status as u16),
-                                    code,
-                                    false,
-                                    "",
-                                    reset_hint,
-                                ) {
-                                    crate::routing::ErrorClass::Limit if account_limit.is_none() => account_limit = Some(0),
-                                    crate::routing::ErrorClass::Limit => {}
-                                    class => error_class = Some(class),
+                                let status = event.get("api_error_status").and_then(Value::as_u64).map(|s| s as u16);
+                                let code = event
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .or(assistant_error.as_deref())
+                                    .filter(|code| *code != "unknown");
+                                if status.is_some() || code.is_some() {
+                                    match crate::routing::classify_with_reset(
+                                        status,
+                                        code,
+                                        false,
+                                        "",
+                                        account_limit.filter(|at| *at > 0),
+                                    ) {
+                                        crate::routing::ErrorClass::Limit => account_limit = account_limit.or(Some(0)),
+                                        class => error_class = Some(class),
+                                    }
                                 }
                             }
                             let turn_errored = match kind {
@@ -5119,7 +5151,7 @@ impl CodingHarness {
                                 && turn_errored
                                 && error_class.is_none()
                                 && let Some(prov) = kind.pooled_provider()
-                                && let Some(hint) = account_limit.take()
+                                && let Some(hint) = account_limit
                                 && let Some(from) = process.as_ref().and_then(|p| p.account.clone())
                             {
                                 let until = crate::accounts::reset_for(prov, &from, Some(hint));
@@ -5147,11 +5179,17 @@ impl CodingHarness {
                                     self.persist(&mut state, &lanes).await?;
                                     continue;
                                 }
+                                if hint <= 0 {
+                                    account_limit = crate::accounts::usage(prov, &from)
+                                        .as_ref()
+                                        .and_then(crate::accounts::exhausted_until)
+                                        .or(account_limit);
+                                }
                             }
                             if finished && turn_errored {
                                 let why = match (error_class.take(), account_limit) {
                                     (Some(class @ (crate::routing::ErrorClass::Billing | crate::routing::ErrorClass::Auth)), _) => Some(class.why(None)),
-                                    (_, Some(hint)) => Some(StatusWhy::Limit { resets_at: (hint > 0).then_some(hint) }),
+                                    (None, Some(hint)) => Some(StatusWhy::Limit { resets_at: (hint > 0).then_some(hint) }),
                                     _ => None,
                                 };
                                 if let Some(why) = why
@@ -5162,6 +5200,7 @@ impl CodingHarness {
                             }
                             if finished {
                                 error_class = None;
+                                assistant_error = None;
                                 account_limit = None;
                                 if let Some(usage) = event.get("modelUsage").and_then(Value::as_object) {
                                     cli_window = usage
@@ -6460,6 +6499,7 @@ impl CodingHarness {
                 let window = |key: &str, minutes: i64| {
                     windows
                         .and_then(|w| w.get(key))
+                        .filter(|w| w.get("utilization").is_some_and(Value::is_number))
                         .map(|w| crate::llm::RateLimitWindow {
                             used_percent: w
                                 .get("utilization")
@@ -6475,7 +6515,9 @@ impl CodingHarness {
                     secondary: window("seven_day", 10080),
                     label: None,
                 };
-                if let Ok(body) = serde_json::to_string(&snapshot) {
+                if (snapshot.primary.is_some() || snapshot.secondary.is_some())
+                    && let Ok(body) = serde_json::to_string(&snapshot)
+                {
                     let path = claude_rate_limits_path();
                     if let Some(dir) = path.parent() {
                         let _ = std::fs::create_dir_all(dir);

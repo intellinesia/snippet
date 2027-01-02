@@ -802,6 +802,9 @@ pub struct SessionInfo {
     /// First user request (truncated), for a list label.
     pub title: String,
     pub status: String,
+    /// Why the session is in `status` (`kind`, plus `resets_at` for a limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<crate::harness::StatusWhy>,
     /// Last-active time, unix seconds.
     pub last_active: i64,
     /// The agent this session IS, if any — its inbox, or a specialized session.
@@ -1328,6 +1331,7 @@ pub(crate) fn all_device_sessions_with(store: Option<&crate::store::Store>) -> V
                 folder: row.workspace,
                 title: row.title.unwrap_or_default(),
                 status: row.status,
+                why: row.why,
                 last_active: row.last_active.unwrap_or(0),
                 agent_id,
                 origin_folder: origin.as_ref().map(|o| o.folder.display().to_string()),
@@ -2325,6 +2329,7 @@ pub fn create_blank_session_in(
         },
         title: effective_title(&state),
         status: status_str(state.status),
+        why: None,
         last_active: extras.last_active.unwrap_or_else(now_unix_secs),
         // No agent is bound at creation: an agent binds a session afterwards
         // (an inbox by `ensure_agent_inbox`, a specialized session at start).

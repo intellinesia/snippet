@@ -7019,6 +7019,7 @@ mod tests {
                 pending_handoff: None,
                 managed_by: "human".into(),
                 taken_over: false,
+                why: None,
             },
             &[],
             "[]",

@@ -2170,6 +2170,7 @@ async fn list_sessions(State(d): State<Shared>, Query(q): Query<ListQuery>) -> R
                     .unwrap_or(false)
             {
                 s.status = "idle".to_string();
+                s.why = Some(crate::harness::StatusWhy::Stale);
             }
             let running = s.status == "running";
             s.came_back = crate::session::compute_came_back(
