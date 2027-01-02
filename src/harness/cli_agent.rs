@@ -5119,11 +5119,12 @@ impl CodingHarness {
                                 && turn_errored
                                 && error_class.is_none()
                                 && let Some(prov) = kind.pooled_provider()
-                                && let Some(hint) = account_limit.take()
+                                && let Some(hint) = account_limit
                                 && let Some(from) = process.as_ref().and_then(|p| p.account.clone())
                             {
                                 let until = crate::accounts::reset_for(prov, &from, Some(hint));
                                 if let Some(next) = crate::accounts::rotate(prov, &from, until) {
+                                    account_limit = None;
                                     if matches!(state.events.last(), Some(HarnessEvent::ModelError { .. })) {
                                         state.events.pop();
                                     }
@@ -5146,6 +5147,12 @@ impl CodingHarness {
                                     outbox.push("The last turn stopped at a usage limit before it finished. Pick up where it stopped and finish it.".to_string());
                                     self.persist(&mut state, &lanes).await?;
                                     continue;
+                                }
+                                if hint <= 0 {
+                                    account_limit = crate::accounts::usage(prov, &from)
+                                        .as_ref()
+                                        .and_then(crate::accounts::exhausted_until)
+                                        .or(account_limit);
                                 }
                             }
                             if finished && turn_errored {

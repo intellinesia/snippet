@@ -2319,6 +2319,114 @@ sys.stdin.read()
         });
     }
 
+    const LIMITED_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, sys
+def emit(kind, **event):
+    print(json.dumps({"type": kind, **event}), flush=True)
+def fail(status, code, text):
+    emit("assistant", error=code, message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+    emit("result", subtype="success", is_error=True, api_error_status=status, result=text)
+emit("system", subtype="init", session_id="fake")
+for line in sys.stdin:
+    if "turn:event" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800,
+            "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": 4102444800}}})
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:bare" in line:
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:overloaded" in line:
+        fail(529, "server_error", "Overloaded")
+    elif "turn:billing" in line:
+        fail(400, "billing_error", "Credit balance is too low")
+    elif "turn:auth" in line:
+        fail(401, "authentication_failed", "Please run /login")
+    else:
+        emit("result", subtype="success", is_error=False, result="done")
+"#;
+
+    /// The account pool lives under HOME, so this runs itself again in its own process.
+    #[test]
+    fn a_claude_limit_with_no_other_account_keeps_its_reason_and_reset() {
+        const NESTED: &str = "SNIPPET_TEST_CLAUDE_LIMIT";
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os(NESTED).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.path().join("claude");
+            std::fs::write(&bin, LIMITED_CLAUDE).unwrap();
+            std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+            std::fs::create_dir(dir.path().join(".claude")).unwrap();
+            std::fs::write(dir.path().join(".claude/.credentials.json"), "{}").unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "a_claude_limit_with_no_other_account_keeps_its_reason_and_reset",
+                    "--nocapture",
+                ])
+                .env("HOME", dir.path())
+                .env("SNIPPET_CLAUDE_BIN", &bin)
+                .env(NESTED, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout);
+            let errors = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{text}\n{errors}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        assert_eq!(
+            crate::accounts::active("claude-code").as_deref(),
+            Some(crate::accounts::MAIN)
+        );
+        let harness = Arc::new(CodingHarness::new(
+            HarnessConfig {
+                state_path: Some(dir.path().join("state.json")),
+                memory_enabled: false,
+                ..HarnessConfig::default()
+            },
+            ToolRegistry::new(),
+            ToolContext::new(dir.path())
+                .unwrap()
+                .with_store_path(dir.path().join("store.db")),
+        ));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let id = harness.session_id().unwrap();
+            let store = harness.store().unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let run_harness = harness.clone();
+            let join = tokio::spawn(async move {
+                let profile = crate::config::InferenceProfileConfig {
+                    provider: "claude-code".into(),
+                    ..Default::default()
+                };
+                run_harness
+                    .run_cli_agent(profile, None, rx, None, None)
+                    .await
+            });
+            let limit = StatusWhy::Limit {
+                resets_at: Some(4_102_444_800),
+            };
+            for (turn, expected) in [
+                ("turn:event", limit.clone()),
+                ("turn:overloaded", StatusWhy::TurnEnd),
+                ("turn:bare", limit),
+                ("turn:billing", StatusWhy::Billing),
+                ("turn:fine", StatusWhy::TurnEnd),
+                ("turn:auth", StatusWhy::Auth),
+            ] {
+                tx.send(LoopInput::UserMessage(turn.into())).unwrap();
+                let why = || store.get_session_row(&id).unwrap().and_then(|row| row.why);
+                let reached = tokio::time::timeout(Duration::from_secs(20), async {
+                    while why().as_ref() != Some(&expected) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(reached.is_ok(), "{turn}: {:?}", why());
+            }
+            drop(tx);
+            join.abort();
+        });
+    }
+
     #[tokio::test]
     async fn surface_dispatch_lowers_rejects_hidden_aliases_and_appends_internal_schema() {
         let dir = tempfile::tempdir().unwrap();

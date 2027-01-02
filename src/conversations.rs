@@ -253,6 +253,8 @@ pub struct SessionRow {
     pub managed_by: String,
     /// A desk runs this session, but the user started it.
     pub taken_over: bool,
+    /// Why the session is in `status`; none while running.
+    pub why: Option<crate::harness::StatusWhy>,
 }
 
 /// Session metadata that used to live in sidecar files.
@@ -1087,7 +1089,8 @@ impl Store {
 const SESSION_COLUMNS: &str = "id, workspace_key, workspace, title, status, created_at, \
      updated_at, last_active, profile, role, agent_id, kind, settled_at, keep_awake, resume_mode, last_changes, total_changes, \
      user_seen_at, finished_at, result_summary, pending_handoff, managed_by, \
-     managed_by = 'agent' AND desk_started IS 0";
+     managed_by = 'agent' AND desk_started IS 0, \
+     CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.why') END";
 
 impl Store {
     /// Save a session's scalar state, creating the row on first write.
@@ -2052,12 +2055,20 @@ fn insert_event(
 }
 
 fn session_row_from(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Error> {
+    let status: String = row.get(4)?;
+    // A reason that doesn't fit the status is left over from an earlier stop.
+    let why = row
+        .get::<_, Option<String>>(23)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<crate::harness::StatusWhy>(&json).ok())
+        .filter(|why| crate::session::status_str(why.status()) == status);
     Ok(SessionRow {
         id: row.get(0)?,
         workspace_key: row.get(1)?,
         workspace: row.get(2)?,
         title: row.get(3)?,
-        status: row.get(4)?,
+        status,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         last_active: row.get(7)?,
@@ -2076,6 +2087,7 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Err
         pending_handoff: row.get(20)?,
         managed_by: row.get(21)?,
         taken_over: row.get(22)?,
+        why,
     })
 }
 
@@ -2142,6 +2154,7 @@ mod tests {
             pending_handoff: None,
             managed_by: "human".into(),
             taken_over: false,
+            why: None,
         }
     }
 

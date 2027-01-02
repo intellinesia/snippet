@@ -2613,6 +2613,71 @@ async fn session_list_names_a_start_profile_only_for_a_stopped_session() {
     assert!(listed().await.is_null(), "it runs on the default model");
 }
 
+#[tokio::test]
+async fn a_cold_session_row_says_why_it_stopped() {
+    use crate::harness::StatusWhy;
+    let d = owner_daemon(crate::coordination::types::AgentStatus::Active);
+    let store = crate::session::store_for_sessions().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let limit = StatusWhy::Limit {
+        resets_at: Some(1_234_567_890),
+    };
+    let cases = [
+        ("limit", Some(limit.clone())),
+        ("limit-open", Some(StatusWhy::Limit { resets_at: None })),
+        ("billing", Some(StatusWhy::Billing)),
+        ("reported", Some(StatusWhy::Reported)),
+        ("question", Some(StatusWhy::Question)),
+        ("none", None),
+    ];
+    let id = |name: &str| format!("list-why/conversations/{name}");
+    for (name, why) in &cases {
+        persist_running_session(&id(name), dir.path());
+        if let Some(why) = why {
+            assert!(store.park_session_row(&id(name), why, None, None).unwrap());
+        }
+    }
+    store
+        .set_session_last_active(&id("none"), chrono::Utc::now().timestamp())
+        .unwrap();
+    for (name, status, state_json) in [
+        ("leftover", "running", r#"{"why":{"kind":"limit"}}"#),
+        ("unknown", "idle", r#"{"why":{"kind":"from_the_future"}}"#),
+        ("broken", "idle", "not json"),
+    ] {
+        persist_running_session(&id(name), dir.path());
+        store
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE sessions SET status = ?2, state_json = ?3, last_active = ?4 WHERE id = ?1",
+                    rusqlite::params![id(name), status, state_json, chrono::Utc::now().timestamp()],
+                )
+            })
+            .unwrap();
+    }
+    let query = ListQuery {
+        folder: Some(dir.path().display().to_string()),
+        limit: None,
+    };
+    let response = list_sessions(State(d.clone()), Query(query)).await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["id"] == id(name)).unwrap();
+    for (name, why) in &cases {
+        let expected = why.as_ref().map(|why| serde_json::to_value(why).unwrap());
+        assert_eq!(row(name).get("why"), expected.as_ref(), "{name}");
+    }
+    assert_eq!(
+        row("limit")["why"],
+        serde_json::json!({"kind": "limit", "resets_at": 1_234_567_890})
+    );
+    for name in ["leftover", "unknown", "broken"] {
+        assert!(row(name).get("why").is_none(), "{name}");
+    }
+}
+
 fn task_in_review(store: &crate::store::Store, id: &str) {
     let mut task = crate::coordination::Task::filed_by_human(
         id.into(),
@@ -3051,6 +3116,7 @@ fn insert_test_session(
                 pending_handoff: None,
                 managed_by: "human".into(),
                 taken_over: false,
+                why: None,
             },
             &[],
             "[]",
