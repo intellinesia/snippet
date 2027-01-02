@@ -144,7 +144,7 @@ pub(crate) fn task_summary(mut task: serde_json::Value) -> serde_json::Value {
         return task;
     };
     let mut clipped = o.remove("checklist").is_some();
-    for key in ["description", "plan", "result", "handoff", "ledger"] {
+    for key in ["description", "plan", "result", "handoff", "ledger", "brief"] {
         if let Some(field) = o.get_mut(key) {
             clipped |= clip_json(field, TASK_SUMMARY_TEXT_LIMIT, 8);
         }

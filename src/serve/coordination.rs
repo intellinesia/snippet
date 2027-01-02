@@ -449,7 +449,7 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
         task.plan = plan.trim().to_string();
     }
     match d.store.create_task(&task) {
-        Ok(()) => (StatusCode::CREATED, Json(task)).into_response(),
+        Ok(()) => (StatusCode::CREATED, shown_task(&d.store, &task)).into_response(),
         Err(error @ crate::store::StoreError::SessionAssigned { .. }) => {
             api_error(StatusCode::CONFLICT, error.to_string())
         }
@@ -458,6 +458,12 @@ async fn create_task(State(d): State<Shared>, Json(req): Json<CoordinationTaskRe
             format!("create task: {error}"),
         ),
     }
+}
+
+fn shown_task(store: &crate::store::Store, task: &Task) -> Response {
+    let mut view = serde_json::to_value(task).unwrap_or_default();
+    crate::items::show_brief(store, task, &mut view);
+    Json(view).into_response()
 }
 
 /// The task as stored, plus the derived board fields (`status_reason`,
@@ -481,6 +487,7 @@ pub(super) fn task_with_sub_status(store: &crate::store::Store, task: &Task) -> 
             );
         }
     }
+    crate::items::show_brief(store, task, &mut value);
     value
 }
 
@@ -518,6 +525,9 @@ pub(super) async fn update_task(
             );
         }
     };
+    // An app gives back the brief as it was shown; that is no edit.
+    let description = description
+        .filter(|text| *text != crate::items::shown_description(&d.store, &before).trim());
     let description_scope_changed =
         description.is_some_and(|updated| updated != before.description.trim());
     match d
@@ -529,7 +539,7 @@ pub(super) async fn update_task(
                 if description_scope_changed {
                     let body = format!(
                         "Task scope updated through the coordination API:\n{}",
-                        task.description
+                        crate::items::shown_description(&d.store, &task)
                     );
                     let event = CoordinationEvent {
                         event_id: uuid::Uuid::new_v4().to_string(),
@@ -565,7 +575,7 @@ pub(super) async fn update_task(
                         }
                     }
                 }
-                Json(task).into_response()
+                shown_task(&d.store, &task)
             }
             _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "task vanished"),
         },
@@ -589,7 +599,7 @@ async fn set_task_status(
     let now = chrono::Utc::now().to_rfc3339();
     let note = format!("Marked {status} on the board.");
     match d.store.move_task(&task_id, status, &note, &now) {
-        Ok(task) => Json(task).into_response(),
+        Ok(task) => shown_task(&d.store, &task),
         Err(error) => store_error(error),
     }
 }
@@ -1654,7 +1664,8 @@ pub(super) async fn interrupt_scope_updated_worker(
         .attr("interrupted", if interrupted { "true" } else { "false" })
         .child("note", note)
         .child("update", update)
-        .child("current_task_description", &task.description)
+        .child("current_task_description", crate::items::brief_text(&task.description))
+        .child_opt("files", crate::items::brief_files(&d.store, &task))
         .child("task_ledger", ledger)
         .render();
     match d

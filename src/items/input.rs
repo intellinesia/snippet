@@ -105,6 +105,51 @@ pub fn links(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Give items whose id is already `taken` a new one, in their links too. Returns the words.
+pub(super) fn rename_clashes(words: &str, items: &mut [Input], taken: &[Input]) -> String {
+    let mut used: HashSet<String> = taken
+        .iter()
+        .chain(items.iter())
+        .map(|item| item.id.clone())
+        .collect();
+    let mut renamed = HashMap::new();
+    for item in items.iter_mut() {
+        if !taken.iter().any(|t| t.id == item.id) {
+            continue;
+        }
+        let stem = &item.id[..item.id.len().min(MAX_ID_BYTES - 4)];
+        let id = (2..)
+            .map(|n| format!("{stem}-{n}"))
+            .find(|id| !used.contains(id))
+            .expect("numbers don't run out");
+        used.insert(id.clone());
+        renamed.insert(std::mem::replace(&mut item.id, id.clone()), id);
+    }
+    if renamed.is_empty() {
+        return words.to_string();
+    }
+    let relink = |text: &str| {
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for link in meta_links(text) {
+            let target = text[link.target_start..link.target_end]
+                .trim_start_matches("meta:")
+                .to_ascii_lowercase();
+            if let Some(id) = renamed.get(&target) {
+                out.push_str(&text[cursor..link.target_start]);
+                out.push_str(&format!("meta:{id}"));
+                cursor = link.target_end;
+            }
+        }
+        out.push_str(&text[cursor..]);
+        out
+    };
+    for item in items.iter_mut() {
+        item.md = item.md.as_deref().map(relink);
+    }
+    relink(words)
+}
+
 /// The words an agent wrote, and the items it put beside them as tags.
 pub fn parse_tags(body: &str) -> Result<(String, Vec<Input>), Refusal> {
     let (body, mut items, lines) = extract_tags(body)?;

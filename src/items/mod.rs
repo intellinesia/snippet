@@ -1,10 +1,12 @@
 //! What a message carries beside its words. The list of items is saved in the
 //! event; note text and file bytes are kept by hash and opened on demand.
 
+mod brief;
 mod input;
 mod session;
 mod sources;
 
+pub(crate) use brief::{brief_files, brief_text, brief_words, files, keep_brief, show_brief, shown_description};
 pub use input::{Input, Refusal, normalize, parse_tags, visible_words};
 pub(crate) use input::{MAX_TITLE_CHARS, streaming_words};
 pub(crate) use session::*;
@@ -331,7 +333,7 @@ fn in_task(store: &Store, reader: (&str, &str), thread: &str) -> Option<bool> {
 fn can_open(store: &Store, reader: (&str, &str), event: &CoordinationEvent) -> bool {
     if !matches!(
         event.event_type.as_str(),
-        "direct_message.sent" | "group_message" | "message.posted"
+        "direct_message.sent" | "group_message" | "message.posted" | "task.progress"
     ) {
         return false;
     }
@@ -339,7 +341,7 @@ fn can_open(store: &Store, reader: (&str, &str), event: &CoordinationEvent) -> b
     if reader == ("human", LOCAL_HUMAN_ID) {
         return true;
     }
-    if event.event_type == "message.posted" {
+    if matches!(event.event_type.as_str(), "message.posted" | "task.progress") {
         return reader == ("agent", crate::lead::SESSION_ID)
             || in_task(store, reader, &event.thread_id).unwrap_or(false);
     }

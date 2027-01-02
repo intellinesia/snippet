@@ -193,7 +193,7 @@ impl TaskState {
             task_id: task.id.clone(),
             version: 1,
             updated_at: task.created_at.clone(),
-            brief: brief.trim().to_string(),
+            brief: crate::items::brief_text(brief.trim()),
             ..Self::default()
         }
     }

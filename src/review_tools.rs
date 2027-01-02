@@ -376,7 +376,7 @@ pub fn revision_envelope(
                 .map(|p| p.summary.as_str())
                 .unwrap_or(""),
         )
-        .child("feedback", feedback)
+        .child("feedback", crate::items::brief_text(feedback))
         .child(
             "note",
             format!(
@@ -442,7 +442,7 @@ pub fn revise_task(
         add_decisions: vec![format!(
             "revision {} requested: {}",
             state.revision,
-            clip(feedback, 300)
+            clip(&crate::items::brief_words(feedback), 300)
         )],
         ..Default::default()
     };

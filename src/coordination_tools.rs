@@ -1213,8 +1213,22 @@ fn item_sender(ctx: &ToolContext) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Pin what a task's brief carries. The task stands either way, so a problem comes back as a warning.
+pub(crate) async fn keep_brief(
+    db: &Store,
+    ctx: &ToolContext,
+    task: &crate::coordination::Task,
+) -> Option<String> {
+    let (db, sender) = (db.clone(), item_sender(ctx));
+    let (id, text) = (task.id.clone(), task.description.clone());
+    tokio::task::spawn_blocking(move || crate::items::keep_brief(&db, &sender, &id, &text))
+        .await
+        .unwrap_or_else(|e| Some(e.to_string()))
+        .map(|trouble| format!("the brief stands as written, but an attachment in it did not work: {trouble}"))
+}
+
 /// Pin an agent's items, checking that it can read each source itself.
-async fn pin_items(
+pub(crate) async fn pin_items(
     db: &Store,
     ctx: &ToolContext,
     body: String,
@@ -2813,6 +2827,7 @@ impl Tool for InspectTask {
             "task_id": task.id,
             "title": task.title,
             "description": task.description,
+            "files": crate::items::brief_files(&db, &task),
             "status": task.status,
             "updates": updates,
             "profile": task.profile,
@@ -2918,6 +2933,7 @@ impl Tool for ClaimAndDispatchTask {
                 }
             })
             .map_err(|e| ToolError::msg(format!("queue task: {e}")))?;
+        keep_brief(&db, ctx, &queued).await;
 
         let event = CoordinationEvent {
             event_id: Uuid::new_v4().to_string(),
@@ -5566,8 +5582,11 @@ async fn delegate_overflow(
         .map(|t| format!(" It came from [thread](thread:{t})."))
         .unwrap_or_default();
     let description = format!(
-        "This needs more time than {agent}'s desk could give it, so it's getting its own session.\n\n## For the agent\n\nDesk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
-        event.id, event.kind
+        "This needs more time than {agent}'s desk could give it, so it's getting its own session.\n\n<meta id=event title=\"What came in\" attach>\nDesk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{}\n</meta>",
+        event.id,
+        event.kind,
+        // A tag inside the event would end the note early.
+        summary.replace("<meta", "&lt;meta").replace("</meta", "&lt;/meta")
     );
     let isolation = if path.join(".git").exists() {
         "worktree"

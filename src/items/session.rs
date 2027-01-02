@@ -239,12 +239,17 @@ pub(crate) fn reply_words(text: &str) -> String {
 
 /// A typed reply for a reader that can't open items: each note stands under the words.
 pub(crate) fn reply_text(text: &str, meta: Option<&Value>) -> String {
-    let Some((_, words, items)) = reply_items(text) else {
-        return text.to_string();
-    };
-    let linked = super::input::links(&words);
-    let mut out = visible_words(&words);
-    for item in &items {
+    match reply_items(text) {
+        Some((_, words, items)) => full_text(&words, &items, meta),
+        None => text.to_string(),
+    }
+}
+
+/// Words with each of their items written out under them.
+pub(super) fn full_text(words: &str, items: &[Input], meta: Option<&Value>) -> String {
+    let linked = super::input::links(words);
+    let mut out = visible_words(words);
+    for item in items {
         if !item.attach && !linked.iter().any(|id| id.eq_ignore_ascii_case(&item.id)) {
             continue;
         }
@@ -420,6 +425,8 @@ pub(super) fn readable(store: &Store, reader: (&str, &str), id: &str) -> Option<
         .any(|place| {
             if place.starts_with(CANVAS_PLACE) {
                 sources::can_read_canvas(reader)
+            } else if let Some(task) = place.strip_prefix(super::brief::TASK_PLACE) {
+                super::brief::can_read(store, reader, task)
             } else {
                 sources::can_read_session(store, reader, place)
             }

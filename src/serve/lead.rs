@@ -117,6 +117,7 @@ fn mission_task_view(store: &crate::store::Store, task: &Task) -> serde_json::Va
     if let Some(map) = view.as_object_mut() {
         map.extend(crate::task_state_tools::api_fields(store, task));
     }
+    crate::items::show_brief(store, task, &mut view);
     view
 }
 
@@ -462,12 +463,12 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
         .collect();
     let inputs_line = inputs.join("\n");
     let identity = super::coordination::identity_overlay(d, active_worker, &session_id);
-    let scope = if handoff.is_empty() {
-        task.description.as_str()
+    let scope = crate::items::brief_text(if handoff.is_empty() {
+        &task.description
     } else {
         handoff
-    };
-    let ledger = crate::task_state_tools::dispatch_ledger(&d.store, &task, &workspace, scope, &now);
+    });
+    let ledger = crate::task_state_tools::dispatch_ledger(&d.store, &task, &workspace, &scope, &now);
     let report_tool = if crate::lead::is_session_id(&session_id) {
         "tasks.report"
     } else {
@@ -489,6 +490,7 @@ pub(super) async fn dispatch_mission_task(d: &Daemon, task_id: &str) -> Result<T
             .child("collaborators", roster_line)
             .child_with("inputs", &[("note", "tasks this one waited on, with their reports")], inputs_line)
             .child("scope", scope)
+            .child_opt("files", crate::items::brief_files(&d.store, &task))
             .child("note", format!("This task is yours, in this session. Its owner is {owner}: take questions and blockers there with message.send. {report_tool} (task_id {}) reports it done, blocked or failed, with what was done, files changed, how it was verified and what is left open.", task.id, owner = if task.created_by_kind == "human" { "human".to_string() } else { task.notification_target() }))
             .render();
     let rendered = if ledger.trim().is_empty() {
@@ -828,7 +830,7 @@ fn task_offer_body(task: &Task) -> String {
         .attr("target_session", &task.session_id)
         .attr("handoff", format!("{:?}", task.handoff_mode))
         .attr("owned_paths", owned)
-        .child("briefing", task.description.trim())
+        .child("briefing", crate::items::brief_text(task.description.trim()))
         .child("note", "This is an offer only. task.claim claims it; declining takes a reason. The offer stays open until claimed or declined.")
         .render()
 }
