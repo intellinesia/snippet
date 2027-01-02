@@ -371,7 +371,15 @@ fn create_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
     crate::coordination::schema::ensure(connection)?;
     crate::conversations::ensure_schema(connection)?;
     crate::app_schema::ensure(connection)?;
-    crate::plain_words::ensure(connection)?;
+    // Written by builds that handed messages back for showing codes. Nothing reads it
+    // now; it stays so those builds still run on this database.
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_checks (
+             writer TEXT NOT NULL, chat TEXT NOT NULL, handed_back_at INTEGER,
+             handed_back INTEGER NOT NULL DEFAULT 0, sent_anyway INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(writer, chat)
+         );",
+    )?;
     crate::coordination::catch_up::ensure(connection)?;
     crate::history_archive::ensure_schema(connection)?;
     crate::usage_ledger::ensure_schema(connection)?;

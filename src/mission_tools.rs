@@ -2539,9 +2539,6 @@ struct StartTaskArgs {
     /// The task this carries on with, instead of making a new one.
     #[serde(default)]
     task_id: Option<String>,
-    /// Skip showing related tasks. Not advertised: an agent repeats its call.
-    #[serde(default)]
-    new: bool,
     #[serde(default)]
     checklist: Vec<String>,
     #[serde(default)]
@@ -2939,7 +2936,7 @@ impl Tool for StartTask {
             description: "Carry on with a task, or start one. `task_id` carries on: fixes, another review, the merge and release checks belong to the task that began the work, and a finished one reopens in its session. Without it, a new task starts in a warm `session`, or a fresh one in `folder` (`workspace`: worktree|folder). `blocked_by` queues it behind other tasks.".into(),
             input_schema: schema(
                 json!({
-                    "task_id": {"type": "string", "description": "your task to carry on with; `description` says what is next"},
+                    "task_id": {"type": "string", "description": "your task to carry on with; `description` says what is next, written like a brief"},
                     "title": {"type": "string", "description": crate::prompts::TICKET_TITLE},
                     "description": {"type": "string", "description": crate::prompts::TICKET_TEXT},
                     "checklist": {"type":"array","items":{"type":"string"},"description":"What the user will see done, one plain line each, as you'd say it in chat."},
@@ -2994,9 +2991,6 @@ impl Tool for StartTask {
         }
         if args.title.trim().is_empty() {
             return Err(ToolError::msg("a new task needs a `title`"));
-        }
-        if !args.new {
-            offer_related_tasks(ctx, &args, &agent_id, session_query)?;
         }
         if args.blocked_by.is_empty() {
             check_slot_cap(ctx, &agent_id, session_query)?;
@@ -3150,6 +3144,7 @@ impl Tool for StartTask {
             "link": format!("[{label}](task:{task_id})"),
             "session_link": format!("[{label}](session:{session_id})"),
             "tool_mode": tool_mode,
+            "related": related_lines(ctx, &agent_id, &title, &session_id, &task_id),
             "next": next,
         })))
     }
@@ -3180,54 +3175,34 @@ fn link_origin(
     })
 }
 
-/// Show the desk, once, the tasks it already has that look like the same piece
-/// of work. The same call again starts the new task. An error, so the event
-/// behind the first call stays open.
-fn offer_related_tasks(
-    ctx: &ToolContext,
-    args: &StartTaskArgs,
-    agent_id: &str,
-    session_query: Option<&str>,
-) -> Result<(), ToolError> {
-    let session = session_query.and_then(|q| resolve_target_session(q).ok());
-    let now = chrono::Utc::now();
-    let related = db(ctx)?
-        .related_tasks(agent_id, &args.title, session.as_deref(), now)
-        .map_err(|e| ToolError::msg(format!("look up related tasks: {e}")))?;
-    // A retry of the same call is answered by the filing itself.
-    let retried = related.iter().any(|(t, _)| {
-        t.title.trim().eq_ignore_ascii_case(args.title.trim())
-            && t.description.trim() == args.description.trim()
-    });
-    let lines: Vec<String> = related
+/// The desk's recent tasks that look like the same piece of work as one it
+/// just started, for its information. Starting never waits on them.
+fn related_lines(ctx: &ToolContext, agent_id: &str, title: &str, session: &str, new: &str) -> Vec<String> {
+    let Ok(store) = db(ctx) else { return Vec::new() };
+    store
+        .related_tasks(agent_id, title, Some(session), chrono::Utc::now())
+        .unwrap_or_default()
         .iter()
-        .filter(|(t, _)| !args.blocked_by.iter().any(|b| b.trim() == t.id))
+        .filter(|(t, _)| t.id != new)
         .take(3)
-        .map(|(t, why)| {
-            format!(
-                "- \"{}\" (task_id {}, {}, last touched {} ago): {why}",
-                clip(&t.title, 80),
-                t.id,
-                t.status,
-                compact_age(&t.updated_at, now),
-            )
+        .map(|(t, why)| format!("[{}](task:{}) ({}): {why}", clip(t.title.trim(), 80), t.id, t.status))
+        .collect()
+}
+
+/// What a brief tells the user: everything before the part kept for the agent.
+fn for_the_user(brief: &str) -> &str {
+    let at = brief
+        .match_indices('#')
+        .filter(|(i, _)| *i == 0 || brief[..*i].ends_with('\n'))
+        .find(|(i, _)| {
+            let line = brief[*i..].lines().next().unwrap_or("");
+            line.trim_start_matches('#').trim().eq_ignore_ascii_case("for the agent")
         })
-        .collect();
-    if retried || lines.is_empty() {
-        return Ok(());
+        .map(|(i, _)| i);
+    match at.map(|i| brief[..i].trim()) {
+        Some(words) if !words.is_empty() => words,
+        _ => brief.trim(),
     }
-    static SHOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(Default::default);
-    let key = format!("{agent_id}\n{}", args.title.trim().to_lowercase());
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if shown.remove(&key) {
-        return Ok(());
-    }
-    shown.insert(key);
-    Err(ToolError::msg(format!(
-        "Nothing started yet: you may already have a task for this.\n{}\nSame piece of work (fixes, another review, the merge, a release check, an answer to a follow-up)? Run task.start with that task_id and say in `description` what is next. A separate result? Run the same call again.",
-        lines.join("\n")
-    )))
 }
 
 /// Carry on with a task the desk already has. A finished one reopens in its
@@ -3278,10 +3253,10 @@ async fn continue_task(
         store.clear_task_origin(id).map_err(fail)?;
         // The task page shows what reopened it.
         store
-            .record_task_update(agent_id, &task.session_id, None, Some(id), ask, &now)
+            .record_task_update(agent_id, &task.session_id, None, Some(id), for_the_user(ask), &now)
             .map_err(fail)?;
     } else if items.is_empty() {
-        let line = if args.title.trim().is_empty() { ask } else { args.title.trim() };
+        let line = if args.title.trim().is_empty() { for_the_user(ask) } else { args.title.trim() };
         items.push(clip(&line.split_whitespace().collect::<Vec<_>>().join(" "), 390));
     }
     for item in items {
@@ -6348,8 +6323,7 @@ mod tests {
         }
     }
 
-    /// One piece of work stays on one task: a second start is shown the first,
-    /// and carrying on reopens it with nothing of the new ask lost.
+    /// One piece of work stays on one task: carrying on reopens it with nothing of the new ask lost.
     #[tokio::test]
     async fn a_follow_up_carries_on_with_the_finished_task() {
         let dir = tempfile::tempdir().unwrap();
@@ -6392,19 +6366,8 @@ mod tests {
             })
             .unwrap();
         let again = json!({"title": "Merge PR 315", "description": "Merge it.", "folder": dir.path(), "workspace": "folder", "force_new": true});
-        let shown = StartTask
-            .execute(&ctx, again.clone())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            shown.contains(&id) && shown.contains("same pull request"),
-            "{shown}"
-        );
-        assert_eq!(store.list_tasks(None, None).unwrap().len(), 1);
-
         let on = StartTask
-            .execute(&ctx, json!({"task_id": id, "description": "Merge it."}))
+            .execute(&ctx, json!({"task_id": id, "description": "Merge it.\n\n## For the agent\n\nSquash 9f3c."}))
             .await
             .unwrap();
         assert_eq!(
@@ -6417,8 +6380,24 @@ mod tests {
         assert_eq!(state.previous_result.unwrap().summary, "Looks right");
         assert!(state.decisions.iter().any(|d| d.text.contains("Merge it.")));
 
-        // A hint, not a refusal: the same call again is a separate result.
-        StartTask.execute(&ctx, again.clone()).await.unwrap();
+        // The page shows the ask; the exact detail reaches only the session.
+        let said: Vec<String> = store
+            .events_for_thread(&back.thread_id, 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == "task.progress")
+            .map(|e| e.payload["body"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(said, ["Merge it."]);
+
+        // A new task starts on the first call, and names the one it resembles.
+        let new = StartTask.execute(&ctx, again).await.unwrap();
+        assert_ne!(new.value["data"]["task_id"], id);
+        let related = new.value["data"]["related"][0].as_str().unwrap();
+        assert!(
+            related.contains(&id) && related.contains("same pull request"),
+            "{related}"
+        );
         assert_eq!(store.list_tasks(None, None).unwrap().len(), 2);
     }
 

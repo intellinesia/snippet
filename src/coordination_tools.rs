@@ -1187,30 +1187,6 @@ fn read_tip(db: &Store, ctx: &ToolContext, thread: &str, through: u64, out: &mut
     }
 }
 
-/// Hand a message the user will read back once when its words show codes.
-fn check_words(
-    db: &Store,
-    writer: &str,
-    chat: &str,
-    answering: Option<&CoordinationEvent>,
-    body: &str,
-    choices: &[String],
-) -> Result<(), ToolError> {
-    let words = |event: &CoordinationEvent| {
-        event.payload["body"]
-            .as_str()
-            .filter(|_| event.actor_kind == "human")
-            .map(str::to_string)
-    };
-    let asked = answering.and_then(words).or_else(|| {
-        let recent = db.recent_events_for_thread(chat, 20).ok()?;
-        recent.iter().rev().find_map(words)
-    });
-    let said = [&[body.to_string()], choices].concat().join("\n");
-    crate::plain_words::check(db, writer, chat, &said, asked.as_deref().unwrap_or_default())
-        .map_err(ToolError::msg)
-}
-
 /// Tell the sender which file request its message closed.
 fn note_closed_request(db: &Store, sent: &CoordinationEvent, out: &mut Value) {
     if sent.payload["meta"].is_array()
@@ -2031,15 +2007,6 @@ impl Tool for SendAgentMessage {
                     Ok((_, crate::coordination::typed::Urgency::Urgent))
                 );
             }
-        }
-        if user_reads && reaction.is_none() {
-            let chat = if to_kind == "human" {
-                crate::coordination::direct_thread_id((sender_kind, &sender_id), (to_kind, to_id))
-            } else {
-                format!("session:{to_id}")
-            };
-            let choices = args.choices.as_deref().unwrap_or_default();
-            check_words(&db, &sender_id, &chat, quoted.as_ref(), &body, choices)?;
         }
         let (body, meta) = pin_items(&db, ctx, body, items).await?;
         if to_kind == "session"
@@ -3653,15 +3620,6 @@ impl Tool for GroupThread {
                         ));
                     }
                 }
-                let target = in_reply_to.and_then(|id| db.event_by_id(id).ok().flatten());
-                check_words(
-                    &db,
-                    &agent_id,
-                    thread_id,
-                    target.as_ref(),
-                    &body,
-                    choices.as_deref().unwrap_or_default(),
-                )?;
                 if let Some(c) = choices {
                     extra.insert("choices".into(), json!(c));
                 }
@@ -5608,7 +5566,7 @@ async fn delegate_overflow(
         .map(|t| format!(" It came from [thread](thread:{t})."))
         .unwrap_or_default();
     let description = format!(
-        "Desk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
+        "This needs more time than {agent}'s desk could give it, so it's getting its own session.\n\n## For the agent\n\nDesk {agent} hit its turn cap and deferred desk event `{}` ({}) twice, so it is delegated to you.{waiting}{place_note} Handle it end to end; your report reaches the desk, which answers whoever asked.\n\n{summary}",
         event.id, event.kind
     );
     let isolation = if path.join(".git").exists() {
@@ -5619,7 +5577,6 @@ async fn delegate_overflow(
     let args = json!({
         "title": format!("Overflow: {headline}"),
         "description": description,
-        "new": true,
         "verify_mode": "self",
         "folder": path.display().to_string(),
         "workspace": isolation,
@@ -7375,6 +7332,19 @@ mod tests {
                 "{session} {quote}"
             );
         }
+
+        // Codes never hold a message back.
+        let ctx = context(dir.path(), "inbox-sender").with_agent_id("sender");
+        let body = "It's in 5fff90b1c on origin/main, 1558 tests passed.";
+        SendAgentMessage
+            .execute(&ctx, json!({"to": "human", "body": body}))
+            .await
+            .unwrap();
+        // An older build still finds its table.
+        let checks: i64 = db
+            .with_connection(|c| c.query_row("SELECT count(*) FROM message_checks", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(checks, 0);
     }
 
     #[tokio::test]

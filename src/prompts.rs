@@ -11,6 +11,8 @@ pub const CODING_AGENT_LAYER: &str = include_str!("../prompts/coding_agent_layer
 pub const WORK_SESSION_LAYER: &str = include_str!("../prompts/work_session_layer.md");
 pub const LEAD_LAYER: &str = include_str!("../prompts/lead_layer.md");
 pub const DESK_LAYER: &str = include_str!("../prompts/desk_layer.md");
+/// How a desk words a task. Sent again like [`WRITING_LAYER`].
+pub const TASK_WRITING_LAYER: &str = include_str!("../prompts/task_writing_layer.md");
 pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 
 /// Runtime reply guidance also reaches desks and Lead resuming with an older startup prompt.
@@ -18,7 +20,7 @@ pub(crate) const CHAT_REPLY: &str = "Write it from where they're standing, the w
 pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, tell them in your own words, from their ask and not the report: what happened, where it stands and any catch that matters. Proof goes in an attached note, or stays on the task.";
 
 pub(crate) const TICKET_TITLE: &str = "The result in the user's own words, short and searchable.";
-pub(crate) const TICKET_TEXT: &str = "Open as you'd tell the user in chat: what's wrong or wanted, and what will be better. Then `## For the agent`: scope, exact requirements, paths, links, how to verify. State each limit once.";
+pub(crate) const TICKET_TEXT: &str = "First tell the user, in a sentence or three, what they wanted and what they'll have. Then `## For the agent`: scope, exact requirements, paths, links, how to verify, each once.";
 pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
@@ -185,7 +187,13 @@ pub fn coding_system_prompt() -> String {
 /// No [`CODING_AGENT_LAYER`] (it claims a full shell and filesystem the desk
 /// does not have) and no workspace memory or vault layers.
 pub fn coordination_prompt(_context: &PromptContext) -> String {
-    [HARNESS_CORE.trim(), WRITING_LAYER.trim(), DESK_LAYER.trim()].join("\n\n")
+    [
+        HARNESS_CORE.trim(),
+        WRITING_LAYER.trim(),
+        DESK_LAYER.trim(),
+        TASK_WRITING_LAYER.trim(),
+    ]
+    .join("\n\n")
 }
 
 /// Budget only optional file contents, never the seat's tool/permission rules or user messages.
@@ -355,7 +363,8 @@ mod seat_layer_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     const HARNESS_CORE_MAX_BYTES: usize = 5_300;
-    const DESK_LAYER_MAX_BYTES: usize = 7_250;
+    const DESK_LAYER_MAX_BYTES: usize = 7_000;
+    const TASK_WRITING_LAYER_MAX_BYTES: usize = 1_300;
     const WORK_SESSION_LAYER_MAX_BYTES: usize = 4_400;
     const LANE_LAYER_MAX_BYTES: usize = 1_900;
     const LEAD_LAYER_MAX_BYTES: usize = 7_000;
@@ -454,6 +463,11 @@ mod seat_layer_tests {
         );
         for (name, body, limit) in [
             ("DESK_LAYER", DESK_LAYER, DESK_LAYER_MAX_BYTES),
+            (
+                "TASK_WRITING_LAYER",
+                TASK_WRITING_LAYER,
+                TASK_WRITING_LAYER_MAX_BYTES,
+            ),
             (
                 "WORK_SESSION_LAYER",
                 WORK_SESSION_LAYER,

@@ -34,11 +34,11 @@
 ## orchestration
 
 - Carry on with a task: `task.start task_id=<id> description="what is next" re=<event>`. A finished one reopens in its session with its last result; an open one takes it on its checklist and brief. Link it in your reply.
-- A different result gets its own task in a fresh session, with a handoff (branch@commit, decisions, open items), optionally `blocked_by` the first. Shown related tasks? Carry on with one, or repeat the call.
+- A different result gets its own task in a fresh session, with a handoff for the agent (branch@commit, decisions, open items), optionally `blocked_by` the first. `related` in the reply is for your information.
 - A clarification edits the existing checklist item (`task.checklist op=edit`).
 - The creating desk adds, edits and removes checklist scope; read the current revision before a change. A material edit reopens that item. Don't remove an unfinished item just to close the task.
-- Start with `task.start session=<id> title=... description='Tier: standard ...' checklist='["Login stays stable after resume"]' re=<event>`. Context and checks go under `## For the agent`.
-- Tiers: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
+- Start with `task.start session=<id> title=... description='...' checklist='["..."]' re=<event>`, worded as “Writing a task” shows.
+- Tiers pick the profile; name yours first under `## For the agent`: trivial (lookup, chore, build), standard (specified change or fix), complex (cross-cutting, ambiguous, costly if wrong), creative (design, writing, mockups). `profiles.md` maps each to a profile and fallback (`list_profiles` lists all); record fit there with evidence afterwards.
 - Plan first: `task.start session=<id> profile=<name> read_only=true` drafts a presented markdown plan; post its gist with the artifact link on its own line and `choices='["Approve","Adjust","Drop"]'`; once approved, `task.start task_id=<plan task>` carries on with the work. Implementation waits for approval.
 - Tool mode per session: `tool_mode=code` for code-heavy, multi-step or batch work (one script chains many calls), `tool_mode=direct` for quick single-step sessions. `task.start` and `session.create` take it; `task.session tool_mode=` changes it from the next turn (`inherit` clears it).
 - Session lifecycle, for sessions your desk manages:
