@@ -2332,6 +2332,19 @@ for line in sys.stdin:
         emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800,
             "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": 4102444800}}})
         fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:hang" in line:
+        emit("assistant", error="rate_limit", message={"role": "assistant", "content": [{"type": "text", "text": "limit seen"}]})
+    elif "turn:unexplained" in line:
+        emit("result", subtype="error_during_execution", is_error=True)
+    elif "turn:reset-then-sparse" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": 4102444800})
+        emit("rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": None,
+            "unifiedWindows": {"five_hour": None, "seven_day": None}})
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
+    elif "turn:partial" in line:
+        emit("rate_limit_event", rate_limit_info={"status": "rejected",
+            "unifiedWindows": {"five_hour": None, "seven_day": {"utilization": 0.4, "resetsAt": 4102448400}}})
+        fail(429, "rate_limit", "You've hit your 5-hour limit")
     elif "turn:sparse" in line:
         emit("rate_limit_event", rate_limit_info={"status": "rejected"})
         fail(429, "rate_limit", "You've hit your 5-hour limit")
@@ -2421,7 +2434,34 @@ for line in sys.stdin:
             let limit = StatusWhy::Limit {
                 resets_at: Some(4_102_444_800),
             };
+            let why = || store.get_session_row(&id).unwrap().and_then(|row| row.why);
+            let reaches = async |expected: &StatusWhy| {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while why().as_ref() != Some(expected) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            };
+            tx.send(LoopInput::UserMessage("turn:hang".into())).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !store.load_conversation_events(&id).unwrap().iter().any(
+                    |e| matches!(e, HarnessEvent::AssistantText { text, .. } if text == "limit seen"),
+                ) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the limit is seen before the interrupt");
+            tx.send(LoopInput::Interrupt).unwrap();
+            assert!(reaches(&StatusWhy::Interrupted).await);
+
+            let mut missed = Vec::new();
             for (turn, expected) in [
+                ("turn:unexplained", StatusWhy::TurnEnd),
+                ("turn:reset-then-sparse", limit.clone()),
+                ("turn:fine", StatusWhy::TurnEnd),
                 ("turn:event", limit.clone()),
                 ("turn:overloaded", StatusWhy::TurnEnd),
                 ("turn:bare", limit.clone()),
@@ -2432,19 +2472,21 @@ for line in sys.stdin:
                 ("turn:rejected-billing", StatusWhy::Billing),
                 ("turn:recovered", StatusWhy::TurnEnd),
                 ("turn:code-auth", StatusWhy::Auth),
+                ("turn:partial", limit.clone()),
                 ("turn:fine", StatusWhy::TurnEnd),
                 ("turn:auth", StatusWhy::Auth),
             ] {
                 tx.send(LoopInput::UserMessage(turn.into())).unwrap();
-                let why = || store.get_session_row(&id).unwrap().and_then(|row| row.why);
-                let reached = tokio::time::timeout(Duration::from_secs(20), async {
-                    while why().as_ref() != Some(&expected) {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await;
-                assert!(reached.is_ok(), "{turn}: {:?}", why());
+                if !reaches(&expected).await {
+                    missed.push(format!("{turn}: {:?}", why()));
+                }
+                if turn == "turn:unexplained"
+                    && let Some(until) = crate::accounts::list("claude-code")[0].limited_until
+                {
+                    missed.push(format!("{turn}: account limited until {until}"));
+                }
             }
+            assert!(missed.is_empty(), "{missed:#?}");
             drop(tx);
             join.abort();
         });

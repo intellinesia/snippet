@@ -4386,6 +4386,9 @@ impl CodingHarness {
                 }
                 if process.is_none() {
                     generation += 1;
+                    account_limit = None;
+                    error_class = None;
+                    assistant_error = None;
                     match self
                         .spawn_cli(
                             &profile,
@@ -5049,23 +5052,30 @@ impl CodingHarness {
                             {
                                 let info = event.get("rate_limit_info");
                                 let account = process.as_ref().and_then(|p| p.account.clone());
-                                // An event without windows must not erase the account's known reset.
                                 if let (Some(account), Some(snapshot)) = (account.as_deref(), state.rate_limit.as_ref())
                                     && (snapshot.primary.is_some() || snapshot.secondary.is_some())
                                 {
-                                    crate::accounts::record_usage("claude-code", account, snapshot);
+                                    // A window the event leaves out must not erase the account's known reset.
+                                    let now = chrono::Utc::now().timestamp();
+                                    let known = crate::accounts::usage("claude-code", account).unwrap_or_default();
+                                    let mut snapshot = snapshot.clone();
+                                    snapshot.primary = snapshot.primary.or(known.primary.filter(|w| w.resets_at > now));
+                                    snapshot.secondary = snapshot.secondary.or(known.secondary.filter(|w| w.resets_at > now));
+                                    crate::accounts::record_usage("claude-code", account, &snapshot);
                                 }
                                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
                                     let code = info.and_then(|i| i.get("errorCode")).and_then(Value::as_str);
                                     let resets_at = info
                                         .and_then(|i| i.get("resetsAt"))
-                                        .and_then(Value::as_i64);
+                                        .and_then(Value::as_i64)
+                                        .filter(|at| *at > 0)
+                                        .or(account_limit.filter(|at| *at > 0));
                                     match crate::routing::classify_with_reset(
                                         Some(429), code, false, "", resets_at,
                                     ) {
                                         crate::routing::ErrorClass::Billing => error_class = Some(crate::routing::ErrorClass::Billing),
                                         crate::routing::ErrorClass::Limit => {
-                                            if resets_at.is_some_and(|at| at > 0)
+                                            if resets_at.is_some()
                                                 && error_class == Some(crate::routing::ErrorClass::Billing)
                                             {
                                                 error_class = None;
@@ -5137,8 +5147,6 @@ impl CodingHarness {
                             {
                                 let until = crate::accounts::reset_for(prov, &from, Some(hint));
                                 if let Some(next) = crate::accounts::rotate(prov, &from, until) {
-                                    account_limit = None;
-                                    assistant_error = None;
                                     if matches!(state.events.last(), Some(HarnessEvent::ModelError { .. })) {
                                         state.events.pop();
                                     }
@@ -6482,6 +6490,7 @@ impl CodingHarness {
                 let window = |key: &str, minutes: i64| {
                     windows
                         .and_then(|w| w.get(key))
+                        .filter(|w| w.get("utilization").is_some_and(Value::is_number))
                         .map(|w| crate::llm::RateLimitWindow {
                             used_percent: w
                                 .get("utilization")
