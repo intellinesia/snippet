@@ -6332,7 +6332,7 @@ impl Tool for ProgressReportTool {
             name: "progress_report".into(),
             description: "Write an update on the task's page, for whoever follows it. Wakes nobody, except a plan-changing finding, which wakes the owning desk; include proof, evidence and what's open. Never completes work.".into(),
             input_schema: schema(json!({
-                "summary": {"type": "string", "description":"One or two plain sentences: what changed and what it means. No ids, counts or recap."},
+                "summary": {"type": "string", "description":"One to three short sentences, as you'd tell them in chat: what changed and what it means for them. No ids, counts or recap."},
                 "finding": {
                     "type":"object",
                     "properties":{

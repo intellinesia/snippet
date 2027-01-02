@@ -576,7 +576,7 @@ const PROGRESS: Surface = Surface {
     acts: &[act(
         "report",
         "progress_report",
-        "one plain sentence on what changed, or a finding that changes the owning desk's plan; neither closes the task.",
+        "what changed, as you'd tell them in chat, or a finding that changes the owning desk's plan; neither closes the task.",
     )],
 };
 

@@ -494,7 +494,7 @@ impl Tool for SubmitReview {
                 "task_id":{"type":"string","description":"Defaults to the task in review in the session you review for."},
                 "verdict":{"type":"string","enum":["approve","changes"]},
                 "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, the revision you reviewed."},
-                "findings":{"type":"array","items":{"type":"string"},"description":"For changes: each problem with file:line and what to do. For approve: optional notes."}
+                "findings":{"type":"array","items":{"type":"string"},"description":"For changes: each problem in plain words first, then file:line and what to do. For approve: optional notes."}
             },"required":["verdict"]}),
         }
     }

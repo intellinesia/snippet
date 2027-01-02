@@ -986,6 +986,90 @@ fn an_agents_desk_reaches_its_own_work_session_but_the_session_never_wakes_itsel
 }
 
 #[test]
+fn the_users_post_on_a_task_reaches_every_agent_on_it_and_an_agents_only_the_holder() {
+    let seat = |id: &str, status: &str, session: &str| {
+        let mut m = member(id, status);
+        m.work_session_id = Some(session.into());
+        m
+    };
+    let mut gone = seat("finn", "waiting", "finn-1");
+    gone.removed_at = Some("2026-01-02T00:00:00Z".into());
+    let mut people = room();
+    people.extend([
+        ("finn".into(), "agent".into()),
+        ("juno".into(), "agent".into()),
+        ("local".into(), "human".into()),
+    ]);
+    let wakes = |roster: &[crate::coordination::TaskAgent],
+                 people: &[(String, String)],
+                 actor: (&str, &str),
+                 to: &[&str],
+                 owner: Option<&str>| {
+        let event = board_event(
+            "message.posted",
+            actor,
+            serde_json::json!({"body": "how is it going?", "to": to}),
+        );
+        coordination::wake_targets(
+            &event, &[], people, roster, Some("work-1"), &[], None, None, owner,
+        )
+        .into_iter()
+        .map(|t| t.session)
+        .collect::<Vec<_>>()
+    };
+    let user = ("human", "local");
+    // Juno was added and has no session of its own yet.
+    let roster = [
+        seat("snippet", "active", "work-1"),
+        seat("reviewer", "waiting", "review-1"),
+        member("juno", "pending"),
+        gone.clone(),
+    ];
+    assert_eq!(
+        wakes(&roster, &people, user, &[], Some("rook")),
+        ["work-1", "review-1", "inbox-juno"]
+    );
+    assert_eq!(
+        wakes(&roster, &people, user, &["reviewer"], Some("rook")),
+        ["review-1"],
+        "an installed app can still name one"
+    );
+    assert_eq!(
+        wakes(&roster, &people, ("agent", "reviewer"), &[], Some("rook")),
+        ["work-1"]
+    );
+    // Nobody has the turn once it's finished; those who did the work still hear it.
+    let over = [
+        seat("snippet", "done", "work-1"),
+        seat("reviewer", "done", "review-1"),
+    ];
+    assert_eq!(
+        wakes(&over, &room(), user, &[], Some("rook")),
+        ["work-1", "review-1"]
+    );
+    // With nobody on it, the task's owner hears it, so a note is never lost.
+    let nobody = [("local".to_string(), "human".to_string())];
+    assert_eq!(wakes(&[], &nobody, user, &[], Some("rook")), ["inbox-rook"]);
+    assert_eq!(wakes(&[], &[], user, &[], Some("rook")), ["inbox-rook"]);
+    assert_eq!(wakes(&[], &nobody, user, &[], None), ["lead"]);
+}
+
+#[test]
+fn the_users_post_says_who_answers_and_that_the_rest_stay_quiet() {
+    let task = queued_task("t1", &[]);
+    let note = |to: &[&str]| {
+        let event = board_event(
+            "message.posted",
+            ("human", "local"),
+            serde_json::json!({"body": "hi", "to": to}),
+        );
+        coordination::board_message_envelope_with_task(&event, &[], Some(&task), None)
+    };
+    assert!(note(&[]).contains("end your turn without posting"));
+    assert!(note(&["reviewer"]).contains("the user wrote this to you"));
+}
+
+#[test]
 fn a_long_agent_exchange_stops_waking_until_a_human_posts() {
     let roster = [member("snippet", "active"), member("reviewer", "waiting")];
     let mut history: Vec<_> = (0..coordination::MAX_AGENT_CHAIN - 1)

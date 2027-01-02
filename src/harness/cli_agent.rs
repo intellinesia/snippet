@@ -803,7 +803,7 @@ fn progress_nudge(rounds: u64, since: u64) -> String {
         .child(
             "note",
             format!(
-                "{since} tool rounds since your last update. If something changed that whoever follows this task would want to know, write it on the task in one or two plain sentences: `snippet tool progress.report summary=\"...\"`. It wakes nobody; if your desk must act, message.send it a question or blocker. Nothing new? Just carry on."
+                "{since} tool rounds since your last update. If something changed that whoever follows this task would want to know, write it on the task as you'd tell them in chat: `snippet tool progress.report summary=\"...\"`. It wakes nobody; if your desk must act, message.send it a question or blocker. Nothing new? Just carry on."
             ),
         )
         .render()
