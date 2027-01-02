@@ -1040,6 +1040,15 @@ pub fn board_message_envelope_with_task(
     }
     let note = if event.event_type == "task.lease_transferred" {
         "the turn on this task has passed to you; you may change files now."
+    } else if task.is_some()
+        && event.actor_kind == "human"
+        && event.payload["to"].as_array().is_none_or(Vec::is_empty)
+    {
+        "the user wrote this on the task, and every agent on it got it. Answer with message.task \
+         if it asks for you or your part; otherwise the turn holder answers, or whoever did the \
+         work when nobody holds the turn. With nothing to add, end your turn without posting."
+    } else if task.is_some() && event.actor_kind == "human" {
+        "the user wrote this to you on the task. Answer with message.task."
     } else {
         "a teammate posted on the shared task board; this isn't a turn in your own \
          conversation. message.task replies on a task thread, message.send to the sender elsewhere."
@@ -1381,6 +1390,7 @@ pub(super) fn wake_targets(
         .find(|m| m.status == "active")
         .map(|m| m.agent_id.as_str());
     let chatter = CHATTER_EVENTS.contains(&event.event_type.as_str());
+    let from_user = chatter && event.actor_kind == "human";
     // An agent's desk posting about its own task must still reach its work session.
     let from_own_desk = event.payload.get("origin_session").and_then(|v| v.as_str())
         == Some(crate::session::inbox_session_id(&event.actor_id).as_str());
@@ -1390,12 +1400,15 @@ pub(super) fn wake_targets(
         {
             continue;
         }
-        // Waking costs a model turn per member, so once a task has seats a post
-        // reaches only who it names, or the holder when it names nobody.
+        // The user's posts reach every agent on the task. Waking costs a model
+        // turn per member, so once a task has seats an agent's post reaches
+        // only who it names, or the holder when it names nobody.
         if seated && lease_to.is_none() {
             let is_mc = actor_id == mc || actor_kind == "system";
             let wanted = if !chatter {
                 is_mc
+            } else if addressed.is_empty() && from_user {
+                live().any(|m| m.agent_id == *actor_id)
             } else if addressed.is_empty() {
                 holder == Some(actor_id.as_str())
             } else {
@@ -1456,6 +1469,13 @@ pub(super) fn wake_targets(
     if blocker_owner.is_some() && lead_out.is_some() {
         targets.retain(|t| t.session != mc);
     } else {
+        // Nobody on the task to hear the user: its owner does.
+        if from_user && targets.is_empty() {
+            targets.push(WakeTarget {
+                session: mc.to_string(),
+                inbox_agent: None,
+            });
+        }
         redirect_from_lead(&mut targets, event, lead_out);
     }
     let origin = event.payload.get("origin_session").and_then(|v| v.as_str());
@@ -1489,7 +1509,9 @@ fn redirect_from_lead(
     let named = event.payload["to"]
         .as_array()
         .is_some_and(|to| to.iter().any(|v| v.as_str() == Some(mc)));
-    let asked = before > targets.len() && event.payload["kind"].as_str() == Some("question");
+    let unheard = event.actor_kind == "human" && targets.is_empty();
+    let asked = before > targets.len()
+        && (unheard || event.payload["kind"].as_str() == Some("question"));
     let desk = crate::session::inbox_session_id(owner);
     if (named || asked) && event.payload["origin_session"].as_str() != Some(desk.as_str()) {
         targets.push(WakeTarget {
@@ -1674,7 +1696,8 @@ pub async fn wake_coordination_thread_participants(d: &Shared, saved: &Coordinat
     } else {
         None
     };
-    if let Some(task) = task.as_ref().filter(|_| {
+    // The budget stops agents talking among themselves, never the user.
+    if let Some(task) = task.as_ref().filter(|_| saved.actor_kind != "human").filter(|_| {
         roster.iter().any(|m| {
             m.removed_at.is_none() && m.work_session_id.as_deref().is_some_and(|s| !s.is_empty())
         })

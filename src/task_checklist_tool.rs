@@ -46,7 +46,7 @@ pub struct TaskChecklistTool;
 impl Tool for TaskChecklistTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition{
-        name:"task_checklist".into(),description:"Read task outcomes; the creating desk adds/edits/removes scope and the bound session marks progress. Mutations need the revision read; edit reopens unless cosmetic. Blocked notes say what is needed.".into(),
+        name:"task_checklist".into(),description:"Read task outcomes; the creating desk adds/edits/removes scope and the bound session marks progress. Mutations need the revision read; edit reopens unless cosmetic. The user reads steps and notes, so write them as you'd say them in chat; a blocked note says what is needed.".into(),
         input_schema:json!({"type":"object","additionalProperties":false,"required":["task_id"],"properties":{
             "task_id":{"type":"string"},"action":{"type":"string","enum":["read","add","edit","remove","progress"]},"expected_revision":{"type":"integer","minimum":0},
             "item_id":{"type":"string"},"text":{"type":"string"},"cosmetic":{"type":"boolean"},"status":{"type":"string","enum":["in_progress","blocked","done"]},"note":{"type":"string"}

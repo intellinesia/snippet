@@ -162,101 +162,12 @@ pub(crate) async fn list_agents(State(d): State<Shared>, Query(q): Query<AgentsQ
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct AgentBoardQuery {
-    /// Only rows about this folder.
-    #[serde(default)]
-    workspace: Option<String>,
-    /// Substring to find in the recorded summaries.
-    #[serde(default)]
-    contains: Option<String>,
-    /// `dispatched`, `reported`, `noted`, or `progress`.
-    #[serde(default)]
-    kind: Option<String>,
-    /// Only rows older than this id.
-    #[serde(default)]
-    before: Option<i64>,
-    /// Only dispatches with no report yet.
-    #[serde(default)]
-    outstanding: bool,
-    /// Only rows linked to this task.
-    #[serde(default)]
-    correlation_id: Option<String>,
-    /// `task` or `folder`: one row per group.
-    #[serde(default)]
-    group: Option<String>,
-    #[serde(default = "default_agent_page_limit")]
-    limit: u32,
-}
-
-/// GET /agents/{agent_id}/board — one agent's coordination memory.
-///
-/// Read-only: the board is written by the agent as it works, and by the
-/// dispatcher/report paths. This is what makes an agent's history inspectable
-/// rather than invisible — what it sent, what came back, what it concluded.
+/// GET /agents/{agent_id}/board: agents no longer keep a board. Installed apps
+/// still ask for it, and read an empty one.
 pub(crate) async fn agent_board(
-    State(d): State<Shared>,
-    Query(q): Query<AgentBoardQuery>,
     axum::extract::Path(agent_id): axum::extract::Path<String>,
 ) -> Response {
-    let kind = match q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        None => None,
-        Some(raw) => match crate::coordination::BoardEntryKind::parse(raw) {
-            Some(kind) => Some(kind),
-            None => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("unknown kind `{raw}`; use dispatched, reported, noted, or progress"),
-                );
-            }
-        },
-    };
-    let query = crate::coordination::BoardQuery {
-        workspace: q.workspace.as_deref().filter(|w| !w.trim().is_empty()),
-        contains: q.contains.as_deref().filter(|c| !c.trim().is_empty()),
-        kind,
-        before_id: q.before,
-        outstanding: q.outstanding,
-        correlation: q.correlation_id.as_deref().filter(|c| !c.trim().is_empty()),
-    };
-    if let Some(raw) = q.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        let Some(grouping) = crate::coordination::BoardGrouping::parse(raw) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                format!("unknown group `{raw}`: use task or folder"),
-            );
-        };
-        return match d
-            .store
-            .read_board_groups(&agent_id, grouping, &query, q.limit.clamp(1, 200))
-        {
-            Ok(groups) => {
-                Json(serde_json::json!({"agent_id": agent_id, "entries": groups, "awaiting": []}))
-                    .into_response()
-            }
-            Err(error) => api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("agent board: {error}"),
-            ),
-        };
-    }
-    let awaiting = d.store.board_awaiting_report(&agent_id);
-    match d
-        .store
-        .read_board(&agent_id, &query, q.limit.clamp(1, 200))
-        .and_then(|entries| Ok((entries, awaiting?)))
-    {
-        Ok((entries, awaiting)) => Json(serde_json::json!({
-            "agent_id": agent_id,
-            "entries": entries,
-            "awaiting": awaiting,
-        }))
-        .into_response(),
-        Err(error) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("read board: {error}"),
-        ),
-    }
+    Json(serde_json::json!({"agent_id": agent_id, "entries": [], "awaiting": []})).into_response()
 }
 
 #[derive(Deserialize)]

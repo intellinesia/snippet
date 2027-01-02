@@ -17,8 +17,8 @@ pub const DESK_GUIDE: &str = include_str!("../prompts/desk_guide.md");
 pub(crate) const CHAT_REPLY: &str = "Write it from where they're standing, the way you'd text a friend: what's true for them, what could catch them out, what you need from them and which way you'd go. Answer everything they asked, in words they'd use. How you got there goes in an attached note, unless they asked. Don't repeat what this chat already has, or your last message's shape.";
 pub(crate) const REPORT_REPLY: &str = "Worker reports are private input, not chat drafts. Check the original chat first; a file shown in a worker session isn't delivered. If the requester needs news, tell them in your own words, from their ask and not the report: what happened, where it stands and any catch that matters. Proof goes in an attached note, or stays on the task.";
 
-pub(crate) const TICKET_TITLE: &str = "Short, searchable outcome; keep the user's terms.";
-pub(crate) const TICKET_TEXT: &str = "Issue, not a chat reply: outcome, why, scope and how to verify. State each limit once. Keep exact requirements and links; use sections only when useful.";
+pub(crate) const TICKET_TITLE: &str = "The result in the user's own words, short and searchable.";
+pub(crate) const TICKET_TEXT: &str = "Open as you'd tell the user in chat: what's wrong or wanted, and what will be better. Then `## For the agent`: scope, exact requirements, paths, links, how to verify. State each limit once.";
 pub(crate) const HANDOFF_TEXT: &str = "Next action and current state first. Include what is open, evidence and exact constraints. Group longer briefs and keep source links.";
 pub const LANE_LAYER: &str = include_str!("../prompts/lane_layer.md");
 pub const GIT_WORKTREE_LAYER: &str = include_str!("../prompts/git_worktree_layer.md");
@@ -289,7 +289,7 @@ pub struct SpecializedAgentPromptContext<'a> {
 /// Introduce an agent without giving a delegated lane its desk's duties.
 fn identity_overlay(agent_id: &str, identity: &str, reflect: bool) -> String {
     let reflection = if reflect {
-        "\n\n## Improving yourself\n\nJudge how the playbook held up. Where memory writes are enabled, keep what changes future work in the agent's playbook. Put role-changing lessons on the board for your desk to weigh; if it changes your identity, the user and Lead are told."
+        "\n\n## Improving yourself\n\nJudge how the playbook held up. Where memory writes are enabled, keep what changes future work in the agent's playbook. Put role-changing lessons in your report for your desk to weigh; if it changes your identity, the user and Lead are told."
     } else {
         ""
     };
@@ -701,7 +701,6 @@ mod seat_layer_tests {
                     "present.show",
                     "read.chats",
                     "read.thread",
-                    "read.board",
                     "message.post",
                     "message.send",
                 ],

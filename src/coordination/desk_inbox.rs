@@ -344,7 +344,7 @@ fn insert_row_with(
 pub(crate) const PLAN_FINDING: &str = "plan_finding";
 
 /// One pending wake per work session/task, with a short latest finding and a
-/// durable board receipt for every distinct report. A claimed batch is frozen.
+/// durable update for every distinct report. A claimed batch is frozen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_plan_finding_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -353,7 +353,7 @@ pub(crate) fn enqueue_plan_finding_tx(
     source: &str,
     thread: Option<&str>,
     task: Option<&str>,
-    board_entry: i64,
+    update: &str,
     finding: &str,
     now: &str,
 ) -> rusqlite::Result<()> {
@@ -369,12 +369,12 @@ pub(crate) fn enqueue_plan_finding_tx(
         .optional()?;
     let count = pending.as_ref().map_or(1, |(_, n)| n.saturating_add(1));
     let payload =
-        json!({"session":session, "task_id":task, "board_entry":board_entry, "count":count});
+        json!({"session":session, "task_id":task, "update":update, "count":count});
     let lead = if count == 1 {
         format!("Plan-changing finding from [work session](session:{session}):")
     } else {
         format!(
-            "{count} plan-changing findings from [work session](session:{session}); see the board for all. Latest:"
+            "{count} plan-changing findings from [work session](session:{session}); the task has them all. Latest:"
         )
     };
     let summary = clip(&format!("{lead}\n{finding}"), SUMMARY_PART_CHARS, "…");

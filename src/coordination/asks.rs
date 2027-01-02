@@ -389,7 +389,9 @@ fn linked_task(conn: &Connection, message: &str) -> rusqlite::Result<Option<Link
         "SELECT created_by_id,created_at,status,title,
                 COALESCE(completed_at,last_progress_at,updated_at),
                 COALESCE(result_json,'') LIKE '%\"artifact:%'
-         FROM tasks WHERE origin_message=?1 ORDER BY created_at DESC LIMIT 1",
+         FROM tasks WHERE origin_message=?1 OR id IN (
+             SELECT settled_link FROM desk_inbox WHERE source_ref=?1 AND settled_via='task.start')
+         ORDER BY created_at DESC LIMIT 1",
     )?
     .query_row([message], |r| {
         Ok(LinkedTask {
@@ -680,6 +682,14 @@ impl Store {
                 }
             }
             sole_origin(conn, desk, &ids)
+        })
+    }
+
+    /// A finished task that carries on serves the message that reopened it.
+    pub(crate) fn clear_task_origin(&self, task: &str) -> Result<(), StoreError> {
+        self.with_connection(|conn| {
+            conn.execute("UPDATE tasks SET origin_message=NULL WHERE id=?1", [task])
+                .map(|_| ())
         })
     }
 

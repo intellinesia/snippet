@@ -34,7 +34,6 @@ impl Seat {
     pub(crate) fn allowlist(self) -> &'static [&'static str] {
         match self {
             Self::Work => &[
-                "record_coordination_note",
                 "list_coordination_agents",
                 "context_limit",
                 "reach_policy",
@@ -46,7 +45,6 @@ impl Seat {
                 "loose_update",
             ],
             Self::Desk => &[
-                "record_coordination_note",
                 "list_coordination_agents",
                 "context_limit",
                 "reach_policy",
@@ -920,7 +918,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(work_names.contains(&"record_coordination_note"));
+        assert!(work_names.contains(&"progress_report"));
         assert!(work_names.contains(&"schedule_wake"));
         assert!(!work_names.contains(&"bash"));
         assert!(!work_names.contains(&"register_agent"));
@@ -967,7 +965,7 @@ mod tests {
             .collect();
         assert!(lead_names.contains(&"register_agent"));
         assert!(lead_names.contains(&"list_profiles"));
-        assert!(!lead_names.contains(&"record_coordination_note"));
+        assert!(!lead_names.contains(&"progress_report"));
 
         let denied = app
             .clone()
@@ -989,8 +987,11 @@ mod tests {
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let denied_json = body_json(denied).await;
         let err = denied_json["error"].as_str().unwrap();
-        assert!(err.contains("record_coordination_note"), "{err}");
+        assert!(err.contains("progress_report"), "{err}");
 
+        d.store
+            .set_session_managed_by("work-session-1", "agent")
+            .unwrap();
         let run_resp = app
             .clone()
             .oneshot(
@@ -999,7 +1000,7 @@ mod tests {
                     .body(Body::from(
                         json!({
                             "session_id": "work-session-1",
-                            "tool": "record_coordination_note",
+                            "tool": "progress_report",
                             "arguments": {"summary": "Verified CLI tool route on temp store"}
                         })
                         .to_string(),
@@ -1011,14 +1012,10 @@ mod tests {
         assert_eq!(run_resp.status(), StatusCode::OK);
         let run_json = body_json(run_resp).await;
         assert_eq!(run_json["status"], "success");
-        assert_eq!(run_json["data"]["recorded"], true);
 
-        let board = d
-            .store
-            .read_board("builder", &crate::coordination::BoardQuery::default(), 10)
-            .unwrap();
-        assert_eq!(board.len(), 1);
-        assert_eq!(board[0].summary, "Verified CLI tool route on temp store");
+        let written = d.store.recent_updates("builder", 10).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].summary, "Verified CLI tool route on temp store");
     }
 
     #[tokio::test]

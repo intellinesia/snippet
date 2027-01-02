@@ -758,17 +758,6 @@ fn await_claim(d: &Daemon, task_id: &str, now: &str) -> Result<Option<Task>, Str
             now,
         )
         .map_err(|error| error.to_string())?;
-    let _ = d.store.record_board_entry(
-        &agent,
-        crate::coordination::BoardEntryKind::Noted,
-        &crate::coordination::NewBoardEntry {
-            session_id: Some(&task.session_id),
-            workspace: None,
-            summary: &format!("{} - offered to you: {}", task.id, task.title),
-            correlation_id: Some(&task.id),
-            created_at: now,
-        },
-    );
     d.store
         .update_task_in(task_id, now, |t| {
             t.notifications
@@ -1209,22 +1198,13 @@ async fn drive_reflection(daemon: &Shared) {
         home.commit("Update agent home");
         let identity = home.last_identity_commit();
         let Some(mut mark) = daemon.store.reflection_mark(&agent.id).ok().flatten() else {
-            let latest = daemon
-                .store
-                .board_since(&agent.id, 0)
-                .unwrap_or_default()
-                .last()
-                .map(|l| l.id)
-                .unwrap_or(0);
             let _ = daemon.store.set_reflection_mark(
                 &agent.id,
                 &crate::reflection::ReflectionMark {
-                    last_board_id: latest,
                     last_at: now,
                     identity_commit: identity.map(|(hash, _)| hash),
                     reviews_today: 0,
                     day: crate::reflection::day_key(now),
-                    last_plan_board_id: None,
                 },
             );
             continue;
@@ -1292,7 +1272,7 @@ async fn drive_reflection(daemon: &Shared) {
         }
         let envelope = crate::reflection::review_envelope(home.root(), &input, mark.last_at, now);
         let previous = mark.clone();
-        let next = crate::reflection::next_review_mark(&mark, &input.board_lines, now);
+        let next = crate::reflection::next_review_mark(&mark, now);
         if daemon.store.set_reflection_mark(&agent.id, &next).is_err() {
             continue;
         }

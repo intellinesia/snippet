@@ -201,32 +201,6 @@ impl App {
         {
             self.boards.fetch(info.clone(), key, path, query);
         }
-        // An open agent also needs its coordination board.
-        if self.shell.tab == PaneTab::Agents
-            && let Some(id) = self
-                .selected_agent_id()
-                .filter(|_| self.shell.pane_detail.is_some())
-        {
-            let key = format!("board:{id}");
-            if self.boards.stale(&key, Duration::from_secs(10)) {
-                self.boards.fetch(
-                    info,
-                    key,
-                    format!("/agents/{}/board", urlencode(&id)),
-                    vec![("limit", "40".into())],
-                );
-            }
-        }
-    }
-
-    pub(crate) fn selected_agent_id(&self) -> Option<String> {
-        let agents = self.boards.get("agents").value?;
-        let list = agents.as_array()?;
-        let i = self.shell.pane_detail.unwrap_or(self.shell.pane_index);
-        list.get(i)
-            .and_then(|a| a.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
     }
 
     /// How many rows the current panel lists, for cursor movement.
@@ -662,11 +636,11 @@ fn pad(text: &str, width: usize) -> String {
     }
 }
 
-/// Tone for the daemon's statuses: tasks, agents, board kinds and jobs.
+/// Tone for the daemon's statuses: tasks, agents and jobs.
 pub(crate) fn status_color(status: &str) -> ratatui::style::Color {
     match status {
-        "done" | "reported" | "active" | "enabled" | "completed" => success(),
-        "in_progress" | "dispatched" | "running" | "working" | "draining" => warn(),
+        "done" | "active" | "enabled" | "completed" => success(),
+        "in_progress" | "running" | "working" | "draining" => warn(),
         "waiting_for_input" | "waiting" => text(),
         "failed" | "error" | "blocked" => danger(),
         "todo" | "paused" | "idle" => muted(),
@@ -781,7 +755,7 @@ pub(crate) fn board_lines(app: &App, tab: PaneTab, width: usize) -> Vec<Line<'st
                 .cloned()
                 .unwrap_or_default();
             if let Some(i) = app.shell.pane_detail.filter(|i| *i < agents.len()) {
-                lines.extend(agent_detail(app, &agents[i], width));
+                lines.extend(agent_detail(&agents[i], width));
             } else if let Some(state) = state_lines(&f, "No agents registered.", agents.is_empty())
             {
                 lines.extend(state);
@@ -1113,7 +1087,7 @@ fn task_detail(t: &Value, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn agent_detail(app: &App, a: &Value, width: usize) -> Vec<Line<'static>> {
+fn agent_detail(a: &Value, width: usize) -> Vec<Line<'static>> {
     let id = s(a, "id");
     let name = if s(a, "display_name").is_empty() {
         id.clone()
@@ -1159,49 +1133,6 @@ fn agent_detail(app: &App, a: &Value, width: usize) -> Vec<Line<'static>> {
             1,
             Style::default().fg(soft()),
         ));
-    }
-    lines.push(Line::from(""));
-    lines.push(section("Board"));
-    let f = app.boards.get(&format!("board:{id}"));
-    let entries = f
-        .value
-        .as_ref()
-        .and_then(|v| v.get("entries"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(state) = state_lines(
-        &f,
-        "Nothing dispatched, reported or noted yet.",
-        entries.is_empty(),
-    ) {
-        lines.extend(state);
-    } else {
-        for e in entries.iter().take(40) {
-            let kind = s(e, "kind");
-            lines.push(Line::from(vec![
-                Span::styled(" ● ", Style::default().fg(status_color(&kind))),
-                Span::styled(kind.clone(), Style::default().fg(status_color(&kind))),
-                Span::styled(
-                    {
-                        let ws = s(e, "workspace");
-                        let tail = ws.rsplit('/').next().unwrap_or("").to_string();
-                        if tail.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  {tail}")
-                        }
-                    },
-                    Style::default().fg(faint()),
-                ),
-            ]));
-            lines.extend(wrap(
-                &s(e, "summary"),
-                width,
-                3,
-                Style::default().fg(soft()),
-            ));
-        }
     }
     lines
 }

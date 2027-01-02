@@ -167,18 +167,11 @@ fn board_app() -> App {
             {"id": "designer", "display_name": "Designer", "status": "paused"},
         ]),
     );
-    app.boards.seed(
-        "board:snippet",
-        serde_json::json!({"entries": [
-            {"kind": "dispatched", "summary": "Wire the traffic path panel", "workspace": "/home/u/ext"},
-            {"kind": "reported", "summary": "31 taxonomy assertions pass; combination gating verified.", "workspace": "/home/u/ext"},
-        ]}),
-    );
     app
 }
 
 #[test]
-fn agents_panel_lists_agents_and_opens_a_board() {
+fn agents_panel_lists_agents_and_opens_one() {
     let mut app = board_app();
     app.shell.tab = PaneTab::Agents;
     let list = snapshot_app(&mut app, 170, 30).join("\n");
@@ -193,9 +186,7 @@ fn agents_panel_lists_agents_and_opens_a_board() {
     for row in detail.lines() {
         println!("|{row}|");
     }
-    assert!(detail.contains("Board"));
-    assert!(detail.contains("Wire the traffic path panel"));
-    assert!(detail.contains("reported"));
+    assert!(detail.contains("Capabilities") && detail.contains("code, review"));
 }
 
 #[test]

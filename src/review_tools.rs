@@ -494,7 +494,7 @@ impl Tool for SubmitReview {
                 "task_id":{"type":"string","description":"Defaults to the task in review in the session you review for."},
                 "verdict":{"type":"string","enum":["approve","changes"]},
                 "checklist_revision":{"type":"integer","minimum":0,"description":"For a checklist task, the revision you reviewed."},
-                "findings":{"type":"array","items":{"type":"string"},"description":"For changes: each problem with file:line and what to do. For approve: optional notes."}
+                "findings":{"type":"array","items":{"type":"string"},"description":"For changes: each problem in plain words first, then file:line and what to do. For approve: optional notes."}
             },"required":["verdict"]}),
         }
     }
@@ -743,26 +743,6 @@ pub(crate) fn apply_verdict(
                 .map_err(|e| ToolError::msg(format!("return review: {e}")))?,
         )
     };
-    if reviewer != crate::lead::SESSION_ID {
-        let verdict = if approve { "approved" } else { "sent back" };
-        let summary = format!(
-            "{} {verdict}: {} {}",
-            task.id,
-            task.title,
-            findings.join("; ")
-        );
-        let _ = store.record_board_entry(
-            reviewer,
-            crate::coordination::BoardEntryKind::Noted,
-            &crate::coordination::NewBoardEntry {
-                session_id: Some(&task.session_id),
-                workspace: None,
-                summary: summary.trim(),
-                correlation_id: Some(&task.id),
-                created_at: &now,
-            },
-        );
-    }
     let by = if human { "human" } else { reviewer };
     let at = chrono::DateTime::parse_from_rfc3339(&now)
         .map(|at| at.timestamp())
@@ -1155,9 +1135,7 @@ mod tests {
         assert!(!state.review_started_at.is_empty());
         assert_eq!(
             state.pending_report.unwrap().summary,
-            "Scope: fix a
-Done: all of it
-How: re-ran everything"
+            "all of it\n\nScope: fix a\n\nChecked: re-ran everything"
         );
         let events = store.events_for_thread(&task.thread_id, 0, 100).unwrap();
         assert!(

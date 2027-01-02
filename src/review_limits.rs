@@ -158,24 +158,20 @@ pub fn plan(ctx: &ToolContext, id: i64, summary: &str) -> Result<ToolResult, Too
     {
         return Err(ToolError::msg("Use one short plan: line up to 400 bytes"));
     }
-    let entry = ctx.store().map_err(err)?.with_connection(|c| {
-        let tx = c.unchecked_transaction()?;
-        let entry: i64 = tx.query_row(
-            "INSERT INTO agent_board(agent_id,kind,session_id,summary,created_at,source)
-             VALUES (?1,'plan',?2,?3,?4,'self_review') RETURNING id",
-            params![agent,ctx.durable_session_id(),summary,chrono::Utc::now().to_rfc3339()],
-            |r| r.get(0),
-        )?;
-        if tx.execute(
-            "UPDATE agent_reflections SET last_plan_board_id=?3 WHERE agent_id=?1 AND active_review=?2",
-            params![agent,id,entry],
-        )? != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
-        tx.commit()?;
-        Ok(entry)
-    }).map_err(err)?;
-    Ok(ToolResult::success(
-        json!({"board_entry":entry,"agent":agent}),
-    ))
+    let saved = ctx
+        .store()
+        .map_err(err)?
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE agent_reflections SET last_plan=?3 WHERE agent_id=?1 AND active_review=?2",
+                params![agent, id, summary],
+            )
+        })
+        .map_err(err)?;
+    if saved != 1 {
+        return Err(ToolError::msg("this review has ended; the plan was not saved"));
+    }
+    Ok(ToolResult::success(json!({"planned": true, "agent": agent})))
 }
 pub fn source() -> Option<&'static str> {
     REVIEW.try_with(|_| "self_review").ok()
@@ -225,8 +221,7 @@ mod tests {
             db.review_input("a", &mark, 200)
                 .unwrap()
                 .last_plan
-                .unwrap()
-                .summary,
+                .unwrap(),
             "plan: check build"
         );
         let wake = tools

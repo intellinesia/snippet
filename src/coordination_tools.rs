@@ -699,8 +699,6 @@ pub fn add_coordination_tools(registry: &mut ToolRegistry) {
     registry.insert(ReadAgentInbox);
     // Per-agent coordination memory: recall before acting, and record what is
     // worth keeping.
-    registry.insert(ReadCoordinationBoard);
-    registry.insert(RecordCoordinationNote);
     // Task-based coordination and session lease handoff
     registry.insert(MessageLead);
     registry.insert(PostTaskCoordination);
@@ -964,7 +962,7 @@ pub(crate) fn task_awareness(ctx: &ToolContext) -> String {
     }
     if !current.is_empty() {
         out.push(
-            "Use message.task when someone on the task needs to act or know; routine progress stays on the board. Report with task.report when done.".to_string(),
+            "Use message.task when someone on the task needs to act or know; an update for the reader goes on the task with progress.report. Report with task.report when done.".to_string(),
         );
     }
 
@@ -2365,275 +2363,6 @@ impl Tool for ReadAgentInbox {
     }
 }
 
-/// Read back this agent's own coordination memory.
-///
-/// The point of the board is recall: before dispatching, an agent asks "have I
-/// sent work about this workspace before, and how did it go". Filtering by
-/// workspace and searching the summaries are what make that a query instead of
-/// a re-read of every transcript.
-pub struct ReadCoordinationBoard;
-#[async_trait]
-impl Tool for ReadCoordinationBoard {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "read_coordination_board".into(),
-            description: "Read your or another agent's board, newest first. Search with `contains`; filter by task_id, workspace or kind, or group by task/folder. Use `before_id` with the returned `next_before_id` to page back. `task_id` alone reads that task's log across all agents.".into(),
-            input_schema: schema(
-                json!({
-                    "agent_id":{"type":"string","description":"whose board to read, or all for every agent's; defaults to your own"},
-                    "task_id":{"type":"string","description":"only rows linked to this task; on its own, that task's log across everyone on it"},
-                    "group_by":{"type":"string","enum":["task","folder"],"description":"one row per task or folder: its newest row and how many it holds"},
-                    "workspace":{"type":"string","description":"only rows about this folder"},
-                    "contains":{"type":"string","description":"substring to find in summaries"},
-                    "kind":{"type":"string","enum":["dispatched","reported","noted","progress"]},
-                    "outstanding_only":{"type":"boolean","description":"only dispatches with no report yet"},
-                    "before_id":{"type":"integer","description":"only rows older than this id; pass next_before_id to read further back"},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
-                }),
-                &[],
-            ),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        #[derive(Deserialize)]
-        struct Args {
-            #[serde(default)]
-            agent_id: Option<String>,
-            #[serde(default)]
-            task_id: Option<String>,
-            #[serde(default)]
-            group_by: Option<String>,
-            #[serde(default)]
-            workspace: Option<String>,
-            #[serde(default)]
-            contains: Option<String>,
-            #[serde(default)]
-            kind: Option<String>,
-            #[serde(default)]
-            outstanding_only: bool,
-            #[serde(default)]
-            before_id: Option<i64>,
-            #[serde(default)]
-            limit: Option<u32>,
-        }
-        let args: Args =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let named = args
-            .agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty());
-        let db = db(ctx)?;
-        let task_alone = args
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .filter(|_| {
-                named.is_none()
-                    && args.group_by.is_none()
-                    && args.workspace.is_none()
-                    && args.contains.is_none()
-                    && args.kind.is_none()
-                    && !args.outstanding_only
-            });
-        if let Some(task) = task_alone {
-            let limit = args.limit.unwrap_or(30).clamp(1, 100);
-            let rows = db
-                .task_log(task, args.before_id, limit)
-                .map_err(|e| ToolError::msg(format!("read task log: {e}")))?;
-            let next = rows
-                .last()
-                .map(|r| r.id)
-                .filter(|_| rows.len() as u32 == limit);
-            return Ok(ToolResult::success(json!({
-                "task_id": task,
-                "count": rows.len(),
-                "entries": rows,
-                "next_before_id": next,
-            })));
-        }
-        let agent_id = match named {
-            Some("all") => {
-                if args.outstanding_only {
-                    return Err(ToolError::msg(
-                        "outstanding_only reads one agent's board; name that agent",
-                    ));
-                }
-                crate::coordination::ALL_AGENTS.to_string()
-            }
-            Some(agent) => agent.to_string(),
-            None => board_agent_id(ctx)?,
-        };
-        if args.outstanding_only {
-            let outstanding = db
-                .board_awaiting_report(&agent_id)
-                .map_err(|e| ToolError::msg(format!("read board: {e}")))?;
-            return Ok(ToolResult::success(json!({
-                "agent_id": agent_id,
-                "outstanding": outstanding,
-                "note": "Dispatches with no report yet. Read a specific one by searching its correlation id.",
-            })));
-        }
-        let kind = match args
-            .kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            None => None,
-            Some(raw) => Some(crate::coordination::BoardEntryKind::parse(raw).ok_or_else(
-                || {
-                    ToolError::msg(format!(
-                        "unknown kind `{raw}`; use dispatched, reported, noted, or progress"
-                    ))
-                },
-            )?),
-        };
-        let query = crate::coordination::BoardQuery {
-            workspace: args.workspace.as_deref().filter(|w| !w.trim().is_empty()),
-            contains: args.contains.as_deref().filter(|c| !c.trim().is_empty()),
-            kind,
-            before_id: args.before_id,
-            outstanding: false,
-            correlation: args.task_id.as_deref().filter(|t| !t.trim().is_empty()),
-        };
-        let limit = args.limit.unwrap_or(30).clamp(1, 100);
-        let (entries, last_id) = match args
-            .group_by
-            .as_deref()
-            .map(str::trim)
-            .filter(|g| !g.is_empty())
-        {
-            Some(raw) => {
-                let grouping = crate::coordination::BoardGrouping::parse(raw).ok_or_else(|| {
-                    ToolError::msg(format!("unknown group_by `{raw}`: use task or folder"))
-                })?;
-                let groups = db
-                    .read_board_groups(&agent_id, grouping, &query, limit)
-                    .map_err(|e| ToolError::msg(format!("read board: {e}")))?;
-                let last = groups.last().map(|g| g.latest.id);
-                (json!(groups), last.filter(|_| groups.len() as u32 == limit))
-            }
-            None => {
-                let rows = db
-                    .read_board(&agent_id, &query, limit)
-                    .map_err(|e| ToolError::msg(format!("read board: {e}")))?;
-                let last = rows.last().map(|r| r.id);
-                (json!(rows), last.filter(|_| rows.len() as u32 == limit))
-            }
-        };
-        Ok(ToolResult::success(json!({
-            "agent_id": agent_id,
-            "count": entries.as_array().map_or(0, Vec::len),
-            "entries": entries,
-            "next_before_id": last_id,
-        })))
-    }
-}
-
-#[derive(Deserialize)]
-struct NoteArgs {
-    summary: String,
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    correlation_id: Option<String>,
-}
-
-/// Record a note on this agent's board.
-///
-/// For conclusions the mechanical record cannot capture — which agent suited a
-/// kind of work, what a workspace's conventions are, why an approach failed.
-/// Dispatches and reports are recorded automatically; this is the agent's own
-/// judgment, which is exactly the part worth keeping.
-pub struct RecordCoordinationNote;
-#[async_trait]
-impl Tool for RecordCoordinationNote {
-    fn definition(&self) -> NativeToolDefinition {
-        NativeToolDefinition {
-            name: "record_coordination_note".into(),
-            description: "Write a note to your own coordination memory, so a later turn can recall it. One or two sentences per row. Dispatches and their reports are recorded automatically.".into(),
-            input_schema: schema(
-                json!({
-                    "summary":{"type":"string","description":"one or two sentences"},
-                    "workspace":{"type":"string","description":"the folder it concerns, when it concerns one"},
-                    "session_id":{"type":"string","description":"the session it concerns, when it concerns one"},
-                    "correlation_id":{"type":"string","description":"an assignment or goal id to link it to"}
-                }),
-                &["summary"],
-            ),
-        }
-    }
-
-    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolResult, ToolError> {
-        let args: NoteArgs =
-            serde_json::from_value(arguments).map_err(|e| ToolError::msg(e.to_string()))?;
-        let summary = args.summary.trim();
-        if summary.is_empty() {
-            return Err(ToolError::msg("summary must not be empty"));
-        }
-        let agent_id = board_agent_id(ctx)?;
-        let session = ctx
-            .durable_session_id()
-            .filter(|id| !crate::session::is_inbox_session_id(id));
-        let here = ctx.workspace_root().display().to_string();
-        let on_task = session.and_then(|s| crate::progress::working_as(ctx, s).1);
-        let id = db(ctx)?
-            .record_board_entry(
-                &agent_id,
-                crate::coordination::BoardEntryKind::Noted,
-                &crate::coordination::NewBoardEntry {
-                    session_id: args
-                        .session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .or(session),
-                    workspace: args
-                        .workspace
-                        .as_deref()
-                        .filter(|w| !w.trim().is_empty())
-                        .or(session.map(|_| here.as_str())),
-                    summary,
-                    correlation_id: args
-                        .correlation_id
-                        .as_deref()
-                        .filter(|c| !c.trim().is_empty())
-                        .or(on_task.as_deref()),
-                    created_at: &now_rfc3339(),
-                },
-            )
-            .map_err(|e| ToolError::msg(format!("record note: {e}")))?;
-        Ok(ToolResult::success(json!({"id": id, "recorded": true})))
-    }
-}
-
-/// The agent identity a board row belongs to.
-///
-/// The board is PER AGENT, so a session with no agent identity has no board —
-/// this is the same rule the turn lease uses, and for the same reason: a session
-/// is not an agent.
-fn board_agent_id(ctx: &ToolContext) -> Result<String, ToolError> {
-    if let Ok((kind, id)) = actor(ctx)
-        && kind == "agent"
-    {
-        return Ok(id);
-    }
-    if let Some(agent_id) = ctx.agent_id() {
-        return Ok(agent_id.to_string());
-    }
-    // A plain conversation runs as `snippet` and logs there, so it reads there too.
-    ctx.durable_session_id()
-        .map(|session| crate::progress::working_as(ctx, session).0)
-        .ok_or_else(|| {
-            ToolError::msg(
-                "this session is not working as an agent, and coordination memory requires an agent identity",
-            )
-        })
-}
 #[derive(Deserialize)]
 struct MessageLeadArgs {
     task_id: String,
@@ -3081,7 +2810,7 @@ impl Tool for InspectTask {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "inspect_task".into(),
-            description: "Inspect a task's brief and plan, step statuses, assigned agents and lease holder, blockers, owned paths and result.".into(),
+            description: "A task in full: brief, status, its latest updates, agents and lease holder, blockers, owned paths and result.".into(),
             input_schema: schema(
                 json!({
                     "task_id": {"type": "string", "description": "The task ID to inspect"}
@@ -3106,12 +2835,19 @@ impl Tool for InspectTask {
         let roster = db.list_task_agents(task_id).unwrap_or_default();
         let blockers = db.blockers_of(task_id).unwrap_or_default();
         let links = db.task_links(task_id).unwrap_or_default();
+        let updates: Vec<Value> = db
+            .task_log(task_id, None, 10)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| json!({"at": u.created_at, "by": u.agent_id, "text": u.summary}))
+            .collect();
 
         Ok(ToolResult::success(json!({
             "task_id": task.id,
             "title": task.title,
             "description": task.description,
             "status": task.status,
+            "updates": updates,
             "profile": task.profile,
             "session_id": task.session_id,
             "owned_paths": task.owned_paths,
@@ -3240,17 +2976,6 @@ impl Tool for ClaimAndDispatchTask {
             created_at: now,
         };
         let _ = db.append_event(&event);
-        let _ = db.record_board_entry(
-            &actor_id,
-            crate::coordination::BoardEntryKind::Dispatched,
-            &crate::coordination::NewBoardEntry {
-                session_id: Some(&queued.session_id),
-                workspace: None,
-                summary: &format!("{task_id} - claimed: {}", task.title),
-                correlation_id: Some(task_id),
-                created_at: &event.created_at,
-            },
-        );
 
         Ok(ToolResult::success(json!({
             "queued": true,
@@ -3329,17 +3054,6 @@ impl Tool for DeclineTask {
             t.notify_once("declined", &message);
         })
         .map_err(|e| ToolError::msg(format!("notify Lead: {e}")))?;
-        let _ = db.record_board_entry(
-            &actor_id,
-            crate::coordination::BoardEntryKind::Noted,
-            &crate::coordination::NewBoardEntry {
-                session_id: Some(&task.session_id),
-                workspace: None,
-                summary: &format!("{task_id} - declined: {reason}"),
-                correlation_id: Some(task_id),
-                created_at: &now,
-            },
-        );
         let event = CoordinationEvent {
             event_id: Uuid::new_v4().to_string(),
             thread_id: task.thread_id.clone(),
@@ -5905,6 +5619,7 @@ async fn delegate_overflow(
     let args = json!({
         "title": format!("Overflow: {headline}"),
         "description": description,
+        "new": true,
         "verify_mode": "self",
         "folder": path.display().to_string(),
         "workspace": isolation,
@@ -6615,9 +6330,9 @@ impl Tool for ProgressReportTool {
     fn definition(&self) -> NativeToolDefinition {
         NativeToolDefinition {
             name: "progress_report".into(),
-            description: "Quiet board update. Only a plan-changing finding wakes the owning desk; include proof, evidence and what's open. Never posts or completes work. Lanes report quietly.".into(),
+            description: "Write an update on the task's page, for whoever follows it. Wakes nobody, except a plan-changing finding, which wakes the owning desk; include proof, evidence and what's open. Never completes work.".into(),
             input_schema: schema(json!({
-                "summary": {"type": "string", "description":"Board delta: what changed and what remains; no recap."},
+                "summary": {"type": "string", "description":"One to three short sentences, as you'd tell them in chat: what changed and what it means for them. No ids, counts or recap."},
                 "finding": {
                     "type":"object",
                     "properties":{
@@ -6658,41 +6373,32 @@ impl Tool for ProgressReportTool {
                 ));
             }
             let body = finding.render(&args.summary)?;
-            let workspace = ctx.workspace_root().display().to_string();
             let (entry, desk) = db
-                .record_plan_finding(&session, &workspace, &body, &now_rfc3339())
+                .record_plan_finding(&session, &body, &now_rfc3339())
                 .map_err(|e| ToolError::msg(e.to_string()))?;
             return Ok(ToolResult::success(
-                json!({"board_entry": entry, "agent": desk}),
+                json!({"update": entry, "agent": desk}),
             ));
         }
         let desk = crate::coordination::origin::managing_desk(&db, &session)
             .ok_or_else(|| ToolError::msg("no desk manages this session; nothing to report to"))?;
-        let summary = match lane.as_deref() {
-            Some(lane) => format!("lane {lane}: {}", args.summary.trim()),
-            None => args.summary.trim().to_string(),
-        };
         let key = progress_key(ctx).unwrap_or_else(|| session.clone());
         let now = now_rfc3339();
         let (_, task) = crate::progress::working_as(ctx, &session);
-        let workspace = ctx.workspace_root().display().to_string();
         let entry = db
-            .record_board_entry(
+            .record_task_update(
                 &desk,
-                crate::coordination::BoardEntryKind::Progress,
-                &crate::coordination::NewBoardEntry {
-                    session_id: Some(&session),
-                    workspace: Some(&workspace),
-                    summary: &summary,
-                    correlation_id: task.as_deref(),
-                    created_at: &now,
-                },
+                &session,
+                lane.as_deref(),
+                task.as_deref(),
+                args.summary.trim(),
+                &now,
             )
             .map_err(|e| ToolError::msg(e.to_string()))?;
         db.mark_session_progress_reported(&key, &now)
             .map_err(|e| ToolError::msg(e.to_string()))?;
         Ok(ToolResult::success(json!({
-            "board_entry": entry,
+            "update": entry,
             "agent": desk,
         })))
     }
@@ -11931,7 +11637,7 @@ mod group_round_tool_tests {
     }
 
     #[tokio::test]
-    async fn progress_report_lands_on_the_board_and_never_wakes_the_desk() {
+    async fn progress_report_is_recorded_and_never_wakes_the_desk() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = setup(dir.path());
         db.import_session(
@@ -11962,14 +11668,13 @@ mod group_round_tool_tests {
             db.list_open_desk_events(desk_id, 10).unwrap().is_empty(),
             "a progress report is not a desk event"
         );
-        let board: Vec<String> = db
-            .read_board(desk_id, &Default::default(), 10)
+        let written: Vec<String> = db
+            .recent_updates(desk_id, 10)
             .unwrap()
             .into_iter()
-            .filter(|row| row.kind == "progress")
             .map(|row| row.summary)
             .collect();
-        assert_eq!(board, vec!["tests pass", "parser done"]);
+        assert_eq!(written, vec!["tests pass", "parser done"]);
         let (_, since) = db
             .record_session_tool_round("work-1", None, &chrono::Utc::now().to_rfc3339())
             .unwrap();
@@ -12042,7 +11747,7 @@ mod group_round_tool_tests {
         .unwrap();
         assert!(report.execute(&ctx, args.clone()).await.is_err());
         assert!(
-            db.read_board("a", &Default::default(), 5)
+            db.recent_updates("a", 5)
                 .unwrap()
                 .is_empty()
         );
@@ -12063,6 +11768,6 @@ mod group_round_tool_tests {
             .unwrap();
         assert_eq!(report.execute(&ctx, args).await.unwrap().value, first.value);
         assert!(db.list_open_desk_events("a", 10).unwrap().is_empty());
-        assert_eq!(db.read_board("a", &Default::default(), 5).unwrap().len(), 1);
+        assert_eq!(db.recent_updates("a", 5).unwrap().len(), 1);
     }
 }

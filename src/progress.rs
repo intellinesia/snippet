@@ -1,130 +1,14 @@
-//! Progress reports from a working session to its agent's inbox.
+//! What a desk and a task reader are shown of how the work is going.
 //!
-//! The daemon only decides when one is due. The working session writes it,
-//! because it already knows what it did and its cache is warm. The nudge rides
-//! on a tool result rather than a reminder because CLI-backed sessions take
-//! reminders only at the start of a message, and a result sits at the tail of
-//! the transcript, so neither path disturbs the cached prefix.
-
-use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
-use serde_json::Value;
+//! Only the working session writes updates, with `progress.report`.
 
 use crate::coordination::unread::UnreadMode;
-use crate::coordination::{
-    BoardEntry, BoardEntryKind, BoardQuery, NewBoardEntry, SNIPPET_AGENT_ID, TaskStatus,
-};
+use crate::coordination::{SNIPPET_AGENT_ID, TaskStatus, TaskUpdate};
 use crate::store::Store;
 use crate::tools::ToolContext;
-const REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const MIN_TOOL_CALLS: u32 = 20;
-const RECENT_LABELS: usize = 6;
-const LABEL_CHARS: usize = 80;
-const INBOX_DIGEST_ROWS: usize = 6;
-const INBOX_DIGEST_SCAN: u32 = 30;
+const INBOX_DIGEST_ROWS: u32 = 6;
 const DIGEST_SUMMARY_CHARS: usize = 240;
-const LEDGER_LOG_ROWS: u32 = 12;
-const LEDGER_LOG_LINES: usize = 6;
-const AUTOMATIC_PREFIX: &str = "Automatic, the session wrote no report:";
-
-struct Clock {
-    since: Instant,
-    tool_calls: u32,
-    nudged_at: Option<Instant>,
-    recent: VecDeque<String>,
-}
-
-impl Clock {
-    fn new(now: Instant) -> Self {
-        Self {
-            since: now,
-            tool_calls: 0,
-            nudged_at: None,
-            recent: VecDeque::new(),
-        }
-    }
-
-    fn note_call(&mut self, now: Instant) -> bool {
-        self.tool_calls += 1;
-        let due = self.tool_calls >= MIN_TOOL_CALLS
-            && self
-                .nudged_at
-                .is_none_or(|at| now.duration_since(at) >= REPORT_INTERVAL);
-        if due {
-            self.nudged_at = Some(now);
-        }
-        due
-    }
-}
-
-/// What a call says it's doing, for a report the session didn't write itself.
-pub fn call_label(arguments: &Value) -> String {
-    ["label", "toolSummary"]
-        .iter()
-        .find_map(|key| arguments.get(*key).and_then(Value::as_str))
-        .unwrap_or_default()
-        .chars()
-        .take(LABEL_CHARS)
-        .collect()
-}
-
-static CLOCKS: LazyLock<Mutex<HashMap<String, Clock>>> = LazyLock::new(Default::default);
-
-fn reporting_session(ctx: &ToolContext) -> Option<&str> {
-    if ctx.lane_origin().is_some() || ctx.is_lead() {
-        return None;
-    }
-    ctx.durable_session_id()
-        .filter(|id| !crate::session::is_inbox_session_id(id))
-}
-
-/// Counts one finished tool call; returns the note to attach when a report is due.
-pub fn note_tool_call(ctx: &ToolContext, tool: &str, label: String) -> Option<String> {
-    let session = reporting_session(ctx)?;
-    let now = Instant::now();
-    let mut clocks = CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if tool == "update_plan" {
-        clocks.insert(session.to_string(), Clock::new(now));
-        return None;
-    }
-    let clock = clocks
-        .entry(session.to_string())
-        .or_insert_with(|| Clock::new(now));
-    if clock.recent.len() == RECENT_LABELS {
-        clock.recent.pop_front();
-    }
-    clock.recent.push_back(if label.is_empty() {
-        tool.to_string()
-    } else {
-        label
-    });
-    let ignored = clock.nudged_at.is_some();
-    if !clock.note_call(now) {
-        return None;
-    }
-    // Some models pass over the note, and the inbox must still learn what happened.
-    if ignored {
-        let summary = format!(
-            "{AUTOMATIC_PREFIX} {} tool calls over {} minutes. Recent: {}.",
-            clock.tool_calls,
-            now.duration_since(clock.since).as_secs() / 60,
-            clock.recent.iter().cloned().collect::<Vec<_>>().join("; "),
-        );
-        clocks.insert(session.to_string(), Clock::new(now));
-        drop(clocks);
-        if let Err(error) = record_progress(ctx, session, &summary) {
-            eprintln!("progress {session}: {error}");
-        }
-        return None;
-    }
-    Some(format!(
-        "Progress report due: {} tool calls over {} minutes since your last one. Update your plan with `update_plan` (marking done steps with a `note`) so your board stays current.",
-        clock.tool_calls,
-        now.duration_since(clock.since).as_secs() / 60,
-    ))
-}
+const LEDGER_LOG_LINES: u32 = 6;
 
 fn open_store(ctx: &ToolContext) -> Option<Store> {
     Store::open_cached(
@@ -163,38 +47,13 @@ pub(crate) fn working_as(ctx: &ToolContext, session: &str) -> (String, Option<St
     (agent, task_id)
 }
 
-fn record_progress(ctx: &ToolContext, session: &str, summary: &str) -> Result<String, String> {
-    let (agent, task) = working_as(ctx, session);
-    let workspace = ctx.workspace_root().display().to_string();
-    let db = open_store(ctx).ok_or("open store failed")?;
-    let now = chrono::Utc::now().to_rfc3339();
-    db.record_board_entry(
-        &agent,
-        BoardEntryKind::Progress,
-        &NewBoardEntry {
-            session_id: Some(session),
-            workspace: Some(&workspace),
-            summary,
-            correlation_id: task.as_deref(),
-            created_at: &now,
-        },
-    )
-    .map_err(|e| format!("record progress: {e}"))?;
-    Ok(agent)
-}
-
 /// The written log lines a ledger reader gets, oldest first. Empty when none.
 pub fn ledger_log(db: &Store, task_id: &str) -> String {
     let rows = db
-        .task_log(task_id, None, LEDGER_LOG_ROWS)
+        .task_log(task_id, None, LEDGER_LOG_LINES)
         .unwrap_or_default();
     let mut lines: Vec<String> = rows
         .iter()
-        .filter(|row| {
-            row.kind == BoardEntryKind::Progress.as_str()
-                && !row.summary.starts_with(AUTOMATIC_PREFIX)
-        })
-        .take(LEDGER_LOG_LINES)
         .map(|row| {
             format!(
                 "- {} {}: {}",
@@ -209,7 +68,7 @@ pub fn ledger_log(db: &Store, task_id: &str) -> String {
     }
     lines.reverse();
     format!(
-        "\nprogress log so far (read.board with task_id for more):\n{}",
+        "\nupdates so far (task.inspect for more):\n{}",
         lines.join("\n")
     )
 }
@@ -224,28 +83,22 @@ fn clip_summary(summary: &str) -> String {
 
 /// What an inbox reads about its agent's sessions, in its own tail reminder.
 pub fn inbox_digest(db: &Store, agent: &str) -> String {
-    let rows = db
-        .read_board(agent, &BoardQuery::default(), INBOX_DIGEST_SCAN)
-        .unwrap_or_default();
-    let lines: Vec<String> = rows
+    let lines: Vec<String> = db
+        .recent_updates(agent, INBOX_DIGEST_ROWS)
+        .unwrap_or_default()
         .iter()
-        .filter(|row| {
-            row.kind == BoardEntryKind::Progress.as_str()
-                || row.kind == BoardEntryKind::Reported.as_str()
-        })
-        .take(INBOX_DIGEST_ROWS)
         .map(digest_line)
         .collect();
     if lines.is_empty() {
         return String::new();
     }
     format!(
-        "What your sessions reported most recently (read.board for more):\n{}",
+        "Latest updates on your work (task.inspect for more):\n{}",
         lines.join("\n")
     )
 }
 
-fn digest_line(row: &BoardEntry) -> String {
+fn digest_line(row: &TaskUpdate) -> String {
     format!(
         "- {} {} in {}: {}",
         row.created_at.get(..16).unwrap_or(&row.created_at),

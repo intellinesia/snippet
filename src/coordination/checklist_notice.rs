@@ -109,9 +109,9 @@ pub(crate) fn is_current(conn: &Connection, session: &str, event: &str) -> rusql
 }
 
 impl Store {
-    /// Use the ordinary stall cadence and a stable quiet-spell key. A blocked
-    /// item is not a reason to repeatedly ask its session for progress.
-    pub(crate) fn nudge_stalled_checklist(
+    /// Ask the session that stopped without reporting to report, once per quiet
+    /// spell. One that only has blocked items left has already said why.
+    pub(crate) fn ask_for_report(
         &self,
         task: &Task,
         stamp: &str,
@@ -121,10 +121,13 @@ impl Store {
             let tx=Transaction::new_unchecked(c,rusqlite::TransactionBehavior::Immediate)?;
             let unchanged:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='in_progress' AND coalesce(last_progress_at,updated_at)=?2)",
                 params![task.id,stamp],|r|r.get(0))?;
-            if unchanged && let Some(state)=super::task_state::read_state(&tx,&task.id)? {
-                use super::checklist::ChecklistStatus::{Pending,InProgress};
-                if state.checklist.items.iter().any(|i|!i.removed && matches!(i.status,Pending|InProgress)){
-                    enqueue(&tx,task,state.checklist.revision,"The task has gone quiet with required items still open.",Some(stamp),now)?;
+            if unchanged {
+                use super::checklist::ChecklistStatus::{Blocked,Done};
+                let list=super::task_state::read_state(&tx,&task.id)?.map(|s|s.checklist).unwrap_or_default();
+                let open=list.items.iter().any(|i|!i.removed && !matches!(i.status,Blocked|Done));
+                let blocked=list.items.iter().any(|i|!i.removed && i.status==Blocked);
+                if open || !blocked {
+                    enqueue(&tx,task,list.revision,"You stopped, and this task is still open.",Some(stamp),now)?;
                 }
             }
             tx.commit()
@@ -184,7 +187,7 @@ pub(crate) fn envelope(
     stalled: bool,
 ) -> String {
     let note = if stalled {
-        "Pick up the next open item or record what blocks it. This reminder isn't a human answer or approval."
+        "Carry on with what is left. Finished or stuck? Say so with task.report, so whoever waits on it hears. This reminder isn't a human answer or approval."
     } else {
         "Use the current checklist, not superseded scope. Report progress with task.checklist. This update isn't a human answer or approval."
     };
