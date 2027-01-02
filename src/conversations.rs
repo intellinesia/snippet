@@ -1885,32 +1885,57 @@ fn replace_conversation_events(
     now: &str,
 ) -> rusqlite::Result<()> {
     // Unchanged rows keep their original time, so a rewind or a title edit
-    // does not restamp the whole history with "now".
-    let prior: std::collections::HashMap<i64, (String, String)> = {
+    // does not restamp the whole history with "now". A row is matched by what
+    // it holds, not only by its place: when rows before it were dropped or
+    // added, everything after moves, and matching by place alone gave every
+    // moved row the same new time.
+    let prior: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT ordinal, payload_json, created_at FROM session_events
-             WHERE session_id = ?1",
+             WHERE session_id = ?1 ORDER BY ordinal",
         )?;
         stmt.query_map(params![session_id], |row| {
-            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<Result<_, _>>()?
     };
+    let mut at_place: std::collections::HashMap<i64, usize> = Default::default();
+    let mut by_payload: std::collections::HashMap<&str, std::collections::VecDeque<usize>> =
+        Default::default();
+    for (i, (ordinal, payload, _)) in prior.iter().enumerate() {
+        at_place.insert(*ordinal, i);
+        by_payload.entry(payload.as_str()).or_default().push_back(i);
+    }
+    let mut used = vec![false; prior.len()];
     tx.execute(
         "DELETE FROM session_events WHERE session_id = ?1",
         params![session_id],
     )?;
     for (ordinal, event) in events.iter().enumerate() {
         let ordinal = ordinal as i64;
-        let stamp = match prior.get(&ordinal) {
-            Some((payload, at))
-                if serde_json::to_string(event).ok().as_deref() == Some(payload) =>
-            {
-                at.as_str()
-            }
-            _ => now,
-        };
-        insert_event(tx, session_id, ordinal, event, stamp)?;
+        let payload = serde_json::to_string(event).ok();
+        let stamp = payload.as_deref().and_then(|payload| {
+            // The same row in the same place first, then the earliest unused
+            // row that holds the same thing.
+            let same_place = at_place
+                .get(&ordinal)
+                .copied()
+                .filter(|&i| !used[i] && prior[i].1 == payload);
+            let found = same_place.or_else(|| {
+                let queue = by_payload.get_mut(payload)?;
+                while let Some(&i) = queue.front() {
+                    if used[i] {
+                        queue.pop_front();
+                    } else {
+                        return Some(i);
+                    }
+                }
+                None
+            })?;
+            used[found] = true;
+            Some(prior[found].2.as_str())
+        });
+        insert_event(tx, session_id, ordinal, event, stamp.unwrap_or(now))?;
     }
     Ok(())
 }
@@ -2292,6 +2317,53 @@ mod tests {
         assert_eq!(
             db.event_times("s1", 1, 2).unwrap(),
             [Some(1_767_225_609_000)]
+        );
+    }
+
+    #[test]
+    fn event_times_survive_a_rewrite_that_moves_rows() {
+        let db = db();
+        db.create_conversation(&session("s1"), &[user("a")], "[]")
+            .unwrap();
+        let ev = |t: &str| HarnessEvent::UserInput { text: t.into() };
+        db.append_conversation_events("s1", &[ev("one")], "2026-01-01T00:00:01Z")
+            .unwrap();
+        db.append_conversation_events("s1", &[ev("two")], "2026-01-01T00:00:05Z")
+            .unwrap();
+        db.append_conversation_events("s1", &[ev("three")], "2026-01-01T00:00:07Z")
+            .unwrap();
+
+        // The first row goes and a new one comes at the end: the rows that
+        // moved keep their own times, and only the new one is "now".
+        db.replace_conversation_events(
+            "s1",
+            &[ev("two"), ev("three"), ev("four")],
+            "2026-01-01T00:00:09Z",
+        )
+        .unwrap();
+        assert_eq!(
+            db.event_times("s1", 0, 3).unwrap(),
+            [
+                Some(1_767_225_605_000),
+                Some(1_767_225_607_000),
+                Some(1_767_225_609_000)
+            ]
+        );
+
+        // Two rows holding the same thing keep their times in order.
+        db.replace_conversation_events(
+            "s1",
+            &[ev("two"), ev("two"), ev("three")],
+            "2026-01-01T00:00:11Z",
+        )
+        .unwrap();
+        assert_eq!(
+            db.event_times("s1", 0, 3).unwrap(),
+            [
+                Some(1_767_225_605_000),
+                Some(1_767_225_611_000),
+                Some(1_767_225_607_000)
+            ]
         );
     }
 
